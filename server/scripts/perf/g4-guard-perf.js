@@ -478,7 +478,7 @@ async function main() {
       if (rep > 0 && REP_GAP) await sleep(REP_GAP);
       for (const [vi, v] of order.entries()) {
         if (vi > 0 && VARIANT_GAP) await sleep(VARIANT_GAP);
-        const conversion = v.name === "engine" || v.name === "eng-on";
+        const conversion = /^(engine|eng-on)/.test(v.name); // e.g. engine, eng-on, eng-on-prefix (switch on); eng-off = switch off
         const s = await startServer(v, dbs[v.name], conversion);
         try {
           if (!data[v.name]) { process.stdout.write(`[${v.name}] ${REMOTE ? "discovering the seeded data" : "seeding"}…\n`); data[v.name] = REMOTE ? await discover(s) : await seed(s); } else await refreshVersions(s, data[v.name]);
