@@ -291,7 +291,20 @@ function writesOf(w) {
   const t = (name) => { const by = w.timings?.[name] || {}; const out = {}; for (const [l, h] of Object.entries(by)) out[l] = { count: h.count, avgMs: h.avgMs, p50Ms: h.p50Ms, p95Ms: h.p95Ms, maxMs: h.maxMs }; return out; };
   const c = (name) => w.counters?.[name] || { total: 0, by: {} };
   const q = w.timings?.["queue.wait"]?.all || { count: 0, avgMs: 0, p50Ms: 0, p95Ms: 0, maxMs: 0 };
-  return { queueWait: { count: q.count, avgMs: q.avgMs, p50Ms: q.p50Ms, p95Ms: q.p95Ms, maxMs: q.maxMs }, queueTimeouts: c("queue.timeouts").total, txCalls: c("tx.calls").by, txRetries: c("tx.retries").by, txFailures: c("tx.failures").by, guardRefusals: c("guard.refusals").by, writeRecord: t("write.record"), writeBatch: t("write.batch") };
+  return { queueWait: { count: q.count, avgMs: q.avgMs, p50Ms: q.p50Ms, p95Ms: q.p95Ms, maxMs: q.maxMs }, queueTimeouts: c("queue.timeouts").total, txCalls: c("tx.calls").by, txRetries: c("tx.retries").by, txFailures: c("tx.failures").by, guardRefusals: c("guard.refusals").by, writeRecord: t("write.record"), writeBatch: t("write.batch"), engine: engineOf(w) };
+}
+// The conversion engine's batch figures (null for a checkout without them): transaction re-runs as the driver counted them
+// (tx.retries conversion — the only figure a checkout before the contention fix has), and with the fix the batch retries,
+// halvings, re-queues and the committed batches by attempts needed (max / p95 from those buckets).
+const ATTEMPT_BUCKETS = [["a1", 1], ["a2", 2], ["a3", 3], ["a4", 4], ["a5_8", 8], ["a9_16", 16], ["a17plus", Infinity]];
+function engineOf(w) {
+  const by = w.counters?.["conversion.batchAttempts"]?.by;
+  const c = (name) => w.counters?.[name]?.total ?? null;
+  const out = { txCalls: w.counters?.["tx.calls"]?.by?.conversion ?? 0, txRetries: w.counters?.["tx.retries"]?.by?.conversion ?? 0, batch: w.timings?.["conversion.batch"]?.apply ? { count: w.timings["conversion.batch"].apply.count, p50Ms: w.timings["conversion.batch"].apply.p50Ms, p95Ms: w.timings["conversion.batch"].apply.p95Ms, maxMs: w.timings["conversion.batch"].apply.maxMs } : null };
+  if (!w.counters || !("conversion.batchRetries" in w.counters) && !by) return { ...out, batchRetries: null };
+  const n = by ? Object.values(by).reduce((a, b) => a + b, 0) : 0;
+  const upTo = (q) => { let seen = 0; for (const [k, v] of ATTEMPT_BUCKETS) { seen += by?.[k] || 0; if (n && seen >= Math.ceil(q * n)) return v; } return n ? Infinity : null; };
+  return { ...out, batchRetries: c("conversion.batchRetries") ?? 0, batchShrinks: c("conversion.batchShrinks") ?? 0, batchRequeues: c("conversion.batchRequeues") ?? 0, batches: n, attemptsBuckets: by || {}, attemptsP95: upTo(0.95), attemptsMax: upTo(1) };
 }
 
 // Scenario h's board (outside the timings): a fresh board of H_RECORDS records whose dropdown "kind" will be converted.
