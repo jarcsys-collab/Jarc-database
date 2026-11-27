@@ -16,8 +16,9 @@ const { Access, forbidden } = require("../auth/access");
 const { workspaceToApi, boardToApi } = require("../api/serialize");
 const { ApiError } = require("../middleware/errors");
 const { RelatedService } = require("../services/related-service");
-const { authzFor, recordsOut, activityOut, connectsOf, restrictedFor, linksRemovedFor } = require("../services/relation-guard");
+const { authzFor, recordsOut, activityOut, connectsOf, restrictedFor, brokenFor, linksRemovedFor } = require("../services/relation-guard");
 const { RecordLinkService } = require("../relations/record-links");
+const { moveRecords } = require("../services/record-move");
 
 // Boards synchronized from monday.com are read-only here: their records and schema change only through the sync.
 const readOnly = () => new ApiError(403, "READ_ONLY_BOARD", "This board is synchronized from monday.com and is read-only in JARC.");
@@ -49,7 +50,7 @@ function resourceRoutes({ services, access, features = { personalViews: true, co
   const personalRepo = services?.records?.repos?.personalViews;
   const boardOut = async (req, doc) => boardToApi(doc, { personal: personalRepo && req.actor?.userId ? await personalRepo.get(doc._id, req.actor.userId) : null });
   // Connect / Mirror columns: cross-board checks and lookups, always for the person asking (services/related-service.js).
-  const related = new RelatedService({ repos: services?.records?.repos, access, relations }); // services is absent only in start-up checks that fail later
+  const related = new RelatedService({ repos: services?.records?.repos, access, relations, broken: Boolean(features.connectBoards) }); // services is absent only in start-up checks that fail later
   // S0-B: one authorization context per request (auth/authz-context.js); records leave through recordsOut (restricted Connect
   // cells left out), activity through activityOut (restricted Connect changes redacted).
   const ctxOf = (req) => authzFor(req, access);
@@ -168,7 +169,9 @@ function resourceRoutes({ services, access, features = { personalViews: true, co
     const page = await services.records.list(board._id, req.query, { ...reading(req), restricted });
     // S0-B: the board's Connect / Mirror columns this reader can't open (only when there are any), so the browser applies the same
     // refusal to saved-view conditions on boards it filters itself. Column keys only: the board already lists those columns.
-    send(res, 200, { items: await out(req, board, page.items), nextCursor: page.nextCursor, limit: page.limit, ...(restricted.size ? { restrictedColumns: [...restricted] } : {}) });
+    // C3.0-a (Connect on only): the Connect columns whose linked board was deleted (keys only; still left out of the cells as above).
+    const broken = features.connectBoards && restricted.size ? await brokenFor(ctxOf(req), board) : new Set();
+    send(res, 200, { items: await out(req, board, page.items), nextCursor: page.nextCursor, limit: page.limit, ...(restricted.size ? { restrictedColumns: [...restricted] } : {}), ...(broken.size ? { brokenColumns: [...broken] } : {}) });
   });
   router.get("/boards/:boardId/records/count", async (req, res) => {
     const { board } = await access.board(req.actor, boardId(req), "VIEWER");
@@ -213,6 +216,23 @@ function resourceRoutes({ services, access, features = { personalViews: true, co
     // Connect on: links removed from other records, counted only on boards this person can view (doc 25 §19.4 rows 2 / 8).
     const linksRemoved = result.pulledByBoard ? await linksRemovedFor(ctxOf(req), result.pulledByBoard) : 0;
     send(res, 200, linksRemoved ? { ...result, linksRemoved } : result);
+  });
+
+  // C3.1-4 server-side record move with relationship integrity (services/record-move.js). Registered ONLY while Connect is on: with
+  // the switch off this route doesn't exist (404, as in production) and the browser's move (create there + delete here) is unchanged.
+  // MEMBER on both boards; one transaction through the single relationship writer; new IDs on the destination.
+  if (features.connectBoards) router.post("/boards/:boardId/records/move", async (req, res) => {
+    const { board: source } = await access.board(req.actor, boardId(req), "MEMBER");
+    writable(source);
+    noQuery(req);
+    const body = requireBody(req.body);
+    allowOnly(body, ["targetBoardId", "records", "groupId"], "the move");
+    const { board: target } = await access.board(req.actor, parseId(body.targetBoardId, "targetBoardId"), "MEMBER");
+    writable(target);
+    const items = validate.recordBatchDelete({ records: body.records });
+    const moved = await moveRecords({ records: services.records, links: linkWriter(), related, ctx: ctxOf(req), source, target, items, groupId: body.groupId, actor: req.actor, people: peopleRule(req) });
+    const linksRemoved = await linksRemovedFor(ctxOf(req), moved.pulledByBoard);
+    send(res, 200, { items: await out(req, target, moved.docs), moved: moved.moved, ...(Object.keys(moved.dropped).length ? { droppedLinks: moved.dropped } : {}), ...(linksRemoved ? { linksRemoved } : {}) });
   });
 
   // ---- Board schema changes (each one transaction; ?dryRun=true → { affected })

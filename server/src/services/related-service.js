@@ -29,7 +29,9 @@ const unavailableError = () => new ApiError(503, "RELATIONS_UNAVAILABLE", "Conne
 class RelatedService {
   // relations: { status() → { ok, reason } } from the record link index startup check (relations/record-links.js), or null when
   // that check isn't in use (Connect switched off, or a caller that doesn't run it). ok false → Connect / Mirror fail CLOSED.
-  constructor({ repos, access, relations = null }) { this.repos = repos; this.access = access; this.relations = relations; }
+  // broken: whether the C3.0-a `broken` state is reported (routes: only while JARC_FEATURE_CONNECT_BOARDS is on; with the switch off a
+  // deleted target board reads exactly as before — restricted).
+  constructor({ repos, access, relations = null, broken = true }) { this.repos = repos; this.access = access; this.relations = relations; this.brokenState = broken !== false; }
 
   get frozen() { const s = this.relations?.status?.(); return Boolean(s) && s.ok === false; }
 
@@ -81,8 +83,17 @@ class RelatedService {
     if (this.frozen) throw unavailableError();
     const needs = touched.filter((c) => mode === "update" || writes.some((w) => has(w.values, c.key) && present(w.values[c.key])));
     if (!needs.length) return result;
-    const { viewable } = await this.targets(ctx, needs.map(targetOf), null);
-    for (const c of needs) if (!viewable(targetOf(c))) throw new ApiError(403, "FORBIDDEN", `You can't change links in "${label(c)}": you can't open the board it links to.`);
+    const { viewable, loaded } = await this.targets(ctx, needs.map(targetOf), null);
+    // C3.0-a: a column whose linked board was deleted (broken, the same for every reader) takes no new links (400, reason
+    // connect-broken); clearing it is allowed (there is no board left whose links need protecting). Every other column: 403 first.
+    const isBroken = (c) => { const t = targetOf(c); return this.brokenState && Boolean(t) && !loaded.get(t); };
+    for (const c of needs) {
+      if (isBroken(c)) {
+        if (writes.some((w) => has(w.values, c.key) && present(w.values[c.key]))) throw new ApiError(400, "VALIDATION_ERROR", `"${label(c)}" can't take links: the board it links to was deleted.`, { reason: "connect-broken", column: c.key });
+        continue;
+      }
+      if (!viewable(targetOf(c))) throw new ApiError(403, "FORBIDDEN", `You can't change links in "${label(c)}": you can't open the board it links to.`);
+    }
     // Authorized. Malformed values are left to checkValue (400 with its own message).
     const wellFormed = (v) => Array.isArray(v) && v.every((id) => typeof id === "string" && HEX.test(id));
     const byTarget = new Map(); // target hex → Set(ids to look up)
@@ -121,7 +132,9 @@ class RelatedService {
   //   { linked: { [connectKey]: { [linkedId]: { name, archived } } }, values: { [recordId]: { [mirrorKey]: value } },
   //     restricted: [Connect keys whose linked board this reader can't see, and the Mirrors that follow them],
   //     unavailable: [mirror keys that can't be shown], unavailableReasons: { [key]: reason }, partial: { [key]: reason } }
-  // Reasons: connect-missing (orphan Mirror: its Connect column is gone), source-missing, source-type, relations-unavailable.
+  // Reasons: connect-missing (orphan Mirror: its Connect column is gone), source-missing, source-type, relations-unavailable,
+  // broken (C3.0-a: a Connect column whose linked board was deleted; also listed in `broken: [keys]`, only when there are some) and
+  // connect-broken (a Mirror following such a column, doc 24). A broken column is not `restricted` (not a lock).
   // Partial: rows, cell-limit, linked-limit, target-boards, mirror-limit, time-budget.
   // Reads: host records (Connect keys only), memberships (memo; 0 for SYSTEM_ADMIN), ONE boards $in (projected), then ONE
   // records findByIds per distinct visible linked board (≤ LIMITS.parallel at a time): 3 + B.
@@ -140,7 +153,7 @@ class RelatedService {
     const records = await this.repos.records.findByIds(board._id, ids, { projection: Object.fromEntries(connects.map((c) => [`values.${c.key}`, 1])), maxTimeMS: LIMITS.timeMS });
     for (const r of records) out.values[r._id.toHexString()] = {};
     // One boards $in for every linked board, with what the mirrors need (columns, groups) merged into the authorization fields.
-    const { viewable } = await this.targets(ctx, connects.map(targetOf), { columns: 1, groups: 1 });
+    const { viewable, loaded } = await this.targets(ctx, connects.map(targetOf), { columns: 1, groups: 1 });
     const live = mirrors.filter((m) => connectKeys.has(m.mirror?.via));
     const computed = new Set(live.slice(0, LIMITS.mirrors).map((m) => m.key));
     for (const m of live.slice(LIMITS.mirrors)) out.partial[m.key] = "mirror-limit";
@@ -149,6 +162,14 @@ class RelatedService {
     for (const c of connects) {
       const via = live.filter((m) => m.mirror.via === c.key);
       const t = targetOf(c), target = viewable(t);
+      // C3.0-a broken: the linked board no longer exists (a well-formed ID the context finds no board for). Not a lock — the same
+      // answer for every reader (nobody can open a deleted board): no IDs, no names; its Mirrors are unavailable (connect-broken).
+      if (this.brokenState && t && !loaded.get(t)) {
+        (out.broken ||= []).push(c.key);
+        unavailable(c.key, "broken");
+        for (const m of via) unavailable(m.key, "connect-broken");
+        continue;
+      }
       // Host record.view equals board.view until P4-5; the linked records' record.view equals the target's board.view.
       if (!target || !ctx.can(CAP.RECORD_VIEW, target) || !columnVisible(target, c)) { out.restricted.push(c.key, ...via.map((m) => m.key)); continue; }
       const sources = new Map();

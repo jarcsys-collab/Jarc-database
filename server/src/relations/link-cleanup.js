@@ -16,6 +16,7 @@
 // lease renewal) filtered by leaseOwner — a worker that lost its lease writes nothing. Every step is idempotent by its filter, so a
 // crash between batches resumes from the checkpoint and a batch that didn't commit is redone whole.
 const { ObjectId } = require("mongodb");
+const { WORKER } = require("./link-load");
 
 const CLEANUP_COLLECTION = "recordLinkCleanups";
 // Provisional limits (doc 25 §19.7 / §22.1): named constants, never environment variables. A RecordLinkService instance may override
@@ -301,8 +302,15 @@ async function runCleanups(svc, { until = "idle", stop = () => false } = {}) {
     try {
       for (;;) {
         if (stop()) return out; // between batches only (Railway SIGTERM): the lease expires, nothing half-written
+        // §22.2 back-pressure: while relationship writes / batches are slow, retries rose or (with R4) the board queue waits, sleep
+        // and look again — at most LOAD_BOUNDS.maxPausePerBatchMS, then one batch runs anyway (slowed, never stalled).
+        if (svc.load) { const w = await svc.load.beforeBatch({ stop, sleep: svc.loadSleep || sleep }); if (w.waitedMS) out.loadWaitMS = (out.loadWaitMS || 0) + w.waitedMS; if (stop()) return out; }
         await svc.step("before-batch");
-        const r = await runBatch(svc, job._id, limits);
+        let r;
+        try { r = await WORKER.run(true, () => runBatch(svc, job._id, limits)); }
+        catch (error) { if (error?.codeName !== "LeaseLost") svc.load?.failure("batch", errorClass(error)); throw error; }
+        svc.load?.observe("batch", r.ms);
+        if (r.retried) svc.load?.retry("batch", "TransientTransactionError");
         out.batches += 1;
         await svc.step("after-batch");
         if (r.done) break;

@@ -31,20 +31,32 @@ function authzFor(req, access) {
 // The hook for column-level visibility (P4-5). Today every column a reader can reach is visible.
 const columnVisible = () => true;
 
-async function relatedAccess(ctx, boards) {
+// → Map(hostBoardHex → { restricted: Set, broken: Set }). C3.0-a: a Connect column whose linked board NO LONGER EXISTS (a well-formed
+// ID that ctx.boards finds nothing for) is `broken` — the same answer for every reader, since nobody can open a deleted board; the
+// only thing it tells a reader is that the one board this column's own settings name is gone (no name, no ID beyond the column
+// config the reader already has). A board that exists but this reader can't open stays `restricted` (lock), as does a malformed or
+// non-canonical target ID (fails closed). For REDACTION, broken columns (and their Mirrors) are still in `restricted`: their cells,
+// which can only hold IDs of deleted records, are never served. Read-time only: nothing is rewritten (the board job empties the cells).
+async function connectStates(ctx, boards) {
   const out = new Map();
   const targets = new Set();
   for (const b of boards) for (const c of connectsOf(b)) { const t = targetOf(c); if (t) targets.add(t); }
   let loaded = new Map();
   if (targets.size) { await ctx.visibility(); loaded = await ctx.boards([...targets], AUTHZ_FIELDS); }
   for (const b of boards) {
-    const restricted = new Set();
+    const restricted = new Set(), broken = new Set();
     for (const c of connectsOf(b)) {
       const t = targetOf(c), target = t ? loaded.get(t) : null;
+      if (t && !target) broken.add(c.key); // ctx.boards answers every well-formed ID (null = no such board)
       if (!target || !ctx.can(CAP.BOARD_VIEW, target) || !columnVisible(target, c)) { restricted.add(c.key); for (const m of mirrorsVia(b, c.key)) restricted.add(m.key); }
     }
-    out.set(hexOf(b._id), restricted);
+    out.set(hexOf(b._id), { restricted, broken });
   }
+  return out;
+}
+async function relatedAccess(ctx, boards) {
+  const out = new Map();
+  for (const [id, s] of await connectStates(ctx, boards)) out.set(id, s.restricted);
   return out;
 }
 
@@ -52,6 +64,11 @@ const NONE = new Set();
 async function restrictedFor(ctx, board) {
   if (!connectsOf(board).length) return NONE; // 0 extra reads for a board without Connect columns
   return (await relatedAccess(ctx, [board])).get(hexOf(board._id)) || NONE;
+}
+// The board's broken Connect keys (C3.0-a; the board read is memoised by the context, so 0 extra reads after restrictedFor).
+async function brokenFor(ctx, board) {
+  if (!connectsOf(board).length) return NONE;
+  return (await connectStates(ctx, [board])).get(hexOf(board._id))?.broken || NONE;
 }
 
 // A record as the API returns it: with its board's workspace (the stored copy can lag a board move; P4-0) and with the cells of
@@ -109,4 +126,4 @@ async function linksRemovedFor(ctx, pulledByBoard) {
   return n;
 }
 
-module.exports = { linksRemovedFor, authzFor, relatedAccess, restrictedFor, recordsOut, activityOut, columnVisible, targetOf, connectsOf, mirrorsVia };
+module.exports = { linksRemovedFor, authzFor, connectStates, brokenFor, relatedAccess, restrictedFor, recordsOut, activityOut, columnVisible, targetOf, connectsOf, mirrorsVia };

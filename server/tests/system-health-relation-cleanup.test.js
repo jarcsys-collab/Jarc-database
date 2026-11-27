@@ -1,6 +1,6 @@
 // System Health — relationship cleanup (doc 25 §21): status rules, counts only (no board / record / column IDs, names, values or
 // actors), indexed reads only (explain: IXSCAN on `pending` for Q1–Q3, no COLLSCAN, no in-memory SORT), the 30 s cache, and the
-// viewer allow-list leaving the part out (administrators only). Local test MongoDB only (127.0.0.1:27027; throwaway databases;
+// viewer allow-list (the §21.3 subset: counts and fixed words only). Local test MongoDB only (127.0.0.1:27027; throwaway databases;
 // skipped when not running; never server/.env).
 const { test, describe, before, after } = require("node:test");
 const assert = require("node:assert/strict");
@@ -13,9 +13,14 @@ const { viewerView } = require("../src/routes/system-health");
 const stages = (p) => { const out = []; const walk = (s) => { if (!s) return; out.push(s.stage + (s.indexName ? `:${s.indexName}` : "")); walk(s.inputStage); (s.inputStages || []).forEach(walk); }; walk(p); return out; };
 
 describe("System Health relationship cleanup (local test MongoDB)", { concurrency: false }, async () => {
-  test("viewers (SYSTEM_HEALTH_VIEWER_OIDS) never receive the part: the allow-list leaves it out", () => {
-    const full = { generatedAt: new Date().toISOString(), server: {}, database: {}, api: {}, integrations: { monday: {}, googleDrive: {} }, jobs: { relationCleanup: { status: "degraded", active: [{ jobId: "x" }] } } };
-    assert.equal("relationCleanup" in viewerView(full).jobs, false);
+  // §21.3 (implemented 2026-11-27, superseding the earlier admin-only choice): viewers get the allow-listed subset only.
+  test("viewers (SYSTEM_HEALTH_VIEWER_OIDS) get the §21.3 subset only: counts and fixed words — never job IDs, error codes, per-invariant counts or load; no part while Connect is off", () => {
+    const admin = { enabled: true, ready: true, status: "degraded", jobs: { pending: 2, running: 1, held: 1, completed24h: 4, active: 4 }, oldestPendingAgeSec: 30, retries: 3, lastSuccessAt: "2026-11-27T10:00:00.000Z", integrity: { result: "drift", at: "2026-11-27T09:00:00.000Z", exitCode: 1, invariants: { I1: 2 } }, rows: 10, active: [{ jobId: "65a000000000000000000099", kind: "board", lastError: "WriteConflict" }], load: { state: "slowed", reason: "latency" } };
+    const full = { generatedAt: new Date().toISOString(), server: {}, database: {}, api: {}, integrations: { monday: {}, googleDrive: {} }, jobs: { relationCleanup: admin } };
+    assert.deepEqual(viewerView(full).jobs.relationCleanup, { enabled: true, ready: true, status: "degraded", pending: 2, running: 1, held: 1, completed24h: 4, oldestPendingAgeSec: 30, lastSuccessAt: "2026-11-27T10:00:00.000Z", integrity: { result: "drift", at: "2026-11-27T09:00:00.000Z" } });
+    assert.deepEqual(viewerView({ ...full, jobs: { relationCleanup: { status: "<script>", integrity: { result: "x" } } } }).jobs.relationCleanup.status, "unknown", "fixed vocabulary");
+    assert.deepEqual(viewerView({ ...full, jobs: { relationCleanup: { unavailable: true, error: "SECRET_CODE" } } }).jobs.relationCleanup, { unavailable: true });
+    assert.equal("relationCleanup" in viewerView({ ...full, jobs: {} }).jobs, false, "Connect off: no part for viewers either");
   });
 
   const world = await W.openWorld({ prefix: "sh" });

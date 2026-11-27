@@ -83,20 +83,66 @@ describe("Connect deletion: what readers see", () => {
     assert.deepEqual(out.restricted, []);
   });
 
-  test("target BOARD deleted: fails closed — restricted (no IDs) until the board job empties the cells and the column shows `broken`", async () => {
+  test("target BOARD deleted: no IDs served — the record payload leaves the cell out (fail closed) while the column shows `broken`", async () => {
     const w = world();
     const ctx = fakeCtx([w.host]); // the target board no longer exists
     const out = await related([w.h]).resolve(ctx, w.host, [hex(w.h._id)]);
-    assert.ok(out.restricted.includes("client"));
+    assert.deepEqual(out.broken, ["client"]);
+    assert.equal(out.linked.client, undefined);
     const [api] = await RG.recordsOut(ctx, w.host, [w.h]);
     assert.equal(api.values.client, undefined, "dangling IDs of a deleted board are never served");
+    for (const id of [w.live._id, w.archived._id, w.deletedId]) assert.doesNotMatch(JSON.stringify([out, api]), new RegExp(hex(id)));
+    assert.deepEqual([...await RG.brokenFor(ctx, w.host)], ["client"]);
   });
 
-  test("/related reports `broken` for a Connect column whose target board is gone (C3.0-a)", { todo: "C3.0-a: broken reason in RelatedService.resolve" }, async () => {
+  test("/related reports `broken` for a Connect column whose target board is gone (C3.0-a)", async () => {
     const w = world();
     const out = await related([w.h]).resolve(fakeCtx([w.host]), w.host, [hex(w.h._id)]);
     assert.equal(out.unavailableReasons?.client, "broken");
     assert.ok(!out.restricted.includes("client"), "broken is not 'restricted' (no oracle: same answer for every reader)");
+  });
+
+  test("C3.0-a: broken is the same for every reader (role_based / I1 non-member / shared), its Mirrors are connect-broken, not locked", async () => {
+    for (const visible of [() => true, (b) => b.name !== "Clients", (b) => b.name === "Orders"]) {
+      const w = world();
+      const out = await related([w.h]).resolve(fakeCtx([w.host], { visible }), w.host, [hex(w.h._id)]);
+      assert.deepEqual(out.broken, ["client"]);
+      assert.deepEqual(out.restricted, []);
+      for (const m of ["clientCount", "clientNames", "total"]) assert.equal(out.unavailableReasons[m], "connect-broken");
+      assert.deepEqual(out.values[hex(w.h._id)], {}, "no mirrored value is worked out from a deleted board");
+    }
+  });
+
+  test("C3.0-a: an EXISTING board the reader can't open stays restricted (lock), never broken; a malformed target ID fails closed as restricted", async () => {
+    const w = world();
+    const locked = await related(w.docs).resolve(fakeCtx([w.host, w.target], { visible: (b) => b.name === "Orders" }), w.host, [hex(w.h._id)]);
+    assert.equal(locked.broken, undefined);
+    assert.ok(locked.restricted.includes("client"));
+    const bad = { ...w.host, columns: w.host.columns.map((c) => (c.key === "client" ? { ...c, link: { boardId: hex(w.target._id).toUpperCase() } } : c)) };
+    const malformed = await related(w.docs).resolve(fakeCtx([bad, w.target]), bad, [hex(w.h._id)]);
+    assert.equal(malformed.broken, undefined);
+    assert.ok(malformed.restricted.includes("client"));
+  });
+
+  test("C3.0-a write guard: no new links into a broken column (400 connect-broken, before any record read); clearing it is allowed", async () => {
+    const w = world();
+    let reads = 0;
+    const repo = { findByIds: async () => { reads += 1; return []; } };
+    const svc = new RelatedService({ repos: { records: repo }, access: null, relations: null });
+    const ctx = fakeCtx([w.host]);
+    await assert.rejects(svc.checkLinks(ctx, w.host, [{ values: { client: [hex(new ObjectId())] }, current: { client: [] } }]), (e) => e.status === 400 && e.details?.reason === "connect-broken" && !JSON.stringify(e).includes(hex(w.target._id)));
+    await assert.rejects(svc.checkLinks(ctx, w.host, [{ values: { client: [hex(new ObjectId())] }, current: null }], { mode: "create" }), (e) => e.details?.reason === "connect-broken");
+    assert.equal(reads, 0);
+    assert.deepEqual(await svc.checkLinks(ctx, w.host, [{ values: { client: [] }, current: { client: [hex(w.deletedId)] } }]), { dropped: {} });
+  });
+
+  test("C3.0-a switch off (broken: false, as the routes build it while JARC_FEATURE_CONNECT_BOARDS is off): a deleted target board reads exactly as before — restricted", async () => {
+    const w = world();
+    const svc = new RelatedService({ repos: { records: fakeRecordsRepo([w.h]) }, access: null, relations: null, broken: false });
+    const out = await svc.resolve(fakeCtx([w.host]), w.host, [hex(w.h._id)]);
+    assert.equal(out.broken, undefined);
+    assert.deepEqual(out.restricted.sort(), ["client", "clientCount", "clientNames", "total"].sort());
+    assert.deepEqual(out.unavailableReasons, {});
   });
 
   test("cascade activity for a reader WITHOUT the target board: the Connect change is redacted (no IDs)", async () => {
