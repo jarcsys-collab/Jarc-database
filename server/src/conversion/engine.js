@@ -37,7 +37,7 @@ const crypto = require("crypto");
 const { ObjectId } = require("mongodb");
 const { COLLECTIONS } = require("../db/bootstrap");
 const { CONVERSION_COLLECTIONS: CC } = require("./collections");
-const { MIN_GRACE_MS, columnWrites, frozenDefinition, defaultFor } = require("./write-guard");
+const { MIN_GRACE_MS, columnWrites, frozenDefinition, defaultFor, onBoardQueue } = require("./write-guard");
 const { RUN, conversionWrite } = require("./record-version");
 const { hasValue, checkValue, valueList, normalizeColumn, LIMITS, settingsForType, storedSettings, withColumnSettings } = require("../domain/board-schema");
 const { conversionPlanner, convertCell, emptyNext, describeType, maskValue } = require("../domain/column-conversion");
@@ -48,10 +48,17 @@ const { writeMetrics } = require("../monitoring/write-metrics");
 
 // Monitoring (G4 D7, monitoring/write-metrics.js): counts by fixed reason codes and batch timings only — never a board,
 // column, job or record ID, never a value. Anything outside the declared codes is recorded as "other".
-const FAILURE_REASONS = ["TRANSIENT", "CAS_MISMATCH", "LEASE_LOST", "LOCK_LOST", "SCHEMA_CHANGED", "UNDO_TARGET_CHANGED", "VERIFY", "PREVIEW_STALE", "VALUES_REFUSED", "INVALID_DEFINITION", "ERROR"];
+const FAILURE_REASONS = ["TRANSIENT", "CONTENDED", "CAS_MISMATCH", "LEASE_LOST", "LOCK_LOST", "SCHEMA_CHANGED", "UNDO_TARGET_CHANGED", "VERIFY", "PREVIEW_STALE", "VALUES_REFUSED", "INVALID_DEFINITION", "ERROR"];
+const ATTEMPT_BUCKETS = ["a1", "a2", "a3", "a4", "a5_8", "a9_16", "a17plus"];
+const attemptBucket = (n) => (n <= 4 ? `a${n}` : n <= 8 ? "a5_8" : n <= 16 ? "a9_16" : "a17plus");
 writeMetrics
   .declare("conversion.failures", "counter", FAILURE_REASONS, "conversion step errors, blocked jobs and failed verifications, by reason")
   .declare("conversion.batch", "timing", ["apply", "restore"], "one conversion batch transaction (apply or cancel-restore)")
+  // Contention (employees editing the records of the batch being converted): bounded attempts, smaller batches, re-queue.
+  .declare("conversion.batchRetries", "counter", ["apply", "restore"], "batch transaction attempts aborted by a transient error (WriteConflict) and run again")
+  .declare("conversion.batchShrinks", "counter", ["apply", "restore"], "batch size halvings after an aborted attempt (down to minBatchSize)")
+  .declare("conversion.batchRequeues", "counter", ["apply", "restore"], "batches handed back to the worker after batchAttempts aborted attempts (re-run later, in the board queue)")
+  .declare("conversion.batchAttempts", "counter", ATTEMPT_BUCKETS, "committed batches by the attempts they needed (including re-queued ones)")
   .declare("recovery.runs", "counter", [], "conversion recovery passes (start-up and periodic)")
   .declare("recovery.failures", "counter", [], "recovery passes that threw")
   .declare("locks.orphansFound", "counter", [], "column locks whose job is missing or finished")
@@ -65,6 +72,9 @@ const DEFAULTS = Object.freeze({
   graceMs: 15000, leaseMs: 60000, batchSize: 100, minBatchSize: 10, scanChunk: 1000, scanMaxTimeMS: 10000,
   pauseMs: 100, idlePauseMs: 20, opsPerSecond: 150, // pacing: ≤ opsPerSecond engine writes, leaving Flex headroom for users
   maxAttempts: 5, verifyPasses: 3,
+  // Contention: a batch transaction runs at most batchAttempts times per step (halving the batch after each abort, backoff
+  // retryBaseMs·2^n with jitter), then the step ends and the batch is re-queued after requeueBaseMs·2^n (≤ requeueMaxMs).
+  batchAttempts: 4, retryBaseMs: 20, requeueBaseMs: 200, requeueMaxMs: 5000,
   undoWindowMs: 7 * DAY, backupTtlMs: 30 * DAY, staleMs: 7 * DAY, rollbackAfterMs: 14 * DAY, maxConflictIds: 100
 });
 // Convert jobs in these states pause at the next step (= batch boundary) while the kill switch is off. Undo jobs and
@@ -98,6 +108,7 @@ const busy = (message, code = "COLUMN_BUSY") => new ApiError(409, code, message)
 const exact = (a, b) => (a === undefined || b === undefined ? a === b : JSON.stringify(a) === JSON.stringify(b));
 // Compare-and-set on one cell: the record still holds exactly `value` (or has no value for the key).
 const cellIs = (path, value) => (value === undefined ? { [path]: { $exists: false } } : { $expr: { $eq: [`$${path}`, { $literal: value }] } });
+const jitter = (ms) => Math.round(ms * (0.5 + Math.random())); // 50–150 %: aborted writers don't retry in lockstep
 const hex = (id) => (id instanceof ObjectId ? id.toHexString() : String(id));
 const TYPE_FIELDS = ["type", "multiple", "options", "colors", "defaultValue"];
 
@@ -152,10 +163,52 @@ class ConversionEngine {
     this.instanceId = instanceId || `${os.hostname().slice(0, 40)}:${process.pid}:${crypto.randomBytes(6).toString("hex")}`;
     Object.assign(this, { canConvert, faults, onPublished, sleep: sleep || ((ms) => new Promise((r) => setTimeout(r, ms))) });
     this.batchSize = this.options.batchSize;
+    this.contention = new Map(); // job id → { attempts: for the batch at the cursor so far, requeues } (in memory only)
   }
 
   get db() { return this.connection.db; }
   tx(fn) { return this.connection.withTransaction(fn, { metric: "conversion" }); }
+  // Publish / release update the board document, which every counted employee write also updates (O9 counter): they take
+  // their turn in this process's board queue so local writes don't abort them over and over (performance only).
+  boardTx(job, fn) { return onBoardQueue(job.boardId, () => this.tx(fn)); }
+
+  // One batch transaction (apply / cancel-restore) under contention. Employees saving records of the batch (other columns,
+  // O10) abort the engine's transaction with WriteConflict: its snapshot spans up to batchSize records, theirs one. Left to
+  // the driver, the batch re-ran at once with the same size until its 120 s limit (≈ 120 attempts measured). Here:
+  //   - each attempt is ONE whole transaction (body(session, size)): it commits everything or nothing, so nothing about what
+  //     is written changes — backups (uniq_job_record), compare-and-set cells + version + conversionRun, cursor under lease;
+  //   - after an aborted attempt the batch is halved (≥ minBatchSize; the cursor only moves past what committed) and the
+  //     next attempt waits retryBaseMs·2^n with jitter, and runs in this process's per-board write queue (it waits behind
+  //     the employees' queued writes, which then can't race it; the queue is performance only, never correctness);
+  //   - after batchAttempts aborts the step ends with CONTENDED: stepSafe re-queues the job (backoff, no failure attempt
+  //     counted — employee activity never fails a job), and the run loop re-checks cancel / pause / kill switch first.
+  async batchTx(job, label, body) {
+    const o = this.options, key = hex(job._id), state = this.contention.get(key) || { attempts: 0, requeues: 0 };
+    let size = this.batchSize; // already reduced when this batch was re-queued
+    for (let attempt = 1; ; attempt += 1) {
+      const queued = attempt > 1 || state.requeues > 0;
+      const run = () => this.connection.withTransaction((session) => body(session, size), { metric: "conversion", maxAttempts: 1 });
+      try {
+        const out = queued ? await onBoardQueue(job.boardId, run) : await run();
+        writeMetrics.count("conversion.batchAttempts", attemptBucket(state.attempts + attempt));
+        this.contention.delete(key);
+        this.batchSize = size;
+        return out;
+      } catch (error) {
+        if (!(error?.code === "TX_CONTENDED" || error?.code === 112 || error?.hasErrorLabel?.("TransientTransactionError"))) throw error;
+        writeMetrics.count("conversion.batchRetries", label);
+        const next = Math.max(o.minBatchSize, Math.floor(size / 2));
+        if (next < size) { size = next; writeMetrics.count("conversion.batchShrinks", label); }
+        if (attempt >= o.batchAttempts) {
+          this.batchSize = size;
+          this.contention.set(key, { attempts: state.attempts + attempt, requeues: state.requeues + 1 });
+          writeMetrics.count("conversion.batchRequeues", label);
+          throw Object.assign(new Error("CONTENDED"), { code: "CONTENDED", requeues: state.requeues + 1 });
+        }
+        await this.sleep(jitter(o.retryBaseMs * 2 ** (attempt - 1)));
+      }
+    }
+  }
   get jobs() { return this.db.collection(CC.jobs); }
   get backups() { return this.db.collection(CC.backups); }
   get boards() { return this.db.collection(COLLECTIONS.boards); }
@@ -375,6 +428,13 @@ class ConversionEngine {
     } catch (error) {
       if (error instanceof Crash) throw error; // the process "died": nothing more is written
       if (error?.code === "LEASE_LOST") { writeMetrics.count("conversion.failures", "LEASE_LOST"); return { stop: true }; }
+      // Contention (batchTx): nothing was written; the same batch runs again after a backoff, in the board queue. Not a
+      // failure attempt: employees editing the board never fail the job (cancel / pause / switch-off are checked first).
+      if (error?.code === "CONTENDED") {
+        writeMetrics.count("conversion.failures", "CONTENDED");
+        const o = this.options;
+        return { pause: jitter(Math.min(o.requeueMaxMs, o.requeueBaseMs * 2 ** Math.min(10, (error.requeues || 1) - 1))) };
+      }
       const transient = error?.code === "CAS_MISMATCH" || error?.code === 112 || error?.hasErrorLabel?.("TransientTransactionError");
       writeMetrics.count("conversion.failures", error?.code === "CAS_MISMATCH" ? "CAS_MISMATCH" : transient ? "TRANSIENT" : failureReason(error?.code));
       if (transient) this.batchSize = Math.max(this.options.minBatchSize, Math.floor(this.batchSize / 2)); // back off
@@ -526,10 +586,10 @@ class ConversionEngine {
 
   // ---- applying: one transaction per batch.
   async applyBatch(job) {
-    const key = job.columnKey, path = `values.${key}`, decide = this.ruleOf(job), size = this.batchSize;
+    const key = job.columnKey, path = `values.${key}`, decide = this.ruleOf(job);
     let writes = 0, empty = false;
     const started = Date.now();
-    await this.tx(async (session) => {
+    await this.batchTx(job, "apply", async (session, size) => {
       writes = 0; empty = false;
       const live = await this.jobs.findOne({ _id: job._id, state: "applying", leaseOwner: this.instanceId }, { session });
       if (!live) throw leaseLost();
@@ -605,7 +665,7 @@ class ConversionEngine {
   // ---- publishing: one transaction (definition + rev + lock removal + job done + activity).
   async publish(job) {
     const key = job.columnKey;
-    await this.tx(async (session) => {
+    await this.boardTx(job, async (session) => {
       const live = await this.jobs.findOne({ _id: job._id, state: "publishing", leaseOwner: this.instanceId }, { session });
       if (!live) throw leaseLost();
       const { board, column } = await this.lockedBoard(job, session);
@@ -719,11 +779,11 @@ class ConversionEngine {
   async rollbackBatch(job) {
     const key = job.columnKey, path = `values.${key}`, started = Date.now();
     let finished = false;
-    await this.tx(async (session) => {
+    await this.batchTx(job, "restore", async (session, size) => {
       const live = await this.jobs.findOne({ _id: job._id, state: "cancelling", leaseOwner: this.instanceId }, { session });
       if (!live) throw leaseLost();
       const after = live.cursor.lastId;
-      const rows = await this.backups.find({ jobId: job._id, ...(after ? { recordId: { $gt: after } } : {}) }, { sort: { recordId: 1 }, limit: this.batchSize, session }).toArray();
+      const rows = await this.backups.find({ jobId: job._id, ...(after ? { recordId: { $gt: after } } : {}) }, { sort: { recordId: 1 }, limit: size, session }).toArray();
       if (!rows.length) { finished = true; await this.releaseIn(live, "cancelled", {}, session); return; }
       const recs = new Map((await this.records.find({ _id: { $in: rows.map((b) => b.recordId) }, boardId: job.boardId }, { projection: { _id: 1, version: 1, [RUN]: 1, [path]: 1 }, session }).toArray()).map((r) => [hex(r._id), r]));
       const inc = {}, ops = [], conflictIds = [], now = this.now();
@@ -751,7 +811,7 @@ class ConversionEngine {
 
   // Ends a job without publishing (blocked / cancelled): removes the lock (board version + 1) and drops `active`.
   async release(job, state, set = {}) {
-    await this.tx((session) => this.releaseIn(job, state, set, session));
+    await this.boardTx(job, (session) => this.releaseIn(job, state, set, session));
     return { stop: true };
   }
 

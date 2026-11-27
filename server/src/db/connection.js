@@ -110,19 +110,24 @@ class MongoConnection {
   // Runs fn(session) inside a transaction (Atlas is a replica set, so transactions are available). The driver may
   // retry fn on transient errors, so fn must only depend on its inputs.
   // metric: the route class for System Health's transaction counters (write-metrics.js TX_CLASSES; anything else "other").
-  async withTransaction(fn, { metric = "other" } = {}) {
+  // maxAttempts (optional, > 0): fn runs at most that many times. When the driver would run it again (a transient error such
+  // as WriteConflict aborted the attempt), the call ends with a TX_CONTENDED error instead (no TransientTransactionError
+  // label, so the driver stops) and the caller decides (the conversion engine: smaller batch, backoff, re-queue).
+  // 0 = the driver's own policy (re-run until its 120 s limit), unchanged for every other caller.
+  async withTransaction(fn, { metric = "other", maxAttempts = 0 } = {}) {
     const session = this.client.startSession();
     const nested = enclosingSessions().length > 0, startedAt = Date.now();
     let attempts = 0;
     try {
       // runInTransaction: nested vs parallel transactions are told apart by the board gate (db/tx-context.js).
       return await session.withTransaction(() => {
+        if (maxAttempts > 0 && attempts >= maxAttempts) throw txContended(attempts);
         if (nested && attempts > 0 && (attempts >= NESTED_MAX_ATTEMPTS || Date.now() - startedAt >= NESTED_MAX_MS)) throw nestedConflict(attempts);
         attempts += 1;
         return runInTransaction(session, () => fn(session));
       }, { readConcern: { level: "snapshot" }, writeConcern: { w: "majority" } });
     } catch (error) {
-      writeMetrics.count("tx.failures", metric);
+      if (error?.code !== "TX_CONTENDED") writeMetrics.count("tx.failures", metric);
       throw error;
     } finally {
       writeMetrics.count("tx.calls", metric);
@@ -138,6 +143,9 @@ class MongoConnection {
     if (client) await client.close();
   }
 }
+
+// withTransaction's attempts limit was reached (transient errors only: any other error is rethrown as it is).
+const txContended = (attempts) => Object.assign(new Error("TX_CONTENDED"), { code: "TX_CONTENDED", attempts });
 
 // A startup connection failure, with a message that is safe to log (no connection string, user name or password).
 class DatabaseConnectionError extends Error {

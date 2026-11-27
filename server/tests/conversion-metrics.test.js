@@ -81,4 +81,29 @@ describe("conversion engine metrics", () => {
     assert.equal((await engine.run(j2._id)).state, "blocked");
     assert.equal(counter("conversion.failures").by.PREVIEW_STALE, 1);
   });
+
+  test("contention: aborted batch attempts are retried with a smaller batch, then re-queued; never a failure attempt; counted without IDs", async () => {
+    writeMetrics.reset();
+    const { db, connection } = await fakeEnv();
+    const c = clock(), b = await makeBoard(db, { records: 250, cell: (i) => ["a", "b", "c"][i % 3] });
+    // The first 6 apply attempts abort like a WriteConflict (TransientTransactionError label): 4 in the first step (100 → 50 →
+    // 25 → 12 → re-queued at 10), 2 more after the re-queue; then everything commits.
+    let aborts = 6;
+    const conflict = () => Object.assign(new Error("synthetic write conflict"), { code: 112, codeName: "WriteConflict", hasErrorLabel: (l) => l === "TransientTransactionError" });
+    const engine = engineFor(connection, c, { faults: (p) => { if (p === "apply:afterRecords" && aborts > 0) { aborts -= 1; throw conflict(); } } });
+    const { job } = await startMulti(engine, db, b);
+    const done = await engine.run(job._id);
+    assert.equal(done.state, "done");
+    assert.equal(done.attempts || 0, 0, "contention never counts as a failure attempt");
+    assert.equal(done.counts.changed, 250, "every record converted exactly once");
+    assert.equal(await db.collection(CC.backups).countDocuments({ jobId: job._id }), 250, "one backup per record (aborted attempts left nothing)");
+    const snap = writeMetrics.snapshot().counters;
+    assert.equal(snap["conversion.batchRetries"].by.apply, 6);
+    assert.equal(snap["conversion.batchShrinks"].by.apply, 4, "100 → 50 → 25 → 12 → 10 (floor)");
+    assert.equal(snap["conversion.batchRequeues"].by.apply, 1);
+    assert.equal(snap["conversion.failures"].by.CONTENDED, 1);
+    assert.equal(snap["conversion.batchAttempts"].by.a5_8, 1, "the contended batch committed on its 7th attempt");
+    const text = JSON.stringify(writeMetrics.snapshot());
+    assert.ok(!OBJECTID_RE.test(text), "no ObjectId");
+  });
 });
