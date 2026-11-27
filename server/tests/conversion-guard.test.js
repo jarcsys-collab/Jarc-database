@@ -130,6 +130,36 @@ describe("write guard (R4) on every record write path", () => {
     assert.equal(JSON.stringify(fresh).includes("writes"), false, "the counter is never served");
   });
 
+  test("O9 (performance): only cells a write REALLY changes, in columns that can ever be converted, move the counter", async () => {
+    const b = await newBoard(3);
+    const m0 = await meta(b.id);
+    assert.equal(m0.serial, undefined, "the Item column can never be converted: never counted");
+    let [r, r2] = await records(b);
+    const patch = async (rec, body) => { const res = await call("PATCH", `/records/${rec._id}`, { expectedVersion: rec.version, ...body }); assert.equal(res.status, 200, JSON.stringify(res.body)); rec.version = res.body.record.version; return res; };
+    await patch(r, { values: { serial: "Renamed" } });
+    assert.equal((await meta(b.id)).serial, undefined, "an Item rename needs no board update");
+    await patch(r, { values: { kind: r.values.kind } });
+    assert.equal((await meta(b.id)).kind.writes, m0.kind.writes, "the same value again changes nothing: not counted");
+    await patch(r, { values: { kind: r.values.kind === "a" ? "b" : "a", serial: "Again" } });
+    assert.equal((await meta(b.id)).kind.writes, m0.kind.writes + 1, "a real change is counted once");
+    assert.equal(r2.values.note, "", "creates store the empty default");
+    await patch(r2, { values: { note: "" } });
+    assert.equal((await meta(b.id)).note?.writes ?? 0, m0.note?.writes ?? 0, "\"\" → \"\" is no change");
+    await patch(r2, { values: { note: "now set" } });
+    assert.equal((await meta(b.id)).note.writes, (m0.note?.writes ?? 0) + 1);
+    // Batch: only the records whose cell changes count; identical values don't.
+    [r, r2] = await records(b);
+    const batch = await call("PATCH", `/boards/${b.id}/records`, { items: [{ id: String(r._id), expectedVersion: r.version, values: { qty: r.values.qty } }, { id: String(r2._id), expectedVersion: r2.version, values: { qty: "77" } }] });
+    assert.equal(batch.status, 200, JSON.stringify(batch.body));
+    assert.equal((await meta(b.id)).qty.writes, m0.qty.writes + 1, "one counter increment for the batch (one changed cell)");
+    // The lock is still enforced for every named key (assertValuesWritable before the write), changed or not.
+    await lock(b, "kind");
+    [r] = await records(b);
+    assert.equal((await call("PATCH", `/records/${r._id}`, { expectedVersion: r.version, values: { kind: r.values.kind } })).status, 409);
+    assert.equal((await call("PATCH", `/records/${r._id}`, { expectedVersion: r.version, values: { serial: "Still editable" } })).status, 200, "the Item column is never locked");
+    assert.deepEqual(guard.countedKeys({ columns: [{ key: "serial", type: "text" }, { key: "g", type: "group" }, { key: "f", type: "files" }, { key: "c", type: "connect" }, { key: "m", type: "mirror" }, { key: "t", type: "text" }] }, ["serial", "g", "f", "c", "m", "t", "unknown"]), ["t", "unknown"]);
+  });
+
   test("schema and board operations: frozen type fields, duplicate, delete column, options, delete / move board", async () => {
     const b = await newBoard(2);
     await lock(b, "kind", "dropdown_multiple");

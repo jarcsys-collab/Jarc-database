@@ -28,12 +28,16 @@ function savedViewsOut(doc, personal) {
 // columnState (only when a column has conversion metadata, board.columnMeta — see conversion/engine.js): per column key,
 // { converting, conversionId, kind, to, since } while a conversion holds the column, and typeChangedAt / previousType after
 // one was published. Never values. Older boards have no columnMeta and get no columnState.
+// defaultPending (O10): the converting column has a default, so records created since `since` are stored WITHOUT the cell and
+// get the default when the conversion ends (converted at publication, the old default on cancel) — their empty cell means
+// "default pending", not "blank". (A record created after `since` without the cell is exactly such a record.)
+const hasDefault = (column) => !!column && column.type !== "checkbox" && (Array.isArray(column.defaultValue) ? column.defaultValue.length > 0 : column.defaultValue !== undefined && column.defaultValue !== null && String(column.defaultValue).trim() !== "");
 function columnStateOut(doc) {
   const out = {};
   for (const [key, meta] of Object.entries(doc.columnMeta || {})) {
     if (!meta || typeof meta !== "object") continue;
     const state = {
-      ...(meta.lock ? { converting: true, conversionId: hex(meta.lock.jobId), kind: meta.lock.kind || "convert", to: meta.lock.to ?? null, since: iso(meta.lock.since) } : {}),
+      ...(meta.lock ? { converting: true, conversionId: hex(meta.lock.jobId), kind: meta.lock.kind || "convert", to: meta.lock.to ?? null, since: iso(meta.lock.since), ...(hasDefault((doc.columns || []).find((c) => c.key === key)) ? { defaultPending: true } : {}) } : {}),
       ...(meta.typeChangedAt ? { typeChangedAt: iso(meta.typeChangedAt), previousType: meta.previousType ?? null } : {})
     };
     if (Object.keys(state).length) out[key] = state;

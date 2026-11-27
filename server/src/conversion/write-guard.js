@@ -69,6 +69,23 @@ const assertValuesWritable = (board, valueSets) => { if (lockedKeys(board).lengt
 // The keys whose data a NEW record writes (a real value; empty cells and empty defaults don't count).
 const createdKeys = (valueSets) => [...new Set(valueSets.flatMap((v) => Object.entries(v || {}).filter(([, x]) => hasValue(x)).map(([k]) => k)))];
 
+// The keys whose write counter matters (performance, 19-G4-GUARD-PERFORMANCE.md): only columns a conversion can ever lock.
+// The Item column and Group, Files, Connect and Mirror columns can never be converted (board-schema-service.js
+// assertConvertible refuses them, to and from, and no other path changes a column's type), so no preview token ever binds
+// their counter and no lock can exist on them: their writes need no board update. A key that isn't a column of the board as
+// read is counted (conservative).
+const NEVER_CONVERTED_TYPES = new Set(["group", "files", "connect", "mirror"]);
+const PRIMARY_COLUMN = "serial";
+function countedKeys(board, keys) {
+  const byKey = new Map((board?.columns || []).map((c) => [c.key, c]));
+  return [...new Set(keys)].filter((k) => { const c = byKey.get(k); return !c || (k !== PRIMARY_COLUMN && !NEVER_CONVERTED_TYPES.has(c.type)); });
+}
+// Whether a write leaves a cell exactly as it was (absent stays absent; JSON-equal otherwise — key order differences count
+// as a change, which only over-counts). Used with the record as it was IN the writing transaction, so it is exact.
+const sameCell = (a, b) => (a === undefined || b === undefined ? a === b : JSON.stringify(a) === JSON.stringify(b));
+// The counted keys a versioned update really changes, given the record before it (read in the same transaction).
+const changedKeys = (board, before, values) => countedKeys(board, Object.keys(values || {})).filter((k) => !sameCell(before?.values?.[k], values[k]));
+
 // The default a new record gets for a column (validation/resources.js recordValues, the same rule).
 const defaultFor = (column) => (column.type === "checkbox" ? false : isMultiColumn(column) ? valueList(column.defaultValue) : column.defaultValue ?? "");
 
@@ -213,7 +230,7 @@ class GuardedRecordWriter {
 
 module.exports = {
   FENCE_MS, MAX_CLOCK_SKEW_MS, COMMIT_SLACK_MS, MIN_GRACE_MS, FROZEN_FIELDS, CONVERSION_JOBS, MAX_PENDING_DEFAULTS,
-  lockOf, lockedKeys, columnWrites, keysOf, createdKeys, defaultFor, typeName, convertingMessage, frozenDefinition,
+  lockOf, lockedKeys, columnWrites, keysOf, createdKeys, countedKeys, changedKeys, sameCell, NEVER_CONVERTED_TYPES, defaultFor, typeName, convertingMessage, frozenDefinition,
   assertColumnsWritable, assertValuesWritable, prepareNewRecords, countColumnWrites, notePendingDefaults, assertBoardUnlocked, assertSchemaWritable,
   fenceDeadline, fenced, beforeDeadline, GuardedRecordWriter
 };
