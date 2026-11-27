@@ -11,7 +11,7 @@
 // audit trail's own change list, or another person's Entra identifiers. The Machine Installation Database import is listed
 // only for Google Drive administrators (GOOGLE_DRIVE_ADMIN_OIDS), exactly as on the Integrations page.
 const express = require("express");
-const { emergencyReadiness } = require("../auth/admin-policy");
+const { emergencyReadiness, freshAdminReadiness, READINESS_ACTION, READINESS_WINDOW_MS } = require("../auth/admin-policy");
 const { ObjectId } = require("mongodb");
 const { allowOnly, queryString, fail, OBJECT_ID } = require("../validation/common");
 const { monitor: defaultMonitor } = require("../monitoring/monitor");
@@ -157,7 +157,7 @@ function viewerView(full) {
 // canSeeFabricDetail(actor): a Fabric reader (detailedView); anyone else gets generalView (healthy | degraded | unavailable).
 // adminPolicy / adminObserver / superAdmin: JARC_ADMIN_POLICY (auth/admin-policy.js); counts only, administrators only.
 // Members-only workspaces: counts only (listed, not found), administrators only. Never an ID.
-function systemHealthRoutes({ dataLayer, access, environment, version, monitor = defaultMonitor, canManageDrive = () => false, enabled = {}, viewerObjectIds = [], tenantId = null, fabricHealth = null, canSeeFabricDetail = () => false, adminPolicy = null, adminObserver = null, superAdmin = null }) {
+function systemHealthRoutes({ dataLayer, access, environment, version, monitor = defaultMonitor, canManageDrive = () => false, enabled = {}, viewerObjectIds = [], tenantId = null, fabricHealth = null, canSeeFabricDetail = () => false, adminPolicy = null, adminObserver = null, superAdmin = null, membersOnlyCheck = null }) {
   const router = express.Router();
   const send = (res, body) => res.status(200).set("Cache-Control", "no-store").json(body);
   const admin = (req) => access.requireSystemAdmin(req.actor);
@@ -180,13 +180,21 @@ function systemHealthRoutes({ dataLayer, access, environment, version, monitor =
       part(async () => {
         const ids = access.membersOnlyIds?.values?.() || [];
         if (!ids.length || viewer) return { listed: ids.length, notFound: null, tokenIssuance: access.membersOnlyTokenIssuance || "off" };
-        const existing = new Set((await repos.workspaces.list()).map((w) => hex(w._id)));
-        return { listed: ids.length, notFound: ids.filter((id) => !existing.has(id)).length, tokenIssuance: access.membersOnlyTokenIssuance || "off" };
+        const [workspaces, check] = await Promise.all([repos.workspaces.list(), membersOnlyCheck ? membersOnlyCheck() : null]);
+        const existing = new Set(workspaces.map((w) => hex(w._id)));
+        const validation = workspaces.filter((w) => access.validationWorkspace?.(w)).length;
+        // enforcement: the rollback-boundary generation (EM plan 53 §10); selfCheck: the start-up proof (codes only, never an id).
+        return { listed: ids.length, notFound: ids.filter((id) => !existing.has(id)).length, validation, tokenIssuance: access.membersOnlyTokenIssuance || "off", enforcement: check?.enforcement ?? null, selfCheck: check ? (check.ok ? "passed" : "failed") : "not_run", ...(check && !check.ok ? { selfCheckFailures: check.failures } : {}) };
       }),
       part(async () => {
         if (!adminPolicy || viewer || !repos.users?.collection) return null;
         const people = await repos.users.collection.find({ entraObjectId: { $in: [...adminPolicy.objectIds] } }, { projection: { _id: 0, tenantId: 1, entraObjectId: 1, status: 1, account: 1, adminRoleSeenAt: 1, adminRoleClearedAt: 1 }, limit: 100 }).toArray();
-        return emergencyReadiness(adminPolicy, people, { superAdmin, accountMode: access.accountMode });
+        const evidence = emergencyReadiness(adminPolicy, people, { superAdmin, accountMode: access.accountMode });
+        // Fresh-authentication readiness (spec 52 §10): the gate before list; the 30-day evidence above is not proof.
+        const now = new Date();
+        const verifications = repos.accountAudit?.listRecent ? await repos.accountAudit.listRecent(READINESS_ACTION, new Date(now - READINESS_WINDOW_MS)) : [];
+        const named = verifications.length ? await repos.users.findByIds([...new Map(verifications.map((v) => [String(v.targetUserId), v.targetUserId])).values()]) : [];
+        return { ...evidence, fresh: freshAdminReadiness(adminPolicy, { verifications, users: named, superAdmin, now, accountMode: access.accountMode }) };
       })
     ]);
     let fabric = null;

@@ -5,6 +5,7 @@
 //   GET  /__test/id-token?oid=&name=&email=&admin=0|1&nonce=   → a test ID token (what Microsoft would issue)
 //   POST /__test/config { expireSessions, disableEmail, enableEmail, legacyActivity } → end every session / disable or
 //        enable a user / add an old-style activity entry without an actor (legacyActivity: workspace ID)
+//   POST /__test/members-only { workspaceIds } → restart the app with JARC_MEMBERS_ONLY_WORKSPACE_IDS (same data and sessions)
 //   GET  /__test/stats  → protected API requests (count and log: "METHOD /path"), and any that arrived without a session cookie
 //   JARC_TEST_BETA=1: JARC_BETA_OPEN_EDITING (beta open editing) on top of the access policy
 //   JARC_TEST_ACCOUNTS=staged|enforced: Account Management; JARC_TEST_SUPER_ADMIN_OID: the configured Super Admin
@@ -54,8 +55,11 @@ const PUBLIC = new Set(["GET /health", "GET /health/ready", "GET /auth/config", 
   // (JARC_API_ADMIN_OIDS, comma-separated test object IDs; read through the real config parser).
   // JARC_TEST_SITE_DIR: serve another copy of site/ (benchmarks compare the committed frontend with the working copy).
   const apiAdmins = require("../../src/config").loadApiAdminObjectIds({ JARC_API_ADMIN_OIDS: process.env.JARC_TEST_API_ADMINS || "" });
-  const app = createApp({ ...(process.env.JARC_TEST_SITE_DIR ? { siteDir: process.env.JARC_TEST_SITE_DIR } : {}), ...(process.env.JARC_TEST_API_TOKENS === "1" ? { apiTokens: { key: require("crypto").randomBytes(32), adminObjectIds: apiAdmins } } : {}), ...(process.env.JARC_TEST_FEATURES === "off" ? { features: { nativeForms: false, spreadsheetImports: false } } : {}), repository: new MemoryStateRepository(), environment: "test", dataLayer, auth: { mode: "entra", entra, verify }, accessPolicy, betaOpenEditing: process.env.JARC_TEST_BETA === "1", ...(process.env.JARC_TEST_ACCOUNTS ? { accounts: { mode: process.env.JARC_TEST_ACCOUNTS, superAdmin: process.env.JARC_TEST_SUPER_ADMIN_OID ? { tenantId: entra.tenantId, objectId: process.env.JARC_TEST_SUPER_ADMIN_OID.toLowerCase(), email: null } : null } } : {}), logger: { error() {} } });
-  const sim = { protected: 0, withSession: 0, withoutSession: [], log: [] };
+  // POST /__test/members-only { workspaceIds }: a RESTART with JARC_MEMBERS_ONLY_WORKSPACE_IDS on the same data and sessions (a new
+  // app instance; the old one's live streams end, as when Railway replaces a deployment, so browsers reconnect to the new one).
+  const build = (membersOnly) => createApp({ ...(membersOnly ? { membersOnly } : {}), ...(process.env.JARC_TEST_SITE_DIR ? { siteDir: process.env.JARC_TEST_SITE_DIR } : {}), ...(process.env.JARC_TEST_API_TOKENS === "1" ? { apiTokens: { key: require("crypto").randomBytes(32), adminObjectIds: apiAdmins } } : {}), ...(process.env.JARC_TEST_FEATURES === "off" ? { features: { nativeForms: false, spreadsheetImports: false } } : {}), repository: new MemoryStateRepository(), environment: "test", dataLayer, auth: { mode: "entra", entra, verify }, accessPolicy, betaOpenEditing: process.env.JARC_TEST_BETA === "1", ...(process.env.JARC_TEST_ACCOUNTS ? { accounts: { mode: process.env.JARC_TEST_ACCOUNTS, superAdmin: process.env.JARC_TEST_SUPER_ADMIN_OID ? { tenantId: entra.tenantId, objectId: process.env.JARC_TEST_SUPER_ADMIN_OID.toLowerCase(), email: null } : null } } : {}), logger: { error() {} } });
+  let app = build(null);
+  const sim ={ protected: 0, withSession: 0, withoutSession: [], log: [] };
 
   const outer = express();
   outer.get("/__test/id-token", async (req, res) => {
@@ -75,6 +79,14 @@ const PUBLIC = new Set(["GET /health", "GET /health/ready", "GET /auth/config", 
     res.json({ ok: true });
   });
   outer.get("/__test/stats", (req, res) => res.json(sim));
+  outer.post("/__test/members-only", express.json(), async (req, res) => {
+    const next = build({ workspaceIds: (req.body.workspaceIds || []).map(String), tokenIssuance: "off" });
+    const check = await next.locals.membersOnlyCheck();
+    if (!check.ok) return res.status(500).json({ ok: false, failures: check.failures }); // as server.js: refuse to serve
+    const previous = app; app = next;
+    previous.locals.realtime?.closeAll();
+    res.json({ ok: true, enforcement: check.enforcement });
+  });
   outer.post("/__test/mid", express.json(), async (req, res) => {
     if (!midConfig) return res.status(404).json({ error: "import not enabled" });
     const runId = "mid-0123456789abcdef", now = new Date(), board = new ObjectId();

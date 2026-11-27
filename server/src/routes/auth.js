@@ -22,7 +22,7 @@ const { InvalidTokenError, AuthUnavailableError } = require("../auth/entra-token
 const { readCookie, cookieHeader, clearCookie, csrfTokenFor, originAllowed, randomSecret, adminFreshUntil, adminReauthMs, SESSION_COOKIE, SIGN_IN_COOKIE } = require("../auth/session");
 const { sendError } = require("../middleware/errors");
 const { accountOf, isActiveSuperAdmin } = require("../auth/accounts");
-const { adminFlags } = require("../auth/admin-policy");
+const { adminFlags, readinessVerified, READINESS_ACTION } = require("../auth/admin-policy");
 
 const SIGN_IN_ATTEMPT_MS = 10 * 60 * 1000;
 const SCOPES = Object.freeze(["openid", "profile", "email"]);
@@ -106,6 +106,12 @@ function signInRoutes({ entra, verify, repos, access, accounts = null, logger = 
     // The same rules the session check applies to every later request (auth/session.js).
     // JARC_ADMIN_POLICY observe: two counters, after the decision, never fatal and never changing it.
     try { adminObserver?.observe({ claim: identity.isSystemAdmin === true, tenantId: identity.tenantId, objectId: identity.objectId }); } catch { /* counters only */ }
+    // JARC_ADMIN_POLICY observe / list: a FRESH sign-in that passes the would-be list policy is recorded as readiness evidence
+    // (spec 52 §10; auth/admin-policy.js readinessVerified). After the decision, never fatal, never changing it.
+    if (adminPolicy && readinessVerified(adminPolicy, { session, user, account, accountMode: access.enforced ? "enforced" : "off" })) {
+      try { await repos.accountAudit?.append({ action: READINESS_ACTION, targetUserId: user._id, actorUserId: user._id, actorName: user.displayName || null, changes: [{ field: "adminPolicy", from: adminPolicy.mode, to: "list" }], at: now }); }
+      catch (error) { logger?.error?.(`[auth] couldn't record the administrator readiness check: ${error?.name || "Error"}`); }
+    }
     const flags = adminFlags(adminPolicy, { session, accountMode: access.enforced ? "enforced" : "off", account });
     const actor = { userId: user._id, kind: "entra", account, hasAdminAppRole: flags.hasAdminAppRole, isSystemAdmin: flags.isSystemAdmin };
     res.status(201).set("Cache-Control", "no-store").json({ user: userToApi(user), isSystemAdmin: actor.isSystemAdmin, ...permissionsOf(access, actor, { canClaimSuperAdmin: await claimable(accounts, actor, session) }), csrfToken: csrfTokenFor(sessionSecret), expiresAt: session.expiresAt.toISOString(), ...freshness(adminFreshUntil(session, adminReauthMs(entra))) });

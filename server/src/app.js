@@ -18,6 +18,7 @@ const { resourceRoutes } = require("./routes/resources");
 const { memberRoutes } = require("./routes/members");
 const { authConfigRoutes, signInRoutes, sessionRoutes, meRoutes } = require("./routes/auth");
 const { AdminPolicyObserver } = require("./auth/admin-policy");
+const { membersOnlySelfCheck } = require("./auth/members-only-check");
 const { devActorMiddleware } = require("./context/dev-actor");
 const { sessionAuthentication, stillAllowed } = require("./auth/session");
 const { canManageDrive, actorCanManageDrive } = require("./integrations/google-drive/access");
@@ -203,6 +204,10 @@ function createApp({ securityHeadersOptions = {}, employees: employeesOption = n
     if (!dataLayer) throw new Error("createApp needs a data layer for the resource API.");
     if (enableDevResourceApi && !devActor) throw new Error("createApp needs the development actor for the development resource API.");
     const access = new Access(dataLayer.repos, { policy: accessPolicy, betaOpenEditing, accountMode, membersOnly: membersOnly?.workspaceIds || [], membersOnlyTokenIssuance: membersOnly?.tokenIssuance || "off", logger });
+    // Members-only enforcement self-check (auth/members-only-check.js, EM plan 53 §10): server.js awaits it before listening and
+    // refuses to start when it fails; System Health reports the result. Memoised: one synthetic run per process.
+    let membersOnlyCheck = null;
+    app.locals.membersOnlyCheck = () => (membersOnlyCheck ??= membersOnlySelfCheck(access));
     // JARC_ADMIN_POLICY (auth/admin-policy.js): null = claim (today). observe: counters only, read by System Health.
     if (adminPolicy && !["claim", "observe", "list"].includes(adminPolicy.mode)) throw new Error("createApp adminPolicy must come from parseAdminPolicy.");
     if (adminPolicy && adminPolicy.mode !== "claim" && !auth) throw new Error("JARC_ADMIN_POLICY observe / list needs Microsoft Entra ID sign-in.");
@@ -325,7 +330,7 @@ function createApp({ securityHeadersOptions = {}, employees: employeesOption = n
     // administrators are readers too); everyone else who may see System Health gets the overall status only.
     const fabricHealth = fabric?.health || null;
     const canSeeFabricDetail = fabric ? (actor) => canReadFabric(actor, fabric.config, auth.entra.tenantId) || canManageFabricApi(actor, fabric.config, auth.entra.tenantId) : () => false;
-    api.use(identify, systemHealthRoutes({ dataLayer, access, environment, version, monitor, enabled, canManageDrive: googleDrive ? (actor) => actorCanManageDrive(actor, googleDrive.config, auth.entra.tenantId) : () => false, viewerObjectIds: healthViewers, tenantId: auth?.entra?.tenantId || null, fabricHealth, canSeeFabricDetail, adminPolicy: policy, adminObserver, superAdmin: accounts?.superAdmin || null }));
+    api.use(identify, systemHealthRoutes({ dataLayer, access, environment, version, monitor, enabled, canManageDrive: googleDrive ? (actor) => actorCanManageDrive(actor, googleDrive.config, auth.entra.tenantId) : () => false, viewerObjectIds: healthViewers, tenantId: auth?.entra?.tenantId || null, fabricHealth, canSeeFabricDetail, adminPolicy: policy, adminObserver, superAdmin: accounts?.superAdmin || null, membersOnlyCheck: app.locals.membersOnlyCheck }));
     const stream = new ActivityStream({ activities: dataLayer.repos.activities, logger, ...(live.pollMs ? { pollMs: live.pollMs } : {}), ...(live.overlapMs ? { overlapMs: live.overlapMs } : {}) });
     app.locals.realtime = stream;
     // Changes made through other server instances: their activity entries drop this instance's cached Quick counts of those boards

@@ -136,11 +136,21 @@ class ApiTokenService {
   async roleOf(actor, workspaceId) { return (await this.access.roleIn(actor, workspaceId, { membershipOnly: true })) || (this.access.membersOnlyWorkspace(workspaceId) ? null : this.sharedRole()); }
   sharedRole() { return this.access.shared ? ISSUER_ROLE : null; }
   // Members-only workspaces: null when issuing here is allowed (unlisted workspace, or the issuance rule says yes for this real
-  // membership role), else "hidden" (no membership: answer as if it didn't exist) or "forbidden".
-  issuanceRefusal(workspaceId, realRole) {
+  // membership role), else "hidden" (no membership: answer as if it didn't exist), "validation" or "forbidden".
+  // workspace: the stored workspace document (its name carries the validation marker, Access.validationWorkspace). Missing for
+  // a listed workspace: refused (fail closed); every caller passes it. Issuance is decided here only: using an existing token
+  // never consults it (use = scope ∩ boards ∩ the owner's CURRENT real access, evaluated per request).
+  issuanceRefusal(workspaceId, realRole, workspace) {
     if (!this.access.membersOnlyWorkspace(workspaceId)) return null;
+    if (!realRole) return "hidden";
+    // The G4 validation workspace (synthetic, members-only): never issuable, even with workspace_admins (owner decision A).
+    if (!workspace || this.access.validationWorkspace(workspace)) return "validation";
     if (this.access.membersOnlyTokenIssuance === "workspace_admins" && realRole === "WORKSPACE_ADMIN") return null;
-    return realRole ? "forbidden" : "hidden";
+    return "forbidden";
+  }
+  issuanceMessage(refusal) {
+    if (refusal === "validation") return "API tokens can't be created or rotated for this validation workspace.";
+    return this.access.membersOnlyTokenIssuance === "workspace_admins" ? "Only this workspace's own Workspace admins can create or rotate its API tokens." : "API tokens can't be created or rotated for this workspace.";
   }
 
   // The right to create or rotate a token here. Someone who can't see the workspace at all can't tell whether it exists,
@@ -153,7 +163,10 @@ class ApiTokenService {
     const role = real || (this.access.membersOnlyWorkspace(workspaceId) ? null : this.sharedRole());
     if (!role && !ownToken && !await this.access.roleIn(sessionActor, workspaceId)) throw new ApiError(404, "NOT_FOUND", "This workspace doesn't exist or you don't have access to it.");
     if (!Access.atLeast(role, ISSUER_ROLE)) throw new ApiError(403, "FORBIDDEN", "Only someone with access to this workspace can create or rotate its API tokens: you need your own workspace membership.");
-    if (this.issuanceRefusal(workspaceId, real)) throw new ApiError(403, "MEMBERS_ONLY_TOKENS", this.access.membersOnlyTokenIssuance === "workspace_admins" ? "Only this workspace's own Workspace admins can create or rotate its API tokens." : "API tokens can't be created or rotated for this workspace.");
+    if (this.access.membersOnlyWorkspace(workspaceId)) {
+      const refusal = this.issuanceRefusal(workspaceId, real, await this.repos.workspaces.findById(workspaceId));
+      if (refusal) throw new ApiError(403, "MEMBERS_ONLY_TOKENS", this.issuanceMessage(refusal));
+    }
     return actor;
   }
 
@@ -167,7 +180,7 @@ class ApiTokenService {
     const roles = new Map((await this.repos.memberships.listForUser(actor.userId)).map((m) => [m.workspaceId.toHexString(), this.access.effective(actor, m.role)]));
     const all = (await this.repos.workspaces.list()).filter((w) => {
       const id = w._id.toHexString(), real = roles.get(id) || null;
-      if (this.access.membersOnlyWorkspace(id)) return Access.atLeast(real, ISSUER_ROLE) && !this.issuanceRefusal(id, real);
+      if (this.access.membersOnlyWorkspace(id)) return Access.atLeast(real, ISSUER_ROLE) && !this.issuanceRefusal(id, real, w);
       return Access.atLeast(real || this.sharedRole(), ISSUER_ROLE);
     });
     // Only each board's ID, name and archived flag: the columns and views of every board aren't read for a list to choose from.
@@ -237,7 +250,7 @@ class ApiTokenService {
     if (boards.length !== boardIds.length) unreachable();
     const workspaceIds = workspacesIn(boardIds, boards);
     const found = await Promise.all(workspaceIds.map(async (id) => [await this.repos.workspaces.findById(id), await this.roleOf(actor, id), this.access.membersOnlyWorkspace(id) ? await this.access.roleIn(actor, id, { membershipOnly: true }) : null, id]));
-    if (found.some(([workspace, role, real, id]) => !workspace || !Access.atLeast(role, ISSUER_ROLE) || this.issuanceRefusal(id, real))) unreachable();
+    if (found.some(([workspace, role, real, id]) => !workspace || !Access.atLeast(role, ISSUER_ROLE) || this.issuanceRefusal(id, real, workspace))) unreachable();
     return { actor, workspaceIds, boards: boardIds };
   }
 
@@ -292,7 +305,7 @@ class ApiTokenService {
     const now = new Date();
     const status = doc.revokedAt ? "revoked" : doc.expiresAt <= now ? "expired" : readable.length ? (doc.rotatedToId ? "rotating" : "active") : "no_access";
     const mine = Boolean(viewerUserId && doc.ownerUserId?.equals?.(viewerUserId));
-    const canRotate = mine && readable.length === spaces.length && spaces.every((w) => Access.atLeast(roles.get(hex(w)), ISSUER_ROLE) && !this.issuanceRefusal(w, roles.get(hex(w))));
+    const canRotate = mine && readable.length === spaces.length && spaces.every((w) => Access.atLeast(roles.get(hex(w)), ISSUER_ROLE) && !this.issuanceRefusal(w, roles.get(hex(w)), ctx.workspaces.get(hex(w)) || null));
     const inScope = new Set(spaces.map(hex)), canRead = new Set(readable.map(hex));
     const boardOf = (id) => { const b = ctx.boards.get(hex(id)); return b && inScope.has(hex(b.workspaceId)) && canRead.has(hex(b.workspaceId)) ? b : null; };
     const workspaceName = (id) => (canRead.has(hex(id)) ? ctx.workspaces.get(hex(id))?.name ?? null : null);

@@ -49,6 +49,14 @@ const lowerHex = (id) => {
 };
 const sameId = (a, b) => Boolean(a && b) && (typeof a.equals === "function" ? a.equals(b) : String(a) === String(b));
 const forbidden = (message = "You don't have permission to do this in this workspace.") => new ApiError(403, "FORBIDDEN", message);
+// The synthetic-validation marker (Column plan 21 §1, EM plan 53 §9): case-insensitive, leading spaces ignored, so a variant
+// spelling still counts as marked (fails closed).
+const VALIDATION_PREFIX = "ZZ-SYNTH-";
+const hasValidationMarker = (name) => typeof name === "string" && name.trimStart().toUpperCase().startsWith(VALIDATION_PREFIX);
+// Members-only enforcement generation (EM plan 53 §10 rollback boundary): the first release that enforces
+// JARC_MEMBERS_ONLY_WORKSPACE_IDS reports "MO1" (System Health, start-up log). A release that doesn't report it must never serve
+// while a listed workspace holds restricted data.
+const MEMBERS_ONLY_ENFORCEMENT = "MO1";
 
 class Access {
   constructor(repos, { policy = "role_based", betaOpenEditing = false, accountMode = "off", membersOnly = [], membersOnlyTokenIssuance = "off", logger = null } = {}) {
@@ -80,6 +88,14 @@ class Access {
   restrictsShared(actor) { return this.shared && this.membersOnlyIds.size > 0 && !actor?.isSystemAdmin; }
   // Shared access for this workspace: open access in effect and the workspace not listed.
   sharedIn(workspaceId) { return this.shared && !this.membersOnlyWorkspace(workspaceId); }
+  // A listed workspace whose name carries the synthetic-validation marker (VALIDATION_PREFIX, Column plan 21: "ZZ-SYNTH-G4"):
+  // never API-token issuable (create or rotate), whatever JARC_MEMBERS_ONLY_TOKEN_ISSUANCE says, and the marker can't be renamed
+  // away while the workspace is listed (workspace-service update). Unlisted workspaces: never (behaviour outside the list unchanged).
+  // workspace: the stored document; anything without a readable name fails CLOSED (treated as validation).
+  validationWorkspace(workspace) {
+    if (!workspace || !this.membersOnlyWorkspace(workspace._id)) return false;
+    return typeof workspace.name !== "string" || hasValidationMarker(workspace.name);
+  }
 
   // Open-access settings that are configured but not in effect because accounts are enforced.
   get overridden() {
@@ -207,4 +223,4 @@ class Access {
   require(actor, cap, boardOrId, options) { return this.context(actor).require(cap, boardOrId, options); }
 }
 
-module.exports = { Access, RANK, ACCESS_POLICIES, forbidden };
+module.exports = { Access, RANK, ACCESS_POLICIES, forbidden, VALIDATION_PREFIX, hasValidationMarker, MEMBERS_ONLY_ENFORCEMENT };

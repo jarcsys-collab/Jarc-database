@@ -12,7 +12,7 @@ const { ObjectId } = require("mongodb");
 const { parseId, versionParam, allowOnly, queryString, fail, isSafeKey, requireBody, isObject } = require("../validation/common");
 const { GROUP_ID, optionsPlan } = require("../domain/board-schema");
 const validate = require("../validation/resources");
-const { Access, forbidden } = require("../auth/access");
+const { Access, forbidden, hasValidationMarker, VALIDATION_PREFIX } = require("../auth/access");
 const { workspaceToApi, boardToApi } = require("../api/serialize");
 const { ApiError } = require("../middleware/errors");
 const { RelatedService } = require("../services/related-service");
@@ -100,6 +100,9 @@ function resourceRoutes({ services, access, features = { personalViews: true, co
   router.patch("/workspaces/:workspaceId", async (req, res) => {
     const { workspace, role } = await access.workspace(req.actor, workspaceId(req), "WORKSPACE_ADMIN");
     noQuery(req);
+    // A listed validation workspace keeps its marker (Access.validationWorkspace): renaming it away would make it token-issuable.
+    // Remove it from JARC_MEMBERS_ONLY_WORKSPACE_IDS first (an approved configuration change). Everyone, JARC.Admin included.
+    if (access.validationWorkspace?.(workspace) &&isObject(req.body) && Object.hasOwn(req.body, "name") && !hasValidationMarker(req.body.name)) throw new ApiError(409, "VALIDATION_WORKSPACE_NAME", `This validation workspace's name must keep starting with ${VALIDATION_PREFIX}.`);
     send(res, 200, { workspace: { ...workspaceToApi(await services.workspaces.update(workspace._id, req.body, req.actor)), role } });
   });
   router.delete("/workspaces/:workspaceId", async (req, res) => {

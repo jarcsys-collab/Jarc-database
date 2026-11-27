@@ -82,7 +82,7 @@ describe("Members-only workspace under shared access (session API)", () => {
     // 1) Seed with nothing listed (today's behaviour): two workspaces, a board and a record in each.
     seed = await start(null);
     for (const p of Object.values(people)) await browser(seed, p);
-    listed = (await as(people.sys, "POST", "/api/v1/workspaces", { name: "ZZ-SYNTH-G4" }, seed)).body.workspace;
+    listed = (await as(people.sys, "POST", "/api/v1/workspaces", { name: "MOX Restricted Space" }, seed)).body.workspace;
     open = (await as(people.sys, "POST", "/api/v1/workspaces", { name: "Open Example" }, seed)).body.workspace;
     gBoard = (await as(people.sys, "POST", `/api/v1/workspaces/${listed.id}/boards`, { name: "Synthetic G4 board", columns: COLUMNS }, seed)).body.board;
     uBoard = (await as(people.sys, "POST", `/api/v1/workspaces/${open.id}/boards`, { name: "Open board", columns: COLUMNS }, seed)).body.board;
@@ -168,7 +168,7 @@ describe("Members-only workspace under shared access (session API)", () => {
     assert.equal(await recordHits(people.nora), 0);
     assert.ok(await recordHits(people.mia) > 0);
     const global = async (p, q) => (await as(p, "GET", `/api/v1/search/global?q=${encodeURIComponent(q)}`)).body.groups.flatMap((g) => g.items);
-    for (const q of [SECRET_WORD, "ZZ-SYNTH", "Synthetic G4"]) {
+    for (const q of [SECRET_WORD, "MOX Restricted", "Synthetic G4"]) {
       assert.deepEqual((await global(people.nora, q)).filter((i) => i.workspace?.id === listed.id || i.id === listed.id), [], q);
     }
     assert.ok((await global(people.mia, "Synthetic G4")).some((i) => i.board?.id === gBoard.id));
@@ -241,7 +241,7 @@ describe("Members-only workspace under shared access (session API)", () => {
     assert.deepEqual(ws, [open.id], "the listed workspace isn't named");
     // The token list doesn't name the listed workspace or board for its owner either.
     const listed1 = JSON.stringify((await as(people.nora, "GET", "/api/v1/me/api-tokens")).body);
-    assert.ok(!listed1.includes("ZZ-SYNTH-G4") && !listed1.includes("Synthetic G4 board"));
+    assert.ok(!listed1.includes("MOX Restricted Space") && !listed1.includes("Synthetic G4 board"));
   });
 
   test("issuance workspace_admins: only the workspace's own Workspace admin; removing the membership stops the token at once", async () => {
@@ -340,14 +340,5 @@ describe("Employee Management access index reports the members-only exception", 
   });
 });
 
-// Linked records (Connect / Mirror) are on the S0-B branch (R6), not on this base. These run after R6 is integrated: once
-// AuthzContext honours the list (done here), relation-guard / related-service inherit it through ctx.can.
-describe("Linked records across a members-only workspace (after R6 integration)", () => {
-  for (const name of [
-    "relation-guard: a Connect cell pointing into a listed workspace is `restricted` for a non-member (no ids, no count); a member gets the values",
-    "Mirror columns follow the Connect restriction; activity changes naming listed records are redacted",
-    "related-service lookups (names of linked records) leave out records of a listed workspace for a non-member",
-    "external API restrictedFor: a token whose owner isn't a member sees the cell as restricted",
-    "writes: linking a record of a listed workspace is refused for a non-member exactly as a record that doesn't exist"
-  ]) test(name, { todo: "S0-B (R6) not on this branch" });
-});
+// Linked records (Connect / Mirror, S0-B / R6): tests/members-only-links.test.js — written now, they run (instead of skipping)
+// once relation-guard.js is on the branch (after R6 integration).

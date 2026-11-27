@@ -183,7 +183,8 @@ describe("wiring", () => {
     assert.equal(health.mode, "observe");
     assert.deepEqual(health.observed, { would_keep: 2, would_drop: 1 });
     assert.equal(health.listed, 3);
-    assert.deepEqual(Object.keys(health.readiness).sort(), ["listed", "observedWithClaim", "ready", "superAdminReady"]);
+    assert.deepEqual(Object.keys(health.readiness).sort(), ["fresh", "listed", "observedWithClaim", "ready", "superAdminReady"]);
+    assert.deepEqual(Object.keys(health.readiness.fresh).sort(), ["listStartable", "ready", "superAdminVerified", "verified", "windowHours"]);
     assert.ok(!/[0-9a-f]{8}-[0-9a-f]{4}-/i.test(JSON.stringify(health)), "no object IDs");
   });
 

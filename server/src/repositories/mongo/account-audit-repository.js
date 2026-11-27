@@ -9,7 +9,12 @@ const ACCOUNT_ACTIONS = ["account.created", "account.signed_in", "account.approv
 // every refused P3 write (employee.access.rejected). P4-0 O5: employee.sessions.ended (End sessions: the count in changes, no
 // session IDs or tokens).
 const EMPLOYEE_ACTIONS = Object.freeze(["employee.access.granted", "employee.access.provisioned", "employee.access.suspended", "employee.access.restored", "employee.access.revoked", "employee.membership.added", "employee.membership.role_changed", "employee.membership.removed", "employee.access.rejected", "employee.sessions.ended"]);
-const ACTIONS = Object.freeze([...ACCOUNT_ACTIONS, ...EMPLOYEE_ACTIONS]);
+// JARC_ADMIN_POLICY observe / list (auth/admin-policy.js, EM spec 52 §10): a fresh sign-in that passed the would-be list policy.
+// Written only while observe or list is configured; target = actor = the person (their JARC user ID; no object ID or tenant).
+// Like sign-ins, left out of the per-person history lists below.
+const ADMIN_POLICY_ACTIONS = Object.freeze(["admin_policy.readiness_verified"]);
+const ACTIONS = Object.freeze([...ACCOUNT_ACTIONS, ...EMPLOYEE_ACTIONS, ...ADMIN_POLICY_ACTIONS]);
+const QUIET = Object.freeze(["account.signed_in", ...ADMIN_POLICY_ACTIONS]);
 // The P3 fields, each checked here (allow-listed values only), so no request body can reach the collection:
 //   result     "ok" | "rejected"
 //   reason     the administrator's reason text (at most 500 characters, no control characters)
@@ -52,15 +57,21 @@ class AccountAuditRepository {
   listForTarget({ targetUserId = null, targetRef = null, before = null, limit = 50 }) {
     const who = [...(targetUserId ? [{ targetUserId }] : []), ...(targetRef ? [{ targetRef }] : [])];
     if (!who.length) throw new Error("listForTarget needs targetUserId or targetRef.");
-    const and = [{ $or: who }, { action: { $ne: "account.signed_in" } }];
+    const and = [{ $or: who }, { action: { $nin: [...QUIET] } }];
     if (before) and.push({ $or: [{ at: { $lt: before.at } }, { at: before.at, _id: { $lt: before.id } }] });
     return this.collection.find({ $and: and }, { sort: { at: -1, _id: -1 }, limit: Math.min(Math.max(1, limit), 101) }).toArray();
   }
 
   // Newest first. Sign-ins are left out unless asked for (they are frequent and say little).
   listForUser(targetUserId, { limit = 100, signIns = false } = {}) {
-    const filter = signIns ? { targetUserId } : { targetUserId, action: { $ne: "account.signed_in" } };
+    const filter = signIns ? { targetUserId } : { targetUserId, action: { $nin: [...QUIET] } };
     return this.collection.find(filter, { sort: { at: -1 }, limit }).toArray();
+  }
+
+  // Entries of one action since a time, newest first, bounded (admin-policy readiness: index "time").
+  listRecent(action, since, { limit = 200 } = {}) {
+    if (!ACTIONS.includes(action)) throw new TypeError(`Unknown account audit action: ${action}`);
+    return this.collection.find({ at: { $gte: since }, action }, { sort: { at: -1 }, limit: Math.min(Math.max(1, limit), 500) }).toArray();
   }
 }
 

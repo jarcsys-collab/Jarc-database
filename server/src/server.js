@@ -15,6 +15,7 @@ const { createDataLayer } = require("./data-layer");
 const { ensureDevelopmentActor } = require("./context/dev-actor");
 const { createEntraVerifier } = require("./auth/entra-token");
 const { monitor } = require("./monitoring/monitor");
+const { assertMembersOnlyEnforced } = require("./auth/members-only-check");
 
 async function main() {
   const config = loadConfig();
@@ -52,6 +53,9 @@ async function main() {
   // Employee Management: created only while its switch is on; connects lazily on the first directory request.
   const employees = config.employees.enabled ? require("./employees").createEmployees({ config: config.employees }) : null;
   const app = createApp({ features: config.features, relations, employees, fabricData, apiTokens: config.apiTokens.enabled ? { key: config.apiTokens.key, perMinute: config.apiTokens.perMinute, adminObjectIds: config.apiTokens.adminObjectIds } : null, slowRequestMs: config.slowRequestMs, repository, environment: config.nodeEnv, enableDevStateApi: config.enableDevStateApi, dataLayer, devActor, auth, enableDevResourceApi: config.enableDevResourceApi, accessPolicy: config.accessPolicy, betaOpenEditing: config.betaOpenEditing, accounts: config.accounts, adminPolicy: config.adminPolicy, membersOnly: config.membersOnly, systemHealth: config.systemHealth });
+  // Members-only workspaces (EM plan 53 §10): fail closed. With JARC_MEMBERS_ONLY_WORKSPACE_IDS set, this build must prove its
+  // enforcement before it takes any request; otherwise it doesn't start (Railway keeps the previous deployment serving).
+  await assertMembersOnlyEnforced(app, config);
   const server = app.listen(config.port, config.host, () => {
     const { port } = server.address();
     console.log(`JARC Database server (${config.nodeEnv}) on http://${config.host === "0.0.0.0" ? "localhost" : config.host}:${port}/`);

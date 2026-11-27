@@ -112,4 +112,59 @@ function emergencyReadiness(policy, users, { now = new Date(), maxAgeMs = 30 * 2
   return { listed: policy.objectIds.size, observedWithClaim: seen.size, superAdminReady: ownerReady, ready: seen.size >= MIN_ADMINS && ownerReady };
 }
 
-module.exports = { MODES, MIN_ADMINS, MAX_ADMINS, parseAdminPolicy, effectiveAdminClaim, adminFlags, listedIdentity, describeAdminPolicy, AdminPolicyObserver, emergencyReadiness };
+// ---- Fresh-authentication readiness (owner decision E, spec 52 §10). The 30-day evidence above is NOT proof. Before the switch
+// to list, at least MIN_ADMINS listed people, the designated Super Admin among them, must each complete a FRESH Microsoft sign-in
+// (within READINESS_WINDOW_MS) that passes adminFlags() under the WOULD-BE list policy. Each such sign-in is recorded as an
+// accountAudit entry "admin_policy.readiness_verified" (the person's JARC user ID only: no object ID, tenant, token or session).
+// Observe mode only records and reports; nothing is granted or switched. list mode keeps recording (re-verification after the
+// switch, spec 52 §5 step 3).
+const READINESS_WINDOW_MS = 24 * 3600 * 1000;
+const READINESS_ACTION = "admin_policy.readiness_verified";
+
+// The list-mode policy this configuration would become (same list, same tenant). null under claim, or when list mode would be
+// refused at start-up (the designated Super Admin isn't listed).
+function wouldBeListPolicy(policy) {
+  if (!policy || policy.mode === "claim") return null;
+  if (policy.mode === "list") return policy;
+  return policy.superAdminListed ? Object.freeze({ ...policy, mode: "list" }) : null;
+}
+
+// Whether a sign-in that has just been verified proves an effective administrator under the would-be list policy: the fresh ID
+// token carried the claim, the identity is listed (tenant-qualified), the person is active in JARC and not blocked (nor pending
+// under enforced). session: the session just created ({ isSystemAdmin, tenantId, objectId }).
+function readinessVerified(policy, { session, user, account = null, accountMode = "off" } = {}) {
+  const list = wouldBeListPolicy(policy);
+  if (!list || session?.isSystemAdmin !== true) return false;
+  if (!user || user.status !== "active") return false;
+  if (account && !account.legacy && (account.status === "blocked" || (accountMode === "enforced" && account.status === "pending"))) return false;
+  return adminFlags(list, { session, accountMode, account }).hasAdminAppRole === true;
+}
+
+// The readiness report, counts only. verifications: accountAudit entries of READINESS_ACTION; users: the users documents they
+// name. A verification counts only while ALL of: within the window; the person is still listed and usable NOW (active, not
+// blocked / pending); no later sign-in cleared the claim (adminRoleClearedAt after it). ready = >= MIN_ADMINS distinct people AND
+// the designated Super Admin among them AND list mode would start with this configuration.
+function freshAdminReadiness(policy, { verifications = [], users = [], superAdmin = null, now = new Date(), windowMs = READINESS_WINDOW_MS, accountMode = "off" } = {}) {
+  const list = wouldBeListPolicy(policy);
+  const out = { windowHours: Math.round(windowMs / 3600000), listStartable: Boolean(list), verified: 0, superAdminVerified: false, ready: false };
+  if (!list) return out;
+  const byId = new Map((users || []).map((u) => [String(u._id), u]));
+  const owner = superAdmin && typeof superAdmin.objectId === "string" ? { tenantId: String(superAdmin.tenantId || "").toLowerCase(), objectId: superAdmin.objectId.toLowerCase() } : null;
+  const seen = new Set();
+  for (const v of verifications || []) {
+    if (v?.action !== READINESS_ACTION || !(v.at instanceof Date) || now - v.at > windowMs || v.at > now) continue;
+    const u = byId.get(String(v.targetUserId));
+    if (!u || !listed(list, { tenantId: u.tenantId, objectId: u.entraObjectId })) continue;
+    const account = u.account || null;
+    if (u.status !== "active" || account?.status === "blocked" || (accountMode === "enforced" && account && account.status === "pending")) continue;
+    if (u.adminRoleClearedAt instanceof Date && u.adminRoleClearedAt > v.at) continue;
+    const oid = String(u.entraObjectId).toLowerCase();
+    seen.add(oid);
+    if (owner && owner.objectId === oid && owner.tenantId === String(u.tenantId).toLowerCase()) out.superAdminVerified = true;
+  }
+  out.verified = seen.size;
+  out.ready = seen.size >= MIN_ADMINS && out.superAdminVerified;
+  return out;
+}
+
+module.exports = { READINESS_WINDOW_MS, READINESS_ACTION, wouldBeListPolicy, readinessVerified, freshAdminReadiness, MODES, MIN_ADMINS, MAX_ADMINS, parseAdminPolicy, effectiveAdminClaim, adminFlags, listedIdentity, describeAdminPolicy, AdminPolicyObserver, emergencyReadiness };

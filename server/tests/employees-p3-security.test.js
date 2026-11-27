@@ -164,7 +164,7 @@ describe("audit repository (append-only, allow-listed)", () => {
     }
     await assert.rejects(repo.append({ action: "employee.access.nuked", targetUserId: null }), TypeError);
     const methods = Object.getOwnPropertyNames(AccountAuditRepository.prototype).filter((m) => m !== "constructor").sort();
-    assert.deepEqual(methods, ["append", "listForTarget", "listForUser"]);
+    assert.deepEqual(methods, ["append", "listForTarget", "listForUser", "listRecent"], "reads and append only (listRecent: admin-policy readiness, EM 52 §10)");
   });
 });
 
