@@ -1689,7 +1689,7 @@ class AppController {
     if(why==="move-relation-mismatch")return `The records weren't moved: "${label(detail.details?.column)}" links a different board there.`;
     if(why==="move-files")return "The records weren't moved: records with files can't move between boards yet.";
     if(why==="move-comments")return "The records weren't moved: records with updates can't move between boards yet.";
-    if(why==="move-archived")return "The records weren't moved: the other board is archived.";
+    if(why==="move-archived")return detail.details?.archived==="workspace"?"The records weren't moved: the other board is in an archived workspace.":"The records weren't moved: the other board is archived.";
     return "The records weren't moved: the other board can't take them as they are.";
   }
   // Pessimistic operation: the button shows progress and ignores repeat clicks; the screen updates only after the save

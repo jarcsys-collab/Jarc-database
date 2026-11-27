@@ -4,7 +4,7 @@
 //
 // Rules (all checked before anything is written; nothing is written on any refusal):
 //   permissions   MEMBER on the source AND on the destination (the create + delete pair needs exactly that), neither read-only
-//                 (monday.com-synced), destination not archived, not the same board. Connect values on the destination need the
+//                 (monday.com-synced), destination not archived and not in an archived workspace, not the same board. Connect values on the destination need the
 //                 destination column's linked board viewable (RelatedService.checkLinks, authorize-first, 403).
 //   compatibility every source column that holds a value in a moved record must exist on the destination with the same key, type
 //                 and single / multiple, and a Connect column must link the SAME board (IDs of one board never land in a column of
@@ -32,6 +32,7 @@ const validate = require("../validation/resources");
 const { hasValue } = require("../domain/board-schema");
 const { activityEntry } = require("./shared");
 const { connectStates, connectsOf } = require("./relation-guard");
+const { archivedAmong } = require("../relations/record-links");
 
 const MOVE_MAX = 500;
 const bad = (message, reason, details = {}) => new ApiError(400, "VALIDATION_ERROR", message, { reason, ...details });
@@ -59,6 +60,10 @@ async function moveRecords({ records: recordService, links, related, ctx, source
   const repos = recordService.repos;
   if (String(source._id) === String(target._id)) throw bad("Choose another board to move the records to.", "move-same-board");
   if (target.archived) throw bad("Records can't be moved to an archived board.", "move-archived");
+  // Review 32 M-2: a board in an archived workspace counts as archived (C3.0-b archivedAmong), checked after the route's permission
+  // checks; again inside the transaction (read in the session) against the board's workspace at that point.
+  const archivedWorkspace = (why) => bad("Records can't be moved to a board in an archived workspace.", "move-archived", { archived: why });
+  if ((await archivedAmong([target], repos.workspaces?.collection || null)).get(target._id.toHexString()) === "workspace") throw archivedWorkspace("workspace");
   if (items.length > MOVE_MAX) throw bad(`At most ${MOVE_MAX} records can be moved at once.`, "move-limit");
   const ids = items.map((i) => i.id);
   const docs = await repos.records.findManyInBoard(source._id, ids);
@@ -103,6 +108,7 @@ async function moveRecords({ records: recordService, links, related, ctx, source
     const guard = await repos.boards.collection.updateOne({ _id: target._id, archived: { $ne: true } }, { $inc: { linkGuard: 1 } }, { session });
     if (guard.matchedCount !== 1) throw new ApiError(404, "NOT_FOUND", "The board to move to no longer exists or was archived.");
     const ws = (await repos.boards.workspaceOf(target._id, { session }))?.workspaceId ?? target.workspaceId;
+    if (repos.workspaces?.collection && await repos.workspaces.collection.countDocuments({ _id: ws, archived: true }, { session, limit: 1 })) throw archivedWorkspace("workspace");
     for (const c of copies) c.workspaceId = ws;
     const del = await links.deleteRecords(source._id, ids, { session, actor, versions, summary: "Linked record moved" });
     if (del.deleted !== ids.length) throw new ApiError(409, "CONFLICT", "Some records were changed by someone else. Reload them and try again.");

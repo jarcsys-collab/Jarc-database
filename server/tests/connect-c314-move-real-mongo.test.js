@@ -133,6 +133,16 @@ describe("C3.1-4 server-side record move (local test MongoDB)", { concurrency: f
     await assert.rejects(w.move([w.s1], { versions: new Map([[hex(w.s1._id), 7]]) }), (e) => e.status === 409);
     await assert.rejects(w.move([w.s1], { target: w.S }), (e) => e.details?.reason === "move-same-board");
     await assert.rejects(w.move([w.s1], { target: { ...w.D, archived: true } }), (e) => e.details?.reason === "move-archived");
+    // Review 32 M-2: a board in an archived workspace counts as archived (checked before and again inside the transaction).
+    await w.db.collection("workspaces").insertOne({ _id: w.D.workspaceId, name: "Dest space", archived: true });
+    await assert.rejects(w.move([w.s1]), (e) => e.details?.reason === "move-archived" && e.details.archived === "workspace");
+    await w.db.collection("workspaces").deleteOne({ _id: w.D.workspaceId });
+    // ... and archived after the first check, before the transaction: the in-transaction read refuses it.
+    const write = w.links.write.bind(w.links);
+    w.links.write = async (fn, ...rest) => { await w.db.collection("workspaces").updateOne({ _id: w.D.workspaceId }, { $set: { name: "Dest space", archived: true } }, { upsert: true }); return write(fn, ...rest); };
+    await assert.rejects(w.move([w.s1]), (e) => e.details?.reason === "move-archived" && e.details.archived === "workspace");
+    w.links.write = write;
+    await w.db.collection("workspaces").deleteOne({ _id: w.D.workspaceId });
     assert.deepEqual(await w.snapshot(), before);
     await w.db.collection("comments").insertOne({ _id: new ObjectId(), boardId: w.S._id, recordId: w.s1._id, body: "hi", deletedAt: null });
     await assert.rejects(w.move([w.s1]), (e) => e.details?.reason === "move-comments");

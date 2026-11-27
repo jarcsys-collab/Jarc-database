@@ -167,6 +167,22 @@ describe("Connect stage 3: C3.0-b archived targets, C3.1-5 backlinks, C3.1-3 pac
     assert.deepEqual(move.body.items[0].values.client.sort(), [w.ts[0], w.ts[1]].sort());
   });
 
+  test("ON review 32 M-2: the server move refuses a destination in an archived WORKSPACE (400 move-archived, workspace) after the permission checks — a mover who can't open it gets 403 / 404 first; nothing written", async () => {
+    const w = await world("ArchWMv");
+    const archive = async (ws) => { const doc = (await as(on, people.owner, "GET", `/api/v1/workspaces/${ws.id}`)).body.workspace; assert.equal((await as(on, people.owner, "PATCH", `/api/v1/workspaces/${ws.id}`, { expectedVersion: doc.version, archived: true })).status, 200); };
+    await archive(w.wsB); await archive(w.wsC);
+    const before = await db().collection("records").countDocuments();
+    const hidden = await as(on, people.editor, "POST", `/api/v1/boards/${w.H.id}/records/move`, { targetBoardId: w.S.id, records: [{ id: w.h0.id, expectedVersion: w.h0.version }] });
+    assert.ok([403, 404].includes(hidden.status), `authorization first: the archive state of a board the mover can't open is never revealed (${hidden.status})`);
+    assert.doesNotMatch(JSON.stringify(hidden.body), /archived/i);
+    const move = await as(on, people.editor, "POST", `/api/v1/boards/${w.H.id}/records/move`, { targetBoardId: w.D.id, records: [{ id: w.h0.id, expectedVersion: w.h0.version }] });
+    assert.equal(move.status, 400, JSON.stringify(move.body));
+    assert.equal(move.body.error.details.reason, "move-archived");
+    assert.equal(move.body.error.details.archived, "workspace");
+    assert.equal(await db().collection("records").countDocuments(), before, "nothing written");
+    assert.equal((await as(on, people.owner, "GET", `/api/v1/records/${w.h0.id}`)).status, 200, "the original stays");
+  });
+
   // ---- C3.1-5 backlinks
   test("ON C3.1-5 backlinks: owner sees every source; the editor sees only boards they can open — the hidden board is absent with no count, no marker, no ID", async () => {
     const w = await world("Back");
