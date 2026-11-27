@@ -162,7 +162,7 @@ describe("write guard (R4) on every record write path", () => {
 
   test("per-board write queue (performance only): at most N of one board's counted transactions at once, other boards in parallel, a slow one never blocks past maxWait, errors release it", async () => {
     const pause = (ms) => new Promise((r) => setTimeout(r, ms));
-    assert.equal(guard.QUEUE_CONCURRENCY, 2); assert.ok(guard.QUEUE_MAX_WAIT_MS < guard.FENCE_MS, "inside the write fence");
+    assert.equal(guard.QUEUE_CONCURRENCY, 1); assert.ok(guard.QUEUE_MAX_WAIT_MS < guard.FENCE_MS, "inside the write fence");
     const log = [];
     let inFlight = 0, maxInFlight = 0;
     const job = (board, name, ms, { fail = false, concurrency } = {}) => guard.onBoardQueue(board, async () => { inFlight += board === "A" || board === "D" ? 1 : 0; maxInFlight = Math.max(maxInFlight, inFlight); log.push(`+${name}`); await pause(ms); log.push(`-${name}`); inFlight -= board === "A" || board === "D" ? 1 : 0; if (fail) throw new Error(name); return name; }, concurrency ? { concurrency } : {});
@@ -171,8 +171,11 @@ describe("write guard (R4) on every record write path", () => {
     assert.deepEqual(log.filter((x) => x.includes("a")), ["+a1", "-a1", "+a2", "-a2", "+a3", "-a3"], "concurrency 1: one after another, also after an error");
     assert.ok(log.indexOf("+b1") < log.indexOf("-a1"), "another board doesn't wait");
     maxInFlight = 0;
-    await Promise.all(Array.from({ length: 6 }, (_, i) => job("D", `d${i}`, 15)));
-    assert.equal(maxInFlight, 2, "default: two of one board's transactions at once, never more");
+    await Promise.all(Array.from({ length: 6 }, (_, i) => job("D", `d${i}`, 15, { concurrency: 2 })));
+    assert.equal(maxInFlight, 2, "concurrency 2: two of one board's transactions at once, never more");
+    maxInFlight = 0;
+    await Promise.all(Array.from({ length: 4 }, (_, i) => job("D", `e${i}`, 10)));
+    assert.equal(maxInFlight, 1, "default: one at a time");
     const slow = guard.onBoardQueue("C", () => pause(300), { concurrency: 1 });
     const t0 = Date.now();
     await guard.onBoardQueue("C", async () => {}, { maxWaitMs: 50, concurrency: 1 });

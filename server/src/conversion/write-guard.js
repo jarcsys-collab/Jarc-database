@@ -124,13 +124,13 @@ function prepareNewRecords(board, rawValueSets) {
 
 // Per-board write queue (performance only; 19-G4-GUARD-PERFORMANCE.md). Counted writes to ONE board all update that board's
 // document, so concurrent transactions on it abort each other (WriteConflict) and the driver re-runs them — under load most
-// of the work is retries. Letting at most `concurrency` (2) of this process's counted transactions per board run at once
-// removes the retry storms while keeping two in flight (one commits while the next does its work); MongoDB still decides
+// of the work is retries. Running this process's counted transactions for a board one at a time (`concurrency` 1; 2 was
+// measured too: more retries, no throughput gain) removes the retry storms; MongoDB still decides
 // atomicity and ordering (the queue is never relied on for correctness: other instances, the engine and imports aren't in
 // it). A write waits at most maxWaitMs (inside the 5 s write fence: a write that waited longer would be refused by its fence
 // anyway) and then runs regardless, so a slow transaction can't hold others back. Different boards never wait for each other.
 const boardQueues = new Map();
-const QUEUE_MAX_WAIT_MS = 3000, QUEUE_CONCURRENCY = 2;
+const QUEUE_MAX_WAIT_MS = 3000, QUEUE_CONCURRENCY = 1;
 async function onBoardQueue(boardId, fn, { maxWaitMs = QUEUE_MAX_WAIT_MS, concurrency = QUEUE_CONCURRENCY } = {}) {
   const key = String(boardId);
   let q = boardQueues.get(key);
