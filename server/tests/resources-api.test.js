@@ -216,9 +216,12 @@ describe("Records", () => {
     assert.deepEqual(res.body.record.values, { serial: "P-1", status: "Done", custom_cost: "5", custom_done: false, dueDate: "" });
     assert.equal(res.body.record.version, 2);
     const update = calls.filter((c) => c.op === "findOneAndUpdate").at(-1);
-    // Exactly as 197f2d9: no time fence on employee writes (review 34 I1); the O9 counter condition guards conversions.
-    assert.deepEqual(Object.keys(update.filter).sort(), ["_id", "version"]);
-    assert.equal(update.filter.version, 1);
+    // Exactly as 197f2d9 apart from the G4 version rule: no time fence on employee writes (review 34 I1; the O9 counter
+    // condition guards conversions). G4 record versions (conversion/record-version.js): the exact version, or a version moved
+    // on only by conversion writes to columns this write doesn't name.
+    assert.deepEqual(Object.keys(update.filter).sort(), ["$or", "_id"]);
+    assert.deepEqual(update.filter.$or[0], { version: 1 });
+    assert.deepEqual(update.filter.$or[1]["conversionRun.keys"], { $nin: ["status"] });
     assert.deepEqual(update.update.$inc, { version: 1 });
     assert.deepEqual(Object.keys(update.update.$set).sort(), ["pinned", "updatedAt", "updatedBy", "values.status"]);
     const activity = await app.db.collection("activities").findOne({ action: "record.updated", entityId: update.filter._id });

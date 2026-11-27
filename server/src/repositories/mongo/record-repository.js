@@ -19,7 +19,7 @@ class RecordRepository extends VersionedRepository {
   // the write names (an update's values; none for a delete). Returns the document before the update (its real version).
   updateVersioned(id, expectedVersion, set, { session, deadline = null, keys = [] } = {}) {
     const filter = { _id: id, ...versionClause(expectedVersion, keys) };
-    return this.collection.findOneAndUpdate(deadline ? { $and: [filter, { $expr: { $lt: ["$$NOW", deadline] } }] } : filter, { $set: set, $inc: { version: 1 } }, { returnDocument: "before", session });
+    return this.collection.findOneAndUpdate(deadline ? { ...filter, $expr: { $lt: ["$$NOW", deadline] } } : filter, { $set: set, $inc: { version: 1 } }, { returnDocument: "before", session });
   }
 
   async deleteVersioned(id, expectedVersion, { session } = {}) {
