@@ -15,6 +15,18 @@ describe("Connect deletion: browser texts and states (static)", () => {
     W.assertHas(asset("AppController.js"), /onDroppedLinks = \(n\) =>.*to deleted records/);
   });
 
+  test("review 32 M-1: links between records moved together get their own notice (movedTogetherLinks), never \"links to deleted records\"", async () => {
+    W.assertHas(asset("ResourceApiAdapter.js"), /this\.noteMovedTogether\(response\)/);
+    W.assertHas(asset("AppController.js"), /onMovedTogetherLinks = \(n\) =>.*between the moved records/);
+    // The handler totals the counts and ignores droppedLinks (a different notice).
+    const src = asset("ResourceApiAdapter.js"), body = src.slice(src.indexOf("noteMovedTogether(response) {"), src.indexOf("noteLinksRemoved(response) {"));
+    const noteMovedTogether = new Function("response", body.slice(body.indexOf("{") + 1, body.lastIndexOf("}")));
+    const seen = [], fake = { onMovedTogetherLinks: (n) => seen.push(n), onDroppedLinks: () => seen.push("dropped") };
+    noteMovedTogether.call(fake, { movedTogetherLinks: { peer: 2, other: 1 } });
+    noteMovedTogether.call(fake, { droppedLinks: { peer: 1 } });
+    assert.deepEqual(seen, [3]);
+  });
+
   test("delete confirm warns about inbound links that Undo can't restore (only when the board has inbound rows)", () => {
     W.assertHas(W.siteText(), /Links from other boards to (these records|this record) are removed; Undo can.t restore them/);
   });

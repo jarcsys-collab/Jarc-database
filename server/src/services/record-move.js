@@ -23,8 +23,9 @@
 //                 their recordLinks rows written by syncRecords, and the activity entries appended — all or nothing.
 //   activity      IDs only, fixed texts: "Moved to another board" (record.deleted, source), "Moved from another board" (record.created,
 //                 destination), "Linked record moved" on records elsewhere whose links to an old ID were removed (record.updated).
-//   response      { items (destination records via recordsOut), moved: [{ from, to }], droppedLinks?, linksRemoved? } — linksRemoved
-//                 counts only links on boards the mover can view (no count otherwise).
+//   response      { items (destination records via recordsOut), moved: [{ from, to }], droppedLinks?, movedTogetherLinks?, linksRemoved? }
+//                 — linksRemoved counts only links on boards the mover can view (no count otherwise); movedTogetherLinks counts the
+//                 links between records moved together in a column linking the source board (review 32 M-1), which can't be kept.
 const { ObjectId } = require("mongodb");
 const { ApiError } = require("../middleware/errors");
 const validate = require("../validation/resources");
@@ -52,7 +53,7 @@ function moveValues(source, target, docs) {
 }
 
 // body: { targetBoardId, records: [{ id, expectedVersion }] (≤ 500), groupId? }. links: the RecordLinkService (required).
-// → { docs (destination records), moved: [{ from, to }], dropped: { key: n }, pulledByBoard }
+// → { docs (destination records), moved: [{ from, to }], dropped: { key: n }, movedTogether: { key: n }, pulledByBoard }
 async function moveRecords({ records: recordService, links, related, ctx, source, target, items, groupId, actor, people }) {
   if (!links) throw new ApiError(503, "RELATIONS_UNAVAILABLE", "Records can't be moved between boards right now: the link storage isn't ready.");
   const repos = recordService.repos;
@@ -74,6 +75,15 @@ async function moveRecords({ records: recordService, links, related, ctx, source
   const plan = moveValues(source, target, ordered);
   const dropped = {};
   for (const p of plan) for (const k of states.broken) if (p.values[k] !== undefined) { dropped[k] = (dropped[k] || 0) + (Array.isArray(p.values[k]) ? p.values[k].length : 1); delete p.values[k]; }
+  // Review 32 M-1: links BETWEEN records moved together (a Connect column linking the source board itself). The destination column
+  // links the source board too (same board required), and the linked records leave it: their old IDs can't be kept and can't be
+  // re-pointed to the new IDs (those are on another board). Dropped here with their own count (movedTogether), never reported as
+  // links to deleted records.
+  const together = {}, movedHex = new Set(ids.map((id) => id.toHexString())), selfKeys = connectsOf(source).filter((c) => String(c.link?.boardId) === source._id.toHexString() && !states.broken.has(c.key)).map((c) => c.key);
+  for (const p of plan) for (const k of selfKeys) if (Array.isArray(p.values[k])) {
+    const kept = p.values[k].filter((id) => !movedHex.has(String(id)));
+    if (kept.length !== p.values[k].length) { together[k] = (together[k] || 0) + p.values[k].length - kept.length; p.values[k] = kept; }
+  }
   // Validated for the destination exactly like a batch create (defaults for its other columns, options, formats, groups).
   const keepGroup = (d) => (groupId !== undefined ? groupId : (target.groups || []).some((g) => g.id === d.groupId) ? d.groupId : undefined);
   const inputs = validate.recordBatchCreate({ records: plan.map((p, i) => ({ values: p.values, archived: Boolean(ordered[i].archived), pinned: Boolean(ordered[i].pinned), ...(keepGroup(ordered[i]) !== undefined ? { groupId: keepGroup(ordered[i]) } : {}) })) }, target);
@@ -107,7 +117,7 @@ async function moveRecords({ records: recordService, links, related, ctx, source
     ], { session });
     const out = { ...dropped };
     for (const [k, n] of Object.entries(staged.dropped)) out[k] = (out[k] || 0) + n;
-    result = { docs: fresh, moved: ordered.map((d, i) => ({ from: d._id.toHexString(), to: fresh[i]._id.toHexString() })), dropped: out, pulledByBoard: del.pulledByBoard || new Map() };
+    result = { docs: fresh, moved: ordered.map((d, i) => ({ from: d._id.toHexString(), to: fresh[i]._id.toHexString() })), dropped: out, movedTogether: { ...together }, pulledByBoard: del.pulledByBoard || new Map() };
   }), { also: [target._id] });
   recordService.searchIndex?.refresh(source._id, ids);
   recordService.searchIndex?.refresh(target._id, result.docs.map((d) => d._id));

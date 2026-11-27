@@ -156,6 +156,27 @@ describe("C3.1-4 server-side record move (local test MongoDB)", { concurrency: f
     assert.deepEqual(r.dropped, { client: 3 });
   });
 
+  test("review 32 M-1: links BETWEEN records moved together (a column linking the source board) are removed with their own count (movedTogether), not as links to deleted records", async () => {
+    const { db, connection } = await world.fresh({ cleanups: true });
+    const dl = createDataLayer({ connection, logger: { error() {}, warn() {}, info() {}, log() {} } });
+    const links = new RecordLinkService({ db, connection, limits: { pauseMS: 0 } });
+    dl.attachRecordLinks(links);
+    const S = board("Source", []);
+    S.columns.push(connect("peer", S, "Peer"));
+    const D = board("Dest", [connect("peer", S, "Peer")]);
+    await db.collection("boards").insertMany([S, D]);
+    const s2 = rec(S, { serial: "s2" }), s3 = rec(S, { serial: "s3" }), s1 = rec(S, { serial: "s1", peer: [hex(s2._id), hex(s3._id)] });
+    await db.collection("records").insertMany([s1, s2, s3]);
+    await links.reconcile(S, { apply: true });
+    const related = new RelatedService({ repos: dl.services.records.repos, access: null, relations: null });
+    const r = await moveRecords({ records: dl.services.records, links, related, ctx: fakeCtx([S, D]), source: S, target: D, items: [s1, s2].map((d) => ({ id: d._id, expectedVersion: d.version })), actor: ACTOR, people: { everyone: true } });
+    const n1 = await db.collection("records").findOne({ _id: new ObjectId(r.moved[0].to) });
+    assert.deepEqual(n1.values.peer, [hex(s3._id)], "the link to the co-moved s2 is removed; the link to s3 (still on the source board) is carried");
+    assert.deepEqual(r.movedTogether, { peer: 1 });
+    assert.deepEqual(r.dropped, {}, "not counted as a link to a deleted record");
+    for (const b of [S, D]) { const c = await links.reconcile(b); assert.equal(c.missing + c.extra, 0); }
+  });
+
   test(`concurrency (${ITER}×): move ∥ delete of a linked target record — never a committed link to a record whose delete committed first; rows = cells`, async (t) => {
     const outcomes = { moveFirst: 0, deleteFirst: 0, moveRefused: 0 };
     for (let i = 0; i < ITER; i += 1) {

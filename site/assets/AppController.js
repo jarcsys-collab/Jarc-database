@@ -97,6 +97,8 @@ class AppController {
     // protected data is requested before that. Other modes keep the temporary sign-in (AuthModel).
     // Connect: the server removed stored links to records that no longer exist (droppedLinks): say so, never silently.
     if (this.model.storage.adapter.mode === "resource") this.model.storage.adapter.onDroppedLinks = (n) => this.view.toast(`${n} link${n === 1 ? "" : "s"} to deleted records ${n === 1 ? "was" : "were"} removed`);
+    // Connect on, server move: links between the moved records in a column linking the source board can't be kept (review 32 M-1).
+    if (this.model.storage.adapter.mode === "resource") this.model.storage.adapter.onMovedTogetherLinks = (n) => this.view.toast(`${n} link${n === 1 ? "" : "s"} between the moved records ${n === 1 ? "was" : "were"} removed: the column links the original board, and those records left it`);
     // Connect on: a delete or move took links out of other records (counted only on boards this person can view; no names).
     if (this.model.storage.adapter.mode === "resource") this.model.storage.adapter.onLinksRemoved = (n) => this.view.toast(n === 1 ? "1 link removed from other records" : `${n} links removed from other records`);
     if (this.model.storage.adapter.mode === "resource" && typeof EntraAuth !== "undefined") {

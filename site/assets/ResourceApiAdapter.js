@@ -1133,6 +1133,14 @@ class ResourceApiAdapter {
     const total = Object.values(dropped).reduce((n, v) => n + (Number.isInteger(v) && v > 0 ? v : 0), 0);
     if (total > 0) { try { this.onDroppedLinks?.(total); } catch { /* a notice never fails a save */ } }
   }
+  // A move response's movedTogetherLinks ({ connectKey: n }, review 32 M-1): links between records moved together, in a column that
+  // links the source board, can't be kept (the records left that board). Reported through onMovedTogetherLinks(total).
+  noteMovedTogether(response) {
+    const together = response && typeof response === "object" ? response.movedTogetherLinks : null;
+    if (!together || typeof together !== "object") return;
+    const total = Object.values(together).reduce((n, v) => n + (Number.isInteger(v) && v > 0 ? v : 0), 0);
+    if (total > 0) { try { this.onMovedTogetherLinks?.(total); } catch { /* a notice never fails a save */ } }
+  }
   // A delete / move response's linksRemoved (Connect on): links from other records to the removed IDs that the server took out,
   // counted only on boards this person can view (a count, never names or IDs). Reported through onLinksRemoved(n).
   noteLinksRemoved(response) {
@@ -1148,6 +1156,7 @@ class ResourceApiAdapter {
       const chunk = moving.slice(i, i + ResourceApiAdapter.MOVE_LIMIT);
       const response = await this.request("POST", `/boards/${sourceId}/records/move`, { targetBoardId: targetId, records: chunk.map((m) => ({ id: m.id, expectedVersion: m.expectedVersion })), ...(groupId ? { groupId } : {}) }, { kind: "records", boardId: sourceId, move: true });
       this.noteDropped(response);
+      this.noteMovedTogether(response);
       this.noteLinksRemoved(response);
       const items = new Map((response?.items || []).map((r) => [r.id, r]));
       for (const { from, to } of response?.moved || []) {

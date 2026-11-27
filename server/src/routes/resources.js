@@ -232,7 +232,7 @@ function resourceRoutes({ services, access, features = { personalViews: true, co
     const items = validate.recordBatchDelete({ records: body.records });
     const moved = await moveRecords({ records: services.records, links: linkWriter(), related, ctx: ctxOf(req), source, target, items, groupId: body.groupId, actor: req.actor, people: peopleRule(req) });
     const linksRemoved = await linksRemovedFor(ctxOf(req), moved.pulledByBoard);
-    send(res, 200, { items: await out(req, target, moved.docs), moved: moved.moved, ...(Object.keys(moved.dropped).length ? { droppedLinks: moved.dropped } : {}), ...(linksRemoved ? { linksRemoved } : {}) });
+    send(res, 200, { items: await out(req, target, moved.docs), moved: moved.moved, ...(Object.keys(moved.dropped).length ? { droppedLinks: moved.dropped } : {}), ...(Object.keys(moved.movedTogether || {}).length ? { movedTogetherLinks: moved.movedTogether } : {}), ...(linksRemoved ? { linksRemoved } : {}) });
   });
 
   // ---- Board schema changes (each one transaction; ?dryRun=true → { affected })
