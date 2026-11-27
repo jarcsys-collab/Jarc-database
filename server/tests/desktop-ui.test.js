@@ -232,7 +232,9 @@ describe("Desktop workspace (real app, headless browser, role_based)", { skip: B
     await waitSaved(mia);
     const finance = await viewByName("Finance view");
     assert.deepEqual(finance.state.hiddenColumns, ["due", "notes"]);
-    assert.equal(finance.state.status, "Done", "the filter is saved with the view");
+    // T1: the status choice is a condition of the view's one filter (saved in `filter`, which every release reads).
+    assert.deepEqual(finance.state.filter, { op: "and", rules: [{ key: "status", cmp: "in", values: ["Done"] }] }, "the filter is saved with the view");
+    assert.equal(finance.state.status, "All");
     const switchTo = async (name) => { await mia.evaluate(`[...document.querySelectorAll('.view-tabs [role=tab]')].find((t) => t.textContent.trim() === ${JSON.stringify(name)})?.click()`); await sleep(350); };
     await switchTo("Sales view");
     assert.deepEqual(await shownColumns(mia), ["serial", "status", "notes", "done", "due"], "Sales: everything but Files");
