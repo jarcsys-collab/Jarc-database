@@ -34,7 +34,9 @@ const CLEANUP_TUNING = Object.freeze({
   backoffMaxMS: 16000,
   stalledMS: 15 * 60 * 1000,  // I6: active without progress for longer
   healthCacheMS: 30000,       // System Health summary cache
-  activeListLimit: 1000       // Q1 bound
+  activeListLimit: 1000,      // Q1 bound
+  doneRetentionMS: 30 * 24 * 3600 * 1000, // finished jobs are kept 30 days (§19.3), then removed by purgeFinishedJobs
+  purgeBatch: 500             // finished jobs removed per round trip
 });
 const ACTIVE_PHASES = Object.freeze(["inbound", "outbound", "final"]);
 const PHASES = Object.freeze([...ACTIVE_PHASES, "done"]);
@@ -317,6 +319,27 @@ async function runCleanups(svc, { until = "idle", stop = () => false } = {}) {
   }
 }
 
+// Retention (doc 25 §19.3, review 30 M-4): removes FINISHED jobs whose doneAt is older than the retention, in batches (index
+// `pending`: phase "done" + leaseUntil null equality, doneAt range — no collection scan), with a pause between batches. Active jobs
+// and the "verify" status document never match (phase "done" only). Run by scripts/record-links-reconcile.js --purge-done (an
+// explicit, approved maintenance step, like --resume); dryRun → counts only. No TTL index: the startup check accepts exactly the
+// two A1-approved indexes and refuses any with expireAfterSeconds, so a TTL would need a new approval and would delete
+// unpaced on Atlas Flex. → { due, removed }
+async function purgeFinishedJobs(db, { now = new Date(), olderThanMS = CLEANUP_TUNING.doneRetentionMS, batch = CLEANUP_TUNING.purgeBatch, pauseMS = 200, dryRun = false } = {}) {
+  const col = db.collection(CLEANUP_COLLECTION);
+  const filter = { phase: "done", leaseUntil: null, doneAt: { $lt: new Date(now.getTime() - olderThanMS) } };
+  if (dryRun) return { due: await col.countDocuments(filter, { hint: "pending", maxTimeMS: CLEANUP_TUNING.readMaxTimeMS }), removed: 0 };
+  let removed = 0;
+  for (;;) {
+    const ids = (await col.find(filter, { projection: { _id: 1 }, limit: batch, hint: "pending", maxTimeMS: CLEANUP_TUNING.readMaxTimeMS }).toArray()).map((d) => d._id);
+    if (!ids.length) break;
+    removed += (await col.deleteMany({ _id: { $in: ids }, ...filter })).deletedCount;
+    if (ids.length < batch) break;
+    if (pauseMS) await sleep(pauseMS);
+  }
+  return { due: removed, removed };
+}
+
 // System Health (doc 25 §21.2 / §21.4): indexed or metadata reads only (Q1 active set, Q2 done in 24 h, Q3 newest done, Q4 the cached
 // verify status, Q5 recordLinks metadata count). Counts, words, ages and the jobs' own _id only — never a board, record or column
 // ID, a name, a value or an actor.
@@ -355,5 +378,5 @@ async function cleanupHealth(db, { now = new Date(), limits = CLEANUP_LIMITS, re
 
 module.exports = {
   CLEANUP_COLLECTION, CLEANUP_LIMITS, CLEANUP_TUNING, CLEANUP_VALIDATOR, CLEANUP_VALIDATION, CLEANUP_INDEXES, PENDING_ORIGINAL, ACTIVE_PHASES,
-  checkRecordLinkCleanups, ensureRecordLinkCleanups, cleanupHealth, runCleanups, queueJob, newJob, jobKey, errorClass, CleanupError, acquireFilter
+  checkRecordLinkCleanups, ensureRecordLinkCleanups, cleanupHealth, runCleanups, purgeFinishedJobs, queueJob, newJob, jobKey, errorClass, CleanupError, acquireFilter
 };

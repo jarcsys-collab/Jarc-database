@@ -12,6 +12,8 @@
 //   node scripts/record-links-reconcile.js --resume  (--board <id> | --all) <connection>   re-leases HELD cleanup jobs (attempts reset)
 //        and queues jobs for what no job covers: I3 dangling target rows → a `records` job per linked board, I5 rows of a retired
 //        Connect column → a `column` job
+//   node scripts/record-links-reconcile.js --purge-done --all <connection> [--dry-run]   retention (doc 25 §19.3): removes cleanup
+//        jobs FINISHED more than 30 days ago, 500 per batch, paced (--pause-ms); --dry-run counts them only. Approved maintenance step.
 //
 //   <connection>  --local --db <name>  |  --uri-env <VARIABLE> --db <name> [--remote-confirm <name>]  (as record-links-collection.js)
 //   --pause-ms <n>  pause between batches of 200 records (default 800; Atlas Flex pacing)
@@ -27,10 +29,11 @@ const LC = require("../src/relations/link-cleanup");
 const { connectionString } = require("./record-links-collection");
 
 function parseArgs(argv) {
-  const args = { mode: null, local: false, uriEnv: null, db: null, remoteConfirm: null, board: null, all: false, pauseMS: 800, record: false };
+  const args = { mode: null, local: false, uriEnv: null, db: null, remoteConfirm: null, board: null, all: false, pauseMS: 800, record: false, dryRun: false };
   for (let i = 0; i < argv.length; i += 1) {
     const a = argv[i];
-    if (a === "--report" || a === "--apply" || a === "--verify" || a === "--resume") { if (args.mode) throw new Error("Choose one of --report, --verify, --apply, --resume."); args.mode = a.slice(2); }
+    if (a === "--report" || a === "--apply" || a === "--verify" || a === "--resume" || a === "--purge-done") { if (args.mode) throw new Error("Choose one of --report, --verify, --apply, --resume, --purge-done."); args.mode = a.slice(2); }
+    else if (a === "--dry-run") args.dryRun = true;
     else if (a === "--local") args.local = true;
     else if (a === "--uri-env") args.uriEnv = argv[++i];
     else if (a === "--db") args.db = argv[++i];
@@ -48,6 +51,8 @@ function parseArgs(argv) {
   if (args.board && !/^[0-9a-f]{24}$/.test(args.board)) throw new Error("--board must be a board ID.");
   if (!Number.isInteger(args.pauseMS) || args.pauseMS < 0 || args.pauseMS > 60000) throw new Error("--pause-ms must be 0–60000.");
   if (args.record && args.mode !== "verify") throw new Error("--record goes with --verify.");
+  if (args.dryRun && args.mode !== "purge-done") throw new Error("--dry-run goes with --purge-done.");
+  if (args.mode === "purge-done" && !args.all) throw new Error("--purge-done goes with --all (jobs are not per board).");
   return args;
 }
 
@@ -61,8 +66,13 @@ async function jobHealth(db, now = new Date()) {
 }
 
 // → { ready, reason, boards: [{ boardId, scanned, missing, extra, pending? }], total: { missing, extra }, invariants, pending, ok, exitCode }
-async function run(db, connection, { mode, board, pauseMS = 0, record = false }) {
+async function run(db, connection, { mode, board, pauseMS = 0, record = false, dryRun = false, now = new Date() }) {
   const started = Date.now();
+  if (mode === "purge-done") { // retention only: the job collection must exist as specified (never created here)
+    const jobs = await LC.checkRecordLinkCleanups(db);
+    if (!jobs.ok) return { ready: false, reason: jobs.reason, boards: [], total: { missing: 0, extra: 0 }, ok: false, exitCode: 1 };
+    return { ready: true, reason: null, purge: { dryRun, ...(await LC.purgeFinishedJobs(db, { now, pauseMS, dryRun })) }, ok: true, exitCode: 0 };
+  }
   const ready = await checkRecordLinks(db);
   if (!ready.ok) return { ready: false, reason: ready.reason, boards: [], total: { missing: 0, extra: 0 }, ok: false, exitCode: 1 };
   // --resume and --record write into recordLinkCleanups: only when it exists as specified (never created implicitly here).
@@ -123,11 +133,11 @@ async function main(argv = process.argv.slice(2), out = (s) => process.stdout.wr
   try {
     const db = client.db(args.db);
     const connection = { withTransaction: async (fn) => { const s = client.startSession(); try { return await s.withTransaction(() => fn(s), { readConcern: { level: "snapshot" }, writeConcern: { w: "majority" } }); } finally { await s.endSession(); } } };
-    const result = await run(db, connection, { mode: args.mode, board: args.board, pauseMS: args.pauseMS, record: args.record });
+    const result = await run(db, connection, { mode: args.mode, board: args.board, pauseMS: args.pauseMS, record: args.record, dryRun: args.dryRun });
     const { exitCode, ...shown } = result;
     out(JSON.stringify({ database: args.db, mode: args.mode, ...shown }, null, 2));
     if (!result.ready) return 1;
-    if (args.mode === "report" || args.mode === "resume") return 0;
+    if (args.mode === "report" || args.mode === "resume" || args.mode === "purge-done") return 0;
     return exitCode;
   } finally { await client.close(); }
 }

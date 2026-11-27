@@ -294,4 +294,30 @@ describe("C3.1 review fixes (local test MongoDB)", { concurrency: false }, async
     });
     assert.deepEqual(reports, [{ dropped: 1, value: [hex(t1._id)] }, { dropped: 1, value: [hex(t1._id)] }]);
   });
+
+  // ---- M-4 --------------------------------------------------------------------------------------------------------------------
+  test("M-4 retention: finished jobs older than 30 days are removed in batches through index `pending` (no scan); recent / active jobs and the verify status stay; CLI --purge-done [--dry-run]", async () => {
+    const LC = require("../src/relations/link-cleanup");
+    const { db, dbName } = await world.fresh({ cleanups: true });
+    const col = db.collection(W.CLEANUPS), day = 24 * 3600 * 1000, now = new Date();
+    const job = (doneAgoDays, phase = "done") => {
+      const j = LC.newJob("records", { boardId: new ObjectId(), recordIds: [new ObjectId()] }, LC.jobKey.records(), ACTOR, new Date(now.getTime() - 40 * day));
+      return phase === "done" ? { ...j, phase, doneAt: new Date(now.getTime() - doneAgoDays * day) } : { ...j, phase };
+    };
+    await col.insertMany([job(31), job(45), job(60), job(5), job(0, "inbound")]);
+    await col.insertOne({ _id: "verify", v: 1, kind: "status", at: now, exitCode: 0, durationMs: 1, invariants: {}, boards: 0 });
+    const plan = await col.find({ phase: "done", leaseUntil: null, doneAt: { $lt: new Date(now.getTime() - LC.CLEANUP_TUNING.doneRetentionMS) } }, { hint: "pending" }).explain("executionStats");
+    assert.match(JSON.stringify(plan.queryPlanner.winningPlan), /IXSCAN/);
+    assert.equal(plan.executionStats.totalDocsExamined, 3, "only the due jobs are read");
+    const dry = await W.reconcileCli(dbName, ["--purge-done", "--all", "--dry-run", "--pause-ms", "0"]);
+    assert.equal(dry.code, 0);
+    assert.deepEqual(dry.out.purge, { dryRun: true, due: 3, removed: 0 });
+    assert.equal(await col.countDocuments({}), 6, "dry run removes nothing");
+    assert.deepEqual(await LC.purgeFinishedJobs(db, { now, batch: 2, pauseMS: 0 }), { due: 3, removed: 3 });
+    assert.equal(await col.countDocuments({ phase: "done" }), 1, "the recent finished job stays");
+    assert.equal(await col.countDocuments({ phase: "inbound" }), 1, "the active job stays");
+    assert.equal(await col.countDocuments({ _id: "verify" }), 1, "the verify status stays");
+    const again = await W.reconcileCli(dbName, ["--purge-done", "--all", "--pause-ms", "0"]);
+    assert.deepEqual(again.out.purge, { dryRun: false, due: 0, removed: 0 });
+  });
 });
