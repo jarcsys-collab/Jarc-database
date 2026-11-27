@@ -65,3 +65,58 @@ describe("release preflight (members-only rollback boundary)", () => {
     assert.equal(run(["--pre-push", "origin"], { git, exec: () => { throw new Error("not called"); }, stdin: `refs/heads/x ${old} refs/heads/feature ${zero}`, log: () => {} }), 0, "no deploy-branch update: no Railway call");
   });
 });
+
+// Review EM 54 I-2: on Windows the npm Railway CLI is a railway.cmd shim, which Node >= 18.20.2 refuses to start without a shell
+// (EINVAL), so the preflight always answered UNKNOWN. These tests never call the real Railway CLI: a fake railway.cmd is written to
+// a temporary folder that is the only thing on PATH (besides System32), or the process runner is injected.
+describe("release preflight: running the Railway CLI (EM 54 I-2)", () => {
+  const fs = require("fs");
+  const os = require("os");
+  const { defaultRailway, parseArgs } = require("../scripts/release-preflight");
+  const ARGS = ["variables", "--service", "jarc-database", "--environment", "production", "--json"];
+
+  test("Windows: a railway.cmd shim on PATH is run through cmd.exe with exactly the fixed arguments", { skip: process.platform !== "win32" && "Windows only" }, () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "jarc-preflight-"));
+    fs.writeFileSync(path.join(dir, "railway.cmd"), `@echo off\r\necho %*> "%~dp0args.txt"\r\necho {"${VARIABLE}":"${SECRET_LIST}"}\r\n`);
+    const sys = path.join(process.env.SystemRoot || "C:\\Windows", "System32");
+    const env = { ...process.env, PATH: `${dir};${sys}`, Path: `${dir};${sys}` };
+    assert.equal(productionListed({ exec: (args) => defaultRailway(args, { env }) }), true);
+    assert.equal(fs.readFileSync(path.join(dir, "args.txt"), "utf8").trim(), ARGS.join(" "));
+    // A shim that fails (not logged in): unknown, never "nothing listed".
+    fs.writeFileSync(path.join(dir, "railway.cmd"), "@echo off\r\necho not logged in 1>&2\r\nexit /b 1\r\n");
+    assert.equal(productionListed({ exec: (args) => defaultRailway(args, { env }) }), null);
+    // No railway at all on PATH: unknown.
+    fs.unlinkSync(path.join(dir, "railway.cmd"));
+    assert.equal(productionListed({ exec: (args) => defaultRailway(args, { env }) }), null);
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  test("Windows: railway.exe first; ENOENT or EINVAL fall back to cmd.exe /d /s /c; any other failure stops (fail closed)", () => {
+    const calls = [];
+    const runner = (exeError) => (file, args, options) => { calls.push({ file, args, verbatim: Boolean(options.windowsVerbatimArguments), shell: options.shell }); if (file === "railway.exe") throw Object.assign(new Error("x"), exeError); return "{}"; };
+    for (const code of ["ENOENT", "EINVAL"]) {
+      calls.length = 0;
+      assert.equal(defaultRailway(ARGS, { platform: "win32", env: { SystemRoot: "C:\\Windows" }, run: runner({ code }) }), "{}");
+      assert.deepEqual(calls.map((c) => c.file), ["railway.exe", "C:\\Windows\\System32\\cmd.exe"]);
+      assert.deepEqual(calls[1].args, ["/d", "/s", "/c", `"railway ${ARGS.join(" ")}"`]);
+      assert.equal(calls[1].verbatim, true);
+      assert.equal(calls[1].shell, false);
+    }
+    calls.length = 0;
+    assert.throws(() => defaultRailway(ARGS, { platform: "win32", env: {}, run: runner({ status: 1 }) }));
+    assert.deepEqual(calls.map((c) => c.file), ["railway.exe"], "a railway.exe that ran and failed is not retried");
+    calls.length = 0;
+    defaultRailway(ARGS, { platform: "linux", env: {}, run: (file, args) => { calls.push({ file, args }); return "{}"; } });
+    assert.deepEqual(calls, [{ file: "railway", args: ARGS }]);
+  });
+
+  test("arguments cmd.exe could interpret are refused before any process starts", () => {
+    const never = () => { throw new Error("must not run"); };
+    for (const bad of ["jarc&calc", "a b", "x|y", "%PATH%", "a\"b", "a^b", "!x!", "a>b", ""]) {
+      assert.throws(() => defaultRailway(["variables", "--service", bad], { platform: "win32", env: {}, run: never }), /Unsafe Railway CLI argument/);
+    }
+    assert.throws(() => parseArgs(["--commit", "HEAD", "--service", "jarc&calc"]), /--service/);
+    assert.throws(() => parseArgs(["--commit", "HEAD", "--environment=prod uction"]), /--environment/);
+    assert.equal(run(["--commit", "HEAD", "--service=x&y"], { git, exec: never, log: () => {} }), 2);
+  });
+});

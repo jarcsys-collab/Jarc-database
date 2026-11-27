@@ -79,13 +79,23 @@ function deployUpdates(stdin, deployBranch = DEPLOY_BRANCH) {
 }
 
 function defaultGit(args) { return execFileSync("git", args, { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], maxBuffer: 16 * 1024 * 1024 }); }
-function defaultRailway(args) {
-  const names = process.platform === "win32" ? ["railway.cmd", "railway.exe", "railway"] : ["railway"];
-  let last;
-  for (const name of names) {
-    try { return execFileSync(name, args, { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 30000, shell: false }); } catch (error) { last = error; if (error.code !== "ENOENT") break; }
-  }
-  throw last || new Error("railway not found");
+// Railway CLI arguments are fixed words or validated names only: letters, digits, "_", "." and "-" (no space, quote, %, !, ^, &, |,
+// <, > or anything else cmd.exe would interpret). Anything else is refused before a process starts.
+const SAFE_ARG = /^[A-Za-z0-9_.-]{1,100}$/;
+const safeArgs = (args) => { if (!Array.isArray(args) || !args.length || args.some((a) => typeof a !== "string" || !SAFE_ARG.test(a))) throw new Error("Unsafe Railway CLI argument."); return args; };
+// Runs the Railway CLI and returns its stdout (stderr is discarded, so nothing it prints about variables is shown).
+// Windows (review EM 54 I-2): the npm install of the CLI is a railway.cmd shim, and Node >= 18.20.2 / 20.12.2 refuses to start a
+// .cmd without a shell (EINVAL). So: a real railway.exe on PATH first (no shell); if there is none (ENOENT) or it can't start
+// (EINVAL), the CLI through %SystemRoot%\System32\cmd.exe /d /s /c "railway <args>", with the validated words above and
+// windowsVerbatimArguments (no other quoting layer). Any other failure, a non-zero exit or a timeout throws: the caller then
+// answers UNKNOWN (fail closed). deps (tests): platform, env, run (execFileSync).
+function defaultRailway(args, { platform = process.platform, env = process.env, run = execFileSync } = {}) {
+  safeArgs(args);
+  const options = { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 30000, shell: false, env, windowsHide: true };
+  if (platform !== "win32") return run("railway", args, options);
+  try { return run("railway.exe", args, options); } catch (error) { if (error.code !== "ENOENT" && error.code !== "EINVAL") throw error; }
+  const cmd = `${env.SystemRoot || env.SYSTEMROOT || "C:\\Windows"}\\System32\\cmd.exe`;
+  return run(cmd, ["/d", "/s", "/c", `"railway ${args.join(" ")}"`], { ...options, windowsVerbatimArguments: true });
 }
 
 function parseArgs(argv) {
@@ -97,8 +107,8 @@ function parseArgs(argv) {
     else if (flag === "--commit") out.commit = value();
     else if (flag === "--listed") { const v = value(); if (!["yes", "no"].includes(v)) throw new Error("--listed must be yes or no."); out.listed = v === "yes"; }
     else if (flag === "--boundary") { const g = generationOf(value()); if (!g) throw new Error("--boundary must look like MO1."); out.boundary = g; }
-    else if (flag === "--service") out.service = value();
-    else if (flag === "--environment") out.environment = value();
+    else if (flag === "--service") { out.service = value(); if (!SAFE_ARG.test(String(out.service))) throw new Error("--service must be a Railway name (letters, digits, _ . -)."); }
+    else if (flag === "--environment") { out.environment = value(); if (!SAFE_ARG.test(String(out.environment))) throw new Error("--environment must be a Railway name (letters, digits, _ . -)."); }
     else if (flag === "--deploy-branch") out.deployBranch = value();
     else if (out.prePush && !flag.startsWith("--")) continue; // git passes <remote name> <remote url>
     else throw new Error(`Unknown option ${flag}.`);
@@ -134,4 +144,4 @@ if (require.main === module) {
   } else process.exitCode = run(argv);
 }
 
-module.exports = { run, decide, commitGeneration, productionListed, deployUpdates, parseArgs, generationOf, VARIABLE, DEPLOY_BRANCH };
+module.exports = { run, decide, commitGeneration, productionListed, deployUpdates, parseArgs, generationOf, defaultRailway, VARIABLE, DEPLOY_BRANCH };
