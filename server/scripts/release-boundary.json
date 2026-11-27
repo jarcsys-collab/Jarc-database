@@ -1,0 +1,5 @@
+{
+  "_comment": "Members-only rollback boundary for scripts/release-preflight.js (EM plan 53 §10/§12, review 54 M-1). boundary: the least enforcement generation a deployed build needs while JARC_MEMBERS_ONLY_WORKSPACE_IDS is set. boundaryCommit: null until the MO1 commit is deployed and approved; then record its full hash here (a reviewed commit) and every deployed commit must contain it (git merge-base --is-ancestor). Never a Railway variable.",
+  "boundary": "MO1",
+  "boundaryCommit": null
+}

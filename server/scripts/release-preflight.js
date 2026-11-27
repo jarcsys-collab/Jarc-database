@@ -10,10 +10,13 @@
 //   1. production state: is JARC_MEMBERS_ONLY_WORKSPACE_IDS set (non-empty)? Read with the Railway CLI
 //      (railway variables --service <service> --environment production --json). Only presence is used; the value is never
 //      printed, logged or kept. If it can't be read: UNKNOWN, which refuses (fail closed) unless --listed=no|yes is given.
-//   2. the commit's enforcement generation: `git show <commit>:server/src/auth/access.js` declares MEMBERS_ONLY_ENFORCEMENT =
-//      "MO<n>", AND the same commit has server/src/auth/members-only-check.js and server.js calls assertMembersOnlyEnforced.
-//      Missing any of them = no enforcement (generation 0).
+//   2. the commit's enforcement generation (commitGeneration, comments and string contents ignored): access.js declares and
+//      exports MEMBERS_ONLY_ENFORCEMENT = "MO<n>", members-only-check.js defines and exports the self-check, AND server.js
+//      awaits assertMembersOnlyEnforced(app, config) at start-up. Missing any of them = no enforcement (generation 0). Once
+//      release-boundary.json records the MO1 commit (boundaryCommit), the commit must also contain it (git ancestry).
 //   3. decision: nothing listed -> OK (any build). Listed + generation >= boundary -> OK. Listed + below -> REFUSE.
+//   The boundary ("MO1") and the boundary commit come from the committed server/scripts/release-boundary.json, never from a
+//   Railway variable; --boundary can only raise it.
 //
 // Use:
 //   node server/scripts/release-preflight.js --commit <sha|ref>      check one commit (exit 0 ok, 1 refused, 2 unknown / error)
@@ -39,17 +42,79 @@ const ZERO = /^0{40}$/;
 // "MO1" -> 1; anything else -> null.
 const generationOf = (label) => { const m = /^MO([1-9]\d{0,3})$/.exec(String(label || "")); return m ? Number(m[1]) : null; };
 
-// The enforcement generation a commit would deploy (0 = none), from its files only (never runs its code).
-function commitGeneration(commit, { git = defaultGit } = {}) {
+// JavaScript source with its comments replaced by spaces (strings, templates and regular expressions kept), and, with
+// blankStrings, the contents of strings and templates blanked too. A small scanner, not a parser (review EM 54 M-1): text in a
+// comment (`// await assertMembersOnlyEnforced(app, config)`) or in a string no longer counts as code. If it ever misreads a file,
+// the checks below fail, which refuses (fail closed) rather than passes.
+function stripComments(src, { blankStrings = false } = {}) {
+  const s = String(src), out = [];
+  let i = 0, prev = "";
+  const regexAllowed = () => !prev || /[(,=:[!&|?{};+\-*%<>~^]$/.test(prev) || /\b(?:return|typeof|case|do|else|in|of|new|delete|void|throw|await|yield)$/.test(prev);
+  while (i < s.length) {
+    const c = s[i], n = s[i + 1];
+    if (c === "/" && n === "/") { while (i < s.length && s[i] !== "\n") { out.push(" "); i += 1; } continue; }
+    if (c === "/" && n === "*") { const end = s.indexOf("*/", i + 2), stop = end === -1 ? s.length : end + 2; for (; i < stop; i += 1) out.push(s[i] === "\n" ? "\n" : " "); continue; }
+    if (c === "'" || c === '"' || c === "`" || (c === "/" && regexAllowed())) {
+      const quote = c, keep = c === "/" || !blankStrings;
+      out.push(c); i += 1;
+      let inClass = false;
+      while (i < s.length) {
+        const d = s[i];
+        if (d === "\\") { out.push(keep ? d : " ", keep ? (s[i + 1] ?? "") : " "); i += 2; continue; }
+        if (quote === "/" && d === "[") inClass = true; else if (quote === "/" && d === "]") inClass = false;
+        if (d === quote && !(quote === "/" && inClass)) break;
+        if (d === "\n" && quote !== "`") break; // an unterminated string or regex ends at the line
+        out.push(keep || d === "\n" ? d : " "); i += 1;
+      }
+      if (s[i] === quote) { out.push(quote); i += 1; }
+      prev = quote;
+      continue;
+    }
+    out.push(c);
+    if (!/\s/.test(c)) prev = (/[\w$]/.test(c) && /[\w$]$/.test(prev) ? prev : "") + c;
+    i += 1;
+  }
+  return out.join("");
+}
+
+// The enforcement generation a commit would deploy (0 = none), from its files only (never runs its code), comments ignored:
+//   access.js                declares const MEMBERS_ONLY_ENFORCEMENT = "MO<n>" (the release marker) AND exports it;
+//   members-only-check.js    imports the marker from ./access, defines membersOnlySelfCheck and assertMembersOnlyEnforced and
+//                            exports both;
+//   server.js                imports assertMembersOnlyEnforced from ./auth/members-only-check and awaits it with (app, config).
+// The calls and definitions are matched with string contents blanked, so text inside a string doesn't count either.
+// boundaryCommit (release-boundary.json, once MO1's commit is recorded): the commit must also contain it
+// (git merge-base --is-ancestor); otherwise, or when git can't tell, generation 0.
+function commitGeneration(commit, { git = defaultGit, boundaryCommit = null } = {}) {
   if (!/^[0-9A-Za-z][0-9A-Za-z._/-]{0,199}$/.test(String(commit || ""))) throw new Error("Not a commit reference.");
+  if (boundaryCommit !== null && !/^[0-9a-f]{7,40}$/.test(String(boundaryCommit))) throw new Error("The boundary commit must be a commit hash.");
   const show = (file) => { try { return git(["show", `${commit}:${file}`]); } catch { return null; } };
-  const access = show("server/src/auth/access.js");
-  const m = access && /const MEMBERS_ONLY_ENFORCEMENT = "(MO[1-9]\d{0,3})";/.exec(access);
-  if (!m) return 0;
-  const check = show("server/src/auth/members-only-check.js");
-  const server = show("server/src/server.js");
-  if (!check || !/function membersOnlySelfCheck\(/.test(check) || !server || !/await assertMembersOnlyEnforced\(app, config\)/.test(server)) return 0;
+  const files = ["server/src/auth/access.js", "server/src/auth/members-only-check.js", "server/src/server.js"].map(show);
+  if (files.some((f) => typeof f !== "string")) return 0;
+  const [access, check, server] = files.map((f) => stripComments(f));
+  const [, checkCode, serverCode] = files.map((f) => stripComments(f, { blankStrings: true }));
+  const exportsOf = (code) => { const m = /module\.exports\s*=\s*\{([^}]*)\}/.exec(code); return m ? m[1].split(",").map((x) => x.trim().split(":")[0].trim()) : []; };
+  const m = /(?:^|[\s;])const\s+MEMBERS_ONLY_ENFORCEMENT\s*=\s*"(MO[1-9]\d{0,3})"\s*;/.exec(access);
+  if (!m || !exportsOf(access).includes("MEMBERS_ONLY_ENFORCEMENT")) return 0;
+  const imports = (code, name, from) => new RegExp(`const\\s*\\{[^}]*\\b${name}\\b[^}]*\\}\\s*=\\s*require\\(\\s*"${from.replace(/[./]/g, "\\$&")}"\\s*\\)`).test(code);
+  if (!imports(check, "MEMBERS_ONLY_ENFORCEMENT", "./access")) return 0;
+  if (!/\bfunction\s+membersOnlySelfCheck\s*\(/.test(checkCode) || !/\basync\s+function\s+assertMembersOnlyEnforced\s*\(/.test(checkCode)) return 0;
+  if (!["membersOnlySelfCheck", "assertMembersOnlyEnforced"].every((n) => exportsOf(checkCode).includes(n))) return 0;
+  if (!imports(server, "assertMembersOnlyEnforced", "./auth/members-only-check") || !/\bawait\s+assertMembersOnlyEnforced\s*\(\s*app\s*,\s*config\s*\)/.test(serverCode)) return 0;
+  if (boundaryCommit) { try { git(["merge-base", "--is-ancestor", boundaryCommit, commit]); } catch { return 0; } }
   return generationOf(m[1]);
+}
+
+// The committed release boundary (server/scripts/release-boundary.json, not a Railway variable): { boundary: "MO<n>",
+// boundaryCommit: null | "<hash>" }. boundaryCommit stays null until the MO1 commit is recorded after its deployment; then every
+// deployed commit must contain it. A missing or invalid file is an error (exit 2, fail closed).
+function loadBoundary(read = () => require("fs").readFileSync(require("path").join(__dirname, "release-boundary.json"), "utf8")) {
+  let data;
+  try { data = JSON.parse(read()); } catch { throw new Error("Couldn't read server/scripts/release-boundary.json."); }
+  const boundary = generationOf(data?.boundary);
+  const boundaryCommit = data?.boundaryCommit ?? null;
+  if (!boundary || (boundaryCommit !== null && !/^[0-9a-f]{7,40}$/.test(String(boundaryCommit)))) throw new Error("server/scripts/release-boundary.json is invalid.");
+  return { boundary, boundaryCommit };
 }
 
 // Whether production lists anything: true | false | null (unknown). Never returns or prints the value.
@@ -99,7 +164,7 @@ function defaultRailway(args, { platform = process.platform, env = process.env, 
 }
 
 function parseArgs(argv) {
-  const out = { boundary: 1, service: "jarc-database", environment: "production", deployBranch: DEPLOY_BRANCH, listed: undefined, commit: null, prePush: false };
+  const out = { boundary: null, service: "jarc-database", environment: "production", deployBranch: DEPLOY_BRANCH, listed: undefined, commit: null, prePush: false };
   for (let i = 0; i < argv.length; i += 1) {
     const [flag, inline] = argv[i].split(/=(.*)/s, 2);
     const value = () => (inline !== undefined ? inline : argv[++i]);
@@ -116,17 +181,19 @@ function parseArgs(argv) {
   return out;
 }
 
-// → exit code. deps: { git, exec, stdin, log }.
-function run(argv, { git = defaultGit, exec = defaultRailway, stdin = "", log = (line) => process.stderr.write(`${line}\n`) } = {}) {
-  let opts;
-  try { opts = parseArgs(argv); } catch (error) { log(`release-preflight: ${error.message}`); return 2; }
+// → exit code. deps: { git, exec, stdin, log, readBoundary }. The boundary is the committed release-boundary.json; --boundary can
+// only raise it, never lower it.
+function run(argv, { git = defaultGit, exec = defaultRailway, stdin = "", log = (line) => process.stderr.write(`${line}\n`), readBoundary } = {}) {
+  let opts, file;
+  try { opts = parseArgs(argv); file = loadBoundary(readBoundary); } catch (error) { log(`release-preflight: ${error.message}`); return 2; }
+  opts.boundary = Math.max(file.boundary, opts.boundary || 0);
   const commits = opts.prePush ? deployUpdates(stdin, opts.deployBranch) : opts.commit ? [opts.commit] : [];
   if (!commits.length) { if (!opts.prePush) log("release-preflight: give --commit <sha|ref> (or use --pre-push)."); return opts.prePush ? 0 : 2; }
   const listed = opts.listed !== undefined ? opts.listed : productionListed({ service: opts.service, environment: opts.environment, exec });
   let code = 0;
   for (const commit of commits) {
     let generation;
-    try { generation = commitGeneration(commit, { git }); } catch (error) { log(`release-preflight: ${error.message}`); return 2; }
+    try { generation = commitGeneration(commit, { git, boundaryCommit: file.boundaryCommit }); } catch (error) { log(`release-preflight: ${error.message}`); return 2; }
     const d = decide({ listed, generation, boundary: opts.boundary });
     log(`release-preflight ${String(commit).slice(0, 12)}: ${d.code}. ${d.message}`);
     if (!d.ok) code = Math.max(code, d.code === "UNKNOWN_PRODUCTION_STATE" ? 2 : 1);
@@ -144,4 +211,4 @@ if (require.main === module) {
   } else process.exitCode = run(argv);
 }
 
-module.exports = { run, decide, commitGeneration, productionListed, deployUpdates, parseArgs, generationOf, defaultRailway, VARIABLE, DEPLOY_BRANCH };
+module.exports = { run, decide, commitGeneration, productionListed, deployUpdates, parseArgs, generationOf, defaultRailway, stripComments, loadBoundary, VARIABLE, DEPLOY_BRANCH };

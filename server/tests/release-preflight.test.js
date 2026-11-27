@@ -120,3 +120,69 @@ describe("release preflight: running the Railway CLI (EM 54 I-2)", () => {
     assert.equal(run(["--commit", "HEAD", "--service=x&y"], { git, exec: never, log: () => {} }), 2);
   });
 });
+
+// Review EM 54 M-1: the commit check reads code, not text. A fake git serves this branch's own files with one change each.
+describe("release preflight: the commit check ignores comments and strings; committed boundary (EM 54 M-1)", () => {
+  const { stripComments, loadBoundary } = require("../scripts/release-preflight");
+  const FILES = { access: "server/src/auth/access.js", check: "server/src/auth/members-only-check.js", server: "server/src/server.js" };
+  const real = Object.fromEntries(Object.entries(FILES).map(([k, f]) => [k, git(["show", `HEAD:${f}`])]));
+  const fakeGit = (change = {}, { ancestor = true } = {}) => (args) => {
+    if (args[0] === "merge-base") { if (!ancestor) throw Object.assign(new Error("not an ancestor"), { status: 1 }); return ""; }
+    const file = args[1].split(":").slice(1).join(":"), key = Object.keys(FILES).find((k) => FILES[k] === file);
+    if (!key) throw new Error("no such file");
+    return change[key] ? change[key](real[key]) : real[key];
+  };
+  const CALL = "await assertMembersOnlyEnforced(app, config);";
+  const gen = (change, opts) => commitGeneration("HEAD", { git: fakeGit(change, opts), ...(opts?.boundaryCommit ? { boundaryCommit: opts.boundaryCommit } : {}) });
+
+  test("this branch's real files pass the comment-aware check", () => {
+    assert.ok(real.server.includes(CALL));
+    assert.equal(gen({}), 1);
+  });
+
+  test("a commented-out or quoted start-up call is not enforcement", () => {
+    assert.equal(gen({ server: (s) => s.replace(CALL, `// ${CALL}`) }), 0, "line comment");
+    assert.equal(gen({ server: (s) => s.replace(CALL, `/* ${CALL} */`) }), 0, "block comment");
+    assert.equal(gen({ server: (s) => s.replace(CALL, `const note = "${CALL.replace(/"/g, "")}";`) }), 0, "inside a string");
+    assert.equal(gen({ server: (s) => s.replace(CALL, `const later = \`${CALL}\`;`) }), 0, "inside a template");
+    assert.equal(gen({ server: (s) => s.replace(/const \{ assertMembersOnlyEnforced \} = require\("\.\/auth\/members-only-check"\);/, "// (import removed)") }), 0, "not imported");
+  });
+
+  test("the release marker must be declared in code and exported; the self-check must be defined and exported", () => {
+    assert.equal(gen({ access: (s) => s.replace('const MEMBERS_ONLY_ENFORCEMENT = "MO1";', '// const MEMBERS_ONLY_ENFORCEMENT = "MO1";') }), 0, "marker commented out");
+    assert.equal(gen({ access: (s) => s.replace(", MEMBERS_ONLY_ENFORCEMENT };", " };") }), 0, "marker not exported");
+    assert.equal(gen({ check: (s) => s.replace("module.exports = { membersOnlySelfCheck, assertMembersOnlyEnforced };", "module.exports = { membersOnlySelfCheck };") }), 0, "start-up assertion not exported");
+    assert.equal(gen({ check: (s) => s.replace(/async function assertMembersOnlyEnforced\(/, "/* async function assertMembersOnlyEnforced( */ async function unused(") }), 0, "assertion definition commented out");
+  });
+
+  test("stripComments keeps code, strings and regular expressions, and blanks only what it should", () => {
+    const src = String.raw`const a = "x // y"; // gone` + "\n" + String.raw`const r = /\/\*[/]*/g; /* gone */ const b = ` + "`t`;";
+    const out = stripComments(src);
+    assert.equal(out.includes("gone"), false);
+    assert.ok(out.includes('"x // y"') && out.includes(String.raw`/\/\*[/]*/g`) && out.includes("`t`"));
+    assert.equal(stripComments(src, { blankStrings: true }).includes("x // y"), false);
+    assert.equal(out.length, src.length, "positions are kept");
+  });
+
+  test("boundary commit (release-boundary.json): once recorded, the commit must contain it", () => {
+    assert.equal(gen({}, { boundaryCommit: "1234567", ancestor: true }), 1);
+    assert.equal(gen({}, { boundaryCommit: "1234567", ancestor: false }), 0);
+    assert.throws(() => commitGeneration("HEAD", { git, boundaryCommit: "HEAD~1" }), /commit hash/);
+    // Real history: an earlier MO commit of this branch is an ancestor of HEAD; HEAD is not an ancestor of R6.
+    const mo = git(["log", "--format=%H", "-1", "--grep=members-only workspaces and JARC_ADMIN_POLICY wiring"]).trim();
+    assert.match(mo, /^[0-9a-f]{40}$/);
+    assert.equal(commitGeneration("HEAD", { git, boundaryCommit: mo }), 1);
+    assert.equal(commitGeneration(R6, { git, boundaryCommit: git(["rev-parse", "HEAD"]).trim() }), 0);
+  });
+
+  test("the committed file sets the boundary; a missing or invalid file fails closed; --boundary only raises it", () => {
+    assert.deepEqual(loadBoundary(), { boundary: 1, boundaryCommit: null });
+    const quiet = { git, log: () => {}, exec: railwayWith({ [VARIABLE]: SECRET_LIST }) };
+    assert.equal(run(["--commit", "HEAD"], { ...quiet, readBoundary: () => { throw new Error("missing"); } }), 2);
+    assert.equal(run(["--commit", "HEAD"], { ...quiet, readBoundary: () => '{"boundary":"M1"}' }), 2);
+    assert.equal(run(["--commit", "HEAD"], { ...quiet, readBoundary: () => '{"boundary":"MO1","boundaryCommit":"HEAD"}' }), 2);
+    assert.equal(run(["--commit", "HEAD"], { ...quiet, readBoundary: () => '{"boundary":"MO2","boundaryCommit":null}' }), 1, "file boundary MO2 refuses MO1");
+    assert.equal(run(["--commit", "HEAD", "--boundary", "MO1"], { ...quiet, readBoundary: () => '{"boundary":"MO2","boundaryCommit":null}' }), 1, "--boundary can't lower it");
+    assert.equal(run(["--commit", "HEAD"], quiet), 0);
+  });
+});
