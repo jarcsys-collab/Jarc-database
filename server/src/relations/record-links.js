@@ -128,6 +128,7 @@ const idsIn = (cell) => (Array.isArray(cell) ? [...new Set(cell.filter((id) => t
 const failure = (status, code, message) => new ApiError(status, code, message);
 const connectColumn = (board, key) => (board.columns || []).find((c) => c.key === key && c.type === "connect" && HEX.test(String(c.link?.boardId || "")));
 const noTransactions = () => failure(503, "RELATIONS_UNAVAILABLE", "Link writes need MongoDB transactions.");
+const columnChanged = () => failure(409, "CONFLICT", "This Connect column was changed or deleted meanwhile. Reload the board and try again.");
 
 // LINK GUARD (TOCTOU fix, doc 25 finding 1). A plain find inside a snapshot transaction does NOT conflict with a concurrent delete
 // or archive: the transaction would still commit a link to a record removed after its read. So every record that a write NEWLY
@@ -203,7 +204,7 @@ class RecordLinkService {
     const touched = connectColumns(board).filter((c) => writes.some((w) => has(w.values, c.key)));
     const dropped = {};
     if (!touched.length) return { dropped, ops: 0 };
-    await this.assertLiveColumns(board, touched, session); // D6
+    const stored = await this.assertLiveColumns(board, touched, session); // D6 (early, clear 409)
     const added = new Map(), kept = new Map(), firstColumn = new Map(); // target hex → Set(ids) / the first column linking it
     let ops = 0;
     for (const w of writes) for (const c of touched) {
@@ -222,6 +223,7 @@ class RecordLinkService {
     const distinct = [...new Set([...added, ...kept].map(([t]) => t))].reduce((n, t) => n + new Set([...(added.get(t) || []), ...(kept.get(t) || [])]).size, 0);
     if (distinct > BOUNDS.writeIds) throw failure(400, "VALIDATION_ERROR", `At most ${BOUNDS.writeIds} linked records can be written at once.`);
     await this.step("before-guard");
+    if (stored) await this.guardColumns(board, touched, session); // D6 (review I-1): conflicts with a concurrent column delete
     for (const [target, ids] of added) {
       const g = await guardRecords(this.records, target, [...ids], session);
       if (!g.ok) throw guardError(g, firstColumn.get(target));
@@ -240,16 +242,34 @@ class RecordLinkService {
 
   // D6: the caller's board was read BEFORE the transaction; a Connect column deleted (or relinked) meanwhile must not get a cell or
   // rows. Re-read the stored board's columns IN the transaction: every touched column must still be a Connect column linking the
-  // same board, else 409 CONFLICT. The column delete $unsets the same records in its own transaction, so a write that read the
-  // old column either conflicts with it or commits first (and the delete removes what it wrote). A board document that isn't
+  // same board, else 409 CONFLICT. This read alone does not conflict with a delete committing after it: guardColumns (below) is
+  // what makes a racing write either conflict or commit first (and the delete then removes what it wrote). A board document that isn't
   // stored (internal callers) leaves the caller's board as it is; a deleted board has no records left to write anyway.
+  // → whether the board document is stored (guardColumns runs only then).
   async assertLiveColumns(board, columns, session) {
     const stored = await this.db.collection("boards").findOne({ _id: oid(board._id) }, { session, projection: { columns: 1 } });
-    if (!stored) return;
+    if (!stored) return false;
     for (const c of columns) {
       const live = (stored.columns || []).find((x) => x.key === c.key && x.type === "connect");
-      if (!live || String(live.link?.boardId || "") !== String(c.link?.boardId || "")) throw failure(409, "CONFLICT", "This Connect column was changed or deleted meanwhile. Reload the board and try again.");
+      if (!live || String(live.link?.boardId || "") !== String(c.link?.boardId || "")) throw columnChanged();
     }
+    return true;
+  }
+
+  // D6 COLUMN GUARD (review 30 I-1). The re-read above is a plain snapshot read: it never conflicts with a column delete that commits
+  // after it, and that delete $unsets only the records that held a value in ITS snapshot — so a save on a record without a value yet
+  // (or a create) would commit a cell and rows for the retired key. So every Connect write also makes a CONDITIONAL WRITE on its host
+  // board document, inside the write transaction: filter { _id, every touched column still a Connect column linking the same board },
+  // update $inc linkGuard. The column delete (and a relink) writes that same document: whichever commits second either gets a
+  // WriteConflict (withTransaction retries on a fresh snapshot, where the re-read refuses 409) or, outside a transaction, waits for
+  // the first commit. Either way no cell / row commits for a key whose delete committed first, and a delete that commits second
+  // reads (and $unsets / removes) what the save wrote. linkGuard is a counter only: it never changes the board's version or updatedAt
+  // (no 409 for people editing the board) and is never serialized (api/serialize.js boardToApi picks fields). Cost: two Connect writes
+  // on ONE board now conflict and one retries (R4's per-board queue, concurrency 1, lines them up first once merged).
+  async guardColumns(board, columns, session) {
+    const linked = (c) => { const s = String(c.link?.boardId || ""); return HEX.test(s) ? { $in: [s, new ObjectId(s)] } : s; };
+    const res = await this.db.collection("boards").updateOne({ _id: oid(board._id), $and: columns.map((c) => ({ columns: { $elemMatch: { key: c.key, type: "connect", "link.boardId": linked(c) } } })) }, { $inc: { linkGuard: 1 } }, { session });
+    if (res.matchedCount !== 1) throw columnChanged();
   }
 
   // The rows a record's Connect cells imply.
