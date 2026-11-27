@@ -84,7 +84,7 @@ class ConversionPanel {
     const confirmApi = Boolean(document.querySelector('#overlay-root [data-action="conversion-api-confirm"]')?.checked);
     this.busy = true; this.view.setBusy?.(button, true);
     try {
-      const res = await this.req("POST", `/boards/${p.boardId}/columns/${encodeURIComponent(p.column.key)}/conversions`, { type: p.type, multiple: p.multiple, previewToken: p.preview.previewToken, ...(confirmApi ? { confirmApiImpact: true } : {}) });
+      const res = await this.req("POST", `/boards/${p.boardId}/columns/${encodeURIComponent(p.column.key)}/conversions`, { type: p.type, multiple: p.multiple, previewToken: p.preview.previewToken, ...(Number.isInteger(p.preview.summary?.total) ? { previewTotal: p.preview.summary.total } : {}), ...(confirmApi ? { confirmApiImpact: true } : {}) });
       this.pending = null; this.view.closeOverlay();
       this.follow(p.boardId, res.conversion, p.column.label);
       window.dispatchEvent(new CustomEvent("jarc-board-revalidate", { detail: { boardId: p.boardId } }));
@@ -130,13 +130,13 @@ class ConversionPanel {
     this.track = null; this.render();
     window.dispatchEvent(new CustomEvent("jarc-board-revalidate", { detail: { boardId: t.boardId } }));
     const canControl = this.lists.get(t.boardId)?.canControl !== false;
-    if (j.state === "done" && j.kind === "undo") { this.view.toast(`“${label}” is ${to} again · ${this.n(j.counts?.restored)} restored${j.counts?.skipped ? ` · ${this.n(j.counts.skipped)} edited since were kept` : ""}`, true); return; }
+    if (j.state === "done" && j.kind === "undo") { this.view.toast(`“${label}” is ${to} again · ${this.n(j.counts?.restored)} restored${j.counts?.skipped ? ` · ${this.n(j.counts.skipped)} edited since were kept` : ""}${j.missing ? ` · ${this.n(j.missing)} deleted since (nothing to restore)` : ""}`, true); return; }
     if (j.state === "done") {
-      const toast = this.view.toast(`“${label}” is now ${to} · ${this.n(j.counts?.changed)} value${j.counts?.changed === 1 ? "" : "s"} converted`, j.undoAvailable && canControl ? { label: "Undo", onClick: () => this.undoCheck(t.boardId, j.id, label) } : true);
+      const toast = this.view.toast(`“${label}” is now ${to} · ${this.n(j.counts?.changed)} value${j.counts?.changed === 1 ? "" : "s"} converted${j.removed ? ` · ${this.n(j.removed)} record${j.removed === 1 ? "" : "s"} removed since the preview` : ""}`, j.undoAvailable && canControl ? { label: "Undo", onClick: () => this.undoCheck(t.boardId, j.id, label) } : true);
       if (toast) toast.dataset.kind = "conversion-done";
       return;
     }
-    if (j.state === "cancelled") { this.view.toast(`Conversion of “${label}” cancelled · original values restored${j.conflicts ? ` · ${this.n(j.conflicts)} record${j.conflicts === 1 ? "" : "s"} need a look` : ""}`, true); return; }
+    if (j.state === "cancelled") { this.view.toast(`Conversion of “${label}” cancelled · original values restored${j.missing ? ` · ${this.n(j.missing)} deleted meanwhile (nothing to restore)` : ""}${j.conflicts ? ` · ${this.n(j.conflicts)} record${j.conflicts === 1 ? "" : "s"} need a look` : ""}`, true); return; }
     if (j.state === "blocked") {
       const stale = j.reasons?.PREVIEW_STALE;
       if (stale) this.message(`“${label}” wasn't converted`, "Values in this column were changed after the conversion started (by something that doesn't respect the conversion lock), so nothing was converted. Check the column again to see the current counts.");
@@ -193,7 +193,7 @@ class ConversionPanel {
     }
     if (!p.allowed) { this.message(`Can't undo the change of “${label}”`, `${this.n(p.unresolved)} value${p.unresolved === 1 ? "" : "s"} edited since the conversion can't be stored in the old type. Edit ${p.unresolved === 1 ? "it" : "them"}, or keep the conversion. Nothing was changed.`); return; }
     this.pendingUndo = { boardId, id, label, boardVersion: p.boardVersion };
-    this.modal(`${this.head(`Undo the type change of “${label}”?`)}<ul class="conversion-counts"><li>${this.esc(`${this.n(p.restorable)} value${p.restorable === 1 ? "" : "s"} go back to exactly what ${p.restorable === 1 ? "it was" : "they were"}`)}</li>${p.skipped ? `<li>${this.esc(`${this.n(p.skipped)} value${p.skipped === 1 ? " was" : "s were"} edited since and will be kept (converted back to the old type)`)}</li>` : ""}${p.newSince ? `<li>${this.esc(`${this.n(p.newSince)} record${p.newSince === 1 ? "" : "s"} added since stay as they are`)}</li>` : ""}</ul><p class="conversion-how">The column is read-only while the undo runs.</p><p class="dialog-error" role="alert" hidden></p><div class="modal-actions"><button type="button" class="button secondary" data-action="close-overlay">Keep the conversion</button><button type="button" class="button primary" data-action="conversion-undo-confirm">Undo</button></div>`);
+    this.modal(`${this.head(`Undo the type change of “${label}”?`)}<ul class="conversion-counts"><li>${this.esc(`${this.n(p.restorable)} value${p.restorable === 1 ? "" : "s"} go back to exactly what ${p.restorable === 1 ? "it was" : "they were"}`)}</li>${p.skipped ? `<li>${this.esc(`${this.n(p.skipped)} value${p.skipped === 1 ? " was" : "s were"} edited since and will be kept (converted back to the old type)`)}</li>` : ""}${p.newSince ? `<li>${this.esc(`${this.n(p.newSince)} record${p.newSince === 1 ? "" : "s"} added since stay as they are`)}</li>` : ""}${p.missing ? `<li>${this.esc(`${this.n(p.missing)} record${p.missing === 1 ? " was" : "s were"} deleted since: nothing to restore for ${p.missing === 1 ? "it" : "them"}`)}</li>` : ""}</ul><p class="conversion-how">The column is read-only while the undo runs.</p><p class="dialog-error" role="alert" hidden></p><div class="modal-actions"><button type="button" class="button secondary" data-action="close-overlay">Keep the conversion</button><button type="button" class="button primary" data-action="conversion-undo-confirm">Undo</button></div>`);
   }
   async undoStart(button) {
     const u = this.pendingUndo; if (!u || this.busy) return;

@@ -69,7 +69,7 @@ describe("ConversionPanel", () => {
     assert.match(t.overlay.innerHTML, /about 42 seconds/); assert.match(t.overlay.innerHTML, /undo the change for 7 days/);
     await t.panel.onAction("conversion-start", {});
     const start = t.calls.find((c) => c.key === "POST /boards/b1/columns/kind/conversions");
-    assert.deepEqual(start.body, { type: "dropdown", multiple: true, previewToken: "ab".repeat(16) });
+    assert.deepEqual(start.body, { type: "dropdown", multiple: true, previewToken: "ab".repeat(16), previewTotal: 1200 }); // D4: the preview's count, to report records removed since
     assert.ok(t.seen.closed >= 1); assert.ok(doc.bar, "the progress bar appears"); assert.match(doc.bar.innerHTML, /Preparing to convert/);
   });
 

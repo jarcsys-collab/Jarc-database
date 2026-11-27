@@ -200,7 +200,7 @@ class ConversionEngine {
   // transaction; the lock update is conditional on the same write counter, and it writes the board document, so a record
   // write's transaction (which increments that counter on the same document) and this one can't both commit unseen.
   // expectedVersion is accepted for older browsers and ignored.
-  async start({ boardId, key, target, previewToken, actor }) {
+  async start({ boardId, key, target, previewToken, actor, previewTotal = null }) {
     if (!this.enabled()) throw disabled();
     target = { type: target.type, multiple: target.multiple === true };
     if (typeof previewToken !== "string" || !/^[0-9a-f]{32}$/.test(previewToken)) throw new ApiError(400, "PREVIEW_REQUIRED", "Check the column first (preview), then start the conversion with the preview's token.");
@@ -219,6 +219,7 @@ class ConversionEngine {
       }
       await this.assertBoardIdle(board, session);
       const doc = this.newJob({ kind: "convert", board, column, target, previewToken, expectedVersion: board.version, actor, now });
+      if (Number.isInteger(previewTotal) && previewTotal >= 0) doc.counts.previewTotal = previewTotal; // D4: to report records removed since the preview (in counts: the validator allows no new top-level field)
       await this.lockColumn(board, key, doc, session);
       return doc;
     }).catch(duplicateToBusy);
@@ -230,7 +231,7 @@ class ConversionEngine {
       _id: new ObjectId(), schemaVersion: 1, kind, workspaceId: board.workspaceId, boardId: board._id, columnKey: column.key, active: true,
       state: "grace", from: column, to, target, previewToken, expectedBoardVersion: expectedVersion, ...(undoOf ? { undoOf } : {}),
       rev: board.columnMeta?.[column.key]?.rev ?? 0, lockWrites: columnWrites(board, column.key), pendingDefaults: [], cursor: { lastId: null, pass: 0 },
-      counts: { total: 0, scanned: 0, unchanged: 0, changed: 0, alreadyApplied: 0, unresolved: 0, conflicts: 0, restored: 0, skipped: 0, newSince: 0, leftovers: 0, takeovers: 0, defaults: 0 },
+      counts: { total: 0, scanned: 0, unchanged: 0, changed: 0, alreadyApplied: 0, unresolved: 0, conflicts: 0, restored: 0, skipped: 0, newSince: 0, leftovers: 0, takeovers: 0, defaults: 0, atCheck: 0, removed: 0, missing: 0 },
       reasons: {}, examples: [], conflictIds: [], attempts: 0, lastError: null, leaseOwner: null, leaseUntil: null,
       cancelRequested: false, pauseRequested: false, createdBy: actor.userId, actorName: actor.displayName ?? null, resumedBy: [],
       createdAt: now, updatedAt: now, lockedAt: now
@@ -303,7 +304,8 @@ class ConversionEngine {
     const { job, board, column } = await this.undoCheck(jobId);
     const undo = { kind: "undo", undoOf: job._id, boardId: job.boardId, columnKey: job.columnKey, from: column, to: job.from, target: { type: job.from.type, multiple: Boolean(job.from.multiple) }, lockedAt: job.flippedAt };
     const tally = await this.tallyUndo(undo, board);
-    return { allowed: tally.unresolved === 0, restorable: tally.restored, skipped: tally.skipped, newSince: tally.newSince, unresolved: tally.unresolved, reasons: tally.reasons, examples: tally.examples, conflictIds: tally.conflictIds.map(hex), undoUntil: job.undoUntil };
+    const missing = Math.max(0, (await this.backups.countDocuments({ jobId: job._id })) - tally.restored - tally.skipped); // D4: deleted since
+    return { allowed: tally.unresolved === 0, restorable: tally.restored, skipped: tally.skipped, newSince: tally.newSince, missing, unresolved: tally.unresolved, reasons: tally.reasons, examples: tally.examples, conflictIds: tally.conflictIds.map(hex), undoUntil: job.undoUntil };
   }
 
   async startUndo(jobId, { actor, expectedVersion }) {
@@ -453,9 +455,10 @@ class ConversionEngine {
     const stale = columnWrites(board, job.columnKey) !== (job.lockWrites ?? 0) || frozenDefinition(column) !== frozenDefinition(job.from);
     const toColumn = engineColumn(job.from, job.target);
     const planner = conversionPlanner({ board: { ...board, version: job.expectedBoardVersion }, column: job.from, to: job.target, toColumn });
-    for await (const rows of this.scan(job.boardId, job.columnKey)) { for (const r of rows) planner.add(r._id, r.values?.[job.columnKey]); await this.renewLease(job); }
+    let atCheck = 0; // D4: records that existed before the lock (deleted / moved-out ones are reported at verification)
+    for await (const rows of this.scan(job.boardId, job.columnKey)) { for (const r of rows) { planner.add(r._id, r.values?.[job.columnKey]); if (beforeLock(r, job.lockedAt)) atCheck += 1; } await this.renewLease(job); }
     const { details, options } = planner.finish();
-    const counts = { ...job.counts, total: details.total, unresolved: details.incompatible };
+    const counts = { ...job.counts, total: details.total, unresolved: details.incompatible, atCheck };
     const reasons = Object.fromEntries(Object.entries(details.lossy).filter(([, n]) => n > 0));
     let reason = details.reason === "BOARD_TOO_LARGE" ? null : details.reason;
     if (!reason && stale) reason = "PREVIEW_STALE";
@@ -486,7 +489,9 @@ class ConversionEngine {
   async checkUndo(job, board) {
     const original = await this.jobs.findOne({ _id: job.undoOf });
     const t = await this.tallyUndo({ ...job, lockedAt: original.flippedAt }, board);
-    const counts = { ...job.counts, unresolved: t.unresolved };
+    // D4: backups whose record was deleted (or moved off the board) since: nothing to restore — skipped and reported, never re-inserted.
+    const priorBackups = await this.backups.countDocuments({ jobId: job.undoOf });
+    const counts = { ...job.counts, unresolved: t.unresolved, priorBackups, missing: Math.max(0, priorBackups - t.restored - t.skipped) };
     if (t.unresolved) return this.release(job, "blocked", { counts, reasons: t.reasons, examples: t.examples });
     let to = { ...original.from };
     if (to.type === "dropdown") to.options = [...new Set([...(original.from.options || []), ...t.options])].slice(0, LIMITS.options + 1);
@@ -555,13 +560,15 @@ class ConversionEngine {
   async verify(job) {
     const decide = this.ruleOf(job), key = job.columnKey;
     const allowed = job.to?.type === "dropdown" ? new Set(job.to.options || []) : null;
-    let leftovers = 0, conflicts = 0;
+    let leftovers = 0, conflicts = 0, present = 0, withPrior = 0;
     for await (const rows of this.scan(job.boardId, key)) {
       const ids = rows.map((r) => r._id);
       const mine = await this.backupMap(job._id, ids);
       const prior = job.kind === "undo" ? await this.backupMap(job.undoOf, ids) : new Map();
       for (const r of rows) {
         const value = r.values?.[key], m = mine.get(hex(r._id)), p = prior.get(hex(r._id));
+        if (beforeLock(r, job.lockedAt)) present += 1;
+        if (p) withPrior += 1;
         if (m) { if (m.convertedAbsent ? value === undefined : exact(value, m.convertedTo)) continue; conflicts += 1; leftovers += 1; continue; }
         if (job.kind === "undo" && p && (p.absent ? value === undefined : exact(value, p.original))) continue; // already the original
         const d = decide(value, null);
@@ -570,7 +577,7 @@ class ConversionEngine {
       }
       await this.renewLease(job);
     }
-    if (!leftovers) { await this.move(job, "publishing", { "counts.leftovers": 0 }); return {}; }
+    if (!leftovers) { await this.move(job, "publishing", { "counts.leftovers": 0, ...removedCounts(job, present, withPrior) }); return {}; }
     if (conflicts === 0 && job.cursor.pass < this.options.verifyPasses) { await this.move(job, "applying", { cursor: { lastId: null, pass: job.cursor.pass + 1 }, "counts.leftovers": leftovers }); return {}; }
     await this.move(job, "failed", { "counts.leftovers": leftovers, resumeState: "applying", lastError: { code: "VERIFY", at: this.now() }, leaseOwner: null, leaseUntil: null });
     return { stop: true };
@@ -606,8 +613,8 @@ class ConversionEngine {
       }
       const c = live.counts, label = column.label || key;
       const summary = live.kind === "undo"
-        ? `Restored ${label} to ${describeType(next.type, next.multiple)} (${c.restored} restored, ${c.skipped} edited since and kept)`
-        : `Changed ${label} from ${describeType(column.type, column.multiple)} to ${describeType(next.type, next.multiple)} (${c.changed} values rewritten)`;
+        ? `Restored ${label} to ${describeType(next.type, next.multiple)} (${c.restored} restored, ${c.skipped} edited since and kept${c.missing ? `, ${c.missing} records deleted since` : ""})`
+        : `Changed ${label} from ${describeType(column.type, column.multiple)} to ${describeType(next.type, next.multiple)} (${c.changed} values rewritten${c.removed ? `; ${c.removed} records removed since the preview` : ""})`;
       await this.db.collection(COLLECTIONS.activities).insertOne({ ...activityEntry({ workspaceId: board.workspaceId, boardId: board._id, actorUserId: live.createdBy, actorName: live.actorName, action: live.kind === "undo" ? "column.type_restored" : "column.type_changed", entityType: "board", entityId: board._id, summary, changes: [{ field: `columns.${key}.type`, from: describeType(column.type, column.multiple), to: describeType(next.type, next.multiple) }], now }), loggedAt: now }, { session });
       this.fault("publish:beforeCommit");
     });
@@ -761,10 +768,24 @@ class ConversionEngine {
       undoAvailable: j.kind === "convert" && j.state === "done" && now < j.undoUntil, undoUntil: j.undoUntil ?? null, createdAt: j.createdAt, finishedAt: j.finishedAt ?? null,
       boardId: hex(j.boardId), from: describeType(j.from.type, j.from.multiple), undoOf: j.undoOf ? hex(j.undoOf) : null, active: j.active === true,
       pendingDefaults: (j.pendingDefaults || []).length,
+      removed: j.counts.removed || 0, missing: j.counts.missing || 0, previewTotal: j.counts.previewTotal ?? null,
       cancelRequested: Boolean(j.cancelRequested), resumable: ["paused", "failed"].includes(j.state), cancellable: !TERMINAL.has(j.state) && j.state !== "publishing",
       switchedOff: j.lastError?.code === "SWITCHED_OFF", backupsHeld: !j.backupsReleasedAt && (j.counts.changed || 0) > 0, backupExpiresAt: j.backupsReleasedAt ? j.backupExpiresAt ?? null : null
     };
   }
+}
+
+// D4: a record that existed when the job locked the column (created before the lock; records without createdAt count as old).
+const beforeLock = (r, lockedAt) => !(r.createdAt && lockedAt && r.createdAt > lockedAt);
+
+// D4: what the job reports about records that disappeared (deleted, or moved off the board) — informational only; the
+// conversion's safety never depends on it (every value that still exists is re-checked; restores never re-insert).
+//   convert: removed = (preview's count − pre-lock records at the check) + (pre-lock records at the check − those still there now)
+//   undo:    missing = the converted records' backups whose record no longer exists
+function removedCounts(job, present, withPrior) {
+  if (job.kind === "undo") return { "counts.missing": Math.max(0, (job.counts.priorBackups || 0) - withPrior) };
+  const atCheck = job.counts.atCheck || 0, sincePreview = Number.isInteger(job.counts.previewTotal) ? Math.max(0, job.counts.previewTotal - atCheck) : 0;
+  return { "counts.removed": sincePreview + Math.max(0, atCheck - present) };
 }
 
 function columnOf(board, key) {

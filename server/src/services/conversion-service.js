@@ -41,7 +41,7 @@ const unavailable = () => new ApiError(503, "CONVERSION_UNAVAILABLE", "Column co
 
 function parseTarget(body, { needToken = false } = {}) {
   if (!isObject(body)) fail("Send the new type as a JSON object.");
-  const allowed = ["type", "multiple", "expectedVersion", "previewToken", "confirmApiImpact"]; // expectedVersion: accepted, not used (O9)
+  const allowed = ["type", "multiple", "expectedVersion", "previewToken", "confirmApiImpact", ...(needToken ? ["previewTotal"] : [])]; // expectedVersion: accepted, not used (O9)
   const extra = Object.keys(body).find((k) => !allowed.includes(k));
   if (extra) fail(`"${extra.slice(0, 40)}" is not allowed here.`);
   if (typeof body.type !== "string" || !/^[a-z_]{1,40}$/.test(body.type)) fail("type must be a column type.");
@@ -51,7 +51,9 @@ function parseTarget(body, { needToken = false } = {}) {
     if (body.expectedVersion !== undefined && (!Number.isInteger(body.expectedVersion) || body.expectedVersion < 0)) fail("expectedVersion must be a board version.");
     if (typeof body.previewToken !== "string" || !TOKEN.test(body.previewToken)) throw new ApiError(400, "PREVIEW_REQUIRED", "Check the column first (preview), then start the conversion with the preview's token.");
     if (body.confirmApiImpact !== undefined && typeof body.confirmApiImpact !== "boolean") fail("confirmApiImpact must be true or false.");
-    Object.assign(out, { previewToken: body.previewToken, confirmApiImpact: body.confirmApiImpact === true });
+    // previewTotal (optional, D4): the preview's record count, so the job can report records removed since the preview.
+    if (body.previewTotal !== undefined && (!Number.isInteger(body.previewTotal) || body.previewTotal < 0 || body.previewTotal > 1e9)) fail("previewTotal must be the preview's record count.");
+    Object.assign(out, { previewToken: body.previewToken, confirmApiImpact: body.confirmApiImpact === true, previewTotal: body.previewTotal ?? null });
   }
   return out;
 }
@@ -163,10 +165,10 @@ class ConversionService {
     if (!this.enabled()) throw disabled();
     await this.requireControl(actor, board);
     await this.assertReady();
-    const { target, previewToken, confirmApiImpact } = parseTarget(body, { needToken: true });
+    const { target, previewToken, confirmApiImpact, previewTotal } = parseTarget(body, { needToken: true });
     const apiImpact = await this.engine.apiImpact(board, key);
     if (apiImpact.level === "confirm" && !confirmApiImpact) throw new ApiError(409, "API_CONFIRMATION_REQUIRED", "API keys used in the last 30 days read this board. Confirm that integrations can handle the new type.", { apiImpact });
-    const job = await this.engine.start({ boardId: board._id, key, target, previewToken, actor });
+    const job = await this.engine.start({ boardId: board._id, key, target, previewToken, actor, previewTotal });
     this.engine.log(job, `started → ${target.type}${target.multiple ? " (multiple)" : ""}`);
     this.wake();
     return this.engine.status(job._id);
