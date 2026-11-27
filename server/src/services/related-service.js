@@ -12,9 +12,13 @@ const { ApiError } = require("../middleware/errors");
 const { CAP } = require("../auth/capabilities");
 const { targetOf, connectsOf, columnVisible } = require("./relation-guard");
 const { archivedAmong, archivedLinkError } = require("../relations/record-links");
+const { MAX_BOARD_IDS } = require("../auth/authz-context");
 
 // Explicit bounds (plan 17 §2, D-REL-6). A bound that is hit is reported in `partial: { [key]: reason }`, never silently.
 const LIMITS = Object.freeze({ records: 200, perCell: 100, targetBoards: 10, linked: 10000, mirrors: 30, budgetMS: 2000, timeMS: 5000, parallel: 4, writeIds: 10000 });
+// Backlinks (C3.1-5): at most sourceBoards VISIBLE source boards (= MAX_BOARD_IDS, one inboundRows $in), found among at most
+// sourceScan source boards (review 32 M-5).
+const BACKLINKS = Object.freeze({ sourceBoards: MAX_BOARD_IDS, sourceScan: 1500 });
 const NUMERIC = /^[+-]?(\d+(\.\d*)?|\.\d+)([eE][+-]?\d+)?$/;
 const HEX = /^[0-9a-f]{24}$/;
 const asNumber = (v) => (typeof v === "number" && Number.isFinite(v) ? v : typeof v === "string" && NUMERIC.test(v.trim()) ? Number(v) : null);
@@ -57,19 +61,29 @@ class RelatedService {
   async backlinks(ctx, record, links) {
     if (this.frozen || !links) return { items: [], status: "unavailable" };
     const toHex = record._id.toHexString(), hostBoard = record.boardId.toHexString();
-    const sourceIds = (await links.inboundBoards(record._id, { maxTimeMS: LIMITS.timeMS })).filter((id) => HEX.test(id)).slice(0, 500);
+    const sourceIds = (await links.inboundBoards(record._id, { maxTimeMS: LIMITS.timeMS })).filter((id) => HEX.test(id));
     if (!sourceIds.length) return { items: [] };
-    const { viewable } = await this.targets(ctx, sourceIds, { name: 1, columns: 1 });
+    // Review 32 M-5: visibility FIRST, then the cap. The source boards are checked in chunks of MAX_BOARD_IDS (one ctx.boards $in
+    // each; one chunk for any real board count) until SOURCE_BOARDS VISIBLE ones are found, so hidden boards can never push a visible
+    // one out. More visible boards than that → `partial: "limit"` (counts only visible boards: no oracle). Bounded: at most
+    // SOURCE_SCAN source boards are checked (far above the board count; the context's own memo bound is MAX_CONTEXT_BOARDS).
     const visible = new Map();
-    for (const id of sourceIds) {
-      const b = viewable(id);
-      if (!b || !ctx.can(CAP.RECORD_VIEW, b)) continue;
-      const columns = connectsOf(b).filter((c) => targetOf(c) === hostBoard && columnVisible(b, c));
-      if (columns.length) visible.set(id, { board: b, columns: new Map(columns.map((c) => [c.key, c])) });
+    let capped = false;
+    for (let i = 0; i < Math.min(sourceIds.length, BACKLINKS.sourceScan) && !capped; i += MAX_BOARD_IDS) {
+      const chunk = sourceIds.slice(i, Math.min(i + MAX_BOARD_IDS, BACKLINKS.sourceScan));
+      const { viewable } = await this.targets(ctx, chunk, { name: 1, columns: 1 });
+      for (const id of chunk) {
+        const b = viewable(id);
+        if (!b || !ctx.can(CAP.RECORD_VIEW, b)) continue;
+        const columns = connectsOf(b).filter((c) => targetOf(c) === hostBoard && columnVisible(b, c));
+        if (!columns.length) continue;
+        if (visible.size >= BACKLINKS.sourceBoards) { capped = true; break; }
+        visible.set(id, { board: b, columns: new Map(columns.map((c) => [c.key, c])) });
+      }
     }
     if (!visible.size) return { items: [] };
     const rows = await links.inboundRows(record._id, [...visible.keys()], { limit: LIMITS.records + 1, maxTimeMS: LIMITS.timeMS });
-    const partial = rows.length > LIMITS.records;
+    const partial = capped || rows.length > LIMITS.records;
     const bySource = new Map();
     for (const r of rows.slice(0, LIMITS.records)) {
       const b = r.fromBoardId.toHexString(), v = visible.get(b);
