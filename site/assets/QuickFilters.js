@@ -10,6 +10,8 @@
 class QuickFilters {
   static SEARCH_FROM = 15;      // a value list gets a search box past this many values
   static TOP = 20;              // text and number columns: the most frequent values shown
+  static ASK = QuickFilters.TOP + 1; // values asked of the server per column: the top values + Blank (review 12 I1; `more` says if there are others)
+  static LABEL_MAX = 120;       // a longer value is shown shortened (its full text in the tooltip); it is still chosen whole
   static DEBOUNCE_MS = 250;
   static LOCAL_MAX = 2000;      // a loaded board larger than this (scrolled to the end) still counts on the server, when it can
   static HIDDEN_KEY = "jarc-quick-hidden:";
@@ -69,7 +71,7 @@ class QuickFilters {
     const token = ++this.token, sig = this.result.sig, q = this.model.serverQuery();
     ask.forEach((k) => this.pending.add(k)); this.refresh();
     try {
-      const r = await this.model.storage.adapter.facets(this.model.board.id, { keys: ask, filter: q.filter, also: q.also, q: q.q, archived: q.archived, limit: 200 });
+      const r = await this.model.storage.adapter.facets(this.model.board.id, { keys: ask, filter: q.filter, also: q.also, q: q.q, archived: q.archived, limit: QuickFilters.ASK });
       if (!this.result || this.result.sig !== sig) return; // the conditions changed meanwhile: this answer is for other conditions
       this.result.total = r.total; this.result.today = r.today; Object.assign(this.result.facets, r.facets); this.failed = false;
     } catch (error) {
@@ -93,12 +95,14 @@ class QuickFilters {
   // ---- Rendering ---------------------------------------------------------------------------------------------------------
   esc(v) { return this.view.escape(v); }
   attr(v) { return this.view.attr(v); }
-  countOf(key, value) { const f = this.result?.facets?.[key]; if (!f) return null; const hit = f.values.find((x) => x.value === value); return hit ? hit.count : 0; }
+  // A value not among those returned: 0 when the server returned every value; unknown (null) when there were more.
+  countOf(key, value, truncated = false) { const f = this.result?.facets?.[key]; if (!f || f.failed) return null; const hit = f.values.find((x) => x.value === value && Boolean(x.truncated) === truncated); return hit ? hit.count : f.more ? null : 0; }
+  shortLabel(text) { const t = String(text); return t.length > QuickFilters.LABEL_MAX ? `${t.slice(0, QuickFilters.LABEL_MAX)}…` : t; }
   // The values a column offers, as [{ value, label (HTML), text (for search) }].
   choices(column) {
     const m = this.model, v = this.view, facet = this.result?.facets?.[column.key], chosen = FilterValues.selection(m, column.key);
     const seen = new Set(), list = [];
-    const add = (value, label, text) => { if (seen.has(value)) return; seen.add(value); list.push({ value, label, text: String(text ?? value) }); };
+    const add = (value, label, text, truncated = false) => { const id = (truncated ? " " : "") + value; if (seen.has(id)) return; seen.add(id); list.push({ value, label, text: String(text ?? value), truncated }); };
     const blank = () => add("", `<span class="quick-blank">Blank</span>`, "Blank");
     const facetValues = (facet?.values || []).map((x) => x.value);
     switch (column.type) {
@@ -118,22 +122,26 @@ class QuickFilters {
       case "date": for (const p of FilterValues.DATE_BUCKETS) add(p, this.esc(FilterValues.BUCKET_LABELS[p]), FilterValues.BUCKET_LABELS[p]); blank(); break;
       case "group": for (const g of m.board.groups || []) add(g, `<span class="group-dot" style="background:${v.cssColor(m.groupColor?.(g))}" aria-hidden="true"></span> ${this.esc(g)}`, g); add("", `<span class="quick-blank">No group</span>`, "No group"); break;
       default: {
+        // A value longer than the server returns whole (truncated: over 500 characters, more than any filter can name) is shown
+        // with its count but can't be chosen here (Advanced filters → contains finds it).
         const searched = this.searched[column.key];
-        const source = searched && searched.text === (this.searches[column.key] || "") ? searched.values.map((x) => x.value) : facetValues;
-        const top = this.searches[column.key] ? source : source.filter((x) => x !== "").slice(0, QuickFilters.TOP);
-        for (const x of [...top, ...chosen]) if (x !== "") add(x, this.esc(x), x);
+        const source = searched && searched.text === (this.searches[column.key] || "") ? searched.values : facet?.values || [];
+        const top = this.searches[column.key] ? source : source.filter((x) => x.value !== "").slice(0, QuickFilters.TOP);
+        for (const x of [...top, ...chosen.map((value) => ({ value }))]) if (x.value !== "") add(x.value, `${this.esc(this.shortLabel(x.value))}${x.truncated ? '<small class="menu-hint"> (long text)</small>' : ""}`, x.value, Boolean(x.truncated));
         blank();
       }
     }
     return list;
   }
-  countText(key, value) {
+  countText(key, value, truncated = false) {
     const src = this.result?.source, searched = this.searched[key];
     if (src === "refused" || src === "search") return "";
-    if (searched && searched.text === (this.searches[key] || "") && searched.values) { const hit = searched.values.find((x) => x.value === value); if (hit) return hit.count.toLocaleString(); }
+    if (searched && searched.text === (this.searches[key] || "") && searched.values) { const hit = searched.values.find((x) => x.value === value && Boolean(x.truncated) === truncated); if (hit) return hit.count.toLocaleString(); }
+    if (this.result?.facets?.[key]?.failed) return "";
     if (this.pending.has(key) || !this.result?.facets?.[key]) return src === "pending" || src === "server" ? "…" : "";
     if (key === this.model.ownerColumn?.key && value === "@me") { const n = this.countOf(key, this.model.me); return (n ?? 0).toLocaleString(); }
-    return (this.countOf(key, value) ?? 0).toLocaleString();
+    const n = this.countOf(key, value, truncated);
+    return n === null ? "" : n.toLocaleString();
   }
   columnHtml(column, editable, first = false) {
     const m = this.model, chosen = FilterValues.selection(m, column.key), text = (this.searches[column.key] || "").trim().toLowerCase();
@@ -142,14 +150,17 @@ class QuickFilters {
     if (text) list = list.filter((x) => x.text.toLowerCase().includes(text) || chosen.includes(x.value));
     const facet = this.result?.facets?.[column.key], more = facet?.more && !text;
     const items = list.map((x, j) => {
-      const on = chosen.includes(x.value) || (x.value === "@me" && chosen.includes("@me")), n = this.countText(column.key, x.value), zero = n === "0" && !on;
-      return `<button type="button" role="checkbox" aria-checked="${on}" class="quick-value${on ? " is-on" : ""}${zero ? " is-zero" : ""}"${first && !j ? " autofocus" : ""} data-action="qf-value" data-key="${this.attr(column.key)}" data-value="${this.attr(x.value)}"${editable ? "" : ' disabled aria-disabled="true"'}><span class="quick-value-label">${x.label}</span><span class="quick-count" aria-label="${n ? `${n} records` : ""}">${this.esc(n)}</span></button>`;
+      const on = !x.truncated && (chosen.includes(x.value) || (x.value === "@me" && chosen.includes("@me"))), n = this.countText(column.key, x.value, x.truncated), zero = n === "0" && !on;
+      const long = x.text.length > QuickFilters.LABEL_MAX || x.truncated ? ` title="${this.attr(x.truncated ? `${this.shortLabel(x.text)} — too long to choose here: use Advanced filters (contains)` : x.text)}"` : "";
+      const off = !editable || x.truncated;
+      return `<button type="button" role="checkbox" aria-checked="${on}" class="quick-value${on ? " is-on" : ""}${zero ? " is-zero" : ""}${x.truncated ? " is-truncated" : ""}"${first && !j && !x.truncated ? " autofocus" : ""}${long} data-action="qf-value" data-key="${this.attr(column.key)}" data-value="${this.attr(x.value)}"${off ? ' disabled aria-disabled="true"' : ""}><span class="quick-value-label">${x.label}</span><span class="quick-count" aria-label="${n ? `${n} records` : ""}">${this.esc(n)}</span></button>`;
     }).join("");
     const label = this.esc(column.label || column.key);
     return `<section class="quick-col" data-key="${this.attr(column.key)}" aria-label="${this.attr(column.label || column.key)}">
       <header class="quick-col-head"><strong>${label}</strong>${chosen.length && editable ? `<button type="button" class="icon-button quick-col-clear" data-action="qf-clear" data-key="${this.attr(column.key)}" aria-label="Clear ${this.attr(column.label || column.key)}" title="Clear">${icon("close")}</button>` : ""}</header>
       ${searchable ? `<input type="search" class="quick-search" data-action="qf-search" data-key="${this.attr(column.key)}" value="${this.attr(this.searches[column.key] || "")}" placeholder="Search ${this.attr(column.label || column.key)}" aria-label="Search ${this.attr(column.label || column.key)} values" maxlength="100">` : ""}
       <div class="quick-values" role="group" aria-label="${this.attr(column.label || column.key)} values">${items || '<p class="menu-note">No values.</p>'}</div>
+      ${facet?.failed ? `<p class="menu-note quick-failed" role="note">Counts for this column didn't load.</p>` : ""}
       ${more ? `<p class="menu-note quick-more">More values: search to find one.</p>` : ""}
       ${column.type === "number" ? `<button type="button" class="button secondary small quick-range" data-action="qf-range" data-key="${this.attr(column.key)}">Range…</button>` : ""}
     </section>`;

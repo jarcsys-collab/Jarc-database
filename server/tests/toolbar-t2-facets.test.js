@@ -295,6 +295,25 @@ describe("T2 facets API (fake MongoDB)", () => {
     t = 0; c.set("a", { boardId: "b1", stamp: "s", value: 1 }); c.set("b", { boardId: "b2", stamp: "s", value: 2 }); c.set("c", { boardId: "b2", stamp: "s", value: 3 });
     assert.equal(c.entries.size, 2); assert.equal(c.get("a", "s"), null, "oldest dropped");
     c.invalidate("b2"); assert.equal(c.entries.size, 0);
+    assert.equal(c.bytes, 0, "the byte count follows every removal");
+  });
+
+  test("I1: FacetCache keeps to its byte budget; an oversized answer is never kept; the default bounds hold 500 worst-case answers", () => {
+    const c = new FacetCache({ maxEntries: 500, maxBytes: 10000, maxEntryBytes: 3000 });
+    const answer = (n) => ({ total: 1, facets: { notes: { values: [{ value: "x".repeat(n), count: 1 }], more: false } } });
+    assert.equal(c.set("big", { boardId: "b", stamp: "s", value: answer(5000) }), false, "over the per-entry cap: not cached");
+    assert.equal(c.entries.size, 0); assert.equal(c.stats.skipped, 1);
+    for (let i = 0; i < 20; i += 1) c.set(`k${i}`, { boardId: "b", stamp: "s", value: answer(2000) });
+    assert.ok(c.bytes <= 10000, `${c.bytes} bytes kept`); assert.equal(c.entries.size, 4, "oldest dropped to stay within the budget");
+    assert.ok(c.get("k19", "s") && !c.get("k0", "s"));
+    c.set("k19", { boardId: "b", stamp: "s", value: answer(10) }); assert.equal(c.bytes, [...c.entries.values()].reduce((n, e) => n + e.bytes, 0), "replacing an entry counts it once");
+    c.clear(); assert.equal(c.bytes, 0);
+    // The defaults: 32 MB in all and 1 MB per answer. A worst-case answer now (8 columns x 200 values x 500 characters, the
+    // truncation of record-facets.js) fits, and 500 of them stay within 32 MB, not the ~8 GB the review measured.
+    const d = new FacetCache(), worst = { total: 1, facets: Object.fromEntries(Array.from({ length: 8 }, (_, k) => [`c${k}`, { values: Array.from({ length: 200 }, (_, i) => ({ value: `${i}`.padEnd(500, "y"), count: 99999, truncated: true })), more: true }])) };
+    assert.ok(FacetCache.sizeOf(worst) < d.maxEntryBytes, `${FacetCache.sizeOf(worst)} bytes`);
+    for (let i = 0; i < 500; i += 1) d.set(`w${i}`, { boardId: "b", stamp: "s", value: worst });
+    assert.ok(d.bytes <= 32 * 1024 * 1024); assert.ok(d.entries.size < 500, `${d.entries.size} kept`);
   });
 
   test("rate limits: facets 40 and counts 120 per person per 10 s (429), other people unaffected", async () => {

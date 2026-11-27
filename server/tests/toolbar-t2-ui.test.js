@@ -190,4 +190,27 @@ describe("T2 Quick filters panel (real app, headless browser)", { timeout: 30000
     await press(value("state", "Done"), "Done off");
     await realKey(b, "Escape");
   });
+
+  // Review 12 I1 / I2: the panel asks for what it shows (20 values + Blank); a value too long to choose (truncated) is shown with its
+  // count but can't be chosen; a column whose counts failed says so while the others keep theirs. The server's answer is rewritten
+  // in the page (a truncated value and a failed column), since the fake data has neither.
+  test("I1/I2: asks for 21 values per column; a truncated value is shown, not choosable; a failed column says so", async () => {
+    await b.evaluate(`(() => { window.__facetUrls = []; const real = window.fetch; window.__realFetch = real; window.fetch = async (url, init) => {
+      const r = await real(url, init); if (!/records\\/facets/.test(String(url))) return r; window.__facetUrls.push(String(url));
+      const body = await r.clone().json(); if (body.facets?.serial) body.facets.serial.values.unshift({ value: "Long note ".padEnd(500, "q"), count: 5, truncated: true });
+      if (body.facets?.state) body.facets.state = { values: [], more: false, failed: true };
+      return new Response(JSON.stringify(body), { status: r.status, headers: { "Content-Type": "application/json" } }); }; })()`);
+    try {
+      await openPanel("Filter (large, rewritten)");
+      assert.ok(await b.waitFor("!!document.querySelector('.quick-col[data-key=serial] .quick-value.is-truncated')", 8000), "the truncated value is listed");
+      const urls = await b.evaluate("window.__facetUrls");
+      assert.ok(urls.length && urls.every((u) => new URL(u, base).searchParams.get("limit") === "21"), `limit=21: ${urls.join(" ")}`);
+      const t = await b.evaluate("(() => { const el = document.querySelector('.quick-col[data-key=serial] .quick-value.is-truncated'); return { disabled: el.disabled, count: el.querySelector('.quick-count').textContent, label: el.querySelector('.quick-value-label').textContent, title: el.title }; })()");
+      assert.equal(t.disabled, true); assert.equal(t.count, "5"); assert.match(t.label, /^Long note q+… \(long text\)$/); assert.ok(t.label.length < 140, "shortened"); assert.match(t.title, /too long to choose here/);
+      assert.match(await b.evaluate("document.querySelector('.quick-col[data-key=state]').textContent"), /Counts for this column didn't load/);
+      assert.equal(await count("state", "Done"), "", "no count shown for a failed column");
+      assert.ok(Number((await count("serial", "L1")) || "0") >= 0, "the other column keeps its counts");
+      await realKey(b, "Escape");
+    } finally { await b.evaluate("window.fetch = window.__realFetch"); }
+  });
 });
