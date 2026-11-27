@@ -38,7 +38,7 @@ const { ObjectId } = require("mongodb");
 const { COLLECTIONS } = require("../db/bootstrap");
 const { CONVERSION_COLLECTIONS: CC } = require("./collections");
 const { MIN_GRACE_MS, columnWrites, frozenDefinition, defaultFor } = require("./write-guard");
-const { hasValue, valueList, normalizeColumn, LIMITS, settingsForType, storedSettings, withColumnSettings } = require("../domain/board-schema");
+const { hasValue, checkValue, valueList, normalizeColumn, LIMITS, settingsForType, storedSettings, withColumnSettings } = require("../domain/board-schema");
 const { conversionPlanner, convertCell, emptyNext, describeType, maskValue } = require("../domain/column-conversion");
 const { assertConvertible, convertedColumn } = require("../services/board-schema-service");
 const { ApiError } = require("../middleware/errors");
@@ -96,6 +96,19 @@ function publishedColumn(current, to) {
 function cellRule(fromColumn, target, toColumn) {
   const toMulti = target.type === "owner" || (target.type === "dropdown" && target.multiple);
   return (value) => (hasValue(value) ? convertCell(value, fromColumn, target, toColumn) : { ok: true, next: emptyNext(value, target, toMulti) });
+}
+// The column a convert job publishes: S0-A's convertedColumn, but KEEPING the default when it is still a valid default of the
+// new type (e.g. "b" for a Dropdown that now allows several values: new records still get ["b"]). convertedColumn drops every
+// default its cell rule would rewrite, which on a REQUIRED column made every create without a value fail after the conversion,
+// and records created during the conversion (O10) had a default that later records wouldn't get. Only an unchanged string
+// default that validates as the new column's default is kept; anything else is dropped as before (S0-A's own change of type
+// is unchanged).
+function engineColumn(from, target) {
+  const to = convertedColumn(from, target);
+  const d = from.defaultValue;
+  if (hasValue(to.defaultValue) || typeof d !== "string" || !hasValue(d)) return to;
+  const candidate = { ...to, defaultValue: d };
+  try { checkValue(candidate, defaultFor(candidate)); return candidate; } catch { return to; }
 }
 const needsWrite = (cell, value) => cell.ok && cell.next !== undefined && !exact(cell.next, value);
 const sha = (s) => crypto.createHash("sha256").update(s).digest("hex");
@@ -418,7 +431,7 @@ class ConversionEngine {
 
   // The rule a job applies: { decide(value, priorBackup) → { ok, write, next, absent, how } }.
   ruleOf(job) {
-    const toColumn = job.kind === "undo" ? job.to || job.from : (job.to || convertedColumn(job.from, job.target));
+    const toColumn = job.kind === "undo" ? job.to || job.from : (job.to || engineColumn(job.from, job.target));
     const rule = cellRule(job.from, job.target, toColumn);
     return (value, prior) => {
       if (job.kind === "undo" && prior) {
@@ -438,7 +451,7 @@ class ConversionEngine {
     // O9: the counter and the type-defining fields can't move while the lock holds; if they did, code that ignores the lock
     // wrote (e.g. an older release during a deploy): stop without writing anything.
     const stale = columnWrites(board, job.columnKey) !== (job.lockWrites ?? 0) || frozenDefinition(column) !== frozenDefinition(job.from);
-    const toColumn = convertedColumn(job.from, job.target);
+    const toColumn = engineColumn(job.from, job.target);
     const planner = conversionPlanner({ board: { ...board, version: job.expectedBoardVersion }, column: job.from, to: job.target, toColumn });
     for await (const rows of this.scan(job.boardId, job.columnKey)) { for (const r of rows) planner.add(r._id, r.values?.[job.columnKey]); await this.renewLease(job); }
     const { details, options } = planner.finish();
