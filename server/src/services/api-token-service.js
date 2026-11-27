@@ -419,10 +419,14 @@ class ApiTokenService {
     const actor = await this.ownerActor(doc.ownerUserId);
     if (!actor) { this.auditOnce(doc, "token.use_refused", "owner disabled"); throw new ApiError(403, "TOKEN_OWNER_DISABLED", "The person who created this API token can no longer use JARC."); }
     // Each of the token's workspaces, now. A token keeps reading the workspaces its owner can still read; with none left it stops.
+    // A members-only validation workspace (Access.validationWorkspace: listed AND marked; a listed workspace that can't be read
+    // counts as one) is never reachable with any API key, whenever the key was issued and whoever owns it (owner decision MO1,
+    // EM plan 53 §12): refusing issuance alone would leave keys made before listing working.
     const spaces = workspacesOf(doc);
-    const roles = await Promise.all(spaces.map((w) => this.roleOf(actor, w)));
+    const closed = await Promise.all(spaces.map(async (w) => this.access.membersOnlyWorkspace(w) && this.access.validationWorkspace(await this.repos.workspaces.findById(w) || { _id: w })));
+    const roles = await Promise.all(spaces.map((w, i) => (closed[i] ? null : this.roleOf(actor, w))));
     const readable = spaces.filter((_, i) => roles[i]);
-    if (!readable.length) { this.auditOnce(doc, "token.use_refused", "owner lost access"); throw new ApiError(403, "TOKEN_ACCESS_REVOKED", "The person who created this API token no longer has access to its workspace."); }
+    if (!readable.length) { this.auditOnce(doc, "token.use_refused", closed.some(Boolean) ? "validation workspace" : "owner lost access"); throw new ApiError(403, "TOKEN_ACCESS_REVOKED", "The person who created this API token no longer has access to its workspace."); }
     return { actor, role: roles.find(Boolean), workspaceIds: readable };
   }
 

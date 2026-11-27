@@ -20,6 +20,7 @@
 // (tenant + object ID; an email is never an identity). With a single administrator, approver and operator may be the
 // same person; set requireSeparateApprover to require two different people once a second administrator exists.
 const { parseAdminPolicy, effectiveAdminClaim } = require("../../auth/admin-policy");
+const { hasValidationMarker } = require("../../auth/validation-marker");
 const LOOPBACK = /^(127\.0\.0\.1|localhost|\[?::1\]?)$/i;
 
 // Reviewed, in code. Empty until a separate reviewed change names the production cluster and administrators.
@@ -103,7 +104,10 @@ function processAdminPolicy(env = process.env) {
 // ({ tid, oid, roles, auth_time | iat }). Returns problems (empty = authorized for a production run).
 // adminPolicy: JARC_ADMIN_POLICY as parsed (default: this process's variables). list: the operator must ALSO be listed in
 // JARC_ADMIN_OIDS (tenant-qualified), exactly as a server session (EM spec 52 R11 / W9); claim and observe: unchanged.
-function checkProductionApproval(approval, { planDigest, target, operatorAuth, expectedCounts, workspace, now = new Date(), policy = PRODUCTION_POLICY, adminPolicy = undefined }) {
+// membersOnlyRaw: JARC_MEMBERS_ONLY_WORKSPACE_IDS of this process (default). Read loosely on purpose (fail closed): any 24-hex
+// id in it, any case, counts as listed; a listed target whose name carries the validation marker (auth/access.js) is refused,
+// because a migration must never write real data into the synthetic members-only validation workspace (EM plan 53 §12).
+function checkProductionApproval(approval, { planDigest, target, operatorAuth, expectedCounts, workspace, now = new Date(), policy = PRODUCTION_POLICY, adminPolicy = undefined, membersOnlyRaw = process.env.JARC_MEMBERS_ONLY_WORKSPACE_IDS }) {
   const p = [];
   if (!approval || approval.kind !== "monday-migration-approval" || approval.version !== 3 || approval.scope !== "production") return ["not a version 3 production approval"];
   if (!target || target.scope !== "production") p.push("the target is not a verified production target");
@@ -111,6 +115,8 @@ function checkProductionApproval(approval, { planDigest, target, operatorAuth, e
   if (approval.targetDatabase !== policy.dbName || approval.targetDatabase !== target?.dbName) p.push("the approval names a different database");
   if (approval.targetCluster !== target?.cluster || !policy.clusterHosts.includes(approval.targetCluster)) p.push("the approval names a different cluster");
   if (!/^[0-9a-f]{24}$/.test(String(approval.targetWorkspaceId || "")) || !workspace || workspace._id.toHexString() !== approval.targetWorkspaceId) p.push("the target workspace is missing or different");
+  const listed = new Set(String(membersOnlyRaw || "").toLowerCase().match(/[0-9a-f]{24}/g) || []);
+  if (workspace?._id && listed.has(String(workspace._id.toHexString?.() || workspace._id).toLowerCase()) && (typeof workspace.name !== "string" || hasValidationMarker(workspace.name))) p.push("the target workspace is a members-only validation workspace (synthetic data only; migrations are refused)");
   const t = now.getTime(), hour = 3600 * 1000;
   const exp = Date.parse(approval.expiresAt), approvedAt = Date.parse(approval.approvedAt);
   if (Number.isNaN(approvedAt) || approvedAt > t) p.push("the approval date is invalid");

@@ -97,7 +97,10 @@ describe("Members-only hardening (session API)", () => {
     assert.deepEqual([rot.status, code(rot)], [403, "MEMBERS_ONLY_TOKENS"]);
     const listed = (await as(people.wade, "GET", "/api/v1/me/api-tokens", undefined, strict)).body.items.find((t) => t.id === vToken.token.id);
     assert.equal(listed.canRotate, false, "the token list doesn't offer Rotate");
-    assert.equal((await external(vToken.secret, `/boards/${vBoard.id}`, strict)).status, 200, "use = owner's current membership (unchanged rule)");
+    // MO1 owner decision (EM plan 53 §12): a key made before listing can't reach the VALIDATION workspace either (use refused);
+    // for other listed workspaces use still follows the owner's current membership (members-only-validation-marker.test.js).
+    const used = await external(vToken.secret, `/boards/${vBoard.id}`, strict);
+    assert.deepEqual([used.status, code(used)], [403, "TOKEN_ACCESS_REVOKED"], "validation workspace: no key use, whenever issued");
   });
 
   test("A: unlisted workspaces are unchanged, ZZ-SYNTH- names included; validation marker can't be renamed away while listed", async () => {

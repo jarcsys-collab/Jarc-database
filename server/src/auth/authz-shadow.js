@@ -22,7 +22,8 @@ const crypto = require("node:crypto");
 const { isCap, capabilitiesFor, missingReason, impliedBoardRole } = require("./capabilities");
 
 const MODES = Object.freeze(["off", "log"]);
-const SURFACES = Object.freeze(["board", "record", "workspace", "workspace_list", "search", "events", "people", "token", "form", "comment", "other"]);
+// "relation": a linked board reached through a Connect / Mirror column (S0-B relation-guard.js relatedAccess).
+const SURFACES = Object.freeze(["board", "record", "workspace", "workspace_list", "search", "events", "people", "token", "form", "comment", "relation", "other"]);
 // Workspace-level questions that are not board capabilities (Access.workspace / canManageWorkspaces / members routes).
 const WORKSPACE_ACTIONS = Object.freeze(["workspace.view", "workspace.edit", "workspace.manage", "workspace.create", "workspace.delete", "workspace.import"]);
 const OUTCOMES = Object.freeze(["allow", "not_found", "forbidden", "read_only", "error"]);

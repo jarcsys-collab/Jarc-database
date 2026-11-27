@@ -49,10 +49,9 @@ const lowerHex = (id) => {
 };
 const sameId = (a, b) => Boolean(a && b) && (typeof a.equals === "function" ? a.equals(b) : String(a) === String(b));
 const forbidden = (message = "You don't have permission to do this in this workspace.") => new ApiError(403, "FORBIDDEN", message);
-// The synthetic-validation marker (Column plan 21 §1, EM plan 53 §9): case-insensitive, leading spaces ignored, so a variant
-// spelling still counts as marked (fails closed).
-const VALIDATION_PREFIX = "ZZ-SYNTH-";
-const hasValidationMarker = (name) => typeof name === "string" && name.trimStart().toUpperCase().startsWith(VALIDATION_PREFIX);
+// The synthetic-validation marker (Column plan 21 §1, EM plan 53 §9/§12): auth/validation-marker.js (broad, fails closed; it
+// matters only for a LISTED workspace and only ever adds restrictions).
+const { VALIDATION_PREFIX, hasValidationMarker, normalizeMarkerName } = require("./validation-marker");
 // Members-only enforcement generation (EM plan 53 §10 rollback boundary): the first release that enforces
 // JARC_MEMBERS_ONLY_WORKSPACE_IDS reports "MO1" (System Health, start-up log). A release that doesn't report it must never serve
 // while a listed workspace holds restricted data.
@@ -223,4 +222,4 @@ class Access {
   require(actor, cap, boardOrId, options) { return this.context(actor).require(cap, boardOrId, options); }
 }
 
-module.exports = { Access, RANK, ACCESS_POLICIES, forbidden, VALIDATION_PREFIX, hasValidationMarker, MEMBERS_ONLY_ENFORCEMENT };
+module.exports = { Access, RANK, ACCESS_POLICIES, forbidden, VALIDATION_PREFIX, hasValidationMarker, normalizeMarkerName, MEMBERS_ONLY_ENFORCEMENT };

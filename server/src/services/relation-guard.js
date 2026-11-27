@@ -11,6 +11,7 @@
 // Under shared access (development_shared / beta open editing) every board is visible, so nothing changes for anyone today.
 const { CAP } = require("../auth/capabilities");
 const { AUTHZ_FIELDS } = require("../auth/authz-context");
+const { candidateBoardOutcome } = require("../auth/authz-shadow");
 const { recordToApi, activityToApi } = require("../api/serialize");
 
 const HEX = /^[0-9a-f]{24}$/;
@@ -24,8 +25,22 @@ const mirrorsVia = (board, key) => (board?.columns || []).filter((c) => c?.type 
 const contexts = new WeakMap();
 function authzFor(req, access) {
   let ctx = contexts.get(req);
-  if (!ctx) { ctx = access.context(req.actor); contexts.set(req, ctx); }
+  if (!ctx) { ctx = access.context(req.actor); contexts.set(req, ctx); const s = shadows.get(access); if (s) shadowOf.set(ctx, s); }
   return ctx;
+}
+
+// Shadow authorization (EM plan 49 §5, auth/authz-shadow.js): PREPARATION ONLY. Nothing in the app calls attachShadow (no
+// variable is read; JARC_ACCESS_SHADOW stays a proposal), so today no evaluator exists and this costs one WeakMap lookup per
+// request. When a test (or a later approved release) attaches a ShadowEvaluator in "log" mode to an Access instance, every
+// linked-board visibility decision made through authzFor() contexts is compared with the role_based candidate (membership only,
+// shared access off). The comparison runs AFTER the real decision, never throws, never changes what is returned.
+const shadows = new WeakMap(); // Access → ShadowEvaluator
+const shadowOf = new WeakMap(); // AuthzContext → ShadowEvaluator
+function attachShadow(access, evaluator) { if (evaluator) shadows.set(access, evaluator); else shadows.delete(access); }
+function shadowLinked(ctx, target, visible) {
+  const shadow = shadowOf.get(ctx);
+  if (!shadow) return;
+  try { shadow.shadow({ surface: "relation", cap: CAP.BOARD_VIEW, actual: visible ? "allow" : "not_found" }, () => (target ? candidateBoardOutcome({ cap: CAP.BOARD_VIEW, isSystemAdmin: ctx.actor?.isSystemAdmin === true, membershipRole: ctx.realRole(hexOf(target.workspaceId)), mode: ctx.mode }) : "not_found")); } catch { /* never affects the request */ }
 }
 
 // The hook for column-level visibility (P4-5). Today every column a reader can reach is visible.
@@ -41,7 +56,9 @@ async function relatedAccess(ctx, boards) {
     const restricted = new Set();
     for (const c of connectsOf(b)) {
       const t = targetOf(c), target = t ? loaded.get(t) : null;
-      if (!target || !ctx.can(CAP.BOARD_VIEW, target) || !columnVisible(target, c)) { restricted.add(c.key); for (const m of mirrorsVia(b, c.key)) restricted.add(m.key); }
+      const visible = Boolean(target) && ctx.can(CAP.BOARD_VIEW, target);
+      shadowLinked(ctx, target, visible);
+      if (!visible || !columnVisible(target, c)) { restricted.add(c.key); for (const m of mirrorsVia(b, c.key)) restricted.add(m.key); }
     }
     out.set(hexOf(b._id), restricted);
   }
@@ -98,4 +115,4 @@ async function activityOut(ctx, entries) {
   });
 }
 
-module.exports = { authzFor, relatedAccess, restrictedFor, recordsOut, activityOut, columnVisible, targetOf, connectsOf, mirrorsVia };
+module.exports = { authzFor, attachShadow, relatedAccess, restrictedFor, recordsOut, activityOut, columnVisible, targetOf, connectsOf, mirrorsVia };

@@ -268,7 +268,12 @@ function resourceRoutes({ services, access, features = { personalViews: true, co
     const { board } = await access.board(req.actor, boardId(req), "WORKSPACE_ADMIN");
     noQuery(req);
     const { workspaceId: target } = validate.boardMove(requireBody(req.body));
-    await access.workspace(req.actor, target, "WORKSPACE_ADMIN");
+    const { workspace: targetWorkspace } = await access.workspace(req.actor, target, "WORKSPACE_ADMIN");
+    // A listed validation workspace (Access.validationWorkspace) keeps its boards and takes no others: a move either way would
+    // take synthetic data out of the members-only boundary or put real data under it. Everyone, JARC.Admin included; un-list it
+    // first (an approved configuration change). No-op while nothing is listed (no extra read).
+    const closedSide = async (id, doc) => access.membersOnlyWorkspace(id) && access.validationWorkspace(doc || (await services.workspaces.repos.workspaces.findById(id)) || { _id: id });
+    if (await closedSide(board.workspaceId) || await closedSide(target, targetWorkspace)) throw new ApiError(409, "VALIDATION_WORKSPACE_MOVE", "Boards can't be moved into or out of this validation workspace.");
     // The move also aligns the workspace copies on the board's records, attachments and comments (bounded batches, P4-0).
     const result = await services.schema.moveBoard(board._id, req.body, req.actor);
     send(res, 200, { board: await boardOut(req, result.board), recordsMoved: result.records });

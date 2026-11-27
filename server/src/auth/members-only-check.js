@@ -66,6 +66,12 @@ async function membersOnlySelfCheck(access) {
       expect(await probe.roleIn(member, ids.listed) === "MEMBER", "MEMBER_LOST");
       // 3. The validation marker.
       expect(probe.validationWorkspace({ _id: ids.listed, name: `${VALIDATION_PREFIX}SELF-CHECK` }) === true && probe.validationWorkspace({ _id: ids.open, name: `${VALIDATION_PREFIX}X` }) === false, "VALIDATION_MARKER");
+      // The marker's normalization works in THIS runtime (Unicode data present): NBSP + lower case, full-width, look-alike and
+      // zero-width spellings still count, a listed workspace without a readable name counts, an ordinary name doesn't.
+      const cp = (...points) => String.fromCodePoint(...points);
+      // NBSP + lower case; full-width "ZZ-SYNTH-"; Greek capital zeta for Z; zero-width space inside + non-breaking hyphens.
+      const variants = [`${cp(0xa0)}${VALIDATION_PREFIX.toLowerCase()}x`, `${cp(0xff3a, 0xff3a, 0xff0d, 0xff33, 0xff39, 0xff2e, 0xff34, 0xff28, 0xff0d)}x`, `${cp(0x396)}Z-SYNTH-x`, `Z${cp(0x200b)}Z${cp(0x2011)}SYNTH${cp(0x2011)}x`];
+      expect(variants.every((name) => probe.validationWorkspace({ _id: ids.listed, name })) && probe.validationWorkspace({ _id: ids.listed }) === true && probe.validationWorkspace({ _id: ids.listed, name: "Self-check open" }) === false, "VALIDATION_MARKER_NORMALIZATION");
     }
   } catch (error) {
     failures.push(`ERROR_${String(error?.name || "Error").replace(/[^A-Za-z]/g, "").toUpperCase().slice(0, 30)}`);
