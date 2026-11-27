@@ -29,6 +29,11 @@ class RecordRepository extends VersionedRepository {
 
   // Quick filter counts: the pipeline from domain/record-facets.js, scoped to this board in its first $match. One document comes
   // back. Bounded by maxTimeMS.
+  // allowDiskUse (review 12 I3): each column's $group holds one key per distinct value, at most 500 characters each (values are
+  // truncated before grouping), so it stays under the 100 MB stage memory limit unless a column has well over 50,000 distinct long
+  // values. MongoDB 6.0+ spills to disk by default anyway (allowDiskUseByDefault), so the flag only states the intent. Whether
+  // Atlas Flex honours it is NOT verified; if a tier refuses to spill, that column fails alone (code 292 → retried column by
+  // column in services/record-service.js, marked failed) rather than the whole request.
   async facets(boardId, pipeline, { maxTimeMS }) {
     const [first, ...rest] = pipeline;
     const [doc] = await this.collection.aggregate([{ $match: { boardId, ...first.$match } }, ...rest], { maxTimeMS, allowDiskUse: true }).toArray();

@@ -128,6 +128,24 @@ describe("T3: the per-person count limits are never reached by one tab (T2 risk)
       assert.equal(sent.length, 150, `${kind}: every request is still sent (later, not dropped)`);
     }
   });
+  test("I3: a tab runs at most 2 counts and 1 Quick count at once (half the server's 4 / 2 per person); the rest wait, none is dropped", async () => {
+    const { window } = loadBrowser();
+    const a = adapterOf(window), cap = window.ResourceApiAdapter.IN_FLIGHT;
+    assert.deepEqual({ ...cap }, { count: 2, facets: 1 });
+    const src = require("fs").readFileSync(require("path").join(__dirname, "../src/routes/resources.js"), "utf8");
+    assert.match(src, /countRunning = inFlightLimiter\(\{ perKey: 4,/); assert.match(src, /facetRunning = inFlightLimiter\(\{ perKey: 2,/);
+    for (const kind of ["count", "facets"]) {
+      let running = 0, peak = 0; const gates = [];
+      const jobs = Array.from({ length: 6 }, (_, i) => a.budgeted(kind, async () => { running += 1; peak = Math.max(peak, running); await new Promise((r) => gates.push(r)); running -= 1; return i; }));
+      const tick = setInterval(() => gates.shift()?.(), 5);
+      assert.deepEqual(await Promise.all(jobs), [0, 1, 2, 3, 4, 5]);
+      clearInterval(tick);
+      assert.equal(peak, cap[kind], `${kind}: at most ${cap[kind]} at once`);
+    }
+    // A failed request frees its slot too.
+    await assert.rejects(a.budgeted("facets", async () => { throw new window.StorageError(window.StorageError.CODES.VALIDATION_ERROR, "bad"); }));
+    assert.equal(await a.budgeted("facets", async () => "next"), "next");
+  });
   test("a 429 (several tabs at once) is asked once more after 3 s; a second 429 is reported", async () => {
     const { window } = loadBrowser();
     const a = adapterOf(window), E = window.StorageError;

@@ -428,7 +428,17 @@ class ResourceApiAdapter {
   // board's totals or the panel's counts arrive a little later instead of showing an error.
   static BUDGETS = Object.freeze({ count: Object.freeze({ per: 60, windowMs: 10000 }), facets: Object.freeze({ per: 20, windowMs: 10000 }) });
   static RETRY_MS = 3000;
-  async budgeted(kind, send, { now = () => Date.now(), wait = (ms) => new Promise((r) => setTimeout(r, ms)) } = {}) {
+  // Review 12 I3: the server runs at most 4 counts and 2 Quick counts per person at once (routes/in-flight.js); this tab keeps to
+  // half of that, so two tabs fit too. A request past it waits here until one finishes.
+  static IN_FLIGHT = Object.freeze({ count: 2, facets: 1 });
+  async budgeted(kind, send, options = {}) {
+    const cap = ResourceApiAdapter.IN_FLIGHT[kind] || 1, slots = ((this.inFlight ||= {})[kind] ||= { n: 0, line: [] });
+    if (slots.n >= cap) await new Promise((resolve) => slots.line.push(resolve));
+    slots.n += 1;
+    try { return await this.budgetedSend(kind, send, options); }
+    finally { slots.n -= 1; slots.line.shift()?.(); }
+  }
+  async budgetedSend(kind, send, { now = () => Date.now(), wait = (ms) => new Promise((r) => setTimeout(r, ms)) } = {}) {
     const budget = ResourceApiAdapter.BUDGETS[kind], times = ((this.budgetTimes ||= {})[kind] ||= []);
     for (;;) {
       const t = now(); while (times.length && t - times[0] >= budget.windowMs) times.shift();

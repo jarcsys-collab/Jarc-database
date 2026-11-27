@@ -316,6 +316,52 @@ describe("T2 facets API (fake MongoDB)", () => {
     assert.ok(d.bytes <= 32 * 1024 * 1024); assert.ok(d.entries.size < 500, `${d.entries.size} kept`);
   });
 
+  test("I3: at most 2 Quick counts run at once per person; more wait in line (up to 4), beyond that 429 + Retry-After; others unaffected", async () => {
+    const P = w.people, repo = w.app.dataLayer.repos.records, original = repo.facets;
+    w.app.dataLayer.services.records.facetCache.clear();
+    let running = 0, peak = 0; const gates = [];
+    repo.facets = async (...args) => { running += 1; peak = Math.max(peak, running); await new Promise((r) => gates.push(r)); try { return await original.apply(repo, args); } finally { running -= 1; } };
+    try {
+      // Different conditions each time, so no answer comes from the cache.
+      const ask = (i, who = P.member) => w.facets(who, { keys: "kind", filter: { op: "and", rules: [{ key: "notes", cmp: "notContains", values: [`i3-${i}`] }] } });
+      const burst = Array.from({ length: 8 }, (_, i) => ask(i));
+      for (let i = 0; i < 50 && gates.length < 2; i += 1) await new Promise((r) => setTimeout(r, 20));
+      await new Promise((r) => setTimeout(r, 100));
+      assert.equal(running, 2, "two run; the rest wait or are refused");
+      const other = ask(99, P.owner); // someone else still gets a slot
+      for (let i = 0; i < 50 && gates.length < 3; i += 1) await new Promise((r) => setTimeout(r, 20));
+      assert.equal(running, 3, "another person is not held up");
+      const release = setInterval(() => gates.splice(0).forEach((g) => g()), 20);
+      const codes = (await Promise.all(burst)).map((r) => r.status);
+      assert.equal((await other).status, 200);
+      clearInterval(release);
+      assert.equal(codes.filter((c) => c === 200).length, 6, `2 running + 4 in line answered: ${codes}`);
+      const refused = (await Promise.all(burst)).filter((r) => r.status === 429);
+      assert.equal(refused.length, 2); assert.equal(refused[0].headers.get("retry-after"), "3"); assert.equal(refused[0].body.error.code, "RATE_LIMITED");
+      assert.ok(peak <= 3, `peak ${peak}: never more than 2 for one person (+1 for the other)`);
+    } finally { repo.facets = original; }
+  });
+
+  test("I3: inFlightLimiter — per-key and global caps, a bounded wait, release frees the next in line, a double release counts once", async () => {
+    const { inFlightLimiter } = require("../src/routes/in-flight");
+    const lim = inFlightLimiter({ perKey: 2, global: 3, queueMs: 60, maxQueuedPerKey: 1, maxQueued: 2 });
+    const a1 = await lim("a"), a2 = await lim("a");
+    assert.ok(a1 && a2);
+    const a3 = lim("a"); // waits
+    assert.equal(await lim("a"), null, "a's line is full: refused at once");
+    const b1 = await lim("b"); assert.ok(b1, "global 3: b gets the third slot");
+    const c1 = lim("c"); // waits on the global cap
+    assert.deepEqual(lim.stats(), { running: 3, queued: 2, people: 2 });
+    assert.equal(await lim("d"), null, "the whole line is full");
+    a1(); a1();
+    const got = await Promise.race([a3, c1.then(() => "c")]);
+    assert.equal(typeof got, "function", "the oldest in line that fits (a) takes the freed slot");
+    assert.equal(lim.stats().running, 3, "a double release counted once");
+    assert.equal(await c1, null, "c waited 60 ms without a slot: refused");
+    got(); a2(); b1();
+    assert.deepEqual(lim.stats(), { running: 0, queued: 0, people: 0 });
+  });
+
   test("rate limits: facets 40 and counts 120 per person per 10 s (429), other people unaffected", async () => {
     const P = w.people;
     const facetCodes = await Promise.all(Array.from({ length: 45 }, () => w.facets(P.viewer, { keys: "kind" }).then((r) => r.status)));
