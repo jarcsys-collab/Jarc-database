@@ -20,6 +20,10 @@ const FACET_TIME_MS = 8000;
 // Board search through the search index: at most this many matching IDs go into the query ($in); a broader search reads the cells
 // instead (the same records, without a list of tens of thousands of IDs).
 const SEARCH_IDS_MAX = 5000;
+const isTimeout = (error) => error?.code === 50 || error?.codeName === "MaxTimeMSExpired";
+const isDatabaseError = (error) => typeof error?.code === "number" && !(error instanceof ApiError);
+// Quick counts that can't be computed (not a time-out): a clear 503, never a bare 500 (BSONObjectTooLarge is code 10334).
+const facetError = (error) => (isTimeout(error) ? filterTimedOut(error) : isDatabaseError(error) ? new ApiError(503, "FACETS_UNAVAILABLE", "These counts couldn't be computed. Try fewer columns, or use Advanced filters.") : error);
 const filterTimedOut = (error) => (error?.code === 50 || error?.codeName === "MaxTimeMSExpired" ? new ApiError(503, "FILTER_TIMEOUT", "This filter took too long. Try narrowing it.") : error);
 
 class RecordService {
@@ -121,11 +125,27 @@ class RecordService {
     const cached = this.facetCache?.get(key, stamp);
     if (cached) return { ...cached, cached: true };
     const searchParts = (await this.filterParts(board, { filter: null, also: null, q, archived }, reading)).slice(1);
-    const pipeline = recordFacets.facetPipeline(board, columns, { filter, also, searchParts, archived }, { ctx, search, limit });
-    let doc;
-    try { doc = await this.repos.records.facets(board._id, pipeline, { maxTimeMS: FACET_TIME_MS }); } catch (error) { throw filterTimedOut(error); }
+    const run = (cols, maxTimeMS) => this.repos.records.facets(board._id, recordFacets.facetPipeline(board, cols, { filter, also, searchParts, archived }, { ctx, search, limit }), { maxTimeMS });
+    let doc, failed = [];
+    try { doc = await run(columns, FACET_TIME_MS); }
+    catch (error) {
+      // A time-out is the whole request's (asking again column by column would only cost more). Any other database error (for
+      // instance an answer over MongoDB's 16 MB document limit) is retried one column at a time within what is left of the
+      // budget: a column that still fails is marked failed, and the others keep their counts (review 12 I2).
+      if (isTimeout(error) || columns.length === 1 || !isDatabaseError(error)) throw facetError(error);
+      this.logger?.warn?.("[facets] retrying column by column", { code: error.code ?? null, codeName: error.codeName ?? null, columns: columns.length });
+      const started = Date.now(); doc = {};
+      for (const column of columns) {
+        const left = FACET_TIME_MS - (Date.now() - started);
+        if (left < 250) { failed.push(column.key); continue; }
+        try { const one = await run([column], left); doc[column.key] = one?.[column.key] || []; if (!doc[recordFacets.TOTAL]) doc[recordFacets.TOTAL] = one?.[recordFacets.TOTAL]; }
+        catch (e) { if (isTimeout(e)) throw facetError(e); failed.push(column.key); }
+      }
+      if (failed.length === columns.length) throw facetError(error);
+    }
     const value = { ...recordFacets.facetResult(board, columns, doc, { limit }), today };
-    this.facetCache?.set(key, { boardId: board._id, stamp, value });
+    for (const key of failed) value.facets[key] = { values: [], more: false, failed: true };
+    if (!failed.length) this.facetCache?.set(key, { boardId: board._id, stamp, value }); // a partial answer is asked again next time
     return { ...value, cached: false };
   }
 

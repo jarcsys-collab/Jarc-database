@@ -30,6 +30,9 @@ const REFUSED_TYPES = new Set(["connect", "mirror", "files"]);
 // Date periods offered as quick choices (each is an existing datePreset period, so a chosen one is saved as a relative condition).
 const DATE_BUCKETS = Object.freeze(["yesterday", "today", "tomorrow", "lastWeek", "thisWeek", "nextWeek", "lastMonth", "thisMonth", "nextMonth"]);
 const TOTAL = "__total";
+// Values longer than this come back as their first VALUE_MAX characters with truncated: true (see branchFor). It is the filter's
+// value limit, so every value returned whole can be chosen exactly, and a truncated one can't be named by a filter at all.
+const VALUE_MAX = recordFilter.MAX.value;
 
 // ?keys=a,b,c → the columns, checked against the board.
 function facetKeys(raw, board) {
@@ -82,7 +85,10 @@ function branchFor(column, { others, today, search, limit }) {
   stages.push({ $unwind: "$v" });
   stages.push({ $project: { v: asString("$v") } });
   if (search) stages.push({ $match: { v: { $regex: recordFilter.escapeRegex(search), $options: "i" } } });
-  stages.push({ $group: { _id: "$v", n: { $sum: 1 } } });
+  // A value longer than VALUE_MAX (the longest value a filter can name) is grouped by its first VALUE_MAX characters and a hash of
+  // the whole value: still one count per distinct value, but the answer holds at most VALUE_MAX characters per value, so it can
+  // never approach MongoDB's 16 MB document limit (99,000-character migrated notes gave BSONObjectTooLarge, review 12 I2).
+  stages.push({ $group: { _id: { $cond: [{ $gt: [{ $strLenCP: "$v" }, VALUE_MAX] }, { p: { $substrCP: ["$v", 0, VALUE_MAX] }, h: { $toHashedIndexKey: "$v" } }, "$v"] }, n: { $sum: 1 } } });
   stages.push({ $addFields: { blank: { $cond: [{ $eq: ["$_id", ""] }, 1, 0] } } });
   stages.push({ $sort: { blank: -1, n: -1, _id: 1 } });
   stages.push({ $limit: limit + 1 });
@@ -112,7 +118,9 @@ function facetPipeline(board, columns, { filter, also, searchParts = [], archive
   return [{ $match: { $and: common } }, { $project: Object.fromEntries([...fields].map((f) => [f, 1])) }, { $facet: facet }];
 }
 
-// The aggregation's one document → { total, facets: { key: { values: [{ value, count }], more } } }.
+// The aggregation's one document → { total, facets: { key: { values: [{ value, count, truncated? }], more, failed? } } }.
+// truncated: the value is longer than VALUE_MAX; `value` is its beginning (it can't be chosen: a filter can't name it).
+// failed (service level, services/record-service.js): that column's counts couldn't be computed; the other columns still are.
 function facetResult(board, columns, doc, { limit = LIMIT.default } = {}) {
   const out = { total: doc?.[TOTAL]?.[0]?.n || 0, facets: {} };
   const groupName = new Map((board.groups || []).map((g) => [g.id, g.name]));
@@ -128,7 +136,7 @@ function facetResult(board, columns, doc, { limit = LIMIT.default } = {}) {
       out.facets[column.key] = { values: [...DATE_BUCKETS.map((name) => ({ value: name, count: row[`b_${name}`] || 0 })), { value: "", count: row.b_ || 0 }], more: false };
       continue;
     }
-    let values = rows.slice(0, limit).map((r) => ({ value: r._id, count: r.n }));
+    let values = rows.slice(0, limit).map((r) => (r._id && typeof r._id === "object" ? { value: String(r._id.p), count: r.n, truncated: true } : { value: r._id, count: r.n }));
     // A group by its name ("" = no group); a group ID no longer on the board can't be chosen, so it isn't offered.
     if (column.type === "group") values = values.map((v) => (v.value === "" ? v : { value: groupName.get(v.value), count: v.count })).filter((v) => typeof v.value === "string");
     out.facets[column.key] = { values, more: rows.length > limit };
@@ -154,4 +162,4 @@ function facetOptions(query, keys) {
   return { search, limit };
 }
 
-module.exports = { MAX_KEYS, LIMIT, DATE_BUCKETS, REFUSED_TYPES, facetKeys, facetOptions, facetPipeline, facetResult, conjuncts, ownOf };
+module.exports = { MAX_KEYS, LIMIT, VALUE_MAX, TOTAL, DATE_BUCKETS, REFUSED_TYPES, facetKeys, facetOptions, facetPipeline, facetResult, conjuncts, ownOf };

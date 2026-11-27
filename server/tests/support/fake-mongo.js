@@ -59,7 +59,8 @@ function evalExpr(e, doc, vars = {}) {
   if (typeof e === "string" && e.startsWith("$$")) return vars[e.slice(2)];
   if (typeof e === "string" && e.startsWith("$")) return getPath(doc, e.slice(1));
   if (Array.isArray(e)) return e.map((x) => { const v = evalExpr(x, doc, vars); return v === undefined ? null : v; }); // an array literal of expressions
-  if (!isOperatorObject(e)) return e;
+  // An object literal ({ p: <expr>, h: <expr> }): each field evaluated, as MongoDB does.
+  if (!isOperatorObject(e)) return e && typeof e === "object" && Object.getPrototypeOf(e) === Object.prototype ? Object.fromEntries(Object.entries(e).map(([k, x]) => [k, evalExpr(x, doc, vars)])) : e;
   const [[op, arg]] = Object.entries(e), val = (x) => evalExpr(x, doc, vars), nullish = (v) => v === undefined || v === null;
   switch (op) {
     case "$literal": return arg;
@@ -102,6 +103,10 @@ function evalExpr(e, doc, vars = {}) {
       if (typeof input === "string" && /^[+-]?(\d+(\.\d*)?|\.\d+)([eE][+-]?\d+)?$/.test(input)) return Number(input);
       return fallback("onError");
     }
+    // Long values in Quick filter counts (domain/record-facets.js): lengths and prefixes in code points, and a stable hash.
+    case "$strLenCP": { const v = val(arg); if (typeof v !== "string") throw new Error("fake-mongo: $strLenCP needs a string"); return [...v].length; }
+    case "$substrCP": { const [v, from, n] = arg.map(val); return [...String(v ?? "")].slice(from, from + n).join(""); }
+    case "$toHashedIndexKey": return require("crypto").createHash("sha1").update(JSON.stringify(val(arg) ?? null)).digest("hex").slice(0, 16);
     default: throw new Error(`fake-mongo: unsupported expression operator ${op}`);
   }
 }

@@ -218,6 +218,35 @@ describe("T2 facets API (fake MongoDB)", () => {
     finally { repo.facets = original; }
   });
 
+  test("I2: a column that fails is marked failed and the other columns keep their counts; all failing is a clear 503, never a 500", async () => {
+    const repo = w.app.dataLayer.repos.records, original = repo.facets;
+    const tooLarge = () => Object.assign(new Error("BSONObjectTooLarge"), { code: 10334, codeName: "BSONObjectTooLarge" });
+    // The whole request overflows, and so does the notes column alone (the probe's failure); state and qty don't.
+    repo.facets = async (boardId, pipeline, opts) => { const branches = Object.keys(pipeline.at(-1).$facet); if (branches.includes("notes")) throw tooLarge(); return original.call(repo, boardId, pipeline, opts); };
+    try {
+      const r = await w.facets(w.people.owner, { keys: "state,notes,qty" });
+      assert.equal(r.status, 200);
+      assert.deepEqual(r.body.facets.notes, { values: [], more: false, failed: true });
+      assert.ok(r.body.facets.state.values.length && r.body.facets.qty.values.length, "the other columns are counted");
+      assert.ok(r.body.total > 0);
+      const alone = await w.facets(w.people.owner, { keys: "notes" });
+      assert.equal(alone.status, 503); assert.equal(alone.body.error.code, "FACETS_UNAVAILABLE");
+      assert.doesNotMatch(JSON.stringify(alone.body), /BSON|10334/, "no database detail in the answer");
+    } finally { repo.facets = original; }
+  });
+
+  test("I2: values longer than 500 characters come back as their first 500 with truncated: true, one count per distinct value", async () => {
+    const P = w.people;
+    const big = (await w.as(P.owner, "POST", `/api/v1/workspaces/${w.ws.id}/boards`, { name: "Long notes", columns: [{ key: "serial", label: "Item", type: "text", required: true }, { key: "memo", label: "Memo", type: "text" }] })).body.board;
+    const head = "n".repeat(600), records = [...Array.from({ length: 3 }, (_, i) => ({ values: { serial: `L${i}`, memo: `${head}-same` } })), { values: { serial: "L3", memo: `${head}-other` } }, { values: { serial: "L4", memo: "short" } }];
+    assert.equal((await w.as(P.owner, "POST", `/api/v1/boards/${big.id}/records/batch`, { records })).status, 201);
+    const r = await w.facets(P.owner, { keys: "memo", limit: "21" }, big);
+    assert.equal(r.status, 200);
+    const values = r.body.facets.memo.values;
+    assert.deepEqual(values.map((v) => [v.value.length, v.count, Boolean(v.truncated)]), [[500, 3, true], [5, 1, false], [500, 1, true]], "distinct long values stay apart (ties: text before long values, BSON order)");
+    assert.ok(JSON.stringify(r.body).length < 4000);
+  });
+
   test("cache: a repeat is served from it; a record change is seen at once; other permission scopes and other @me never share", async () => {
     const P = w.people, q = { keys: "state,owner", filter: { op: "and", rules: [{ key: "notes", cmp: "contains", values: ["yard"] }] } };
     const first = await w.facets(P.owner, q), again = await w.facets(P.owner, q);

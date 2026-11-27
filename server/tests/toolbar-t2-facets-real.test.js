@@ -83,6 +83,36 @@ describe("T2 facets on real MongoDB (local test instance)", { timeout: 600000 },
     }
   });
 
+  // Review 12 I1 / I2 (probes12/facet-size.probe.js): long migrated text. Before the fix, 8 text columns of 9,900-character values
+  // gave 15.9 MB of JSON, and one column of 99,000-character values failed the whole request (BSONObjectTooLarge, code 10334).
+  guarded("I1/I2: long text (8 columns x 9,900 characters; 1 column x 100,000) is counted, truncated to 500 characters, and stays small", async () => {
+    const cols = [{ key: "serial", label: "Item", type: "text" }, ...Array.from({ length: 7 }, (_, i) => ({ key: `t${i}`, label: `T${i}`, type: "text" }))];
+    const ws = await s.workspaces.create({ name: "Long" }, actor), board = await s.boards.create(ws._id, { name: "Long", columns: cols, groups: [{ name: "G" }] }, actor);
+    const fill = async (n, len, keys) => {
+      await db.collection("records").deleteMany({ boardId: board._id });
+      for (let i = 0; i < n; i += 20) await db.collection("records").insertMany(Array.from({ length: Math.min(20, n - i) }, (_, j) => ({ _id: new ObjectId(), workspaceId: ws._id, boardId: board._id, groupId: board.groups[0].id, values: Object.fromEntries(keys.map((k) => [k, `${k}-${(i + j) % 115}-` + "x".repeat(len)])), position: i + j, archived: false, pinned: false, version: 1, createdAt: new Date(), updatedAt: new Date() })));
+    };
+    await fill(230, 9900, cols.map((c) => c.key));
+    s.records.facetCache.clear();
+    const wide = await s.records.facets(board._id, { keys: cols.map((c) => c.key).join(","), limit: "200" }, reading);
+    const bytes = JSON.stringify(wide).length;
+    assert.ok(bytes < 1024 * 1024, `the answer stays under 1 MB (${bytes} bytes; was 15.9 MB)`);
+    for (const c of cols) {
+      const f = wide.facets[c.key];
+      assert.equal(f.failed, undefined);
+      assert.equal(f.values.length, 115, "one entry per distinct value"); assert.ok(f.values.every((v) => v.truncated && v.value.length === 500 && v.count === 2));
+    }
+    await fill(230, 100000, ["serial", "t0"]);
+    s.records.facetCache.clear();
+    const one = await s.records.facets(board._id, { keys: "t0,serial", limit: "21" }, reading);
+    assert.equal(one.total, 230);
+    for (const k of ["t0", "serial"]) { assert.equal(one.facets[k].failed, undefined, `${k} counted`); assert.equal(one.facets[k].values.length, 21); assert.equal(one.facets[k].more, true); assert.ok(one.facets[k].values.every((v) => v.truncated && v.count === 2)); }
+    assert.ok(JSON.stringify(one).length < 64 * 1024);
+    const found = await s.records.facets(board._id, { keys: "t0", search: "t0-7-x" }, reading);
+    assert.deepEqual(found.facets.t0.values.map((v) => [v.value.slice(0, 7), v.count, v.truncated]), [["t0-7-xx", 2, true]], "search within long values");
+    await db.collection("records").deleteMany({ boardId: board._id });
+  });
+
   guarded("measurements: 18,000 and 50,000 records, 8 columns in one request (cold / warm), with a filter, explain, and the count for comparison", async () => {
     const keys = "state,prio,tags,owner,ok,due,qty,grp";
     const filter = { op: "and", rules: [{ key: "state", cmp: "in", values: ["Open", "Waiting"] }, { key: "notes", cmp: "contains", values: ["north"] }] };
