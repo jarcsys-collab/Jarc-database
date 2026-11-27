@@ -320,4 +320,39 @@ describe("C3.1 review fixes (local test MongoDB)", { concurrency: false }, async
     const again = await W.reconcileCli(dbName, ["--purge-done", "--all", "--pause-ms", "0"]);
     assert.deepEqual(again.out.purge, { dryRun: false, due: 0, removed: 0 });
   });
+
+  // ---- M-6 --------------------------------------------------------------------------------------------------------------------
+  test("M-6 fail closed: only recordLinkCleanups missing → deletes clean up inline when they fit, are refused 503 (nothing deleted) when they don't; boards with links refused, without links deleted; nothing created", async () => {
+    const { RecordLinkStatus } = require("../src/relations/record-links");
+    const { db, connection } = await world.fresh(); // recordLinks only — no recordLinkCleanups
+    const status = new RecordLinkStatus({ ok: false, reason: "cleanups-missing", jobs: false });
+    const { host, target } = boards();
+    const t1 = rec(target), t2 = rec(target), lone = rec(target), h1 = rec(host, { client: [] }), h2 = rec(host, { client: [] });
+    await db.collection("boards").insertMany([host, target]);
+    await db.collection("records").insertMany([t1, t2, lone, h1, h2]);
+    const writer = new RecordLinkService({ db, connection });
+    await writer.setLinks(host, h1._id, "client", [hex(t1._id), hex(t2._id)], 1);
+    await writer.setLinks(host, h2._id, "client", [hex(t2._id)], 1);
+    const links = new RecordLinkService({ db, connection, status, limits: { immediate: 1 } });
+    assert.equal(links.ready(), false);
+    // Fits (1 link): cleaned inline.
+    await links.deleteRecord(target._id, t1._id, { expectedVersion: 1, actor: ACTOR });
+    assert.deepEqual(await cellOf(db, h1._id), [hex(t2._id)]);
+    // Doesn't fit (2 links, no job possible): refused, nothing deleted, nothing pulled.
+    await assert.rejects(() => links.deleteRecord(target._id, t2._id, { expectedVersion: 1, actor: ACTOR }), (e) => e.status === 503 && e.code === "RELATIONS_UNAVAILABLE");
+    assert.equal(await db.collection("records").countDocuments({ _id: t2._id }), 1);
+    assert.equal(await rowsTo(db, t2._id), 2);
+    // No links: deleted as with the switch off.
+    await links.deleteRecord(target._id, lone._id, { expectedVersion: 1 });
+    assert.equal(await db.collection("records").countDocuments({ _id: lone._id }), 0);
+    // Board with links: refused inside the deleting transaction; a board without links: no job, proceeds.
+    await assert.rejects(() => connection.withTransaction((session) => links.onBoardDeleted(target._id, { session, actor: ACTOR })), (e) => e.status === 503);
+    const empty = boards().target;
+    assert.equal(await connection.withTransaction((session) => links.onBoardDeleted(empty._id, { session, actor: ACTOR })), null);
+    // Connect column delete: rows inline when they fit, refused when they don't.
+    await assert.rejects(() => connection.withTransaction((session) => links.onColumnDeleted(host._id, "client", { session, actor: ACTOR })), (e) => e.status === 503, "2 rows > immediate 1");
+    const roomy = new RecordLinkService({ db, connection, status });
+    assert.deepEqual(await connection.withTransaction((session) => roomy.onColumnDeleted(host._id, "client", { session, actor: ACTOR })), { rows: 2, job: null });
+    assert.equal((await db.listCollections({ name: W.CLEANUPS }).toArray()).length, 0, "the job collection is never created implicitly");
+  });
 });

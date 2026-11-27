@@ -144,6 +144,7 @@ const idsIn = (cell) => (Array.isArray(cell) ? [...new Set(cell.filter((id) => t
 const failure = (status, code, message) => new ApiError(status, code, message);
 const connectColumn = (board, key) => (board.columns || []).find((c) => c.key === key && c.type === "connect" && HEX.test(String(c.link?.boardId || "")));
 const noTransactions = () => failure(503, "RELATIONS_UNAVAILABLE", "Link writes need MongoDB transactions.");
+const cleanupUnavailable = () => failure(503, "RELATIONS_UNAVAILABLE", "This can't be deleted right now: its Connect links can't be cleaned up until the link storage is ready. Nothing was deleted.");
 const columnChanged = () => failure(409, "CONFLICT", "This Connect column was changed or deleted meanwhile. Reload the board and try again.");
 
 // LINK GUARD (TOCTOU fix, doc 25 finding 1). A plain find inside a snapshot transaction does NOT conflict with a concurrent delete
@@ -189,8 +190,16 @@ class RecordLinkService {
     this.status = status;
     this.worker = null; this.healthCache = null;
   }
-  // Readiness (RecordLinkStatus.status().ok): the index and the job collection checked at startup. Not ready → deletions still
-  // succeed and always queue a job (principle 5); the worker waits.
+  // Readiness (RecordLinkStatus.status().ok): BOTH collections (recordLinks and recordLinkCleanups) with their validators and indexes,
+  // checked at startup. Not ready → Connect cell writes are refused (503, routes) and the worker waits. Deletions (review 30 M-6,
+  // fail closed, doc 25 §19.1):
+  //   job collection ready (only recordLinks is not) → the deletion queues its job (principle 5); the worker runs it once ready;
+  //   job collection NOT ready → no durable record of left-over work is possible, so the link work is done in the deleting
+  //     transaction when it fits (≤ limits.immediate, the same all-or-nothing rule) and otherwise the deletion is REFUSED 503
+  //     RELATIONS_UNAVAILABLE (nothing deleted). A board delete is refused when any recordLinks row points to or from the board;
+  //     with no rows it proceeds exactly like switch-off. A missing recordLinks collection has no rows, so then every deletion
+  //     behaves like switch-off. (The one exception: boards a workspace delete only finds after its commit — the refusal is
+  //     logged by sweepAfterCommit and --verify reports what is left.)
   ready() { return !this.status || this.status.status?.().ok === true; }
   jobsReady() { return !this.status || typeof this.status.jobsReady !== "function" || this.status.jobsReady() === true; }
   // Test seam: an awaited hook between the steps of a write (concurrency tests widen the race window with it).
@@ -662,15 +671,17 @@ class RecordLinkService {
   // Records deleted IN THE CALLER'S TRANSACTION (session required): their own rows go and every link TO them is pulled from the
   // source cells (+ rows, + one activity entry per changed record), all in this transaction when the total ≤ limits.immediate;
   // otherwise NONE of it here and one `records` job instead (all-or-job: the outcome never depends on where a limit cut a list).
-  // Not ready (index check failed) → always the job. → { own, pulled, more, job, pulledByBoard }
+  // Not ready → the job when the job collection is ready; otherwise inline when it fits, else 503 (see ready()).
+  // → { own, pulled, more, job, pulledByBoard }
   async cleanupDeleted(boardId, ids, session, { actor = null } = {}) {
     const oids = [...new Set(ids.map((x) => hexOf(oid(x))))].map(oid);
     const none = { own: 0, pulled: 0, more: false, job: null, pulledByBoard: new Map() };
     if (!oids.length) return none;
-    if (!this.ready()) return { ...none, more: true, job: await this.queueRecords(boardId, oids, session, actor) };
+    if (!this.ready() && this.jobsReady()) return { ...none, more: true, job: await this.queueRecords(boardId, oids, session, actor) };
     const limit = this.limits.immediate;
     const inbound = await this.links.find({ toRecordId: { $in: oids } }, { session, limit: limit + 1, projection: { _id: 1, fromRecordId: 1, fromBoardId: 1, columnKey: 1, toRecordId: 1, toBoardId: 1 } }).toArray();
     const ownCount = inbound.length > limit ? 0 : await this.links.countDocuments({ fromRecordId: { $in: oids } }, { session, limit: limit + 1 - inbound.length });
+    if (inbound.length + ownCount > limit && !this.jobsReady()) throw cleanupUnavailable();
     if (inbound.length + ownCount > limit) return { ...none, more: true, job: await this.queueRecords(boardId || inbound[0]?.toBoardId, oids, session, actor) };
     const own = ownCount ? (await this.links.deleteMany({ fromRecordId: { $in: oids } }, { session })).deletedCount : 0;
     const pulled = await this.pullRows(inbound, session, { actor, summary: "Linked record deleted" });
@@ -734,7 +745,14 @@ class RecordLinkService {
   // its own: inbound (pull the board's record IDs from source cells on other boards + rows) → outbound (the board's own rows; the
   // cells went with the records) → final (inbound once more) → done. Idempotent per board. → the job (null: job collection not ready)
   async onBoardDeleted(boardId, { session = null, actor = null } = {}) {
-    const run = (s) => this.queue("board", { boardId: oid(boardId) }, LC.jobKey.board(boardId), s, actor);
+    const run = async (s) => {
+      if (!this.jobsReady()) { // M-6: no job possible → proceed only when nothing links to or from the board
+        const any = await this.links.findOne({ $or: [{ toBoardId: oid(boardId) }, { fromBoardId: oid(boardId) }] }, { session: s, projection: { _id: 1 } });
+        if (any) throw cleanupUnavailable();
+        return null;
+      }
+      return this.queue("board", { boardId: oid(boardId) }, LC.jobKey.board(boardId), s, actor);
+    };
     return session ? run(session) : this.write(run);
   }
 
@@ -745,8 +763,9 @@ class RecordLinkService {
     if (session) {
       const filter = { fromBoardId: oid(boardId), columnKey };
       const queueIt = async () => ({ rows: 0, job: await this.queue("column", { boardId: oid(boardId), columnKey }, LC.jobKey.column(boardId, columnKey), session, actor) });
-      if (!this.ready()) return queueIt();
+      if (!this.ready() && this.jobsReady()) return queueIt();
       const n = await this.links.countDocuments(filter, { session, limit: this.limits.immediate + 1 });
+      if (n > this.limits.immediate && !this.jobsReady()) throw cleanupUnavailable(); // M-6
       if (n > this.limits.immediate) return queueIt();
       return { rows: n ? (await this.links.deleteMany(filter, { session })).deletedCount : 0, job: null };
     }
