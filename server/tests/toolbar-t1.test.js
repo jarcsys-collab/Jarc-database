@@ -286,7 +286,7 @@ describe("T1: toolbar markup", () => {
     assert.match(person, /<span class="person-avatar">Me<\/span>/);
     const hide = html.match(/<button[^>]*data-action="column-picker"[^>]*>[\s\S]*?<\/button>/)[0];
     assert.match(hide, /aria-label="Hide columns, 3 hidden"/);
-    assert.match(hide, /> Hide<small class="tool-count" aria-hidden="true">3<\/small>/);
+    assert.match(hide, /<span class="tool-label">Hide<\/span><small class="tool-count" aria-hidden="true">3<\/small>/); // T3: the label is its own span (it collapses to the icon on narrow screens)
     assert.equal(m.visibleRows.length, 2, "2 records show, and no badge says 2");
     assert.doesNotMatch(filter + person + hide, />2</);
     // Chips: one per top-level condition, then Clear all.

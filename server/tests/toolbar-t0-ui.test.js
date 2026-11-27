@@ -101,7 +101,7 @@ describe("T0 toolbar fixes (real app, headless browser)", { skip: BROWSER ? fals
     await b.evaluate("document.querySelector('th[data-column-key=serial] [data-action=column-menu]').click()"); await sleep(150);
     assert.equal(await click("[data-action=clear-sort]"), true, "Clear sort in the column menu");
     assert.ok(await b.waitFor(`!document.querySelector('${sortSel} .tool-count')`, 3000), "cleared: no badge");
-    assert.equal(await b.evaluate(`document.querySelector('${sortSel}').hasAttribute('aria-label')`), false);
+    assert.equal(await b.evaluate(`document.querySelector('${sortSel}').getAttribute('aria-label')`), "Sort", "T3: just its name (its label can collapse to the icon)");
     assert.equal(await b.evaluate(`document.querySelector('${sortSel}').classList.contains('active')`), false);
     assert.equal(await b.evaluate("document.querySelector('[data-action=view-filter]').hasAttribute('role')"), false, "the Filter ▾ (advanced filters) is a plain button");
   });

@@ -273,8 +273,12 @@ describe("T2 facets API (fake MongoDB)", () => {
     const facetCodes = await Promise.all(Array.from({ length: 45 }, () => w.facets(P.viewer, { keys: "kind" }).then((r) => r.status)));
     assert.ok(facetCodes.includes(429), "facets limited"); assert.ok(facetCodes.filter((s) => s === 200).length <= 40);
     assert.equal((await w.facets(P.member, { keys: "kind" })).status, 200, "someone else is not limited");
-    const countCodes = await Promise.all(Array.from({ length: 125 }, () => w.as(P.viewer, "GET", `/api/v1/boards/${w.board.id}/records/count`).then((r) => r.status)));
+    const counts = await Promise.all(Array.from({ length: 125 }, () => w.as(P.viewer, "GET", `/api/v1/boards/${w.board.id}/records/count`)));
+    const countCodes = counts.map((r) => r.status);
     assert.ok(countCodes.includes(429), "counts limited"); assert.ok(countCodes.filter((s) => s === 200).length <= 120);
+    // T3: a 429 says when to ask again (the browser waits 3 s and asks once more: ResourceApiAdapter.budgeted).
+    const limited = counts.find((r) => r.status === 429);
+    assert.equal(limited.headers.get("retry-after"), "3"); assert.equal(limited.body.error.code, "RATE_LIMITED");
   });
 });
 

@@ -205,7 +205,9 @@ describe("T1 toolbar (real app, headless browser)", { timeout: 240000, skip: BRO
     for (const theme of ["light", "dark"]) {
       await b.evaluate(`document.documentElement.dataset.theme = ${JSON.stringify(theme)}`); await sleep(120);
       assert.equal(await b.evaluate("document.documentElement.scrollWidth - document.documentElement.clientWidth"), 0, `${theme}: no sideways scroll`);
-      await usable('.board-tools [data-menu="people"]', "!!document.querySelector('.person-filter-menu')", `${theme}: Person`, { click: "touch" });
+      // T3: under 620 px Person is an item of ⋯ (the toolbar keeps New, Search, Filter, Sort and ⋯).
+      await press('.board-tools [data-action="view-overflow"]', `${theme}: ⋯`, { touch: true });
+      await usable('#overlay-root .view-overflow [data-menu="people"]', "!!document.querySelector('.person-filter-menu')", `${theme}: Person (from ⋯)`, { click: "touch" });
       await usable('.board-tools [data-menu="filter"]', "!!document.querySelector('.quick-filter-panel')", `${theme}: Filter`, { click: "touch" });
       await press('.board-tools [data-action="view-filter"]', `${theme}: ▾`, { touch: true });
       assert.ok(await b.waitFor("!!document.querySelector('form.view-filter-panel.is-sheet')", 3000), "a bottom sheet");

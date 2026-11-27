@@ -192,10 +192,12 @@ describe("T0: toolbar state", () => {
     const m = await boardModel(loadBrowser().window);
     let button = sortButton(markup(m));
     assert.ok(button, "the Sort button is there");
-    assert.doesNotMatch(button, /tool-count|class="tool-button active"|aria-label=/, "no sort: no badge");
+    // T3: the Sort button always has a name (aria-label "Sort"): its label can collapse to an icon on narrow screens.
+    assert.doesNotMatch(button, /tool-count|class="[^"]*\bactive\b|aria-label="Sort, /, "no sort: no badge");
+    assert.match(button, /aria-label="Sort"/);
     m.sortKey = "serial"; m.sortDirection = "asc"; m.manualSort = false;
     button = sortButton(markup(m));
-    assert.match(button, /class="tool-button active"/);
+    assert.match(button, /class="tool-button sort-button active"/);
     assert.match(button, /aria-label="Sort, 1 active"/);
     assert.match(button, /<small class="tool-count" aria-hidden="true">1<\/small>/);
     m.viewOrderBy = [{ key: "status", dir: "asc" }, { key: "serial", dir: "desc" }];
