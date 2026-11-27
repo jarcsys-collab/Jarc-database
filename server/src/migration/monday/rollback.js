@@ -61,6 +61,12 @@ async function planRollback(db, plan) {
 // recordLinks (optional, D8 / doc 25 §19.4 row 11): a RecordLinkService on the same database, passed only where Connect is on. JARC
 // Connect cells may link migrated records (monday relations themselves are text): inbound links to the records removed in a batch
 // are pulled in that batch's transaction (≤ the immediate limit, else a durable records job). Absent: exactly as before.
+// Why no caller passes it yet (review 30 M-5): executeRollback has no CLI on this branch (only tests call it) and refuses the
+// production target outright (below), so it never runs where Connect could be on. Boards are removed with removeAll, not
+// onBoardDeleted: every record of a removed board went through cleanupInbound first (its own rows + every inbound link), so a board
+// job would find nothing left. WHEN THE ROLLBACK CLI LANDS it must pass the app's RecordLinkService whenever
+// JARC_FEATURE_CONNECT_BOARDS is on for the target (and stop if its readiness check fails), or the removed records' links stay
+// behind as I3 / I4 drift for --verify.
 async function executeRollback({ client, target, plan, planDigest, approval, storage = null, now = () => new Date(), recordLinks = null }) {
   if (require("./production-target").isVerifiedProductionTarget(target)) throw new MigrationLockedError("Rollback in production is disabled in this phase.");
   if (!isVerifiedTarget(target)) throw new MigrationError("MIGRATION_TARGET_UNVERIFIED", "The target was not verified as a permitted local test database.");
