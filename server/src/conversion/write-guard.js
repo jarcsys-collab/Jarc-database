@@ -23,6 +23,7 @@
 //    checked by the server ({ $expr: { $lt: ["$$NOW", deadline] } }), so a write validated against a pre-lock board can't
 //    commit long after the lock even on a path without the counter (imports, monday.com sync). The engine waits
 //    GRACE_MS ≥ FENCE_MS + MAX_CLOCK_SKEW_MS + COMMIT_SLACK_MS after the lock before its first read.
+const { AsyncLocalStorage } = require("node:async_hooks");
 const { ObjectId } = require("mongodb");
 const { COLLECTIONS } = require("../db/bootstrap");
 const { checkValue, hasValue, isMultiColumn, valueList } = require("../domain/board-schema");
@@ -133,8 +134,8 @@ function prepareNewRecords(board, rawValueSets) {
 const boardQueues = new Map();
 const QUEUE_MAX_WAIT_MS = 3000, QUEUE_CONCURRENCY = 1;
 // source ("record" | "batch" | "engine"): who waits, for the split metrics queue.waitBy / queue.timeoutsBy (other → "other").
-async function onBoardQueue(boardId, fn, { maxWaitMs = QUEUE_MAX_WAIT_MS, concurrency = QUEUE_CONCURRENCY, source = null } = {}) {
-  const key = String(boardId);
+// One turn of a board's queue (no scope handling; onBoardQueue / onBoards below are the public entries).
+async function queueTurn(key, fn, { maxWaitMs = QUEUE_MAX_WAIT_MS, concurrency = QUEUE_CONCURRENCY, source = null } = {}) {
   let q = boardQueues.get(key);
   if (!q) { q = { active: 0, waiting: [] }; boardQueues.set(key, q); }
   const queuedAt = performance.now();
@@ -157,6 +158,43 @@ async function onBoardQueue(boardId, fn, { maxWaitMs = QUEUE_MAX_WAIT_MS, concur
     if (!q.active && !q.waiting.length && boardQueues.get(key) === q) boardQueues.delete(key);
   }
 }
+
+// The gate contract (JARC-Column-System-Plan/25 §20.5; Connect's RecordLinkService({ gate }) plugs into it):
+//   (1) Re-entrant: the boards an operation holds are its context (AsyncLocalStorage, set only around the gate's callback and
+//       only while it runs). onBoardQueue(b) / onBoards([...]) for boards it already holds run fn directly: no second queue
+//       call, no wait, no metric.
+//   (2) Lock order: an operation that needs several boards takes them all up front with onBoards, in ascending board _id
+//       (24-char lowercase hex strings compare like the ObjectIds). Asking for a board outside the held scope throws
+//       GateScopeError at once and never waits (that is what could deadlock two operations holding A→B and B→A).
+//   (3) fn runs exactly once. A queue wait past maxWaitMs still proceeds (MongoDB decides; the queue is performance only).
+const heldBoards = new AsyncLocalStorage();
+class GateScopeError extends Error {
+  constructor(asked, held) { super("A board outside this operation's scope was requested inside the board gate."); this.name = "GateScopeError"; this.code = "GATE_SCOPE"; this.asked = asked; this.held = held; }
+}
+const boardKeyOf = (id) => (id && typeof id.toHexString === "function" ? id.toHexString() : String(id));
+// The boards the current operation holds (keys), or null outside the gate.
+function heldScope() { const s = heldBoards.getStore(); return s && s.active ? s : null; }
+const heldBoardIds = () => { const s = heldScope(); return s ? [...s.boards] : []; };
+async function withinScope(keys, fn) {
+  const scope = { boards: new Set(keys), active: true };
+  try { return await heldBoards.run(scope, fn); } finally { scope.active = false; }
+}
+// Several boards for one operation: deduplicated, taken in ascending _id, then fn once with all of them held.
+async function onBoards(boardIds, fn, opts = {}) {
+  const keys = [...new Set((boardIds || []).map(boardKeyOf))].sort();
+  if (!keys.length) throw new TypeError("onBoards needs at least one board.");
+  const held = heldScope();
+  if (held) {
+    const outside = keys.filter((k) => !held.boards.has(k));
+    if (outside.length) throw new GateScopeError(outside, [...held.boards]);
+    return fn();
+  }
+  const take = (i) => (i === keys.length ? withinScope(keys, fn) : queueTurn(keys[i], () => take(i + 1), opts));
+  return take(0);
+}
+async function onBoardQueue(boardId, fn, opts = {}) { return onBoards([boardId], fn, opts); }
+// The gate object Connect's RecordLinkService takes ({ gate }): called with a board hex ID, runs fn exactly once.
+const boardGate = Object.freeze({ onBoard: (boardId, fn, opts) => onBoardQueue(boardId, fn, opts), onBoards, held: heldBoardIds });
 
 // The counter bump (O9), inside the caller's transaction: one update of the board for every key the write changes,
 // conditional on none of them being locked. Refused → 409 COLUMN_CONVERTING (or 404 when the board is gone). Collections
@@ -268,7 +306,7 @@ class GuardedRecordWriter {
 
 module.exports = {
   FENCE_MS, MAX_CLOCK_SKEW_MS, COMMIT_SLACK_MS, MIN_GRACE_MS, FROZEN_FIELDS, CONVERSION_JOBS, MAX_PENDING_DEFAULTS,
-  onBoardQueue, QUEUE_MAX_WAIT_MS, QUEUE_CONCURRENCY, lockOf, lockedKeys, columnWrites, keysOf, createdKeys, countedKeys, changedKeys, sameCell, NEVER_CONVERTED_TYPES, defaultFor, typeName, convertingMessage, frozenDefinition,
+  onBoardQueue, onBoards, boardGate, GateScopeError, heldBoardIds, QUEUE_MAX_WAIT_MS, QUEUE_CONCURRENCY, lockOf, lockedKeys, columnWrites, keysOf, createdKeys, countedKeys, changedKeys, sameCell, NEVER_CONVERTED_TYPES, defaultFor, typeName, convertingMessage, frozenDefinition,
   assertColumnsWritable, assertValuesWritable, prepareNewRecords, countColumnWrites, notePendingDefaults, assertBoardUnlocked, assertSchemaWritable,
   fenceDeadline, fenced, beforeDeadline, GuardedRecordWriter
 };
