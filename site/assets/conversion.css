@@ -19,5 +19,7 @@
 .conversion-progress span { display: block; height: 100%; width: 0; background: var(--accent); transition: width .3s ease; }
 .conversion-status[data-state="failed"] { border-color: var(--danger, #c53030); }
 .conversion-status[data-state="paused"] { border-color: var(--warning, #b7791f); }
+/* O10: a record created during the conversion of a column with a default (the server writes it when the conversion ends). */
+.cell-pending-default { color: var(--muted); font-style: italic; font-size: var(--fs-sm, 13px); white-space: nowrap; }
 @media (prefers-reduced-motion: reduce) { .conversion-progress span { transition: none; } }
 @media (max-width: 560px) { .conversion-status { grid-template-columns: 1fr; bottom: 12px; } }
