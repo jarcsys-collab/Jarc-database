@@ -139,7 +139,7 @@ class ConversionPanel {
     if (j.state === "cancelled") { this.view.toast(`Conversion of “${label}” cancelled · original values restored${j.conflicts ? ` · ${this.n(j.conflicts)} record${j.conflicts === 1 ? "" : "s"} need a look` : ""}`, true); return; }
     if (j.state === "blocked") {
       const stale = j.reasons?.PREVIEW_STALE;
-      if (stale) this.message(`“${label}” wasn't converted`, "Values in this column changed after you checked them (or records were added), so nothing was converted. Check the column again to see the current counts.");
+      if (stale) this.message(`“${label}” wasn't converted`, "Values in this column were changed after the conversion started (by something that doesn't respect the conversion lock), so nothing was converted. Check the column again to see the current counts.");
       else this.view.showConversionRefused({ column: label, target: to, details: StorageError.conversionDetails({ incompatible: j.counts?.unresolved, lossy: j.reasons, examples: j.examples, total: j.counts?.total }) });
       return;
     }

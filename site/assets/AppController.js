@@ -2302,6 +2302,7 @@ class AppController {
   openCell(button){
     const id=this.model.idOf(button.dataset.id), field=button.dataset.field, row=this.model.rows.find((r)=>r.id===id), column=this.model.board.columns.find((c)=>c.key===field);
     if(!row||!column)return;
+    if(this.convertingCell(column))return;
     if(column.type==="checkbox"){this.model.updateCell(id,field,!row[field]);this.patchCell(id,field,true);return;}
     if(column.type==="files"){button.scrollIntoView({block:"nearest",inline:"nearest"});this.openFiles(id,field);return;}
     if(column.type==="mirror"){this.view.toast(this.model.relatedAccess(field)==="restricted"?"You can't open the board this column mirrors":"Mirrored from a linked board: edit it there");return;}
@@ -2315,8 +2316,10 @@ class AppController {
     }
     this.openCellEditor(button.closest("td"),row,column);
   }
+  // A column the server is converting (G4 columnState) is read-only: say so instead of opening an editor the server would refuse.
+  convertingCell(column){if(!this.model.isConvertingColumn?.(column.key))return false;this.view.toast(`${column.label} is being converted to another type. It can be edited again when the conversion finishes.`);return true;}
   openCellEditor(td,row,column,seed=null){
-    if(!td)return;
+    if(!td||this.convertingCell(column))return;
     td.classList.add("is-editing"); td.innerHTML=this.view.cellInput(row,column);
     const input=td.querySelector(".cell-input"); input.focus();
     if(seed!==null)input.value=seed; else try{input.select();}catch{}
