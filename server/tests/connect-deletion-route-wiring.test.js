@@ -211,6 +211,9 @@ describe("C3.1-4 deletion paths through the app: wired while on, untouched while
       assert.equal(await orphans(), 0, "batch create: its rows are removed with it");
     } finally { boards.workspaceOf = real; }
     assert.equal(await db().collection("records").countDocuments({ boardId: hostId, "values.serial": { $in: ["late", "late1", "late2"] } }), 0, "the late records are removed");
+    // The board was only FAKED gone: the batch path's deleteByBoard also removed the world's two hosts, whose rows a real board
+    // delete's job would remove. Remove them here so the --verify test below sees a consistent database.
+    await db().collection(COLLECTION).deleteMany({ fromBoardId: hostId, fromRecordId: { $in: known } });
   });
 
   test("reconcile --verify reports 0 after every path above (the concurrent races are in connect-deletion-concurrency.test.js)", async () => {
