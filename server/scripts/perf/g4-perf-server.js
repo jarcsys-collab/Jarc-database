@@ -1,106 +1,77 @@
-// LOCAL PERFORMANCE HARNESS ONLY (G4 write guard). Child process started by scripts/perf/g4-guard-perf.js — never by npm
-// start/dev, never by the test suite, never against server/.env (it is not read). Runs the REAL app of one checkout
-// (--server-dir: any JARC server/ folder, e.g. the baseline authz-on-fh and the guard g4-guard-on-fh) against the isolated
-// local test MongoDB (127.0.0.1:27027 from .env.migration-test, loopback enforced) in a throwaway database, with Microsoft
-// Entra sign-in in TEST mode (an offline key set from that checkout's tests/support/entra-tokens.js; no Microsoft contact).
+// PERFORMANCE HARNESS ONLY (G4 write guard): the app under test. Started by scripts/perf/g4-guard-perf.js (local) or by
+// scripts/perf/g4-bench-supervisor.js (staging) — never by npm start/dev, never by the test suite, never against server/.env
+// (it is not read). Runs the REAL app of one checkout (--server-dir: any JARC server/ folder, e.g. the baseline authz-on-fh and
+// the guard g4-guard-on-fh) in a throwaway benchmark database, with Microsoft Entra sign-in in TEST mode (scripts/perf/
+// bench-app.js: an offline key set, no Microsoft contact, no production secret).
+//
+// Database (scripts/perf/bench-target.js): --local (default: the isolated local test MongoDB, 127.0.0.1:27027 from
+// .env.migration-test) or --uri-env <VARIABLE> --db <jarc_bench_...> [--remote-confirm <db>] with the production host and
+// database refusals described there.
 //
 // Instrumentation (no values are recorded): MongoDB command counts by name and failures by codeName / error label (driver
-// command monitoring), withTransaction calls, attempts and retries (the connection's withTransaction is wrapped), the
-// process's cpuUsage and memory. Served on /__perf/* (loopback only).
+// command monitoring), withTransaction calls, attempts and retries, the D7 write-path registry (board-queue waits, transaction
+// retries by route class, guard refusals; checkouts without it report null), the process's cpuUsage and memory. Served on
+// /__perf/*: on loopback without a token (local runs); on any other listen address or with a remote database ONLY with
+// "Authorization: Bearer <BENCH_CONTROL_TOKEN>" (at least 32 characters, required then, compared in constant time; also on
+// loopback with BENCH_REQUIRE_TOKEN=true). A wrong or missing token gets 404.
 //
 //   node scripts/perf/g4-perf-server.js --server-dir <dir> --db <jarc_perf_...> --port <n> [--conversion true]
-const fs = require("fs"), path = require("path");
+//        [--local | --uri-env <VARIABLE> [--remote-confirm <db>]] [--host 127.0.0.1|::] [--variant <name>]
+const path = require("path"), crypto = require("crypto");
+const { resolveTarget, targetArgs, redact } = require("./bench-target");
+const { buildApp, tokenSeedFor } = require("./bench-app");
 
 const args = Object.fromEntries(process.argv.slice(2).reduce((acc, a, i, all) => (a.startsWith("--") ? [...acc, [a.slice(2), all[i + 1] && !all[i + 1].startsWith("--") ? all[i + 1] : "true"]] : acc), []));
 const serverDir = path.resolve(args["server-dir"] || path.join(__dirname, "..", ".."));
-const dbName = String(args.db || "");
-if (!/^jarc_perf_[a-z0-9_]{4,60}$/.test(dbName)) throw new Error("--db must be a throwaway jarc_perf_* database.");
-const port = Number(args.port || 0);
 const conversion = args.conversion === "true";
-
-// The local test instance only (never server/.env): the URI from .env.migration-test next to this checkout.
-const ENV_FILE = path.resolve(__dirname, "..", "..", "..", ".env.migration-test");
-const uri = (/^\s*JARC_MIGRATION_TEST_MONGODB_URI\s*=\s*(\S+)/m.exec(fs.existsSync(ENV_FILE) ? fs.readFileSync(ENV_FILE, "utf8") : "") || [])[1];
-if (!uri || !/^mongodb:\/\/[^@]+@127\.0\.0\.1:27027\//.test(uri)) throw new Error("The local test MongoDB (127.0.0.1:27027, .env.migration-test) is required.");
-
-const need = (rel) => require(path.join(serverDir, rel));
-const { MongoClient } = need("node_modules/mongodb");
-const express = need("node_modules/express");
-const { createApp } = need("src/app");
-const { MongoConnection, CLIENT_OPTIONS } = need("src/db/connection");
-const { ensureDatabase } = need("src/db/bootstrap");
-const { createDataLayer } = need("src/data-layer");
-const { MemoryFileStore } = need("src/files/file-store");
-const { createEntraVerifier } = need("src/auth/entra-token");
-const { createTokenIssuer } = need("tests/support/entra-tokens");
-const { SessionClient } = need("tests/helpers");
-
-const stats = () => ({ commands: {}, failures: {}, labels: {}, tx: { calls: 0, attempts: 0, retries: 0, failed: 0, maxAttempts: 0 } });
-let counters = stats();
-const quiet = { log() {}, warn() {}, error() {} };
+const host = String(args.host || "127.0.0.1");
+const port = Number(args.port ?? process.env.PORT ?? 0);
+const variant = String(args.variant || "");
+const tArgs = targetArgs((k) => args[k]);
+if (!tArgs.uriEnv) tArgs.local = true; // the original local behaviour
+const target = resolveTarget(tArgs);
+if (tArgs.local && !/^mongodb:\/\/[^@]+@127\.0\.0\.1:27027\//.test(target.uri)) throw new Error("The local test MongoDB (127.0.0.1:27027, .env.migration-test) is required.");
+const loopbackListen = ["127.0.0.1", "localhost", "::1"].includes(host);
+const CONTROL = process.env.BENCH_CONTROL_TOKEN || "";
+const needToken = target.remote || !loopbackListen || process.env.BENCH_REQUIRE_TOKEN === "true"; // (the last: to test the token check locally)
+if (needToken && CONTROL.length < 32) throw new Error("BENCH_CONTROL_TOKEN (32+ characters) is required when listening beyond loopback or using a remote database.");
+if (conversion && target.remote && process.env.JARC_FEATURE_COLUMN_CONVERSION !== "true") throw new Error("--conversion on a remote database needs JARC_FEATURE_COLUMN_CONVERSION=true in this (staging) environment.");
+const tokenOk = (req) => {
+  if (!needToken) return true;
+  const got = Buffer.from(String(req.headers.authorization || "").replace(/^Bearer\s+/i, ""));
+  const want = Buffer.from(CONTROL);
+  return got.length === want.length && crypto.timingSafeEqual(got, want);
+};
 
 (async () => {
-  const client = new MongoClient(uri, { ...CLIENT_OPTIONS, appName: "jarc-perf-harness", monitorCommands: true });
-  client.on("commandStarted", (e) => { counters.commands[e.commandName] = (counters.commands[e.commandName] || 0) + 1; });
-  client.on("commandFailed", (e) => {
-    const f = e.failure || {};
-    const code = String(f.codeName || f.code || f.name || "error");
-    counters.failures[code] = (counters.failures[code] || 0) + 1;
-    for (const l of f.errorLabels || (f.errorLabelSet ? [...f.errorLabelSet] : [])) counters.labels[l] = (counters.labels[l] || 0) + 1;
-  });
-  await client.connect();
-  const scoped = { connect: async () => {}, close: async () => {}, db: () => client.db(dbName), startSession: (...a) => client.startSession(...a), on() {} };
-  const connection = new MongoConnection({ uri: "mongodb://127.0.0.1:27027", dbName: "jarc_database", createClient: () => scoped, logger: quiet, monitor: null });
-  await connection.connect();
-  if (connection.db.databaseName !== dbName) throw new Error("scoped database mismatch");
-  // withTransaction: calls, callback attempts (attempts > calls = retries after TransientTransactionError / commit retries).
-  const original = connection.withTransaction.bind(connection);
-  connection.withTransaction = async (fn, opts) => {
-    counters.tx.calls += 1;
-    let attempts = 0;
-    try {
-      return await original(async (session) => { attempts += 1; counters.tx.attempts += 1; if (attempts > 1) counters.tx.retries += 1; return fn(session); }, opts);
-    } catch (error) { counters.tx.failed += 1; throw error; } finally { counters.tx.maxAttempts = Math.max(counters.tx.maxAttempts, attempts); }
-  };
-  await ensureDatabase(connection.db);
-  const issuer = await createTokenIssuer();
-  const dataLayer = createDataLayer({ connection, logger: quiet, fileStore: new MemoryFileStore(), environment: "test", columnConversion: () => conversion });
-  // The API-token key must be the same in every server process of one run (a fresh process per repetition), or the token
-  // issued at seeding stops working after the first repetition. Derived from the throwaway database name; local only.
-  const KEY = require("crypto").createHash("sha256").update(`jarc-perf-token-key:${dbName}`).digest();
-  const app = createApp({ dataLayer, auth: { mode: "entra", entra: issuer.config, verify: createEntraVerifier({ ...issuer.config, keySet: issuer.keySet }) }, environment: "test", enableDevStateApi: false, logger: quiet, apiTokens: { key: KEY, issuePerHour: 100000, maxActive: 100000, perMinute: 1000000 } });
-  const conversions = dataLayer.services.conversions || null;
-  if (conversions && conversion) {
-    const { ensureConversionCollections } = need("src/conversion/collections");
-    await ensureConversionCollections(connection.db);
-    conversions.switch = () => true;
-    // Production pacing (opsPerSecond 150, pauses) and the real batch size; a short grace (test-only flag) so the run is short.
-    conversions.engine.options = { ...conversions.engine.options, allowShortGrace: true, graceMs: 300 };
-    conversions.ready = null;
-    conversions.startWorker({ intervalMs: 1000 });
-  }
-  dataLayer.services.importJobs?.startWorker?.();
+  const express = require(path.join(serverDir, "node_modules/express"));
+  const built = await buildApp({ serverDir, uri: target.uri, dbName: target.db, conversion, tokenSeed: tokenSeedFor(target) });
+  const { app } = built;
 
   const outer = express();
-  outer.get("/__perf/stats", (req, res) => res.json({ pid: process.pid, cpu: process.cpuUsage(), memory: process.memoryUsage(), hr: Number(process.hrtime.bigint() / 1000n), counters }));
-  outer.post("/__perf/reset", (req, res) => { counters = stats(); res.json({ ok: true }); });
+  const perf = express.Router();
+  perf.use((req, res, next) => (tokenOk(req) ? next() : res.status(404).end()));
+  perf.get("/stats", (req, res) => res.json({ pid: process.pid, variant, cpu: process.cpuUsage(), memory: process.memoryUsage(), hr: Number(process.hrtime.bigint() / 1000n), counters: built.state.counters, writes: built.writeMetrics ? built.writeMetrics.snapshot() : null }));
+  perf.post("/reset", (req, res) => { built.resetCounters(); res.json({ ok: true }); });
   let session = null;
-  outer.get("/__perf/session", async (req, res) => res.json(session));
+  perf.get("/session", (req, res) => res.json(session));
+  // Staging: ask the supervisor for a fresh process of another (or the same) variant. This process then exits.
+  perf.post("/switch", express.json(), (req, res) => {
+    const next = String(req.body?.variant || "");
+    if (!process.send) return res.status(409).json({ error: "not supervised" });
+    if (!/^[a-z0-9-]{1,20}$/.test(next)) return res.status(400).json({ error: "variant" });
+    res.status(202).json({ ok: true, from: { pid: process.pid, variant } });
+    setTimeout(() => process.send({ switch: next }), 100);
+  });
+  outer.use("/__perf", perf);
   outer.use((req, res, next) => app(req, res, next));
-  const server = await new Promise((resolve) => { const s = outer.listen(port, "127.0.0.1", () => resolve(s)); });
+  const server = await new Promise((resolve, reject) => { const s = outer.listen(port, host, () => resolve(s)); s.once("error", reject); });
   server.keepAliveTimeout = 30000; server.headersTimeout = 31000;
-  const url = `http://127.0.0.1:${server.address().port}`;
+  const own = `http://${loopbackListen ? host : "127.0.0.1"}:${server.address().port}`;
+  session = { ...(await built.signInAdmin(own)), url: own, conversion, variant, pid: process.pid, startedAt: new Date().toISOString() };
+  process.stdout.write(`READY ${own}\n`);
 
-  // One synthetic JARC administrator (test key set), signed in like a browser; and one read-only API token for the token API.
-  const admin = issuer.person("Perf Admin", { admin: true });
-  const browser = new SessionClient(url, issuer.config.appOrigin);
-  const signed = await browser.signIn(admin);
-  if (signed.status !== 201) throw new Error(`sign-in failed ${signed.status}`);
-  if (dataLayer.services.apiTokens) dataLayer.services.apiTokens.adminObjectIds = Object.freeze([admin.oid.toLowerCase()]);
-  session = { url, origin: issuer.config.appOrigin, cookie: [...browser.cookies].map(([k, v]) => `${k}=${v}`).join("; "), csrf: browser.csrf, conversion };
-  process.stdout.write(`READY ${url}\n`);
-
-  const stop = async () => { conversions?.stopWorker?.(); dataLayer.services.importJobs?.stopWorker?.(); app.locals.realtime?.closeAll?.(); server.close(); await client.close().catch(() => {}); process.exit(0); };
+  const stop = async () => { server.close(); await built.close(); process.exit(0); };
   process.on("SIGTERM", stop); process.on("SIGINT", stop);
   process.on("message", (m) => { if (m === "stop") stop(); });
-})().catch((error) => { process.stderr.write(`perf server failed: ${error?.stack || error}\n`); process.exit(1); });
+})().catch((error) => { process.stderr.write(`perf server failed: ${redact(error?.stack || error)}\n`); process.exit(1); });
