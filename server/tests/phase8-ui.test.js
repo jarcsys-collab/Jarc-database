@@ -185,9 +185,9 @@ describe("Phase 8: groups, toolbar menus and record updates (real app)", { skip:
     assert.ok(lum(dark) < 80, `dark menu (${dark})`);
     assert.ok(lum(await ana.evaluate("getComputedStyle(document.querySelector('.toolbar-menu-popover button')).color")) > 150, "light text on dark");
     assert.ok(await ana.waitFor("document.activeElement?.closest('.toolbar-menu-popover') !== null && !!document.activeElement.closest('.toolbar-menu-popover')", 3000), "focus moves into the menu");
-    // T2 replaced this menu with the Quick filters panel, whose first column is Show (All / My records / …) after its header
-    // buttons: from "All records", the arrow keys move through the choices as before.
-    await ana.evaluate("document.querySelector('.quick-filter-panel [data-action=qf-show][data-value=all]').focus()");
+    // T2 replaced this menu with the Quick filters panel: focus starts on its first choice, Show → All records (the app puts it
+    // there; the test doesn't), and the arrow keys move through the choices as before.
+    assert.equal(await ana.evaluate("document.activeElement?.matches('.quick-filter-panel [data-action=qf-show][data-value=all]')"), true, "focus starts on All records");
     await ana.key("ArrowDown");
     assert.equal(await ana.evaluate("document.activeElement.textContent"), "My records");
     await ana.key("Enter");

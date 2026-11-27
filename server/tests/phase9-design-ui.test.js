@@ -55,8 +55,10 @@ describe("Phase 9: design system and compact UI (real app)", { skip: BROWSER ? f
     assert.ok(await b.waitFor("!!document.querySelector('.toolbar-menu-popover')", 3000));
     // T2: the Quick filters panel: Show, then each column with its values.
     const sections = await b.evaluate("[...document.querySelectorAll('.quick-filter-panel .quick-col-head strong')].map((s) => s.textContent.trim())");
-    assert.equal(sections[0], "Show"); assert.ok(sections.length > 2, JSON.stringify(sections));
-    await click('.quick-filter-panel [data-action=qf-value][data-value="Done"]');
+    // Exactly: Show, then the board's columns by kind (labels, people, dates, then text), each once (FilterValues.quickColumns).
+    assert.deepEqual(sections, ["Show", "Status", "Owner", "Due date", "Item", "Notes"]);
+    assert.deepEqual(await b.evaluate("[...document.querySelectorAll('.quick-filter-panel .quick-col-show [data-action=qf-show]')].map((x) => x.textContent.trim())"), ["All records", "My records", "Due soon", "Recently updated"], "Show offers what the Filter menu offered");
+    await click('.quick-filter-panel [data-action=qf-value][data-key="status"][data-value="Done"]');
     assert.ok(await b.waitFor("document.querySelectorAll('tr[data-record-context]').length === 3 && /1/.test(document.querySelector('[data-menu=filter] .tool-count')?.textContent || '')", 3000), "filtered, with an active count");
     await b.waitFor("!!document.querySelector('[data-action=qf-clear-all]')", 3000); // the panel stays open after a choice
     await click("[data-action=qf-clear-all]");

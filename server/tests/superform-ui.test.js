@@ -115,8 +115,9 @@ describe("guided forms in the app (real app, headless browser)", { skip: BROWSER
     // Every forms-list request takes 800 ms and is counted (the page's own adapter, in this browser only).
     await b.evaluate(`(() => { window.__formLists = 0; const real = ResourceApiAdapter.prototype.request; ResourceApiAdapter.prototype.request = function (m, p, ...rest) { if (m === "GET" && String(p).endsWith("/forms")) { window.__formLists += 1; return new Promise((ok) => setTimeout(ok, 800)).then(() => real.call(this, m, p, ...rest)); } return real.call(this, m, p, ...rest); }; })()`);
     const at = async (cond, max = 5000) => b.evaluate(`new Promise((res) => { const t0 = performance.now(); const tick = () => { if (${cond}) return res(performance.now() - t0); if (performance.now() - t0 > ${max}) return res(null); requestAnimationFrame(tick); }; tick(); })`);
-    // Three quick Forms clicks (as if the item were clicked three times before the list arrives).
-    await b.evaluate("(() => { for (let i = 0; i < 3; i += 1) { const el = document.createElement('button'); el.dataset.action = 'form-menu'; document.querySelector('#app').append(el); el.click(); el.remove(); } })()");
+    // Three quick Forms clicks before the list arrives, each on the REAL Forms item of the board's ⋯ menu (⋯ is opened again
+    // whenever the Forms window replaced it).
+    await b.evaluate(`(() => { for (let i = 0; i < 3; i += 1) ${FORMS_MENU}; })()`);
     const shown = await at("!!document.querySelector('.forms-menu .forms-menu-loading')", 300);
     assert.ok(shown !== null, "the menu is on screen with a loading line before the list arrives");
     assert.ok(await at(`[...document.querySelectorAll('.forms-menu [data-action=form-fill]')].some((x) => x.textContent.includes(${JSON.stringify(NATIVE.name)}))`, 5000) !== null, "the list replaces it");

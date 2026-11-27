@@ -153,7 +153,7 @@ class QuickFilters {
       const on = !x.truncated && (chosen.includes(x.value) || (x.value === "@me" && chosen.includes("@me"))), n = this.countText(column.key, x.value, x.truncated), zero = n === "0" && !on;
       const long = x.text.length > QuickFilters.LABEL_MAX || x.truncated ? ` title="${this.attr(x.truncated ? `${this.shortLabel(x.text)} — too long to choose here: use Advanced filters (contains)` : x.text)}"` : "";
       const off = !editable || x.truncated;
-      return `<button type="button" role="checkbox" aria-checked="${on}" class="quick-value${on ? " is-on" : ""}${zero ? " is-zero" : ""}${x.truncated ? " is-truncated" : ""}"${first && !j && !x.truncated ? " autofocus" : ""}${long} data-action="qf-value" data-key="${this.attr(column.key)}" data-value="${this.attr(x.value)}"${off ? ' disabled aria-disabled="true"' : ""}><span class="quick-value-label">${x.label}</span><span class="quick-count" aria-label="${n ? `${n} records` : ""}">${this.esc(n)}</span></button>`;
+      return `<button type="button" role="checkbox" aria-checked="${on}" class="quick-value${on ? " is-on" : ""}${zero ? " is-zero" : ""}${x.truncated ? " is-truncated" : ""}"${first && !j && !x.truncated && !editable ? " autofocus" : ""}${long} data-action="qf-value" data-key="${this.attr(column.key)}" data-value="${this.attr(x.value)}"${off ? ' disabled aria-disabled="true"' : ""}><span class="quick-value-label">${x.label}</span><span class="quick-count" aria-label="${n ? `${n} records` : ""}">${this.esc(n)}</span></button>`;
     }).join("");
     const label = this.esc(column.label || column.key);
     return `<section class="quick-col" data-key="${this.attr(column.key)}" aria-label="${this.attr(column.label || column.key)}">
@@ -168,7 +168,9 @@ class QuickFilters {
   showHtml(editable) {
     const m = this.model, show = m.quickShow ?? m.quickFilter;
     const opts = [["all", "All records"], ["mine", "My records"], ["due", "Due soon"], ["recent", "Recently updated"]].filter(([v]) => v === "all" || v === "recent" || (v === "mine" ? m.ownerColumn : m.dueColumn?.()));
-    return `<section class="quick-col quick-col-show" data-key="" aria-label="Show"><header class="quick-col-head"><strong>Show</strong></header><div class="quick-values" role="radiogroup" aria-label="Show">${opts.map(([v, t]) => `<button type="button" role="radio" aria-checked="${show === v}" class="quick-value${show === v ? " is-on" : ""}" data-action="qf-show" data-value="${v}"${editable ? "" : ' disabled aria-disabled="true"'}><span class="quick-value-label">${t}</span></button>`).join("")}</div></section>`;
+    // Focus starts here, on the chosen Show option (the panel's first column), as it started in the Filter menu before T2: the arrow
+    // keys then move through the choices (review 12: phase8-ui no longer moves focus itself).
+    return `<section class="quick-col quick-col-show" data-key="" aria-label="Show"><header class="quick-col-head"><strong>Show</strong></header><div class="quick-values" role="radiogroup" aria-label="Show">${opts.map(([v, t]) => `<button type="button" role="radio" aria-checked="${show === v}" class="quick-value${show === v ? " is-on" : ""}"${show === v && editable ? " autofocus" : ""} data-action="qf-show" data-value="${v}"${editable ? "" : ' disabled aria-disabled="true"'}><span class="quick-value-label">${t}</span></button>`).join("")}</div></section>`;
   }
   headHtml() {
     const m = this.model, src = this.result?.source, server = src === "server" || src === "search" || (src === "pending" && m.serverView);
@@ -206,7 +208,7 @@ class QuickFilters {
   html() {
     const m = this.model, editable = m.quickEditable !== false;
     const cols = this.columns();
-    // Focus starts on the first column's first value (enhanceOverlay focuses [autofocus]).
+    // Focus starts on the chosen Show option (enhanceOverlay focuses [autofocus]); read-only, on the first column's first value.
     return `${this.headHtml()}${this.chooserHtml()}<div class="quick-cols">${this.showHtml(editable)}${cols.map((c, i) => this.columnHtml(c, editable, i === 0)).join("")}</div>`;
   }
   open() {
