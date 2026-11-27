@@ -4,6 +4,7 @@
 //   /api/v1/*  → JSON API (unknown paths → JSON 404, never index.html)
 //   /*         → the existing static frontend in site/ (same origin, so no CORS)
 //   /boards/:id → the same page (a direct board link; GET only)
+const crypto = require("crypto");
 const fs = require("fs");
 const path = require("path");
 const express = require("express");
@@ -74,6 +75,20 @@ const EMPLOYEES_LINK_PATH = /^\/admin\/employees(?:\/(?:active|all|disabled|gues
 // Case-insensitive like Express routing, so /RECORDS/…/ACCESS can't reach the P3 handlers past this parser.
 const EMPLOYEE_P3_WRITE_PATH = /^\/[^/]+\/records\/[^/]+\/(?:access|end-sessions|memberships(?:\/[^/]+)?)\/?$/i;
 const rootRelative = (html) => html.replace(/(\s(?:href|src))="assets\//g, '$1="/assets/');
+// Content-versioned script and stylesheet URLs (Microsoft sign-in mode, i.e. production): assets/AppView.js becomes
+// assets/AppView.js?v=<first 10 hex of the file's SHA-256>. Assets are served with max-age=0 and revalidated, but a browser
+// can still reuse its copy without asking (back/forward, restored tabs) and an unchanged URL can then mix an old AppView.js or
+// ui-foundation.css into a new page. A changed file now has a new URL, so a page served after a deploy only loads the files
+// it was built with; unchanged files keep their URL and cache. Fonts are left alone (the stylesheets name them unversioned
+// and a preload must match that URL). An already open tab still runs the code it loaded until it is reloaded.
+const ASSET_REF = /(\s(?:href|src))="(assets\/[^"?#]+\.(?:js|css))"/g;
+function versionAssets(html, siteDir) {
+  return html.replace(ASSET_REF, (match, attr, url) => {
+    let v = null;
+    try { v = crypto.createHash("sha256").update(fs.readFileSync(path.join(siteDir, url))).digest("hex").slice(0, 10); } catch { v = null; }
+    return v ? `${attr}="${url}?v=${v}"` : match;
+  });
+}
 
 // An optional feature not stated is off in production and on elsewhere.
 const resolveFeatures = (features = {}, environment = "development") => { const on = (name) => (typeof features[name] === "boolean" ? features[name] : environment !== "production"); return Object.freeze({ nativeForms: on("nativeForms"), spreadsheetImports: on("spreadsheetImports"), personalViews: on("personalViews"), connectBoards: on("connectBoards") }); };
@@ -272,7 +287,7 @@ function createApp({ securityHeadersOptions = {}, employees: employeesOption = n
 
   let boardLinkHtml = null;
   if (auth) {
-    const indexHtml = resourceModeIndex(siteDir);
+    const indexHtml = versionAssets(resourceModeIndex(siteDir), siteDir);
     boardLinkHtml = rootRelative(indexHtml);
     app.get(["/", "/index.html"], (req, res) => res.set("Cache-Control", "no-cache").type("html").send(indexHtml));
   }

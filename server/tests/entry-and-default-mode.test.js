@@ -27,7 +27,7 @@ describe("Server: default storage mode in index.html", () => {
       assert.equal(res.headers.get("cache-control"), "no-cache");
       const html = await res.text();
       assert.equal(metaOf(html), "resource", p);
-      assert.ok(html.includes('src="assets/StorageService.js"'), "the rest of the page is unchanged");
+      assert.match(html, /src="assets\/StorageService\.js\?v=[0-9a-f]{10}"/, "the rest of the page is unchanged (scripts and stylesheets content-versioned)");
     }
     assert.equal((await fetch(`${entra.url}/assets/StorageService.js`)).status, 200, "assets still served");
   });

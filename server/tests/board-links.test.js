@@ -23,11 +23,29 @@ describe("Server: /boards/{boardId} serves the app (Microsoft sign-in configured
     const html = await res.text();
     assert.match(html, /<meta name="jarc-storage-default" content="resource">/);
     assert.doesNotMatch(html, /(href|src)="assets\//, "no page-relative asset (it would resolve under /boards/)");
-    assert.match(html, /<script src="\/assets\/AppController\.js"><\/script>/);
-    assert.match(html, /href="\/assets\/styles\.css"/);
+    assert.match(html, /<script src="\/assets\/AppController\.js\?v=[0-9a-f]{10}"><\/script>/);
+    assert.match(html, /href="\/assets\/styles\.css\?v=[0-9a-f]{10}"/);
     assert.match(html, /href="\/assets\/fonts\/poppins-latin-400-normal\.woff2"/);
     // Every asset the link page names really loads from there.
     for (const asset of [...html.matchAll(/(?:href|src)="(\/assets\/[^"]+)"/g)].map((m) => m[1])) assert.equal((await get(asset)).status, 200, asset);
+  });
+
+  test("scripts and stylesheets carry their content version (?v= = the file's SHA-256), so a deploy can't mix in old copies", async () => {
+    const crypto = require("crypto"), SITE = path.resolve(__dirname, "..", "..", "site");
+    for (const page of ["/", `/boards/${BOARD}`]) {
+      const html = await (await get(page)).text();
+      const refs = [...html.matchAll(/(?:href|src)="\/?(assets\/[^"]+)"/g)].map((m) => m[1]);
+      const code = refs.filter((r) => /\.(js|css)(\?|$)/.test(r));
+      assert.ok(code.length > 20, `${page}: scripts and stylesheets listed (${code.length})`);
+      for (const ref of code) {
+        const [file, v] = ref.split("?v=");
+        assert.equal(v, crypto.createHash("sha256").update(fs.readFileSync(path.join(SITE, file))).digest("hex").slice(0, 10), `${page}: ${file} versioned by its content`);
+        const res = await get("/" + ref);
+        assert.equal(res.status, 200, ref);
+        assert.equal(await res.text(), fs.readFileSync(path.join(SITE, file), "utf8"), `${ref}: the file itself`);
+      }
+      assert.ok(refs.filter((r) => r.includes("/fonts/")).every((r) => !r.includes("?")), `${page}: font preloads unchanged (they must match the stylesheets' URLs)`);
+    }
   });
 
   test("the same page for a trailing slash, upper case and an invalid ID (the page explains it), and for HEAD", async () => {
@@ -39,7 +57,7 @@ describe("Server: /boards/{boardId} serves the app (Microsoft sign-in configured
 
   test("/ and /index.html are unchanged (assets stay page-relative there)", async () => {
     const html = await (await get("/")).text();
-    assert.match(html, /<script src="assets\/AppController\.js"><\/script>/);
+    assert.match(html, /<script src="assets\/AppController\.js\?v=[0-9a-f]{10}"><\/script>/);
     assert.equal(await (await get("/index.html")).text(), html);
   });
 
