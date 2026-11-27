@@ -79,14 +79,15 @@ function counting(data, { failUsers = () => false } = {}) {
   };
 }
 
-async function world({ policy = "role_based", betaOpenEditing = false, accountMode = "off", accounts, apiAdmins = null, employeesAdmins = [], failUsers, logger = silent, features } = {}) {
+async function world({ policy = "role_based", betaOpenEditing = false, accountMode = "off", accounts, apiAdmins = null, employeesAdmins = [], failUsers, logger = silent, features, listNames = [] } = {}) {
   let t = Date.UTC(2026, 10, 26, 9, 0, 0);
   const people = directory();
   const data = jarcData(people, t, { accounts });
   const { calls, repos } = counting(data, { failUsers });
   const config = Object.defineProperty({ enabled: true, collection: COLLECTION, dbName: DB_NAME, tenantId: TENANT, viewerObjectIds: [], adminObjectIds: employeesAdmins.map((i) => people[i].user_id.toLowerCase()) }, "uri", { value: "mongodb://directory.invalid", enumerable: false });
   const employees = createEmployees({ config, createClient: () => new EmployeeFakeClient({ docs: people }), idKey: TEST_ID_KEY, now: () => t, logger: silent });
-  const access = new Access(repos, { policy, betaOpenEditing, accountMode });
+  const membersOnly = data.workspaces.filter((w) => listNames.includes(w.name)).map((w) => w._id.toHexString());
+  const access = new Access(repos, { policy, betaOpenEditing, accountMode, membersOnly });
   const index = new JarcAccessIndex({ repos, access, tenantId: TENANT.toUpperCase(), apiAdminObjectIds: apiAdmins === null ? null : apiAdmins.map((i) => people[i].user_id), employeesConfig: config, ...(features ? { features } : {}), now: () => t, logger });
   const snap = await employees.snapshot.current();
   const idOf = (i) => profileId(TEST_ID_KEY, people[i].user_id);
@@ -538,5 +539,24 @@ describe("HTTP: who may use the P2 parts", () => {
     assert.equal(res.status, 200);
     assert.match(res.headers.get("content-type"), /text\/html/);
     assert.equal((await fetch(`${app.url}/admin/employees/all/records/${idOf(0)}/other`)).status, 404, "only …/access is a page");
+  });
+});
+
+// Review EM 54 M-3: with a members-only workspace listed, shared access deletes only unlisted workspaces (a listed one needs
+// SYSTEM_ADMIN, access.js deletableWorkspace), and the index says so. EM administrators and viewers still see the listed
+// workspace's name in the index (an administrator directory; flagged for owner confirmation in EM plan 53).
+describe("EM index with a members-only workspace (EM 54 M-3)", () => {
+  test("shared access: 'Delete workspaces' is scoped to unlisted workspaces; System Admin and unlisted-only setups unchanged", async () => {
+    const listed = await world({ policy: "development_shared", listNames: ["Beta WS"] });
+    const d = await listed.detailOf(0);
+    const del = perm(d, "deleteWorkspace");
+    assert.deepEqual([del.granted, del.source, del.scope], [true, "shared", "unlisted_only"]);
+    assert.match(del.note, /members-only workspaces: deleting one needs a JARC administrator/);
+    assert.equal(wsOf(d, "Beta WS").sharedRole, null, "shared access doesn't reach the listed workspace");
+    assert.equal(wsOf(d, "Beta WS").name, "Beta WS", "documented: the index names listed workspaces to EM administrators");
+    const sys = perm(await listed.detailOf(1), "deleteWorkspace");
+    assert.deepEqual([sys.granted, sys.source, sys.scope, sys.note], [true, "system_admin", undefined, undefined]);
+    const none = perm(await (await world({ policy: "development_shared" })).detailOf(0), "deleteWorkspace");
+    assert.deepEqual([none.granted, none.source, none.scope, none.note], [true, "shared", undefined, undefined], "nothing listed: as before");
   });
 });

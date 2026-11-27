@@ -353,7 +353,9 @@ class JarcAccessIndex {
     })();
     return [
       { key: "manageWorkspaces", label: "Create workspaces", granted: sys || shared, source: sys ? "system_admin" : shared ? "shared" : null, ...(sys || shared ? {} : unknown) },
-      { key: "deleteWorkspace", label: "Delete workspaces", granted: sys || shared, source: sys ? "system_admin" : shared ? "shared" : null, ...(sys || shared ? {} : unknown) },
+      // Shared access deletes only UNLISTED workspaces: a members-only workspace needs SYSTEM_ADMIN (access.js deletableWorkspace;
+      // review EM 54 M-3), so with any workspace listed the shared grant says so.
+      { key: "deleteWorkspace", label: "Delete workspaces", granted: sys || shared, source: sys ? "system_admin" : shared ? "shared" : null, ...(sys || shared ? {} : unknown), ...(!sys && shared && this.access.membersOnlyIds?.size > 0 ? { scope: "unlisted_only", note: "Except members-only workspaces: deleting one needs a JARC administrator." } : {}) },
       adminOnly("legacyImport", "Import a legacy JARC backup"),
       this.features.mondayIntegration ? adminOnly("mondayIntegration", "Manage the monday.com integration") : { key: "mondayIntegration", label: "Manage the monday.com integration", granted: false, source: null, note: "Not available: the monday.com integration is off on this server." },
       adminOnly("systemHealth", "View System Health and the activity log"),
