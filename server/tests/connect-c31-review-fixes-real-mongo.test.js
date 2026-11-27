@@ -273,4 +273,25 @@ describe("C3.1 review fixes (local test MongoDB)", { concurrency: false }, async
     assert.equal(hex(plain._id), hex(winner._id));
     assert.equal(await col.countDocuments({ key: winner.key }), 1, "one job per key");
   });
+
+  // ---- M-3 --------------------------------------------------------------------------------------------------------------------
+  test("M-3: a retried transaction reports the same `dropped` as the first attempt (stageCells restores the value as sent)", async () => {
+    const { MongoServerError } = require("mongodb");
+    const { db, connection } = await world.fresh();
+    const { host, target } = boards();
+    const t1 = rec(target), t2 = rec(target), h = rec(host, { client: [] });
+    await db.collection("boards").insertMany([host, target]);
+    await db.collection("records").insertMany([t1, t2, h]);
+    const links = new RecordLinkService({ db, connection });
+    await links.setLinks(host, h._id, "client", [hex(t1._id), hex(t2._id)], 1);
+    await db.collection("records").deleteOne({ _id: t2._id }); // t2 gone: a kept ID that is dropped (tolerant write)
+    const values = { client: [hex(t1._id), hex(t2._id)] }, reports = [];
+    await connection.withTransaction(async (session) => {
+      const current = (await db.collection("records").findOne({ _id: h._id }, { session })).values;
+      const staged = await links.stageCells(host, [{ recordId: h._id, values, current }], { session });
+      reports.push({ dropped: staged.dropped.client || 0, value: [...values.client] });
+      if (reports.length === 1) { const e = new MongoServerError({ message: "simulated", code: 112, codeName: "WriteConflict" }); e.addErrorLabel("TransientTransactionError"); throw e; }
+    });
+    assert.deepEqual(reports, [{ dropped: 1, value: [hex(t1._id)] }, { dropped: 1, value: [hex(t1._id)] }]);
+  });
 });

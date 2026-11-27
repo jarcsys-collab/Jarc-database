@@ -70,7 +70,8 @@ const DIRECT_GATE = Object.freeze({ kind: "direct", onBoard: (_boardId, fn) => f
 const HELD = new AsyncLocalStorage();
 class GateScopeError extends Error { constructor(boardId) { super("Board not in the operation's gate scope"); this.name = "GateScopeError"; this.boardId = boardId; } }
 const REPLANS = 5;
-const ANY_BOARD = Object.freeze({ has: () => true }); // the held scope under DIRECT_GATE (a pass-through holds nothing)
+const SENT = new WeakMap(); // values object → Map(Connect key → the value as sent), for stageCells retries (M-3)
+const ANY_BOARD =Object.freeze({ has: () => true }); // the held scope under DIRECT_GATE (a pass-through holds nothing)
 
 // Canonical JSON (sorted keys) so a validator read back from the server compares equal regardless of key order.
 const canon = (v) => (Array.isArray(v) ? v.map(canon) : v && typeof v === "object" && !(v instanceof Date) ? Object.fromEntries(Object.keys(v).sort().map((k) => [k, canon(v[k])])) : v);
@@ -256,6 +257,18 @@ class RecordLinkService {
     const touched = connectColumns(board).filter((c) => writes.some((w) => has(w.values, c.key)));
     const dropped = {};
     if (!touched.length) return { dropped, ops: 0 };
+    // Review 30 M-3: the drop below rewrites w.values in place. withTransaction may run this again (a retry) with the same values
+    // object: restore the value as SENT first, so each attempt (and `dropped`) starts from the request, not from the last attempt.
+    for (const w of writes) {
+      if (!w.values || typeof w.values !== "object") continue;
+      let sent = SENT.get(w.values);
+      if (!sent) { sent = new Map(); SENT.set(w.values, sent); }
+      for (const c of touched) {
+        if (!has(w.values, c.key)) continue;
+        if (sent.has(c.key)) w.values[c.key] = Array.isArray(sent.get(c.key)) ? [...sent.get(c.key)] : sent.get(c.key);
+        else sent.set(c.key, Array.isArray(w.values[c.key]) ? [...w.values[c.key]] : w.values[c.key]);
+      }
+    }
     const stored = await this.assertLiveColumns(board, touched, session); // D6 (early, clear 409)
     const added = new Map(), kept = new Map(), firstColumn = new Map(); // target hex → Set(ids) / the first column linking it
     let ops = 0;
