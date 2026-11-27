@@ -19,6 +19,10 @@ const NATIVE = F.NATIVE, GUIDED = F.GUIDED;
 const key = (label) => F.COLUMNS.find((c) => c.label === label).key;
 const PDF = "%PDF-1.4\n1 0 obj<<>>endobj\ntrailer<<>>\n%%EOF";
 
+// T1 (board toolbar): Forms moved into the board's More (⋯) menu. FORMS_MENU opens ⋯ (unless it is open) and chooses Forms;
+// FORMS_IN_MORE is true once ⋯ offers Forms (the board's features have arrived), leaving nothing open.
+const FORMS_MENU = "(() => { const root = document.querySelector('#overlay-root'); if (!root.querySelector('.view-overflow [data-action=form-menu]')) document.querySelector('.board-tools [data-action=view-overflow]').click(); root.querySelector('.view-overflow [data-action=form-menu]').click(); })()";
+const FORMS_IN_MORE = "(() => { const root = document.querySelector('#overlay-root'); if (!root.querySelector('.view-overflow')) document.querySelector('.board-tools [data-action=view-overflow]')?.click(); const ok = !!root.querySelector('.view-overflow [data-action=form-menu]'); root.innerHTML = ''; delete root.dataset.open; return ok; })()";
 describe("guided forms in the app (real app, headless browser)", { skip: BROWSER ? false : "no Chrome or Edge installed", concurrency: false }, () => {
   let server, base, board, guidedForm; const browsers = {};
   const OIDS = { admin: "0d0d0d0d-0000-4000-8000-000000000091", mia: "0d0d0d0d-0000-4000-8000-000000000092", vic: "0d0d0d0d-0000-4000-8000-000000000093", sam: "0d0d0d0d-0000-4000-8000-000000000094" };
@@ -52,11 +56,11 @@ describe("guided forms in the app (real app, headless browser)", { skip: BROWSER
     await b.open(`${base}/`, { width });
     assert.ok(await b.waitFor("!!document.querySelector('#sidebar .tree-item')", 15000), "app shown");
     await b.evaluate(`[...document.querySelectorAll('#sidebar .tree-item')].find((el) => el.textContent.includes(${JSON.stringify(F.BOARD_NAME)}))?.click()`);
-    assert.ok(await b.waitFor("!!document.querySelector('[data-action=form-menu]')", 10000), "Forms button shown");
+    assert.ok(await b.waitFor(FORMS_IN_MORE, 10000), "Forms offered in ⋯");
   };
-  const menuNames = async (b) => { await b.evaluate("document.querySelector('[data-action=form-menu]').click()"); assert.ok(await b.waitFor("!!document.querySelector('.forms-menu') && !document.querySelector('.forms-menu .forms-menu-loading')", 5000), "the list has loaded"); return b.evaluate("[...document.querySelectorAll('.forms-menu [data-action=form-fill]')].map((x) => x.textContent.trim())"); };
+  const menuNames = async (b) => { await b.evaluate(FORMS_MENU); assert.ok(await b.waitFor("!!document.querySelector('.forms-menu') && !document.querySelector('.forms-menu .forms-menu-loading')", 5000), "the list has loaded"); return b.evaluate("[...document.querySelectorAll('.forms-menu [data-action=form-fill]')].map((x) => x.textContent.trim())"); };
   const openForm = async (b, name, selector = ".form-fill") => {
-    await b.evaluate("document.querySelector('[data-action=form-menu]').click()");
+    await b.evaluate(FORMS_MENU);
     assert.ok(await b.waitFor(`[...document.querySelectorAll('.forms-menu [data-action=form-fill]')].some((x) => x.textContent.includes(${JSON.stringify(name)}))`, 5000), `menu has ${name}`);
     await b.evaluate(`[...document.querySelectorAll('.forms-menu [data-action=form-fill]')].find((x) => x.textContent.includes(${JSON.stringify(name)})).click()`);
     assert.ok(await b.waitFor(`!!document.querySelector(${JSON.stringify(selector)})`, 5000), "form open");
@@ -84,13 +88,19 @@ describe("guided forms in the app (real app, headless browser)", { skip: BROWSER
     assert.match(await stepTitle(b), /Supporting documents/);
   }
 
-  test("a real click or tap opens the Forms menu ON SCREEN under its button (desktop and phone); a load failure says why", async () => {
+  test("a real click or tap opens the Forms menu (from ⋯) ON SCREEN under the ⋯ button (desktop and phone); a load failure says why", async () => {
     const b = browsers.admin;
+    const press = async (sel, width) => {
+      const at = await b.evaluate(`(() => { const r = document.querySelector(${JSON.stringify(sel)}).getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2, bottom: r.bottom }; })()`);
+      if (width < 768) await b.tap(at.x, at.y, { settle: 800 });
+      else { for (const type of ["mousePressed", "mouseReleased"]) await b.send("Input.dispatchMouseEvent", { type, x: at.x, y: at.y, button: "left", clickCount: 1 }); await sleep(800); }
+      return at;
+    };
     for (const width of [1440, 390]) {
       await openBoard(b, width);
-      const btn = await b.evaluate("(() => { const r = document.querySelector('[data-action=form-menu]').getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2, bottom: r.bottom }; })()");
-      if (width < 768) await b.tap(btn.x, btn.y, { settle: 800 });
-      else { for (const type of ["mousePressed", "mouseReleased"]) await b.send("Input.dispatchMouseEvent", { type, x: btn.x, y: btn.y, button: "left", clickCount: 1 }); await sleep(800); }
+      const btn = await press(".board-tools [data-action=view-overflow]", width);
+      assert.ok(await b.waitFor("!!document.querySelector('#overlay-root .view-overflow [data-action=form-menu]')", 3000), `⋯ offers Forms at ${width}px`);
+      await press("#overlay-root .view-overflow [data-action=form-menu]", width);
       const m = await b.evaluate("(() => { const el = document.querySelector('.forms-menu'); if (!el) return null; const r = el.getBoundingClientRect(); return { top: r.top, bottom: r.bottom, left: r.left, right: r.right, vw: innerWidth, vh: innerHeight }; })()");
       assert.ok(m, `menu exists at ${width}px`);
       assert.ok(m.top >= 0 && m.bottom <= m.vh && m.left >= 0 && m.right <= m.vw, `menu inside the window at ${width}px: ${JSON.stringify(m)}`);
@@ -105,7 +115,8 @@ describe("guided forms in the app (real app, headless browser)", { skip: BROWSER
     // Every forms-list request takes 800 ms and is counted (the page's own adapter, in this browser only).
     await b.evaluate(`(() => { window.__formLists = 0; const real = ResourceApiAdapter.prototype.request; ResourceApiAdapter.prototype.request = function (m, p, ...rest) { if (m === "GET" && String(p).endsWith("/forms")) { window.__formLists += 1; return new Promise((ok) => setTimeout(ok, 800)).then(() => real.call(this, m, p, ...rest)); } return real.call(this, m, p, ...rest); }; })()`);
     const at = async (cond, max = 5000) => b.evaluate(`new Promise((res) => { const t0 = performance.now(); const tick = () => { if (${cond}) return res(performance.now() - t0); if (performance.now() - t0 > ${max}) return res(null); requestAnimationFrame(tick); }; tick(); })`);
-    await b.evaluate("document.querySelector('[data-action=form-menu]').click(); document.querySelector('[data-action=form-menu]').click(); document.querySelector('[data-action=form-menu]').click();");
+    // Three quick Forms clicks (as if the item were clicked three times before the list arrives).
+    await b.evaluate("(() => { for (let i = 0; i < 3; i += 1) { const el = document.createElement('button'); el.dataset.action = 'form-menu'; document.querySelector('#app').append(el); el.click(); el.remove(); } })()");
     const shown = await at("!!document.querySelector('.forms-menu .forms-menu-loading')", 300);
     assert.ok(shown !== null, "the menu is on screen with a loading line before the list arrives");
     assert.ok(await at(`[...document.querySelectorAll('.forms-menu [data-action=form-fill]')].some((x) => x.textContent.includes(${JSON.stringify(NATIVE.name)}))`, 5000) !== null, "the list replaces it");
@@ -113,17 +124,17 @@ describe("guided forms in the app (real app, headless browser)", { skip: BROWSER
     assert.equal(await b.evaluate("!!document.querySelector('.forms-menu .forms-menu-loading')"), false);
     await b.evaluate("document.querySelector('#overlay-root').innerHTML = ''");
     // Next open: the list from this page at once (no loading line), refreshed in the background.
-    await b.evaluate("document.querySelector('[data-action=form-menu]').click()");
+    await b.evaluate(FORMS_MENU);
     assert.ok(await at("document.querySelectorAll('.forms-menu [data-action=form-fill]').length >= 1", 200) !== null, "the earlier list is shown at once");
     assert.equal(await b.evaluate("!!document.querySelector('.forms-menu .forms-menu-loading')"), false);
     await sleep(1000); assert.equal(await b.evaluate("window.__formLists"), 2, "refreshed once in the background");
     // A save forgets the cached list: the next open loads again.
     await b.evaluate("document.querySelector('#overlay-root').innerHTML = ''");
-    await b.evaluate("document.querySelector('[data-action=form-menu]').click()"); await at("!!document.querySelector('.forms-menu [data-action=form-edit]')", 3000);
+    await b.evaluate(FORMS_MENU); await at("!!document.querySelector('.forms-menu [data-action=form-edit]')", 3000);
     await b.evaluate("document.querySelector('.forms-menu [data-action=form-edit]').click()"); assert.ok(await at("!!document.querySelector('.form-designer')", 3000) !== null);
     await b.evaluate("document.querySelector('.form-designer').requestSubmit()");
     assert.ok(await at("!document.querySelector('.form-designer')", 5000) !== null, "saved");
-    await b.evaluate("document.querySelector('[data-action=form-menu]').click()");
+    await b.evaluate(FORMS_MENU);
     assert.ok(await at("!!document.querySelector('.forms-menu .forms-menu-loading')", 300) !== null, "after a save the list is loaded again, not taken from memory");
     await at("document.querySelectorAll('.forms-menu [data-action=form-fill]').length >= 1", 5000);
     await b.evaluate("document.querySelector('#overlay-root').innerHTML = ''");
@@ -138,7 +149,7 @@ describe("guided forms in the app (real app, headless browser)", { skip: BROWSER
     await b.key("Tab");
     assert.equal(await b.evaluate("document.querySelector('#overlay-root').contains(document.activeElement)"), true, "Tab goes back into the window");
     // A script (or a re-render) focusing a control behind the window: focus is sent back into the window.
-    assert.equal(await b.evaluate("(() => { document.querySelector('.app-shell [data-action=form-menu]').focus(); return document.querySelector('#overlay-root').contains(document.activeElement); })()"), true, "focus can't stay on the hidden page");
+    assert.equal(await b.evaluate("(() => { document.querySelector('.app-shell [data-action=view-overflow]').focus(); return document.querySelector('#overlay-root').contains(document.activeElement); })()"), true, "focus can't stay on the hidden page");
     await b.evaluate("document.querySelector('.form-fill [data-action=close-overlay]').click()");
     await sleep(200);
     assert.deepEqual(await b.evaluate("(() => { const s = document.querySelector('.app-shell'); return [s.hasAttribute('aria-hidden'), s.hasAttribute('inert')]; })()"), [false, false]);
@@ -153,7 +164,7 @@ describe("guided forms in the app (real app, headless browser)", { skip: BROWSER
   test("an admin publishes it in the designer, which keeps every guided setting unchanged", async () => {
     const before = (await api("GET", `/forms/${guidedForm.id}`)).body.form;
     const b = browsers.admin; await openBoard(b);
-    await b.evaluate("document.querySelector('[data-action=form-menu]').click()");
+    await b.evaluate(FORMS_MENU);
     assert.ok(await b.waitFor("!!document.querySelector('.forms-menu') && !document.querySelector('.forms-menu .forms-menu-loading')", 5000));
     await b.evaluate(`document.querySelector('.forms-menu [data-action=form-edit][data-id="${guidedForm.id}"]').click()`);
     assert.ok(await b.waitFor("!!document.querySelector('.form-designer')", 5000));

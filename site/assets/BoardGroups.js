@@ -242,7 +242,7 @@ class BoardGroupActions {
         model.selected.clear();
         return this.done();
       }
-      case "toolbar-person": { model.togglePerson(target.dataset.value ?? ""); model.selected.clear(); this.c.update(); this.view.showToolbarMenu(model, "people"); return; }
+      case "toolbar-person": { model.togglePerson(target.dataset.value ?? ""); model.selected.clear(); this.c.update(); this.c.lastTrigger = this.c.root.querySelector('.board-tools [data-menu="people"]') || this.c.lastTrigger; this.view.showToolbarMenu(model, "people"); const root = this.c.root.querySelector("#overlay-root"); if (root) root.dataset.open = "toolbar-people"; return; }
       case "toolbar-person-clear": model.clearPeople(); model.selected.clear(); return this.done();
     }
   }

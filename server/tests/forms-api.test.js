@@ -12,6 +12,10 @@ const BROWSER = findBrowser();
 const BOARD = { groups: [{ id: "grp_aaaaaa", name: "A" }], columns: [{ key: "serial", label: "Item", type: "text" }, { key: "state", label: "State", type: "status", options: ["New", "Done"] }, { key: "why", label: "Why", type: "text" }, { key: "n", label: "Count", type: "number" }, { key: "ok", label: "OK", type: "checkbox" }, { key: "kind", label: "Kind", type: "text" }, { key: "doc", label: "Doc", type: "files" }] };
 const FORM = (over = {}) => ({ name: "F", status: "published", mode: "create", fields: [{ key: "serial" }, { key: "state" }, { key: "why", required: true, showWhen: { key: "state", cmp: "is", values: ["Done"] } }, { key: "kind", hidden: true, defaultValue: "Swap" }], ...over });
 
+// T1 (board toolbar): Forms moved into the board's More (⋯) menu. FORMS_MENU opens ⋯ (unless it is open) and chooses Forms;
+// FORMS_IN_MORE is true once ⋯ offers Forms (the board's features have arrived), leaving nothing open.
+const FORMS_MENU = "(() => { const root = document.querySelector('#overlay-root'); if (!root.querySelector('.view-overflow [data-action=form-menu]')) document.querySelector('.board-tools [data-action=view-overflow]').click(); root.querySelector('.view-overflow [data-action=form-menu]').click(); })()";
+const FORMS_IN_MORE = "(() => { const root = document.querySelector('#overlay-root'); if (!root.querySelector('.view-overflow')) document.querySelector('.board-tools [data-action=view-overflow]')?.click(); const ok = !!root.querySelector('.view-overflow [data-action=form-menu]'); root.innerHTML = ''; delete root.dataset.open; return ok; })()";
 describe("form definitions", () => {
   test("a valid definition is cleaned; the item name is always required on a create form", () => {
     const f = cleanForm(FORM(), BOARD);
@@ -162,10 +166,10 @@ describe("forms API and screens (real app, headless browser, role_based)", { ski
     await b.open(`${base}/`, { width });
     assert.ok(await b.waitFor("!!document.querySelector('#sidebar .tree-item')", 15000), "app shown");
     await b.evaluate(`[...document.querySelectorAll('#sidebar .tree-item')].find((el) => el.textContent.includes("Requests"))?.click()`);
-    assert.ok(await b.waitFor("!!document.querySelector('[data-action=form-menu]')", 10000), "Forms button shown");
+    assert.ok(await b.waitFor(FORMS_IN_MORE, 10000), "Forms offered in ⋯");
   };
   const setField = (b, name, value) => b.evaluate(`(() => { const el = document.querySelector('#overlay-root [name="${name}"]'); el.value = ${JSON.stringify(value)}; el.dispatchEvent(new Event("change", { bubbles: true })); })()`);
-  const pickMenu = async (b, text) => { await b.evaluate("document.querySelector('[data-action=form-menu]').click()"); assert.ok(await b.waitFor(`[...document.querySelectorAll('.forms-menu button')].some((x) => x.textContent.includes(${JSON.stringify(text)}))`, 5000), `menu has ${text}`); await b.evaluate(`[...document.querySelectorAll('.forms-menu button')].find((x) => x.textContent.includes(${JSON.stringify(text)})).click()`); };
+  const pickMenu = async (b, text) => { await b.evaluate(FORMS_MENU); assert.ok(await b.waitFor(`[...document.querySelectorAll('.forms-menu button')].some((x) => x.textContent.includes(${JSON.stringify(text)}))`, 5000), `menu has ${text}`); await b.evaluate(`[...document.querySelectorAll('.forms-menu button')].find((x) => x.textContent.includes(${JSON.stringify(text)})).click()`); };
 
   test("an admin designs and publishes a form on screen", async () => {
     const b = browsers.admin; await openBoard(b);
@@ -208,7 +212,7 @@ describe("forms API and screens (real app, headless browser, role_based)", { ski
     });
   }
   test("a member and a viewer don't see the designer controls", async () => {
-    for (const who of ["mia", "vic"]) { const b = browsers[who]; await openBoard(b); await b.evaluate("document.querySelector('[data-action=form-menu]').click()"); assert.ok(await b.waitFor("!!document.querySelector('.forms-menu [data-action=form-fill]') && !document.querySelector('.forms-menu .forms-menu-loading')", 5000), `${who}: the list has loaded`); assert.equal(await b.evaluate("document.querySelectorAll('.forms-menu [data-action=form-new], .forms-menu [data-action=form-edit]').length"), 0, who); }
+    for (const who of ["mia", "vic"]) { const b = browsers[who]; await openBoard(b); await b.evaluate(FORMS_MENU); assert.ok(await b.waitFor("!!document.querySelector('.forms-menu [data-action=form-fill]') && !document.querySelector('.forms-menu .forms-menu-loading')", 5000), `${who}: the list has loaded`); assert.equal(await b.evaluate("document.querySelectorAll('.forms-menu [data-action=form-new], .forms-menu [data-action=form-edit]').length"), 0, who); }
   });
   test("the same form text can't inject markup", async () => {
     const f = (await api("POST", `/boards/${board.id}/forms`, definition({ name: "<img src=x onerror=window.__x=1>", description: "<script>window.__x=1</script>", fields: [{ key: "serial", label: "<b id=hax>x</b>", help: "<i id=hax2>y</i>" }] }), "admin")).body.form;
