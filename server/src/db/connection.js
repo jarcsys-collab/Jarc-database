@@ -6,6 +6,7 @@
 const { MongoClient } = require("mongodb");
 const { assertJarcDatabaseName } = require("../config");
 const { monitor: defaultMonitor } = require("../monitoring/monitor");
+const { writeMetrics } = require("../monitoring/write-metrics");
 
 const CLIENT_OPTIONS = Object.freeze({
   appName: "jarc-database-api",
@@ -100,11 +101,18 @@ class MongoConnection {
 
   // Runs fn(session) inside a transaction (Atlas is a replica set, so transactions are available). The driver may
   // retry fn on transient errors, so fn must only depend on its inputs.
-  async withTransaction(fn) {
+  // metric: the route class for System Health's transaction counters (write-metrics.js TX_CLASSES; anything else "other").
+  async withTransaction(fn, { metric = "other" } = {}) {
     const session = this.client.startSession();
+    let attempts = 0;
     try {
-      return await session.withTransaction(() => fn(session), { readConcern: { level: "snapshot" }, writeConcern: { w: "majority" } });
+      return await session.withTransaction(() => { attempts += 1; return fn(session); }, { readConcern: { level: "snapshot" }, writeConcern: { w: "majority" } });
+    } catch (error) {
+      writeMetrics.count("tx.failures", metric);
+      throw error;
     } finally {
+      writeMetrics.count("tx.calls", metric);
+      if (attempts > 1) writeMetrics.count("tx.retries", metric, attempts - 1);
       await session.endSession();
     }
   }

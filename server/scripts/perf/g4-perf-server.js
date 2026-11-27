@@ -55,11 +55,11 @@ const quiet = { log() {}, warn() {}, error() {} };
   if (connection.db.databaseName !== dbName) throw new Error("scoped database mismatch");
   // withTransaction: calls, callback attempts (attempts > calls = retries after TransientTransactionError / commit retries).
   const original = connection.withTransaction.bind(connection);
-  connection.withTransaction = async (fn) => {
+  connection.withTransaction = async (fn, opts) => {
     counters.tx.calls += 1;
     let attempts = 0;
     try {
-      return await original(async (session) => { attempts += 1; counters.tx.attempts += 1; if (attempts > 1) counters.tx.retries += 1; return fn(session); });
+      return await original(async (session) => { attempts += 1; counters.tx.attempts += 1; if (attempts > 1) counters.tx.retries += 1; return fn(session); }, opts);
     } catch (error) { counters.tx.failed += 1; throw error; } finally { counters.tx.maxAttempts = Math.max(counters.tx.maxAttempts, attempts); }
   };
   await ensureDatabase(connection.db);

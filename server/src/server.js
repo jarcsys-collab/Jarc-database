@@ -15,6 +15,7 @@ const { createDataLayer } = require("./data-layer");
 const { ensureDevelopmentActor } = require("./context/dev-actor");
 const { createEntraVerifier } = require("./auth/entra-token");
 const { monitor } = require("./monitoring/monitor");
+const { writeMetrics } = require("./monitoring/write-metrics");
 
 async function main() {
   const config = loadConfig();
@@ -73,6 +74,10 @@ async function main() {
     if (config.accounts.mode === "enforced") console.warn(`ACCOUNT_MANAGEMENT=enforced: account roles and workspace memberships decide access.${config.accessPolicy === "development_shared" || config.betaOpenEditing ? " ACCESS_POLICY=development_shared / JARC_BETA_OPEN_EDITING are IGNORED." : ""}`);
     if (config.accessPolicy === "development_shared") console.warn("ACCESS_POLICY=development_shared: every signed-in employee can create, edit and delete every workspace, board and record. Development collaboration only — set ACCESS_POLICY=role_based before production rollout.");
   });
+
+  // Write-path metrics: one info line with counts and timings (no values, IDs or names) at most every 15 minutes, only when
+  // something changed since the last line. unref'd.
+  writeMetrics.startSummaryLog(console);
 
   // Search index: an incremental catch up in the background when switched on (only what changed since its stored watermark,
   // never every record), repeated every 10 minutes; search uses the records until it has finished.

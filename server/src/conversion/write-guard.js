@@ -27,6 +27,7 @@ const { ObjectId } = require("mongodb");
 const { COLLECTIONS } = require("../db/bootstrap");
 const { checkValue, hasValue, isMultiColumn, valueList } = require("../domain/board-schema");
 const { ApiError } = require("../middleware/errors");
+const { writeMetrics } = require("../monitoring/write-metrics");
 
 const FENCE_MS = 5000;
 const MAX_CLOCK_SKEW_MS = 2000; // app (Railway) vs Atlas clocks, both NTP-synchronised; checked periodically (conversion service)
@@ -50,7 +51,7 @@ function convertingMessage(board, keys, tail = "try again when it finishes.") {
   const key = keys[0];
   return `${labelOf(board, key)} is being converted to ${typeName(lockOf(board, key)?.to)}; ${tail}`;
 }
-const converting = (board, keys, tail) => new ApiError(409, "COLUMN_CONVERTING", convertingMessage(board, keys, tail), { columns: keys });
+const converting = (board, keys, tail) => { writeMetrics.count("guard.refusals", "COLUMN_CONVERTING"); return new ApiError(409, "COLUMN_CONVERTING", convertingMessage(board, keys, tail), { columns: keys }); };
 
 function assertColumnsWritable(board, keys) {
   const locked = [...new Set(keys)].filter((k) => lockOf(board, k));
@@ -135,14 +136,16 @@ async function onBoardQueue(boardId, fn, { maxWaitMs = QUEUE_MAX_WAIT_MS, concur
   const key = String(boardId);
   let q = boardQueues.get(key);
   if (!q) { q = { active: 0, waiting: [] }; boardQueues.set(key, q); }
+  const queuedAt = performance.now();
   if (q.active >= concurrency) {
     await new Promise((resolve) => {
       const waiter = { resolve, timer: null };
-      waiter.timer = setTimeout(() => { const i = q.waiting.indexOf(waiter); if (i >= 0) q.waiting.splice(i, 1); resolve(); }, maxWaitMs);
+      waiter.timer = setTimeout(() => { const i = q.waiting.indexOf(waiter); if (i >= 0) q.waiting.splice(i, 1); writeMetrics.count("queue.timeouts"); resolve(); }, maxWaitMs);
       waiter.timer.unref?.();
       q.waiting.push(waiter);
     });
   }
+  writeMetrics.time("queue.wait", performance.now() - queuedAt); // 0 when the board was free: the distribution of every counted write
   q.active += 1;
   try { return await fn(); } finally {
     q.active -= 1;
@@ -166,6 +169,7 @@ async function countColumnWrites(db, boardId, keys, { session } = {}) {
     const fresh = await boards.findOne({ _id: boardId }, { session, projection: { columns: 1, columnMeta: 1 } });
     if (!fresh) throw new ApiError(404, "NOT_FOUND", "The board doesn't exist.");
     assertColumnsWritable(fresh, unique);
+    writeMetrics.count("guard.refusals", "CONFLICT");
     throw new ApiError(409, "CONFLICT", "The board changed while saving. Reload and try again.");
   }
 }
@@ -188,6 +192,7 @@ async function notePendingDefaults(db, deferred, recordIds, { session } = {}) {
 // Board-level operations that would carry a converting column away (delete, move to another workspace).
 function assertBoardUnlocked(board, what = "changed") {
   const locked = lockedKeys(board);
+  if (locked.length) writeMetrics.count("guard.refusals", "BOARD_BUSY");
   if (locked.length) throw new ApiError(409, "BOARD_BUSY", `${labelOf(board, locked[0])} is being converted to ${typeName(lockOf(board, locked[0])?.to)}, so the board can't be ${what} until it finishes.`, { columns: locked });
 }
 
