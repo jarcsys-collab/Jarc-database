@@ -195,6 +195,24 @@ describe("C3.1-4 deletion paths through the app: wired while on, untouched while
     for (const h of w.hs) assert.deepEqual(await cell(h), [w.ts[1]], "its inbound links pulled in the same transaction");
   });
 
+  test("review M-1: a record created (single / batch) while its board is deleted is removed THROUGH the cleanup — its rows go with it (no orphan rows if the board job's outbound phase already ran)", async () => {
+    const w = await world(on, 2, "M1");
+    const records = on.dataLayer.services.records;
+    const boards = records.repos.boards, real = boards.workspaceOf;
+    const hostId = new ObjectId(w.host.id), actor = { userId: new ObjectId(), displayName: "Creator" };
+    // Rows whose source record no longer exists (I2 orphans), apart from the two hosts the world made.
+    const known = w.hs.map((h) => new ObjectId(h));
+    const orphans = () => db().collection(COLLECTION).countDocuments({ fromBoardId: hostId, fromRecordId: { $nin: known } });
+    boards.workspaceOf = async (id, ...rest) => (String(id) === w.host.id && !rest[0]?.session ? null : real.call(boards, id, ...rest)); // the board is gone at the settle read
+    try {
+      await assert.rejects(() => records.create(hostId, { values: { serial: "late", client: [w.ts[0]] } }, actor, {}, { links: records.recordLinks }), (e) => e.status === 404);
+      assert.equal(await orphans(), 0, "single create: its rows are removed with it");
+      await assert.rejects(() => records.createMany(hostId, { records: [{ values: { serial: "late1", client: [w.ts[0]] } }, { values: { serial: "late2", client: [w.ts[1]] } }] }, actor, {}, { links: records.recordLinks }), (e) => e.status === 404);
+      assert.equal(await orphans(), 0, "batch create: its rows are removed with it");
+    } finally { boards.workspaceOf = real; }
+    assert.equal(await db().collection("records").countDocuments({ boardId: hostId, "values.serial": { $in: ["late", "late1", "late2"] } }), 0, "the late records are removed");
+  });
+
   test("reconcile --verify reports 0 after every path above (the concurrent races are in connect-deletion-concurrency.test.js)", async () => {
     await worker().runCleanups({ until: "idle" });
     const v = await W.reconcileCli(on.dbName, ["--verify", "--all"]);

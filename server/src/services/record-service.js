@@ -134,7 +134,10 @@ class RecordService {
     // Read the board again: gone → remove the record; moved meanwhile → this record follows it.
     const current = await settleRecords(this.repos, boardId, doc.workspaceId, [doc._id]);
     if (!current) {
-      await this.repos.records.deleteVersioned(doc._id, 1);
+      // Connect on (review 30 M-1): through the cleanup, so the rows this create wrote never outlive it (the board job's outbound
+      // phase may already have run). Off: exactly as before.
+      if (this.recordLinks) await this.recordLinks.deleteRecords(boardId, [doc._id], { actor, versions: new Map([[doc._id.toHexString(), 1]]) });
+      else await this.repos.records.deleteVersioned(doc._id, 1);
       throw notFound("board");
     }
     doc.workspaceId = current.workspaceId;
@@ -239,7 +242,12 @@ RecordService.prototype.createMany = async function createMany(boardId, raw, act
   await (linked ? links.onBoard(boardId, write) : write());
   // Read the board again: gone → remove its records; moved meanwhile → these records follow it.
   const current = await settleRecords(this.repos, boardId, board.workspaceId, docs.map((d) => d._id));
-  if (!current) { await this.repos.records.deleteByBoard(boardId); throw notFound("board"); }
+  if (!current) {
+    // Connect on (review 30 M-1): this batch's records go through the cleanup first (their rows with them); then the rest as before.
+    if (this.recordLinks) await this.recordLinks.deleteRecords(boardId, docs.map((d) => d._id), { actor });
+    await this.repos.records.deleteByBoard(boardId);
+    throw notFound("board");
+  }
   for (const d of docs) d.workspaceId = current.workspaceId;
   this.searchIndex?.refresh(boardId, docs.map((d) => d._id));
   return docs;
