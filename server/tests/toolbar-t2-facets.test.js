@@ -1,0 +1,309 @@
+// T2 Quick filter counts: GET /boards/:id/records/facets (domain/record-facets.js) on the real app with Entra sign-in and the fake
+// MongoDB (synthetic people and data only).
+//   - every column type (status, priority, single and multiple dropdown, people, checkbox, date periods, number, text, group), lists
+//     counted once per value, blanks (including empty lists), the archived flag;
+//   - each column's counts leave out that column's own conditions and EQUAL what the count of records gives for choosing that value
+//     (the same server path as the list), with filter + also + search text, "@me", and conditions joined by "or" (never left out);
+//   - access (401 / 404), refusals (Connect, Mirror, Files, unknown keys, too many keys, S0-B restricted conditions) that tell a
+//     restricted reader nothing more than anyone else, limits, high cardinality (limit + more, search within values), timeout;
+//   - the cache: a repeat is served from it, a record change is seen at once, readers with another permission scope (role,
+//     restricted columns) or another "@me" never share an entry; the per-person rate limits on facets and counts;
+//   - backend hardening: maxTimeMS on the plain list / counts / first position, the search-index ID cap.
+const { test, describe, before, after } = require("node:test");
+const assert = require("node:assert/strict");
+const crypto = require("node:crypto");
+const { ObjectId } = require("mongodb");
+const { startEntraApp, SessionClient } = require("./helpers");
+const { createTokenIssuer } = require("./support/entra-tokens");
+const F = require("../src/domain/record-filter");
+const { FacetCache } = require("../src/services/facet-cache");
+const { RecordRepository } = require("../src/repositories/mongo/record-repository");
+
+const COLUMNS = [
+  { key: "serial", label: "Item", type: "text", required: true },
+  { key: "state", label: "State", type: "status", options: ["Open", "Done", "Waiting"] },
+  { key: "prio", label: "Priority", type: "priority" },
+  { key: "tags", label: "Tags", type: "dropdown", options: ["Red", "Blue", "Green"], multiple: true },
+  { key: "kind", label: "Kind", type: "dropdown", options: ["A", "B"] },
+  { key: "owner", label: "Owner", type: "owner" },
+  { key: "ok", label: "OK", type: "checkbox" },
+  { key: "due", label: "Due", type: "date" },
+  { key: "qty", label: "Qty", type: "number" },
+  { key: "notes", label: "Notes", type: "text" },
+  { key: "grp", label: "Group", type: "group" },
+  { key: "docs", label: "Docs", type: "files" }
+];
+const TYPED = ["state", "prio", "tags", "kind", "owner", "ok", "due", "qty", "notes", "grp"];
+
+function world() {
+  const w = { sessions: new Map() };
+  w.as = async (p, method, url, body) => {
+    if (!w.sessions.has(p.oid)) { const c = new SessionClient(w.app.url, w.app.entra.appOrigin); assert.equal((await c.signIn(p)).status, 201); w.sessions.set(p.oid, c); }
+    return w.sessions.get(p.oid).request(method, url, body);
+  };
+  w.facets = (p, params, board = w.board) => w.as(p, "GET", `/api/v1/boards/${board.id}/records/facets?${new URLSearchParams(Object.fromEntries(Object.entries(params).filter(([, v]) => v !== undefined && v !== null).map(([k, v]) => [k, typeof v === "string" ? v : JSON.stringify(v)])))}`);
+  w.setup = async () => {
+    w.issuer = await createTokenIssuer();
+    const P = w.people = { owner: w.issuer.person("Owner Person", { admin: true }), member: w.issuer.person("Member Person"), viewer: w.issuer.person("Viewer Person"), outsider: w.issuer.person("Outside Person"), both: w.issuer.person("Both Reader") };
+    w.app = await startEntraApp({ issuer: w.issuer });
+    const ws = w.ws = (await w.as(P.owner, "POST", "/api/v1/workspaces", { name: "Facets" })).body.workspace;
+    const target = (await w.as(P.owner, "POST", "/api/v1/workspaces", { name: "Targets" })).body.workspace;
+    w.ids = {};
+    for (const k of Object.keys(P)) w.ids[k] = (await w.as(P[k], "GET", "/api/v1/me")).body.user.id;
+    const member = async (space, who, role) => assert.equal((await w.as(P.owner, "POST", `/api/v1/workspaces/${space.id}/members`, { userId: w.ids[who], role })).status, 201);
+    await member(ws, "member", "MEMBER"); await member(ws, "viewer", "VIEWER"); await member(ws, "both", "MEMBER"); await member(target, "both", "VIEWER");
+    w.today = F.dayIn();
+    const day = (n) => F.addDays(w.today, n);
+    const made = await w.as(P.owner, "POST", `/api/v1/workspaces/${ws.id}/boards`, { name: "Facet board", columns: COLUMNS, groups: [{ name: "First" }, { name: "Second" }] });
+    assert.equal(made.status, 201, JSON.stringify(made.body).slice(0, 300));
+    w.board = made.body.board;
+    const g = w.board.groups.map((x) => x.id);
+    const me = `user:${w.ids.owner}`, mem = `user:${w.ids.member}`;
+    const records = Array.from({ length: 40 }, (_, i) => {
+      const values = { serial: `Job ${i}`, state: ["Open", "Done", "Waiting", ""][i % 4], prio: ["Low", "High", ""][i % 3], tags: [["Red"], ["Red", "Blue"], [], ["Green"], ["Blue"]][i % 5], kind: i % 7 === 0 ? "" : ["A", "B"][i % 2], owner: [[me], [mem], [me, mem], []][(i >> 1) % 4], due: [day(0), day(1), day(-1), day(10), day(-40), ""][i % 6], notes: ["north yard", "south yard", "east"][i % 3] };
+      if (i % 5 !== 4) values.ok = i % 3 === 0;
+      if (i % 5 !== 0) values.qty = (i % 4) * 5;
+      return { values, groupId: i % 3 === 2 ? null : g[i % 3], archived: i === 39 };
+    });
+    const batch = await w.as(P.owner, "POST", `/api/v1/boards/${w.board.id}/records/batch`, { records });
+    assert.equal(batch.status, 201, JSON.stringify(batch.body).slice(0, 300));
+    w.records = batch.body.items;
+    // A Connect board in another workspace (S0-B): "member" can't open it, "both" can.
+    w.clients = (await w.as(P.owner, "POST", `/api/v1/workspaces/${target.id}/boards`, { name: "Clients", columns: [{ key: "serial", label: "Client", type: "text", required: true }, { key: "value", label: "Value", type: "number" }] })).body.board;
+    w.linked = (await w.as(P.owner, "POST", `/api/v1/workspaces/${ws.id}/boards`, { name: "Linked", columns: [{ key: "serial", label: "Project", type: "text", required: true }, { key: "state", label: "State", type: "status", options: ["Open", "Done"] }] })).body.board;
+    const add = async (column) => { const b = (await w.as(P.owner, "GET", `/api/v1/boards/${w.linked.id}`)).body.board; const r = await w.as(P.owner, "POST", `/api/v1/boards/${w.linked.id}/columns`, { expectedVersion: b.version, column }); assert.equal(r.status, 201, JSON.stringify(r.body).slice(0, 300)); };
+    await add({ key: "client", label: "Client", type: "connect", link: { boardId: w.clients.id }, multiple: true });
+    await add({ key: "total", label: "Total", type: "mirror", mirror: { via: "client", column: "value", show: "sum" } });
+    await w.as(P.owner, "POST", `/api/v1/boards/${w.linked.id}/records/batch`, { records: [{ values: { serial: "P1", state: "Open" } }, { values: { serial: "P2", state: "Done" } }] });
+  };
+  return w;
+}
+
+// What choosing `value` in column `key` adds as a condition (the quick panel's rules).
+function choice(column, value) {
+  if (column.type === "checkbox") return { key: column.key, cmp: value === "true" ? "checked" : "unchecked" };
+  if (column.type === "date" && value) return { key: column.key, cmp: "datePreset", values: [value] };
+  return { key: column.key, cmp: "in", values: [value] };
+}
+// The filter without a column's own top-level conditions (an "or" filter keeps everything).
+function withoutOwn(filter, key) {
+  if (!filter) return null;
+  const parts = (filter.rules || []).length + (filter.groups || []).length;
+  if (filter.op === "or" && parts > 1) return filter;
+  const only = (n) => { const ks = F.rulesIn(n).map((r) => r.key); return ks.length && ks.every((k) => k === key); };
+  const rules = (filter.rules || []).filter((r) => r.key !== key), groups = (filter.groups || []).filter((g) => !only(g));
+  return rules.length || groups.length ? { op: "and", rules, ...(groups.length ? { groups } : {}) } : null;
+}
+const andWith = (filter, rule) => (!filter ? { op: "and", rules: [rule] } : filter.op === "or" && ((filter.rules || []).length + (filter.groups || []).length) > 1 ? { op: "and", rules: [rule], groups: [filter] } : { op: "and", rules: [...(filter.rules || []), rule], ...(filter.groups ? { groups: filter.groups } : {}) });
+
+describe("T2 facets API (fake MongoDB)", () => {
+  const w = world();
+  let svc, reading;
+  before(async () => { await w.setup(); svc = w.app.dataLayer.services.records; reading = { me: `user:${w.ids.owner}` }; });
+  after(async () => { await w.app?.close(); });
+  const bid = () => new ObjectId(w.board.id);
+  const enc = (q) => Object.fromEntries(Object.entries(q).filter(([, v]) => v !== undefined && v !== null).map(([k, v]) => [k, typeof v === "string" ? v : JSON.stringify(v)]));
+  // Every value's count equals the count of records the same conditions + that value give (the list's own server path).
+  async function sweep(conditions = {}) {
+    // At most 8 columns per request: two requests cover every type.
+    const [a, b] = [await sweepKeys(conditions, TYPED.slice(0, 5)), await sweepKeys(conditions, TYPED.slice(5))];
+    assert.equal(a.total, b.total);
+    return { ...a, facets: { ...a.facets, ...b.facets } };
+  }
+  async function sweepKeys({ filter = null, also = null, q } = {}, keys) {
+    const res = await svc.facets(bid(), enc({ keys: keys.join(","), filter, also, q }), reading);
+    const total = await svc.count(bid(), enc({ filter, also, q }), reading);
+    assert.equal(res.total, total.total, "total = the count of records");
+    for (const key of keys) {
+      const column = COLUMNS.find((c) => c.key === key), values = res.facets[key].values;
+      assert.ok(values.length, `${key} has values`);
+      for (const { value, count } of values) {
+        const f2 = andWith(withoutOwn(filter, key), choice(column, value));
+        const expected = (await svc.count(bid(), enc({ filter: f2, also: withoutOwn(also, key), q }), reading)).total;
+        assert.equal(count, expected, `${key} = ${JSON.stringify(value)} under ${JSON.stringify({ filter, also, q })}`);
+      }
+    }
+    return res;
+  }
+
+  test("every column type: values and counts, lists counted once per value, blanks (empty lists too), archived left out", async () => {
+    const res = await sweep();
+    assert.equal(res.total, 39, "the archived record is left out");
+    const v = (key) => Object.fromEntries(res.facets[key].values.map((x) => [x.value, x.count]));
+    assert.equal(v("state")[""], 9); assert.equal(v("state").Open, 10);
+    assert.equal(res.facets.state.values[0].value, "", "blank first");
+    assert.deepEqual(Object.keys(v("tags")).sort(), ["", "Blue", "Green", "Red"]);
+    assert.equal(v("tags")[""], 8, "an empty list is blank");
+    assert.equal(v("owner")[""], 9, "nobody assigned ([]) is blank, and choosing Blank finds them");
+    assert.equal(v("owner")[`user:${w.ids.owner}`] + v("owner")[`user:${w.ids.member}`] + v("owner")[""], 39 + 10, "two people on a record count once each");
+    assert.deepEqual(res.facets.ok.values.map((x) => x.value), ["true", "false"]);
+    assert.equal(v("ok").true + v("ok").false, 39, "checkbox: ticked or not");
+    assert.equal(v("due").today, 7); assert.equal(v("due")[""], 6); assert.ok(v("due").thisWeek >= v("due").today, "periods overlap (today is in this week)");
+    assert.deepEqual(Object.keys(v("qty")).sort(), ["", "0", "10", "15", "5"], "numbers as text, blank for missing");
+    assert.deepEqual(Object.keys(v("grp")).sort(), ["", "First", "Second"], "groups by name, blank = no group");
+    assert.equal(res.today, w.today);
+  });
+
+  test("each column leaves out its own conditions; counts equal the count of records for filter, also, search, @me and OR", async () => {
+    const me = "@me";
+    await sweep({ filter: { op: "and", rules: [{ key: "state", cmp: "in", values: ["Open", "Done"] }, { key: "owner", cmp: "in", values: [me] }] } });
+    await sweep({ filter: { op: "and", rules: [{ key: "tags", cmp: "in", values: ["Red", ""] }, { key: "ok", cmp: "checked" }], groups: [{ op: "or", rules: [{ key: "due", cmp: "datePreset", values: ["today"] }, { key: "due", cmp: "in", values: [""] }] }] } });
+    await sweep({ filter: { op: "and", rules: [{ key: "qty", cmp: "gte", values: ["5"] }], groups: [{ op: "or", rules: [{ key: "kind", cmp: "in", values: ["A"] }, { key: "prio", cmp: "in", values: ["High"] }] }] }, also: { op: "and", rules: [{ key: "grp", cmp: "in", values: ["First", ""] }] } });
+    await sweep({ filter: { op: "or", rules: [{ key: "state", cmp: "in", values: ["Open"] }, { key: "prio", cmp: "in", values: ["Low"] }] } });
+    await sweep({ filter: { op: "and", rules: [{ key: "state", cmp: "notIn", values: [""] }] }, q: "yard" });
+  });
+
+  test("own conditions: choosing more values in one column never changes that column's counts; other columns follow", async () => {
+    const base = await svc.facets(bid(), enc({ keys: "state,prio" }), reading);
+    const narrowed = await svc.facets(bid(), enc({ keys: "state,prio", filter: { op: "and", rules: [{ key: "state", cmp: "in", values: ["Open"] }] } }), reading);
+    assert.deepEqual(narrowed.facets.state, base.facets.state, "State's counts ignore State's own choice");
+    assert.notDeepEqual(narrowed.facets.prio, base.facets.prio, "Priority's counts follow the State choice");
+    assert.equal(narrowed.total, 10);
+  });
+
+  test("access: signed out 401, outsider 404, a record ID as board 404; viewers may read", async () => {
+    const P = w.people;
+    const anon = new SessionClient(w.app.url, w.app.entra.appOrigin);
+    assert.equal((await anon.request("GET", `/api/v1/boards/${w.board.id}/records/facets?keys=state`)).status, 401);
+    assert.equal((await w.facets(P.outsider, { keys: "state" })).status, 404);
+    assert.equal((await w.facets(P.viewer, { keys: "state" }, { id: w.records[0].id })).status, 404);
+    const viewer = await w.facets(P.viewer, { keys: "state" });
+    assert.equal(viewer.status, 200); assert.equal(viewer.body.total, 39);
+  });
+
+  test("refusals: Connect, Mirror, Files, unknown and too many keys, search on several columns, bad limits; S0-B gives a restricted reader nothing more", async () => {
+    const P = w.people;
+    for (const who of [P.owner, P.member, P.both]) {
+      const c = await w.facets(who, { keys: "client" }, w.linked), m = await w.facets(who, { keys: "total" }, w.linked);
+      assert.equal(c.status, 400); assert.equal(m.status, 400);
+      assert.match(c.body.error.message, /"Client" has no values to count/); assert.equal(JSON.stringify(c.body).includes(w.clients.id), false);
+      assert.deepEqual(c.body.error.details, undefined, "the same answer for every reader");
+    }
+    const owner = await w.facets(P.owner, { keys: "client" }, w.linked), member = await w.facets(P.member, { keys: "client" }, w.linked);
+    assert.deepEqual(member.body, owner.body, "a restricted reader gets exactly the answer anyone gets");
+    assert.equal((await w.facets(P.owner, { keys: "docs" })).status, 400);
+    // A condition on a restricted Connect column: refused for that reader only (S0-B), before any count.
+    const onClient = { op: "and", rules: [{ key: "client", cmp: "notEmpty" }] };
+    const refused = await w.facets(P.member, { keys: "state", filter: onClient }, w.linked);
+    assert.equal(refused.status, 400); assert.equal(refused.body.error.details.reason, "restricted-filter");
+    assert.equal((await w.facets(P.both, { keys: "state", filter: onClient }, w.linked)).status, 200, "a reader who can open the linked board may");
+    assert.equal((await w.facets(P.owner, { keys: "nope" })).status, 400);
+    assert.equal((await w.facets(P.owner, { keys: "state,prio,tags,kind,owner,ok,due,qty,notes" })).status, 400, "9 keys");
+    assert.equal((await w.facets(P.owner, { keys: "" })).status, 400);
+    assert.equal((await w.facets(P.owner, { keys: "state,prio", search: "Op" })).status, 400);
+    for (const limit of ["0", "201", "abc"]) assert.equal((await w.facets(P.owner, { keys: "state", limit })).status, 400, limit);
+    assert.equal((await w.facets(P.owner, { keys: "state", sort: "x" })).status, 400, "unknown query field");
+    assert.equal((await w.facets(P.owner, { keys: "state", filter: "{bad" })).status, 400);
+  });
+
+  test("high cardinality: 5,000 distinct values give the limit and `more`; search finds one inside them", async () => {
+    const P = w.people;
+    const big = (await w.as(P.owner, "POST", `/api/v1/workspaces/${w.ws.id}/boards`, { name: "Wide", columns: [{ key: "serial", label: "Item", type: "text", required: true }, { key: "code", label: "Code", type: "text" }] })).body.board;
+    const records = Array.from({ length: 5000 }, (_, i) => ({ values: { serial: `W${i}`, code: `C-${String(i).padStart(5, "0")}` } }));
+    assert.equal((await w.as(P.owner, "POST", `/api/v1/boards/${big.id}/records/batch`, { records })).status, 201);
+    const top = await w.facets(P.owner, { keys: "code", limit: "200" }, big);
+    assert.equal(top.status, 200); assert.equal(top.body.facets.code.values.length, 200); assert.equal(top.body.facets.code.more, true);
+    const dflt = await w.facets(P.owner, { keys: "code" }, big);
+    assert.equal(dflt.body.facets.code.values.length, 50, "default limit 50");
+    const found = await w.facets(P.owner, { keys: "code", search: "c-04321" }, big);
+    assert.deepEqual(found.body.facets.code, { values: [{ value: "C-04321", count: 1 }], more: false });
+    const escaped = await w.facets(P.owner, { keys: "code", search: ".*" }, big);
+    assert.deepEqual(escaped.body.facets.code.values, [], "search text is literal");
+  });
+
+  test("timeout: a count that runs too long is FILTER_TIMEOUT (503)", async () => {
+    const repo = w.app.dataLayer.repos.records, original = repo.facets;
+    repo.facets = async () => { throw Object.assign(new Error("limit"), { code: 50, codeName: "MaxTimeMSExpired" }); };
+    try { const r = await w.facets(w.people.owner, { keys: "state", filter: { op: "and", rules: [{ key: "notes", cmp: "contains", values: ["zz-timeout"] }] } }); assert.equal(r.status, 503); assert.equal(r.body.error.code, "FILTER_TIMEOUT"); }
+    finally { repo.facets = original; }
+  });
+
+  test("cache: a repeat is served from it; a record change is seen at once; other permission scopes and other @me never share", async () => {
+    const P = w.people, q = { keys: "state,owner", filter: { op: "and", rules: [{ key: "notes", cmp: "contains", values: ["yard"] }] } };
+    const first = await w.facets(P.owner, q), again = await w.facets(P.owner, q);
+    assert.equal(first.body.cached, false); assert.equal(again.body.cached, true); assert.deepEqual({ ...again.body, cached: false }, first.body);
+    // Isolation: the same request by a MEMBER and by a VIEWER (other role = other scope) is computed for each, never reused.
+    const asMember = await w.facets(P.member, q), asViewer = await w.facets(P.viewer, q);
+    assert.equal(asMember.body.cached, false, "member: own entry"); assert.equal(asViewer.body.cached, false, "viewer: own entry");
+    assert.equal((await w.facets(P.member, q)).body.cached, true);
+    // "@me": each reader's own records, never someone else's cached answer.
+    const mine = { keys: "state", filter: { op: "and", rules: [{ key: "owner", cmp: "in", values: ["@me"] }] } };
+    const a = await w.facets(P.owner, mine), b = await w.facets(P.both, mine);
+    assert.equal(b.body.cached, false); assert.notEqual(a.body.total, b.body.total, "owner has records, Both Reader none");
+    assert.equal(b.body.total, 0);
+    // A record change: the next request recounts (the board's change stamp moved) and shows it.
+    const rec = w.records.find((r) => r.values.state === "Waiting" && /yard/.test(r.values.notes));
+    const patched = await w.as(P.owner, "PATCH", `/api/v1/records/${rec.id}`, { expectedVersion: rec.version, values: { state: "Open" } });
+    assert.equal(patched.status, 200, JSON.stringify(patched.body).slice(0, 200));
+    rec.version = patched.body.record.version;
+    const after = await w.facets(P.owner, q);
+    assert.equal(after.body.cached, false, "recounted after the change");
+    const n = (body, value) => body.facets.state.values.find((x) => x.value === value)?.count || 0;
+    assert.equal(n(after.body, "Open"), n(first.body, "Open") + 1); assert.equal(n(after.body, "Waiting"), n(first.body, "Waiting") - 1);
+    // Concurrent writes and counts: once settled, the counts agree with the count of records.
+    const others = w.records.filter((r) => r.values.state === "Done").slice(0, 3);
+    await Promise.all([...others.map(async (r) => { const res = await w.as(P.owner, "PATCH", `/api/v1/records/${r.id}`, { expectedVersion: r.version, values: { state: "Waiting" } }); r.version = res.body.record.version; }), w.facets(P.owner, { keys: "state" }), w.facets(P.owner, { keys: "state" })]);
+    const settled = await w.facets(P.owner, { keys: "state" });
+    for (const { value, count } of settled.body.facets.state.values) assert.equal(count, (await svc.count(bid(), enc({ filter: { op: "and", rules: [{ key: "state", cmp: "in", values: [value] }] } }), reading)).total, value);
+  });
+
+  test("the cache key carries the permission scope and the reader only where @me is used (service level)", async () => {
+    const cache = svc.facetCache, before = cache.entries.size;
+    await svc.facets(bid(), enc({ keys: "kind" }), { ...reading, scope: "MEMBER|" });
+    await svc.facets(bid(), enc({ keys: "kind" }), { ...reading, scope: "MEMBER|client" });
+    await svc.facets(bid(), enc({ keys: "kind" }), { me: `user:${w.ids.member}`, scope: "MEMBER|" });
+    assert.equal(cache.entries.size, before + 2, "another scope = another entry; another reader without @me = the same entry");
+    const r = await svc.facets(bid(), enc({ keys: "kind" }), { me: `user:${w.ids.member}`, scope: "MEMBER|" });
+    assert.equal(r.cached, true);
+  });
+
+  test("FacetCache: TTL, change stamp, invalidate, size bound", () => {
+    let t = 0; const c = new FacetCache({ ttlMs: 1000, maxEntries: 2, now: () => t });
+    c.set("a", { boardId: "b1", stamp: "s1", value: { n: 1 } });
+    assert.deepEqual(c.get("a", "s1"), { n: 1 });
+    assert.equal(c.get("a", "s2"), null, "another stamp: stale");
+    c.set("a", { boardId: "b1", stamp: "s1", value: { n: 1 } }); t = 1001; assert.equal(c.get("a", "s1"), null, "expired");
+    t = 0; c.set("a", { boardId: "b1", stamp: "s", value: 1 }); c.set("b", { boardId: "b2", stamp: "s", value: 2 }); c.set("c", { boardId: "b2", stamp: "s", value: 3 });
+    assert.equal(c.entries.size, 2); assert.equal(c.get("a", "s"), null, "oldest dropped");
+    c.invalidate("b2"); assert.equal(c.entries.size, 0);
+  });
+
+  test("rate limits: facets 40 and counts 120 per person per 10 s (429), other people unaffected", async () => {
+    const P = w.people;
+    const facetCodes = await Promise.all(Array.from({ length: 45 }, () => w.facets(P.viewer, { keys: "kind" }).then((r) => r.status)));
+    assert.ok(facetCodes.includes(429), "facets limited"); assert.ok(facetCodes.filter((s) => s === 200).length <= 40);
+    assert.equal((await w.facets(P.member, { keys: "kind" })).status, 200, "someone else is not limited");
+    const countCodes = await Promise.all(Array.from({ length: 125 }, () => w.as(P.viewer, "GET", `/api/v1/boards/${w.board.id}/records/count`).then((r) => r.status)));
+    assert.ok(countCodes.includes(429), "counts limited"); assert.ok(countCodes.filter((s) => s === 200).length <= 120);
+  });
+});
+
+describe("T2 backend hardening (audit 03 §6)", () => {
+  test("maxTimeMS on the plain list page, active and group counts, first position", async () => {
+    const seen = [];
+    const collection = { find: (q, o) => { seen.push(["find", o]); return { toArray: async () => [] }; }, findOne: async (q, o) => { seen.push(["findOne", o]); return null; }, countDocuments: async (q, o) => { seen.push(["count", o]); return 0; } };
+    const repo = new RecordRepository({ collection: () => collection });
+    await repo.listPage(new ObjectId(), { sort: { field: "position", dir: "asc" }, limit: 10 });
+    await repo.countActive(new ObjectId()); await repo.countInGroups(new ObjectId(), ["g1"]); await repo.firstPosition(new ObjectId());
+    assert.deepEqual(seen.map(([k, o]) => [k, o?.maxTimeMS > 0]), [["find", true], ["count", true], ["count", true], ["findOne", true]]);
+  });
+  test("search index: at most 5,000 matching IDs go into the query; more reads the cells instead", async () => {
+    const { RecordService } = require("../src/services/record-service");
+    const board = { _id: new ObjectId(), columns: [{ key: "serial", label: "Item", type: "text" }] };
+    for (const [n, inQuery] of [[3, true], [5001, false]]) {
+      let asked = null;
+      const svc = new RecordService({ repos: {}, searchIndex: { active: true, boardIds: async (id, pattern, o) => { asked = o.limit; return Array.from({ length: n }, () => new ObjectId()); } } });
+      const parts = await svc.filterParts(board, { filter: null, also: null, q: "abc", archived: false });
+      assert.equal(asked, 5001, "asks for one more than the cap");
+      assert.equal(parts.some((p) => p._id?.$in), inQuery, `${n} IDs`);
+      assert.ok(parts.some((p) => p.$or), "the live check on the cells is always there");
+    }
+  });
+  test("\"\" in is / is not means an empty cell, empty lists included (the browser's reading)", () => {
+    const b = { columns: [{ key: "owner", label: "Owner", type: "owner" }] };
+    assert.deepEqual(F.filterQuery({ op: "and", rules: [{ key: "owner", cmp: "in", values: [""] }] }, b), { "values.owner": { $in: ["", null, []] } });
+    assert.deepEqual(F.filterQuery({ op: "and", rules: [{ key: "owner", cmp: "notIn", values: [""] }] }, b), { "values.owner": { $nin: ["", null, []] } });
+  });
+});
+
+void crypto;

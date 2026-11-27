@@ -58,6 +58,7 @@ function eq(value, cond) {
 function evalExpr(e, doc, vars = {}) {
   if (typeof e === "string" && e.startsWith("$$")) return vars[e.slice(2)];
   if (typeof e === "string" && e.startsWith("$")) return getPath(doc, e.slice(1));
+  if (Array.isArray(e)) return e.map((x) => { const v = evalExpr(x, doc, vars); return v === undefined ? null : v; }); // an array literal of expressions
   if (!isOperatorObject(e)) return e;
   const [[op, arg]] = Object.entries(e), val = (x) => evalExpr(x, doc, vars), nullish = (v) => v === undefined || v === null;
   switch (op) {
@@ -75,9 +76,23 @@ function evalExpr(e, doc, vars = {}) {
     case "$gte": return compare(val(arg[0]), val(arg[1])) >= 0;
     case "$lt": return compare(val(arg[0]), val(arg[1])) < 0;
     case "$lte": return compare(val(arg[0]), val(arg[1])) <= 0;
+    // Quick filter counts (domain/record-facets.js): $type, $in (expression), $size, $setUnion, and $convert to a string.
+    case "$type": { const v = val(arg); if (v === undefined) return "missing"; if (v === null) return "null"; if (typeof v === "string") return "string"; if (typeof v === "boolean") return "bool"; if (typeof v === "number") return Number.isInteger(v) ? "int" : "double"; if (Array.isArray(v)) return "array"; if (v instanceof ObjectId) return "objectId"; if (v instanceof Date) return "date"; return "object"; }
+    case "$in": { const x = val(arg[0]), list = val(arg[1]); if (!Array.isArray(list)) throw new Error("fake-mongo: $in needs an array"); return list.some((v) => compare(x, v) === 0); }
+    case "$size": { const v = val(arg); if (!Array.isArray(v)) throw new Error("fake-mongo: $size needs an array"); return v.length; }
+    case "$setUnion": { const out = []; for (const list of arg.map(val)) { if (nullish(list)) return null; for (const v of list) if (!out.some((o) => compare(o, v) === 0)) out.push(v); } return out; }
     // { $convert: { input, to: "double", onError, onNull } }, as MongoDB converts to a double: numbers as they are, base-10
     // numeric text (no surrounding spaces), booleans as 1 / 0, dates as milliseconds; missing or null → onNull; else → onError.
     case "$convert": {
+      if (arg.to === "string") {
+        const input = val(arg.input), fallback = (k) => (k in arg ? val(arg[k]) : null);
+        if (nullish(input)) return fallback("onNull");
+        if (typeof input === "string") return input;
+        if (typeof input === "number" || typeof input === "boolean") return String(input);
+        if (input instanceof ObjectId) return input.toHexString();
+        if (input instanceof Date) return input.toISOString();
+        return fallback("onError");
+      }
       if (arg.to !== "double") throw new Error(`fake-mongo: unsupported $convert to ${arg.to}`);
       const input = val(arg.input), fallback = (k) => (k in arg ? val(arg[k]) : null);
       if (nullish(input)) return fallback("onNull");
@@ -145,7 +160,11 @@ function applyUpdate(doc, update, { inserting = false } = {}) {
 function project(doc, projection) {
   if (!projection || !Object.keys(projection).length) return doc;
   const result = { _id: doc._id };
-  for (const [k, v] of Object.entries(projection)) { if (v) { const value = getPath(doc, k); if (value !== undefined) setPath(result, k, value); } else if (k === "_id") delete result._id; }
+  for (const [k, v] of Object.entries(projection)) {
+    if (v === 1 || v === true) { const value = getPath(doc, k); if (value !== undefined) setPath(result, k, value); }
+    else if (!v) { if (k === "_id") delete result._id; }
+    else { const value = evalExpr(v, doc); if (value !== undefined) setPath(result, k, value); } // a computed field (aggregation $project)
+  }
   return result;
 }
 
@@ -255,12 +274,14 @@ class FakeCollection {
     this.docs = next;
     return { acknowledged: true, insertedId: doc._id };
   }
-  // Only what record counts and column sorts use: $match, $group by one field with a $sum of 1, $addFields, $sort and $limit.
+  // Only what record counts, column sorts and Quick filter counts use: $match, $project, $group (an _id expression; $sum of 1 or of
+  // an expression), $addFields, $sort, $limit, $unwind and $facet.
   aggregate(stages, options = {}) {
     this.record("aggregate", { stages, options });
-    const docs = () => {
-      let rows = this.docs.map(clone);
-      for (const [at, stage] of stages.entries()) {
+    const groupKey = (v) => (v === undefined || v === null ? "null" : v instanceof ObjectId ? `o:${v.toHexString()}` : `${typeof v}:${JSON.stringify(v)}`);
+    const run = (input, list) => {
+      let rows = input;
+      for (const [at, stage] of list.entries()) {
         if ((stage.$search || stage.$listSearchIndexes) && at !== 0) throw new Error("fake-mongo: $search must be the first stage");
         if (stage.$listSearchIndexes && this.searchIndexes) rows = this.searchIndexes.filter((i) => !stage.$listSearchIndexes.name || i.name === stage.$listSearchIndexes.name).map((i) => ({ id: i.name, name: i.name, status: i.status, queryable: i.queryable, latestDefinition: clone(i.definition) }));
         else if (stage.$search && this.searchIndexes) {
@@ -275,7 +296,27 @@ class FakeCollection {
         }
         else if (stage.$project) rows = rows.map((d) => project(d, stage.$project));
         else if (stage.$match) rows = rows.filter((d) => matches(d, stage.$match));
-        else if (stage.$group) { const field = stage.$group._id.slice(1), counts = new Map(); for (const d of rows) { const k = getPath(d, field) ?? null; counts.set(k, (counts.get(k) || 0) + 1); } rows = [...counts].map(([_id, n]) => ({ _id, n })); }
+        else if (stage.$group) {
+          const { _id: idSpec, ...acc } = stage.$group, groups = new Map();
+          for (const d of rows) {
+            const id = idSpec === null ? null : evalExpr(idSpec, d) ?? null, k = groupKey(id);
+            if (!groups.has(k)) groups.set(k, { _id: id, ...Object.fromEntries(Object.keys(acc).map((f) => [f, 0])) });
+            const g = groups.get(k);
+            for (const [f, spec] of Object.entries(acc)) { if (!("$sum" in spec)) throw new Error("fake-mongo: only $sum accumulators"); const n = typeof spec.$sum === "number" ? spec.$sum : evalExpr(spec.$sum, d); g[f] += typeof n === "number" ? n : 0; }
+          }
+          rows = [...groups.values()];
+        }
+        else if (stage.$unwind) {
+          const spec = typeof stage.$unwind === "string" ? { path: stage.$unwind } : stage.$unwind, field = spec.path.slice(1), out = [];
+          for (const d of rows) {
+            const v = getPath(d, field);
+            if (Array.isArray(v) && v.length) for (const x of v) { const c = clone(d); setPath(c, field, clone(x)); out.push(c); }
+            else if (v !== undefined && v !== null && !Array.isArray(v)) out.push(d);
+            else if (spec.preserveNullAndEmptyArrays) { const c = clone(d); if (Array.isArray(v)) unsetPath(c, field); out.push(c); }
+          }
+          rows = out;
+        }
+        else if (stage.$facet) { if (at !== list.length - 1) throw new Error("fake-mongo: $facet must be the last stage here"); rows = [Object.fromEntries(Object.entries(stage.$facet).map(([name, sub]) => [name, run(rows.map(clone), sub)]))]; }
         else if (stage.$addFields) for (const d of rows) for (const [field, spec] of Object.entries(stage.$addFields)) d[field] = isOperatorObject(spec) ? evalExpr(spec, d) : Object.fromEntries(Object.entries(spec).map(([k, v]) => [k, evalExpr(v, d)]));
         else if (stage.$sort) { const spec = Object.entries(stage.$sort); rows = [...rows].sort((a, b) => { for (const [k, dir] of spec) { const c = compare(getPath(a, k), getPath(b, k)); if (c) return dir === -1 ? -c : c; } return 0; }); }
         else if (stage.$limit) rows = rows.slice(0, stage.$limit);
@@ -283,6 +324,7 @@ class FakeCollection {
       }
       return rows;
     };
+    const docs = () => run(this.docs.map(clone), stages);
     return { toArray: async () => docs() };
   }
 

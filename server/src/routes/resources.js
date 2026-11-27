@@ -17,6 +17,8 @@ const { workspaceToApi, boardToApi } = require("../api/serialize");
 const { ApiError } = require("../middleware/errors");
 const { RelatedService } = require("../services/related-service");
 const { authzFor, recordsOut, activityOut, connectsOf, restrictedFor } = require("../services/relation-guard");
+const { searchLimiter } = require("./search");
+const { sendError } = require("../middleware/errors");
 
 // Boards synchronized from monday.com are read-only here: their records and schema change only through the sync.
 const readOnly = () => new ApiError(403, "READ_ONLY_BOARD", "This board is synchronized from monday.com and is read-only in JARC.");
@@ -26,7 +28,8 @@ const writable = (board) => { if (board?.source?.readOnly) throw readOnly(); };
 // nothing new of that kind can be made; what already exists keeps working and stays private (see the deployment notes).
 // relations: the record link index status (relations/record-links.js; null = not checked). When it isn't ready, Connect and Mirror
 // fail CLOSED (read-only, not resolved, with a clear status) and every other board function keeps working.
-function resourceRoutes({ services, access, features = { personalViews: true, connectBoards: true }, relations = null }) {
+// countLimiter / facetLimiter: per person (like search), for filtered counts and Quick filter counts, which read a whole board.
+function resourceRoutes({ services, access, features = { personalViews: true, connectBoards: true }, relations = null, countLimiter = searchLimiter({ perWindow: 120, windowMs: 10000 }), facetLimiter = searchLimiter({ perWindow: 40, windowMs: 10000 }) }) {
   const router = express.Router();
   const send = (res, status, body) => res.status(status).set("Cache-Control", "no-store").json(body);
   const deleteQuery = (req) => { allowOnly(req.query, ["expectedVersion"], "the query"); return versionParam(req.query.expectedVersion); };
@@ -153,9 +156,21 @@ function resourceRoutes({ services, access, features = { personalViews: true, co
     // refusal to saved-view conditions on boards it filters itself. Column keys only: the board already lists those columns.
     send(res, 200, { items: await out(req, board, page.items), nextCursor: page.nextCursor, limit: page.limit, ...(restricted.size ? { restrictedColumns: [...restricted] } : {}) });
   });
+  const readerKey = (req) => { const id = req.actor?.userId; return typeof id?.toHexString === "function" ? id.toHexString() : String(id || req.actor?.kind || "anonymous"); };
+  const tooMany = (res) => sendError(res, 429, "RATE_LIMITED", "Too many requests for this board's counts. Wait a few seconds and try again.");
   router.get("/boards/:boardId/records/count", async (req, res) => {
     const { board } = await access.board(req.actor, boardId(req), "VIEWER");
+    if (!countLimiter(readerKey(req))) return tooMany(res);
     send(res, 200, await services.records.count(board._id, req.query, { ...reading(req), restricted: await restrictedFor(ctxOf(req), board) }));
+  });
+  // Quick filter values with counts (T2, domain/record-facets.js). Access first (404 / 403 as for the list), then the limiter, then
+  // the cache, whose key includes the reader's permission scope: role here + the Connect / Mirror columns restricted for them.
+  router.get("/boards/:boardId/records/facets", async (req, res) => {
+    const { board, role } = await access.board(req.actor, boardId(req), "VIEWER");
+    if (!facetLimiter(readerKey(req))) return tooMany(res);
+    const restricted = await restrictedFor(ctxOf(req), board);
+    const scope = `${role || ""}|${[...restricted].sort().join(",")}`;
+    send(res, 200, await services.records.facets(board._id, req.query, { ...reading(req), restricted, scope }));
   });
   router.post("/boards/:boardId/records", async (req, res) => {
     const { board } = await access.board(req.actor, boardId(req), "MEMBER");

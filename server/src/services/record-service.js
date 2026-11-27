@@ -11,12 +11,19 @@ const { sameValue, valueList, USER_REF } = require("../domain/board-schema");
 
 const { ApiError } = require("../middleware/errors");
 const recordFilter = require("../domain/record-filter");
+const recordFacets = require("../domain/record-facets");
+const { FacetCache } = require("./facet-cache");
 
 const FILTER_TIME_MS = 10000;
+// Quick filter counts (T2): bounded tighter than a list, since the panel asks again as choices change.
+const FACET_TIME_MS = 8000;
+// Board search through the search index: at most this many matching IDs go into the query ($in); a broader search reads the cells
+// instead (the same records, without a list of tens of thousands of IDs).
+const SEARCH_IDS_MAX = 5000;
 const filterTimedOut = (error) => (error?.code === 50 || error?.codeName === "MaxTimeMSExpired" ? new ApiError(503, "FILTER_TIMEOUT", "This filter took too long. Try narrowing it.") : error);
 
 class RecordService {
-  constructor({ repos, connection, logger, searchIndex = null }) { Object.assign(this, { repos, connection, logger, searchIndex }); }
+  constructor({ repos, connection, logger, searchIndex = null, facetCache = new FacetCache() }) { Object.assign(this, { repos, connection, logger, searchIndex, facetCache }); }
 
   // People cells may only name real, active JARC users ("user:<id>") who may be assigned in this workspace:
   // { everyone: true } (development_shared) → any active user; otherwise → the workspace's active members.
@@ -48,7 +55,8 @@ class RecordService {
     const parsed = validate.recordListQuery(query, board);
     if (parsed.filtered) return this.listFiltered(board, parsed, reading);
     const { limit, sort, filter, after } = parsed;
-    const page = await this.repos.records.listPage(boardId, { sort, limit, after, filter });
+    let page;
+    try { page = await this.repos.records.listPage(boardId, { sort, limit, after, filter, maxTimeMS: FILTER_TIME_MS }); } catch (error) { throw filterTimedOut(error); }
     const last = page.items.at(-1);
     return { items: page.items, limit, nextCursor: page.hasMore ? validate.encodeCursor(sort, last[sort.field], last._id) : null };
   }
@@ -64,7 +72,8 @@ class RecordService {
       const { searchableKeys } = require("./record-search-index");
       const live = { $or: searchableKeys(board).map((k) => ({ [`values.${k}`]: { $regex: recordFilter.escapeRegex(q), $options: "i" } })) };
       // From the index: only its matching IDs, and each must still match in the live record (a stale entry is never shown).
-      if (this.searchIndex?.active) parts.push({ _id: { $in: await this.searchIndex.boardIds(board._id, recordFilter.escapeRegex(q.toLowerCase()), { maxTimeMS: FILTER_TIME_MS, archived }) } }, live);
+      const ids = this.searchIndex?.active ? await this.searchIndex.boardIds(board._id, recordFilter.escapeRegex(q.toLowerCase()), { maxTimeMS: FILTER_TIME_MS, archived, limit: SEARCH_IDS_MAX + 1 }) : null;
+      if (ids && ids.length <= SEARCH_IDS_MAX) parts.push({ _id: { $in: ids } }, live);
       else parts.push(live);
     }
     return parts;
@@ -95,6 +104,29 @@ class RecordService {
     const parts = await this.filterParts(board, validate.recordCountQuery(query, board), reading);
     try { return await this.repos.records.countFiltered(boardId, { query: { $and: parts }, maxTimeMS: FILTER_TIME_MS }); }
     catch (error) { throw filterTimedOut(error); }
+  }
+
+  // Quick filter values with counts (domain/record-facets.js). reading: { me, restricted, scope } — scope: the reader's permission
+  // scope as text (routes/resources.js), part of the cache key so readers with different permissions never share an entry.
+  async facets(boardId, query, reading = {}) {
+    const board = await this.board(boardId);
+    const { columns, search, limit, filter, also, q, archived } = validate.recordFacetQuery(query, board);
+    // A restricted column is a Connect / Mirror column, which facetKeys already refuses for everyone (with the same message).
+    recordFilter.refuseRestricted([filter, also], board, reading.restricted);
+    const today = recordFilter.dayIn(), ctx = { me: reading.me || null, today };
+    const usesMe = [filter, also].some((f) => f && recordFilter.rulesIn(f).some((r) => (r.values || []).includes(recordFilter.ME)));
+    const key = FacetCache.keyOf([String(board._id), board.version ?? null, columns.map((c) => c.key), filter, also, q, archived, search, limit, today, usesMe ? ctx.me : null, reading.scope ?? null]);
+    // The board's change stamp is read BEFORE counting: a write that lands meanwhile changes it, so that answer is never reused.
+    const stamp = await this.repos.activities.latestStamp(board._id);
+    const cached = this.facetCache?.get(key, stamp);
+    if (cached) return { ...cached, cached: true };
+    const searchParts = (await this.filterParts(board, { filter: null, also: null, q, archived }, reading)).slice(1);
+    const pipeline = recordFacets.facetPipeline(board, columns, { filter, also, searchParts, archived }, { ctx, search, limit });
+    let doc;
+    try { doc = await this.repos.records.facets(board._id, pipeline, { maxTimeMS: FACET_TIME_MS }); } catch (error) { throw filterTimedOut(error); }
+    const value = { ...recordFacets.facetResult(board, columns, doc, { limit }), today };
+    this.facetCache?.set(key, { boardId: board._id, stamp, value });
+    return { ...value, cached: false };
   }
 
   async exists(id) { return Boolean(await this.repos.records.findById(id)); }

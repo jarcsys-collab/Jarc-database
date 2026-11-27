@@ -10,7 +10,7 @@ class RecordRepository extends VersionedRepository {
 
   // Cursor pagination on (sort field, _id): stable while other records are added or removed, and served by the
   // board_position / board_created / board_updated indexes. Fetches one extra document to know if more exist.
-  async listPage(boardId, { sort, limit, after = null, filter = {} }) {
+  async listPage(boardId, { sort, limit, after = null, filter = {}, maxTimeMS = 10000 }) {
     if (!SORTABLE.has(sort.field)) throw new TypeError("Unsupported sort field.");
     const direction = sort.dir === "desc" ? -1 : 1;
     const query = { boardId };
@@ -23,8 +23,16 @@ class RecordRepository extends VersionedRepository {
       query.$or = [{ [sort.field]: { [beyond]: after.value } }, { [sort.field]: after.value, _id: { [beyond]: after.id } }];
     }
     // batchSize: the whole page in one round trip (the driver's default first batch of 101 needs a getMore).
-    const items = await this.collection.find(query, { sort: { [sort.field]: direction, _id: direction }, limit: limit + 1, batchSize: limit + 1 }).toArray();
+    const items = await this.collection.find(query, { sort: { [sort.field]: direction, _id: direction }, limit: limit + 1, batchSize: limit + 1, maxTimeMS }).toArray();
     return { items: items.slice(0, limit), hasMore: items.length > limit };
+  }
+
+  // Quick filter counts: the pipeline from domain/record-facets.js, scoped to this board in its first $match. One document comes
+  // back. Bounded by maxTimeMS.
+  async facets(boardId, pipeline, { maxTimeMS }) {
+    const [first, ...rest] = pipeline;
+    const [doc] = await this.collection.aggregate([{ $match: { boardId, ...first.$match } }, ...rest], { maxTimeMS, allowDiskUse: true }).toArray();
+    return doc || null;
   }
 
   // One page for the token API (routes/external-api.js). Keyset pagination in an order other rows' changes can't disturb: by _id
@@ -86,13 +94,13 @@ class RecordRepository extends VersionedRepository {
   }
 
   async firstPosition(boardId) {
-    const first = await this.collection.findOne({ boardId }, { sort: { position: 1 }, projection: { position: 1 } });
+    const first = await this.collection.findOne({ boardId }, { sort: { position: 1 }, projection: { position: 1 }, maxTimeMS: 5000 });
     return first ? first.position - 1000 : 0;
   }
 
   async countInGroups(boardId, groupIds) {
     if (!groupIds.length) return 0;
-    return this.collection.countDocuments({ boardId, groupId: { $in: groupIds } });
+    return this.collection.countDocuments({ boardId, groupId: { $in: groupIds } }, { maxTimeMS: 10000 });
   }
 
   // Every record of one board, in board order (schema changes rewrite them all). Board-scoped by ObjectId.
@@ -116,7 +124,7 @@ class RecordRepository extends VersionedRepository {
     return this.collection.find({ boardId: scopedId(boardId, "boardId"), _id: { $in: ids } }, { session }).toArray();
   }
 
-  async countActive(boardId) { return this.collection.countDocuments({ boardId, archived: false }); }
+  async countActive(boardId) { return this.collection.countDocuments({ boardId, archived: false }, { maxTimeMS: 10000 }); }
 
   // Records by their IDs, from one board only (Connect and Mirror columns, services/related-service.js). Served by the _id
   // index; projection keeps it to the fields asked for.

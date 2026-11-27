@@ -17,6 +17,12 @@ class ActivityRepository {
 
   findById(id) { return this.collection.findOne({ _id: id }); }
 
+  // The board's change stamp (Quick filter counts, services/facet-cache.js): the newest entry's ID, read on the board_created index.
+  async latestStamp(boardId) {
+    const doc = await this.collection.findOne({ boardId }, { sort: { createdAt: -1 }, projection: { _id: 1 }, maxTimeMS: 2000 });
+    return doc ? doc._id.toHexString() : "none";
+  }
+
   // Oldest first by when entries were written (older entries without loggedAt: by createdAt), for the live update
   // stream and its replay after a reconnect.
   listSince(since, { limit = 500 } = {}) {

@@ -161,7 +161,9 @@ function orderByForBoard(raw, board) {
 function literals(values, column) {
   const out = [];
   for (const v of values) {
-    if (v === "") { out.push("", null); continue; }
+    // "" = an empty cell: "", null, missing, and an empty list (a People or multiple Dropdown cell with nobody / nothing chosen),
+    // as the browser reads it (BoardModel.matchesFilterRule) and as `empty` already does.
+    if (v === "") { out.push("", null, []); continue; }
     out.push(v);
     if (column?.type === "number" && v.trim() !== "" && Number.isFinite(Number(v))) out.push(Number(v));
     if (column?.type === "checkbox" && (v === "true" || v === "false")) out.push(v === "true");

@@ -400,8 +400,9 @@ class RecordSearchIndex {
   ids(boards, options) { return this.hits(boards, options).then((docs) => docs.map((d) => d._id)); }
 
   // Every matching record ID of one board, active or archived as asked (board search combines these with the board's filters).
-  async boardIds(boardId, pattern, { maxTimeMS, archived = false }) {
-    const docs = await this.repos.recordSearch.collection.find({ boardId, archived, text: { $regex: pattern } }, { projection: { _id: 1 }, maxTimeMS }).toArray();
+  // limit: at most this many (the caller reads the cells instead when there are more).
+  async boardIds(boardId, pattern, { maxTimeMS, archived = false, limit = 0 }) {
+    const docs = await this.repos.recordSearch.collection.find({ boardId, archived, text: { $regex: pattern } }, { projection: { _id: 1 }, maxTimeMS, ...(limit ? { limit } : {}) }).toArray();
     return docs.map((d) => d._id);
   }
 

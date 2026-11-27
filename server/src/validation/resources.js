@@ -3,6 +3,7 @@
 const { fail, requireBody, allowOnly, text, color, bool, finiteNumber, version, queryString, parseId, isObject, isSafeKey } = require("./common");
 const { ObjectId } = require("mongodb");
 const recordFilter = require("../domain/record-filter");
+const facets = require("../domain/record-facets");
 const { iconValue } = require("./appearance");
 const { typedValue } = require("./record-values");
 const { normalizeColumn, normalizeColumns, normalizeGroups, normalizeSavedViews, groupColumnOf, checkValue, hasValue, isMultiColumn, valueList, incomingSettings, columnSettingsFor, PRIMARY_KEY, LIMITS, COLUMN_TYPES } = require("../domain/board-schema");
@@ -205,6 +206,15 @@ function recordCountQuery(query, board) {
   return { filter: rawFilter === undefined ? null : recordFilter.filterForBoard(rawFilter, board), also: rawAlso === undefined ? null : recordFilter.filterForBoard(rawAlso, board), q, archived: archived === "true" };
 }
 
+// GET /boards/:id/records/facets (domain/record-facets.js): the count query's conditions plus keys, search and limit.
+function recordFacetQuery(query, board) {
+  allowOnly(query, ["keys", "filter", "also", "q", "archived", "search", "limit"], "the query");
+  const columns = facets.facetKeys(queryString(query.keys, "keys"), board);
+  const { search, limit } = facets.facetOptions(query, columns);
+  const { keys: _keys, search: _search, limit: _limit, ...rest } = query;
+  return { columns, search, limit, ...recordCountQuery(rest, board) };
+}
+
 function recordListQuery(query, board) {
   allowOnly(query, ["limit", "cursor", "sort", "dir", "groupId", "status", "archived", "ids", "filter", "also", "orderBy", "q", "group"], "the query");
   const rawLimit = queryString(query.limit, "limit");
@@ -397,4 +407,4 @@ function activityQuery(query) {
   return { limit: Number(raw) };
 }
 
-module.exports = { recordCountQuery, boardMove, columnAdd, columnType, columnOptions, recordBatchCreate, recordBatchUpdate, recordBatchDelete, dryRunParam, activityQuery, BATCH_MAX, workspaceCreate, workspacePatch, boardCreate, boardPatch, recordCreate, recordPatch, recordListQuery, encodeCursor, decodeCursor, RECORD_SORTS, PAGE };
+module.exports = { recordFacetQuery, recordCountQuery, boardMove, columnAdd, columnType, columnOptions, recordBatchCreate, recordBatchUpdate, recordBatchDelete, dryRunParam, activityQuery, BATCH_MAX, workspaceCreate, workspacePatch, boardCreate, boardPatch, recordCreate, recordPatch, recordListQuery, encodeCursor, decodeCursor, RECORD_SORTS, PAGE };
