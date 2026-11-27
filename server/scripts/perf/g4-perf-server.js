@@ -65,7 +65,9 @@ const quiet = { log() {}, warn() {}, error() {} };
   await ensureDatabase(connection.db);
   const issuer = await createTokenIssuer();
   const dataLayer = createDataLayer({ connection, logger: quiet, fileStore: new MemoryFileStore(), environment: "test", columnConversion: () => conversion });
-  const KEY = require("crypto").randomBytes(32);
+  // The API-token key must be the same in every server process of one run (a fresh process per repetition), or the token
+  // issued at seeding stops working after the first repetition. Derived from the throwaway database name; local only.
+  const KEY = require("crypto").createHash("sha256").update(`jarc-perf-token-key:${dbName}`).digest();
   const app = createApp({ dataLayer, auth: { mode: "entra", entra: issuer.config, verify: createEntraVerifier({ ...issuer.config, keySet: issuer.keySet }) }, environment: "test", enableDevStateApi: false, logger: quiet, apiTokens: { key: KEY, issuePerHour: 100000, maxActive: 100000, perMinute: 1000000 } });
   const conversions = dataLayer.services.conversions || null;
   if (conversions && conversion) {
