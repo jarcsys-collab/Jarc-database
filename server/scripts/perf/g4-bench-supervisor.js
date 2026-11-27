@@ -5,8 +5,9 @@
 //
 //   node scripts/perf/g4-bench-supervisor.js --variant base=<server dir> --variant guard=<server dir> [...]
 //        --uri-env BENCH_MONGODB_URI --db <jarc_bench_<run>> --remote-confirm <same> [--host ::] [--start <variant>]
-//   (or the same from the environment: BENCH_VARIANTS="base=/app/variants/base/server,guard=/app/variants/guard/server",
-//    BENCH_DB, BENCH_START_VARIANT; the URI variable is always BENCH_MONGODB_URI then)
+//   (or the same from the environment: BENCH_VARIANTS="base=/bench/variants/base/server,guard=/bench/variants/guard/server",
+//    BENCH_DB, BENCH_DB_CONFIRM (= BENCH_DB, the --remote-confirm), BENCH_START_VARIANT; the URI variable is always
+//    BENCH_MONGODB_URI then; paths as laid out by Dockerfile.bench)
 //
 // Every variant uses its own database <db>_<variant> (checked by bench-target.js before anything starts: never jarc_database,
 // never a host matching BENCH_PROD_HOST_FRAGMENTS, only BENCH_ATLAS_HOST, --remote-confirm for non-loopback hosts).
