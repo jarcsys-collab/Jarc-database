@@ -38,6 +38,7 @@ const { ObjectId } = require("mongodb");
 const { COLLECTIONS } = require("../db/bootstrap");
 const { CONVERSION_COLLECTIONS: CC } = require("./collections");
 const { MIN_GRACE_MS, columnWrites, frozenDefinition, defaultFor } = require("./write-guard");
+const { RUN, conversionWrite } = require("./record-version");
 const { hasValue, checkValue, valueList, normalizeColumn, LIMITS, settingsForType, storedSettings, withColumnSettings } = require("../domain/board-schema");
 const { conversionPlanner, convertCell, emptyNext, describeType, maskValue } = require("../domain/column-conversion");
 const { assertConvertible, convertedColumn } = require("../services/board-schema-service");
@@ -533,7 +534,7 @@ class ConversionEngine {
       const live = await this.jobs.findOne({ _id: job._id, state: "applying", leaseOwner: this.instanceId }, { session });
       if (!live) throw leaseLost();
       const after = live.cursor.lastId;
-      const rows = await this.records.find({ boardId: job.boardId, ...(after ? { _id: { $gt: after } } : {}) }, { projection: { _id: 1, version: 1, [path]: 1 }, sort: { _id: 1 }, limit: size, session }).toArray();
+      const rows = await this.records.find({ boardId: job.boardId, ...(after ? { _id: { $gt: after } } : {}) }, { projection: { _id: 1, version: 1, [RUN]: 1, [path]: 1 }, sort: { _id: 1 }, limit: size, session }).toArray();
       if (!rows.length) { empty = true; await this.move(live, "verifying", { cursor: { lastId: null, pass: live.cursor.pass } }, { session }); return; }
       const ids = rows.map((r) => r._id);
       const mine = await this.backupMap(job._id, ids, { session });
@@ -550,8 +551,7 @@ class ConversionEngine {
         bump(d.how === "restored" ? "restored" : "changed");
         const absent = d.absent === true;
         newBackups.push({ _id: new ObjectId(), jobId: job._id, boardId: job.boardId, recordId: r._id, columnKey: key, ...(value === undefined ? {} : { original: value }), absent: value === undefined, ...(absent ? { convertedAbsent: true } : { convertedTo: d.next }), recordVersion: r.version ?? 0, createdAt: now }); // NO expiresAt: the TTL can't touch it until the job ends well (releaseBackups)
-        const meta = { updatedAt: now, updatedBy: job.createdBy };
-        ops.push({ updateOne: { filter: { _id: r._id, boardId: job.boardId, ...cellIs(path, value) }, update: absent ? { $unset: { [path]: "" }, $set: meta, $inc: { version: 1 } } : { $set: { [path]: d.next, ...meta }, $inc: { version: 1 } } } });
+        ops.push(cellWrite(r, key, job, now, absent ? { unset: true } : { value: d.next }, cellIs(path, value)));
       }
       if (newBackups.length) await this.backups.insertMany(newBackups, { session, ordered: true });
       this.fault("apply:afterBackups");
@@ -725,7 +725,7 @@ class ConversionEngine {
       const after = live.cursor.lastId;
       const rows = await this.backups.find({ jobId: job._id, ...(after ? { recordId: { $gt: after } } : {}) }, { sort: { recordId: 1 }, limit: this.batchSize, session }).toArray();
       if (!rows.length) { finished = true; await this.releaseIn(live, "cancelled", {}, session); return; }
-      const recs = new Map((await this.records.find({ _id: { $in: rows.map((b) => b.recordId) }, boardId: job.boardId }, { projection: { _id: 1, [path]: 1 }, session }).toArray()).map((r) => [hex(r._id), r]));
+      const recs = new Map((await this.records.find({ _id: { $in: rows.map((b) => b.recordId) }, boardId: job.boardId }, { projection: { _id: 1, version: 1, [RUN]: 1, [path]: 1 }, session }).toArray()).map((r) => [hex(r._id), r]));
       const inc = {}, ops = [], conflictIds = [], now = this.now();
       const bump = (k) => { inc[`counts.${k}`] = (inc[`counts.${k}`] || 0) + 1; };
       for (const b of rows) {
@@ -735,8 +735,7 @@ class ConversionEngine {
         if (b.absent ? value === undefined : exact(value, b.original)) { bump("restored"); continue; } // already restored
         if (!(b.convertedAbsent ? value === undefined : exact(value, b.convertedTo))) { bump("conflicts"); conflictIds.push(b.recordId); continue; } // only lock-ignoring code
         bump("restored");
-        const meta = { updatedAt: now, updatedBy: job.createdBy };
-        ops.push({ updateOne: { filter: { _id: b.recordId, boardId: job.boardId, ...cellIs(path, value) }, update: b.absent ? { $unset: { [path]: "" }, $set: meta, $inc: { version: 1 } } : { $set: { [path]: b.original, ...meta }, $inc: { version: 1 } } } });
+        ops.push(cellWrite(rec, key, job, now, b.absent ? { unset: true } : { value: b.original }, cellIs(path, value)));
       }
       if (ops.length) { const res = await this.records.bulkWrite(ops, { ordered: true, session }); if (res.matchedCount !== ops.length) throw codedError("CAS_MISMATCH"); }
       this.fault("rollback:afterRestore");
@@ -778,12 +777,15 @@ class ConversionEngine {
     const ids = live?.pendingDefaults || [];
     if (!ids.length || !hasValue(value)) return 0;
     const path = `values.${job.columnKey}`;
-    const rows = await this.records.find({ _id: { $in: ids }, boardId: job.boardId, [path]: { $exists: false } }, { projection: { _id: 1, version: 1 }, session }).toArray();
+    const rows = await this.records.find({ _id: { $in: ids }, boardId: job.boardId, [path]: { $exists: false } }, { projection: { _id: 1, version: 1, [RUN]: 1 }, session }).toArray();
     if (!rows.length) return 0;
     if (oldDefault !== null) {
       await this.backups.insertMany(rows.map((r) => ({ _id: new ObjectId(), jobId: job._id, boardId: job.boardId, recordId: r._id, columnKey: job.columnKey, original: oldDefault, absent: false, convertedTo: value, recordVersion: r.version ?? 0, createdAt: now })), { session });
     }
-    await this.records.updateMany({ _id: { $in: rows.map((r) => r._id) }, boardId: job.boardId, [path]: { $exists: false } }, { $set: { [path]: value, updatedAt: now }, $inc: { version: 1 } }, { session });
+    // Per record (each carries its own conversionRun); in this transaction, so a record changed since the read aborts it
+    // (WriteConflict, retried) rather than not matching. updatedBy stays the creator's (as before).
+    const res = await this.records.bulkWrite(rows.map((r) => cellWrite(r, job.columnKey, job, now, { value }, { [path]: { $exists: false } }, { by: false })), { ordered: true, session });
+    if (res.matchedCount !== rows.length) throw codedError("CAS_MISMATCH");
     return rows.length;
   }
 
@@ -805,6 +807,15 @@ class ConversionEngine {
       switchedOff: j.lastError?.code === "SWITCHED_OFF", backupsHeld: !j.backupsReleasedAt && (j.counts.changed || 0) > 0, backupExpiresAt: j.backupsReleasedAt ? j.backupExpiresAt ?? null : null
     };
   }
+}
+
+// One conversion write of one cell (apply, cancel restore, O10 defaults), as a bulkWrite operation: compare-and-set on the
+// cell (`cas`) and on the version read in the same transaction, version + 1 like every change, and conversionRun
+// (conversion/record-version.js) so a person's write based on the version before it isn't refused because of it.
+function cellWrite(r, key, job, now, { value, unset = false }, cas, { by = true } = {}) {
+  const path = `values.${key}`, w = conversionWrite(r, key);
+  const set = { updatedAt: now, ...(by ? { updatedBy: job.createdBy } : {}), ...(w ? w.set : {}), ...(unset ? {} : { [path]: value }) };
+  return { updateOne: { filter: { _id: r._id, boardId: job.boardId, ...cas, ...(w ? w.filter : {}) }, update: { ...(unset ? { $unset: { [path]: "" } } : {}), $set: set, $inc: { version: 1 } } } };
 }
 
 // D4: a record that existed when the job locked the column (created before the lock; records without createdAt count as old).

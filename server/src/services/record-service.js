@@ -23,6 +23,7 @@ const { FacetCache } = require("./facet-cache");
 // held for the shortest time (19-G4-GUARD-PERFORMANCE.md).
 const { assertValuesWritable, prepareNewRecords, countColumnWrites, notePendingDefaults, createdKeys, countedKeys, changedKeys, onBoardQueue } = require("../conversion/write-guard");
 const { writeMetrics } = require("../monitoring/write-metrics");
+const { versionClause, versionAccepts } = require("../conversion/record-version");
 // The raw create body with the converting columns taken care of (prepareNewRecords), and the validation option that goes with it.
 function guardedCreate(board, raw, { many = false } = {}) {
   const items = many ? (Array.isArray(raw?.records) ? raw.records : null) : [raw];
@@ -253,11 +254,11 @@ class RecordService {
     // Connect, Mirror): one conditional update exactly as before G4. No time fence on either (review 34 I1).
     const before = keys.length
       ? await onBoardQueue(record.boardId, () => this.connection.withTransaction(async (session) => {
-        const prior = await this.repos.records.updateVersioned(id, expectedVersion, set, { session });
+        const prior = await this.repos.records.updateVersioned(id, expectedVersion, set, { session, keys: Object.keys(change.values || {}) });
         if (prior) await countColumnWrites(this.connection.db, record.boardId, changedKeys(board, prior, change.values), { session, validatedOn: board });
         return prior;
       }, { metric: "record" }), { source: "record" })
-      : await this.repos.records.updateVersioned(id, expectedVersion, set);
+      : await this.repos.records.updateVersioned(id, expectedVersion, set, { keys: Object.keys(change.values || {}) });
     if (!before) throw await missingOrStale(this.repos.records, id, "record");
     const after = { ...applyVersionedUpdate(before, set), workspaceId: board.workspaceId };
     const changes = [
@@ -316,7 +317,8 @@ async function checkVersions(repos, boardId, items, { session, skipMissing = fal
   const found = new Map((await repos.records.findManyInBoard(boardId, items.map((i) => i.id), { session })).map((r) => [r._id.toHexString(), r]));
   const missing = items.filter((i) => !found.has(i.id.toHexString()));
   if (missing.length && !skipMissing) throw new ApiError(404, "NOT_FOUND", `${missing.length} record(s) no longer exist.`, { missing: missing.map((i) => i.id.toHexString()) });
-  const stale = items.filter((i) => found.has(i.id.toHexString()) && found.get(i.id.toHexString()).version !== i.expectedVersion);
+  // A version moved on only by conversion writes to other columns is not stale (conversion/record-version.js).
+  const stale = items.filter((i) => found.has(i.id.toHexString()) && !versionAccepts(found.get(i.id.toHexString()), i.expectedVersion, Object.keys(i.change?.values || {})));
   if (stale.length) throw new ApiError(409, "CONFLICT", "Some records were changed by someone else. Reload them and try again.", { conflicts: stale.map((i) => ({ id: i.id.toHexString(), currentVersion: found.get(i.id.toHexString()).version })) });
   return found;
 }
@@ -342,7 +344,7 @@ RecordService.prototype.updateManyNow = async function updateManyNow(boardId, ra
         ...["groupId", "archived", "pinned"].filter((f) => change[f] !== undefined && before[f] !== change[f]).map((f) => ({ field: f, from: before[f] ?? null, to: change[f] }))
       ];
       if (changes.length) entries.push(activityEntry({ workspaceId: board.workspaceId, boardId, recordId: id, actorUserId: actor.userId, actorName: actor.displayName, action: "record.updated", entityType: "record", entityId: id, changes, now }));
-      return { filter: { _id: id, boardId, version: expectedVersion }, update: { $set: set, $inc: { version: 1 } } };
+      return { filter: { _id: id, boardId, ...versionClause(expectedVersion, Object.keys(change.values || {})) }, update: { $set: set, $inc: { version: 1 } } };
     });
     // Activity entries, the versioned record writes, then the column write counts of the cells really changed (the records
     // as read in this transaction; conditional on no lock and on the definitions validated against) — the board document is
@@ -368,7 +370,7 @@ RecordService.prototype.deleteManyNow = async function deleteManyNow(boardId, ra
   const result = await this.connection.withTransaction(async (session) => {
     const found = await checkVersions(this.repos, boardId, items, { session, skipMissing: true });
     const present = items.filter((i) => found.has(i.id.toHexString()));
-    const deleted = await this.repos.records.bulkDelete(present.map((i) => ({ _id: i.id, boardId, version: i.expectedVersion })), { session });
+    const deleted = await this.repos.records.bulkDelete(present.map((i) => ({ _id: i.id, boardId, ...versionClause(i.expectedVersion) })), { session });
     if (deleted !== present.length) throw new ApiError(409, "CONFLICT", "Some records were changed by someone else. Reload them and try again.");
     await this.repos.activities.appendMany(present.map((i) => activityEntry({ workspaceId: board.workspaceId, boardId, recordId: i.id, actorUserId: actor.userId, actorName: actor.displayName, action: "record.deleted", entityType: "record", entityId: i.id, summary: String(found.get(i.id.toHexString()).values?.serial ?? "").slice(0, 200), now })), { session });
     return { deleted, alreadyDeleted: items.length - present.length };
