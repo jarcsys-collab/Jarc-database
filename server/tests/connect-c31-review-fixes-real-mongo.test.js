@@ -253,4 +253,24 @@ describe("C3.1 review fixes (local test MongoDB)", { concurrency: false }, async
     assert.equal(await rowsTo(db, t._id), 0);
     assert.equal(await db.collection("records").countDocuments({ _id: t._id }), 0);
   });
+
+  // ---- M-2 --------------------------------------------------------------------------------------------------------------------
+  // A collection whose first findOne misses (as if another queue's insert committed right after this one's read).
+  const racedCollection = (real) => { let reads = 0; return { findOne: (q, o) => (reads++ === 0 ? Promise.resolve(null) : real.findOne(q, o)), insertOne: (d, o) => real.insertOne(d, o), updateOne: (...a) => real.updateOne(...a) }; };
+
+  test("M-2: queueJob losing the race to a concurrent queue of the same key returns the queued job — inside a transaction (11000 → transient → re-run) and without one; never a 500", async () => {
+    const LC = require("../src/relations/link-cleanup");
+    const { db, connection } = await world.fresh({ cleanups: true });
+    const col = db.collection(W.CLEANUPS), boardId = new ObjectId();
+    const winner = LC.newJob("column", { boardId, columnKey: "client" }, LC.jobKey.column(boardId, "client"), ACTOR, new Date());
+    await col.insertOne(winner);
+    let runs = 0;
+    const raced = racedCollection(col); // one race: the re-run's read sees the committed job
+    const inTxn = await connection.withTransaction(async (session) => { runs += 1; return LC.queueJob(raced, LC.newJob("column", { boardId, columnKey: "client" }, LC.jobKey.column(boardId, "client"), ACTOR, new Date()), session); });
+    assert.equal(hex(inTxn._id), hex(winner._id), "the transaction re-ran and found the queued job");
+    assert.equal(runs, 2);
+    const plain = await LC.queueJob(racedCollection(col), LC.newJob("column", { boardId, columnKey: "client" }, LC.jobKey.column(boardId, "client"), ACTOR, new Date()), undefined);
+    assert.equal(hex(plain._id), hex(winner._id));
+    assert.equal(await col.countDocuments({ key: winner.key }), 1, "one job per key");
+  });
 });

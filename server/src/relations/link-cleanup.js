@@ -160,9 +160,21 @@ function newJob(kind, subject, key, actor, now) {
 // Inserts the job INSIDE the caller's transaction (so a committed delete always has its job and a rolled-back one never does).
 // An active job with the same key = already queued (idempotent); a finished one with the same key (a column key retired, restored
 // and deleted again) is started over. → the job document.
+// Two concurrent queues of one key (review 30 M-2): the loser's insert fails with 11000 (or a WriteConflict). Inside a transaction
+// the server has aborted it then, so the 11000 is relabelled TransientTransactionError and withTransaction re-runs the caller's
+// whole transaction, whose findOne now sees the committed job ("already queued"). Without a session: read the winner's job.
 async function queueJob(col, job, session) {
   const existing = await col.findOne({ key: job.key }, { session });
-  if (!existing) { await col.insertOne(job, { session }); return job; }
+  if (!existing) {
+    try { await col.insertOne(job, { session }); return job; }
+    catch (error) {
+      if (error?.code !== 11000) throw error;
+      if (session?.inTransaction?.()) { error.addErrorLabel?.("TransientTransactionError"); throw error; }
+      const winner = await col.findOne({ key: job.key });
+      if (!winner) throw error;
+      return winner;
+    }
+  }
   if (existing.phase !== "done") return existing;
   const reset = { phase: job.phase, cursor: null, counts: { rows: 0, cells: 0, activity: 0 }, attempts: 0, lastError: null, actor: job.actor, leaseOwner: null, leaseUntil: null, updatedAt: job.updatedAt, doneAt: null, subject: job.subject };
   await col.updateOne({ _id: existing._id, phase: "done" }, { $set: reset }, { session });
