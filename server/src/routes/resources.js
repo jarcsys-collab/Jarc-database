@@ -50,7 +50,7 @@ function resourceRoutes({ services, access, features = { personalViews: true, co
   const personalRepo = services?.records?.repos?.personalViews;
   const boardOut = async (req, doc) => boardToApi(doc, { personal: personalRepo && req.actor?.userId ? await personalRepo.get(doc._id, req.actor.userId) : null });
   // Connect / Mirror columns: cross-board checks and lookups, always for the person asking (services/related-service.js).
-  const related = new RelatedService({ repos: services?.records?.repos, access, relations, broken: Boolean(features.connectBoards) }); // services is absent only in start-up checks that fail later
+  const related = new RelatedService({ repos: services?.records?.repos, access, relations, broken: Boolean(features.connectBoards), archived: Boolean(features.connectBoards) }); // services is absent only in start-up checks that fail later
   // S0-B: one authorization context per request (auth/authz-context.js); records leave through recordsOut (restricted Connect
   // cells left out), activity through activityOut (restricted Connect changes redacted).
   const ctxOf = (req) => authzFor(req, access);
@@ -317,6 +317,14 @@ function resourceRoutes({ services, access, features = { personalViews: true, co
     const ids = String(queryString(req.query.ids, "ids") ?? "").split(",").map((s) => s.trim()).filter(Boolean);
     if (ids.length > 200 || ids.some((id) => !/^[0-9a-f]{24}$/.test(id))) fail("ids must be up to 200 record IDs, separated by commas.");
     send(res, 200, await related.resolve(ctxOf(req), board, ids));
+  });
+  // C3.1-5 backlinks: the records that link TO this record, from boards this person can open (others are left out, with no count).
+  // Registered only while Connect is on (off: 404, as before). Link index not ready: { items: [], status: "unavailable" }.
+  // Session API only: tokens get no backlinks (D-C-5).
+  if (features.connectBoards) router.get("/records/:recordId/backlinks", async (req, res) => {
+    const { record } = await access.record(req.actor, recordId(req), "VIEWER");
+    noQuery(req);
+    send(res, 200, await related.backlinks(ctxOf(req), record, linkWriter()));
   });
   router.delete("/records/:recordId", async (req, res) => {
     const { record } = await access.record(req.actor, recordId(req), "MEMBER");
