@@ -1312,7 +1312,7 @@ class AppController {
     const action=event.target.dataset.action;
     if(action==="login-theme"){this.model.updateSetting("theme",event.target.value);this.view.applyDisplay(this.model);return;}
     if(action==="home-sort"){this.model.updateSetting("homeSort",event.target.value);this.update();return;}
-    if(action==="quick-view"){this.model.setQuickShow(event.target.value);this.model.showArchived=false;this.update();return;}
+    if(action==="quick-view"){this.model.setQuickShow(event.target.value);this.model.showArchived=false;this.update();const note=this.model.takeQuickNotice?.();if(note)this.view.toast(note);return;}
     if(action==="import-mapping"){const data=Object.fromEntries(new FormData(event.target.form));this.view.showImportPreview(this.model,this.pendingImport,data);return;}
     if (action === "filter") { this.model.setQuickStatus(event.target.value); this.update(); }
     if (action === "select") return; // handled on click (Shift-click selects a range)
@@ -2386,7 +2386,7 @@ class AppController {
     if(action==="sort-remove-level"&&draft[i])draft.splice(i,1);
     if(action==="sort-move-level"&&i>0&&draft[i])[draft[i-1],draft[i]]=[draft[i],draft[i-1]];
     if(action==="sort-clear"){m.setSortLevels([]);this.view.closeOverlay();this.update();this.view.toast("Sort cleared");return;}
-    if(action==="sort-save"){const done=m.setSortLevels(draft);if(done.error){this.view.showSort(m,draft,{error:done.error});return;}this.view.closeOverlay();this.update();if(m.viewChanged&&m.saveActiveView())this.view.toast("View saved");return;}
+    if(action==="sort-save"){const done=m.setSortLevels(draft);if(done.error){this.view.showSort(m,draft,{error:done.error});return;}this.view.closeOverlay();this.update();if(m.saveViewSort())this.view.toast(m.viewChanged?"Sort saved to this view. Its other changes aren't saved yet.":"Sort saved to this view");return;}
     this.view.showSort(m,draft);
     const focus=action==="sort-add-level"?form?.querySelector(".sort-level:last-child select"):form?.querySelector('[data-action="sort-add-level"]');focus?.focus?.();
   }

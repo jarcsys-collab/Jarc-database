@@ -244,7 +244,7 @@ class BoardGroupActions {
         if (kind === "person") { if (value) { model.clearPeople(); model.togglePerson(value); } else model.clearPeople(); }
         if (kind === "groupby") model.groupBy = value;
         model.selected.clear();
-        return this.done();
+        return this.done(model.takeQuickNotice?.() || "", false);
       }
       case "toolbar-person": { model.togglePerson(target.dataset.value ?? ""); model.selected.clear(); this.c.update(); this.c.lastTrigger = this.c.root.querySelector('.board-tools [data-menu="people"]') || this.c.lastTrigger; this.view.showToolbarMenu(model, "people"); const root = this.c.root.querySelector("#overlay-root"); if (root) root.dataset.open = "toolbar-people"; return; }
       case "toolbar-person-clear": model.clearPeople(); model.selected.clear(); return this.done();

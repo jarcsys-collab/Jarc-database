@@ -1020,6 +1020,9 @@ class BoardModel {
   renameView(id,name){const v=this.board?.savedViews.find((x)=>String(x.id)===String(this.idOf(id)));const clean=String(name||"").trim().slice(0,60);if(!v||!clean||!this.canManageView(v))return false;if(v.name===clean)return true;v.name=clean;this.save({op:"updateViews",boardId:this.board.id});return true;}
   // Saves the open view's configuration into it (shared with the board: a versioned board update, so a colleague's
   // simultaneous change is never silently overwritten).
+  // The Sort panel's "Save sort to this view" (review 12 minor 5): ONLY the sort (sortKey / sortDirection, orderBy for several
+  // levels) is written to the stored view; its other unsaved changes (filters, columns) stay unsaved and still show as changed.
+  saveViewSort(){const v=this.activeView;if(!v||!this.canManageView(v))return false;const snap=this.viewSnapshot();v.sortKey=snap.sortKey;v.sortDirection=snap.sortDirection;if(snap.orderBy)v.orderBy=snap.orderBy;else delete v.orderBy;this.save({op:"updateViews",boardId:this.board.id});return true;}
   saveActiveView(){const v=this.activeView;if(!v||!this.canManageView(v))return false;const snap=this.viewSnapshot();for(const k of ["visibleColumns","columnOrder","columnWidths","density","showArchived","columnFilter","filter"])delete v[k];Object.assign(v,snap);this.save({op:"updateViews",boardId:this.board.id});return true;}
   // Show or hide every column (Item always stays) — in the open view, or in Main Table for everyone.
   setAllColumnsVisible(visible){
@@ -1623,12 +1626,19 @@ class BoardModel {
     if(due&&top.some((r)=>BoardModel.isDueRule(r,due.key)))return "due";
     return "all";
   }
+  // The note a quick choice left for the person (shown once as a toast), then forgotten.
+  takeQuickNotice(){const n=this.quickNotice||"";this.quickNotice="";return n;}
   setQuickShow(value){
     if(!this.quickEditable)return false;
+    this.quickNotice="";
     const ow=this.ownerColumn, due=this.dueColumn(), f=this.viewFilter;
     let rules=(f?.rules||[]).filter((r)=>!(ow&&r.key===ow.key&&r.cmp==="in"&&r.values?.length===1&&r.values[0]==="@me")&&!(due&&BoardModel.isDueRule(r,due.key)));
     this.quickFilter="all";
-    if(value==="mine"&&ow){const i=rules.findIndex((r)=>r.key===ow.key&&r.cmp==="in"),r={key:ow.key,cmp:"in",values:["@me"]};rules=[...rules];if(i>=0)rules[i]=r;else rules.push(r);}
+    // A Person selection already on that column (e.g. Alice, Bob) is never dropped silently (review 12 minor 4): Me is added to it
+    // (any of them), and quickNotice says so; clearing that column's selection then shows only your records.
+    if(value==="mine"&&ow){const i=rules.findIndex((r)=>r.key===ow.key&&r.cmp==="in"),r={key:ow.key,cmp:"in",values:["@me"]};rules=[...rules];
+      if(i>=0&&(rules[i].values||[]).some((v)=>v!=="@me")){rules[i]={...rules[i],values:[...new Set([...(rules[i].values||[]),"@me"])]};this.quickNotice=`Me was added to the ${ow.label||"People"} selection, which already chose other people, so their records stay too. Clear that selection to see only yours.`;}
+      else if(i>=0)rules[i]=r;else rules.push(r);}
     else if(value==="due"&&due)rules=[...rules,{key:due.key,cmp:"datePreset",values:["nextDays","7"]}];
     else if(value==="recent")this.quickFilter="recent";
     this.setViewFilter(BoardModel.filterNode(f?.op,rules,f?.groups));return true;

@@ -387,13 +387,27 @@ class ResourceApiAdapter {
     if (q) query.set("q", q);
     if (archived) query.set("archived", "true");
     if (group !== undefined) query.set("group", group === "" ? "none" : board.groups.find((g) => g.name === group)?.id ?? "none");
-    query.set("orderBy", JSON.stringify(orderBy?.length ? orderBy : [{ key: "position", dir: "asc" }]));
+    // Review 12 minor 6 (rollback window): a release before T3 takes at most 4 sort entries, and this one sends pinned + up to 4.
+    // If the server refuses that many, the last level is left out (pinned first stays) and every later request keeps to 4, so a
+    // tab still running this code after a rollback keeps working (one level fewer) instead of failing until it is reloaded.
+    const sortBy = (orderBy?.length ? orderBy : [{ key: "position", dir: "asc" }]).slice(0, this.orderByMax || ResourceApiAdapter.ORDER_BY_MAX);
+    query.set("orderBy", JSON.stringify(sortBy));
     if (cursor) query.set("cursor", cursor);
-    const page = await this.background(`/boards/${board.id}/records?${query}`);
+    let page;
+    try { page = await this.background(`/boards/${board.id}/records?${query}`); }
+    catch (error) {
+      // The server's text isn't read (ApiAdapter keeps only codes), so any 400 on a 5-entry sort is asked once more with 4; the
+      // limit is remembered only when that works (another refusal comes back as it was).
+      if (sortBy.length <= 4 || error?.code !== StorageError.CODES.VALIDATION_ERROR) throw error;
+      query.set("orderBy", JSON.stringify(sortBy.slice(0, 4)));
+      try { page = await this.background(`/boards/${board.id}/records?${query}`); } catch { throw error; }
+      this.orderByMax = 4;
+    }
     this.noteRestricted(board.id, page);
     for (const r of page.items) if (!this.records.has(r.id)) this.records.set(r.id, this.recordFrom(r));
     return { records: page.items.map((r) => this.modelRow(this.records.get(r.id), board)), ids: page.items.map((r) => r.id), nextCursor: page.nextCursor };
   }
+  static ORDER_BY_MAX = 5; // pinned + 4 levels (domain/record-filter.js orderByForBoard)
   // → { total, groups: { group name: count } }.
   async countFiltered(boardId, { filter = null, also = null, q = null, archived = false } = {}) {
     const board = this.boards.get(this.resolve(boardId));

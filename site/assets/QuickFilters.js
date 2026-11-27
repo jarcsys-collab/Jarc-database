@@ -263,7 +263,7 @@ class QuickFilters {
       case "qf-value": return this.changed(FilterValues.toggle(m, key, value));
       case "qf-clear-all": m.clearAllFilters(); return this.changed("");
       case "qf-clear": return this.changed(FilterValues.setSelection(m, key, []));
-      case "qf-show": m.setQuickShow(value || "all"); return this.changed("");
+      case "qf-show": { m.setQuickShow(value || "all"); const note = m.takeQuickNotice?.(); this.changed(""); if (note) this.view.toast(note); return; }
       case "qf-retry": this.failed = false; this.result = null; this.ensureCounts(); this.refresh(); return;
       case "qf-columns": this.columnsOpen = !this.columnsOpen; this.refresh(); return;
       case "qf-column-toggle": this.setHidden(key, !target.checked); this.refresh(); return;

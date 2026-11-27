@@ -35,6 +35,27 @@ const collator = new Intl.Collator(undefined, { numeric: true });
 const expected = (m, levels) => [...m.rows].sort((a, b) => { for (const s of levels) { const c = collator.compare(String(a[s.key] ?? ""), String(b[s.key] ?? "")); if (c) return s.dir === "desc" ? -c : c; } return m.rows.indexOf(a) - m.rows.indexOf(b); }).map((r) => r.id);
 
 describe("T3: multi-level sort", () => {
+  test("review 12 minor 5: the Sort panel's Save stores ONLY the sort; the view's other unsaved changes stay unsaved", async () => {
+    const { m, ops } = await model();
+    const view = m.createView("Work");
+    m.setQuickStatus("Done"); // an unsaved filter change
+    const levels = [{ key: "qty", dir: "desc" }, { key: "serial", dir: "asc" }];
+    assert.equal(m.setSortLevels(levels).ok, true);
+    const before = ops.length;
+    assert.equal(m.saveViewSort(), true);
+    assert.deepEqual(ops.slice(before), ["updateViews"]);
+    const stored = m.board.savedViews.find((v) => v.id === view.id);
+    assert.deepEqual(plain(stored.orderBy), levels); assert.deepEqual([stored.sortKey, stored.sortDirection], ["qty", "desc"]);
+    assert.equal(stored.filter, undefined, "the filter change is not saved");
+    assert.equal(m.viewChanged, true, "the filter change still shows as unsaved");
+    // One level again: stored exactly as a full save would store the sort (viewSnapshot), nothing else.
+    m.setSortLevels([{ key: "state", dir: "asc" }]); m.saveViewSort();
+    const snap = m.viewSnapshot(), now = m.board.savedViews.find((v) => v.id === view.id);
+    assert.deepEqual(plain([now.sortKey, now.sortDirection, now.orderBy ?? null]), plain([snap.sortKey, snap.sortDirection, snap.orderBy ?? null]));
+    assert.equal(now.filter, undefined);
+    const src = require("fs").readFileSync(require("path").join(__dirname, "../../site/assets/AppController.js"), "utf8");
+    assert.match(src, /action==="sort-save".*m\.saveViewSort\(\)/, "the Sort panel uses it"); assert.doesNotMatch(src.match(/action==="sort-save".*/)[0], /saveActiveView/);
+  });
   test("one level is kept as sortKey / sortDirection (every release reads it); the order follows it", async () => {
     const { m } = await model();
     assert.deepEqual(plain(m.setSortLevels([{ key: "qty", dir: "asc" }])), { ok: true, changed: true });
@@ -145,6 +166,29 @@ describe("T3: the per-person count limits are never reached by one tab (T2 risk)
     // A failed request frees its slot too.
     await assert.rejects(a.budgeted("facets", async () => { throw new window.StorageError(window.StorageError.CODES.VALIDATION_ERROR, "bad"); }));
     assert.equal(await a.budgeted("facets", async () => "next"), "next");
+  });
+  test("review 12 minor 6: after a rollback to a release that takes 4 sort entries, a T3 tab drops its last level and keeps working", async () => {
+    const { window } = loadBrowser();
+    const sent = [];
+    const fetch = async (url) => {
+      const u = new URL(String(url), "http://localhost.invalid"), orderBy = JSON.parse(u.searchParams.get("orderBy") || "[]");
+      sent.push(orderBy.map((s) => s.key));
+      if (orderBy.length > 4) return new Response(JSON.stringify({ error: { code: "VALIDATION_ERROR", message: "orderBy must list 1 to 4 columns." } }), { status: 400, headers: { "Content-Type": "application/json" } });
+      return new Response(JSON.stringify({ items: [], nextCursor: null, limit: 200 }), { status: 200, headers: { "Content-Type": "application/json" } });
+    };
+    const a = new window.ResourceApiAdapter({ baseUrl: "http://localhost.invalid/api/v1", fetch });
+    const id = "b".repeat(24); a.boards.set(id, { id, groups: [], columns: [] }); a.resolve = (x) => x;
+    const five = [{ key: "pinned", dir: "desc" }, { key: "state", dir: "asc" }, { key: "prio", dir: "desc" }, { key: "qty", dir: "asc" }, { key: "serial", dir: "asc" }];
+    const page = await a.loadFiltered(id, { orderBy: five });
+    assert.deepEqual(plain(page.ids), []);
+    assert.deepEqual(sent, [["pinned", "state", "prio", "qty", "serial"], ["pinned", "state", "prio", "qty"]], "refused once, then the first four");
+    await a.loadFiltered(id, { orderBy: five });
+    assert.equal(sent.length, 3); assert.deepEqual(sent[2], ["pinned", "state", "prio", "qty"], "later requests keep to four at once");
+    // Other refusals are not retried.
+    const b = new window.ResourceApiAdapter({ baseUrl: "http://localhost.invalid/api/v1", fetch: async () => new Response(JSON.stringify({ error: { code: "VALIDATION_ERROR", message: "filter is not valid." } }), { status: 400, headers: { "Content-Type": "application/json" } }) });
+    b.boards.set(id, { id, groups: [], columns: [] }); b.resolve = (x) => x;
+    await assert.rejects(b.loadFiltered(id, { orderBy: five }), (e) => e.code === "VALIDATION_ERROR", "a refusal for another reason comes back as it was");
+    assert.equal(b.orderByMax, undefined, "and the sort is not limited for it");
   });
   test("a 429 (several tabs at once) is asked once more after 3 s; a second 429 is reported", async () => {
     const { window } = loadBrowser();

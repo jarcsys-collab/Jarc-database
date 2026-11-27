@@ -127,6 +127,27 @@ describe("T1: legacy view settings are read as rules of the one filter", () => {
   });
 });
 
+describe("review 12 minor 4: Show → My records never drops a Person selection", () => {
+  test("a selection of other people keeps them and adds Me (any of them), with a notice; Me alone is replaced as before", async () => {
+    const m = await boardModel();
+    m.openMainTable();
+    m.togglePerson(ANA);
+    assert.deepEqual(plain(m.quickPeople), [ANA]);
+    assert.equal(m.setQuickShow("mine"), true);
+    assert.deepEqual(plain(m.quickPeople), [ANA, "@me"], "Ana is kept; Me is added");
+    assert.deepEqual(ids(m), ["r0", "r1", "r2", "r4"], "Ana's records and mine");
+    assert.match(m.takeQuickNotice(), /Me was added to the .* selection.*Clear that selection to see only yours/);
+    assert.equal(m.takeQuickNotice(), "", "shown once");
+    m.clearPeople();
+    m.setQuickShow("mine");
+    assert.deepEqual(plain(m.quickPeople), ["@me"]); assert.equal(m.quickShow, "mine"); assert.equal(m.takeQuickNotice(), "", "nothing to say");
+    assert.deepEqual(ids(m), ["r0", "r2"]);
+    m.setQuickShow("mine"); assert.deepEqual(plain(m.quickPeople), ["@me"], "again: still Me alone");
+    const src = fs.readFileSync(path.join(ASSETS, "QuickFilters.js"), "utf8");
+    assert.match(src, /takeQuickNotice\?\.\(\); this\.changed\(""\); if \(note\) this\.view\.toast\(note\)/, "the panel shows the notice");
+  });
+});
+
 describe("T1: quick controls, the column header and the advanced panel share the filter", () => {
   test("Show / Status / Person write rules; Clear filters clears them all; the badge counts conditions, never records", async () => {
     const m = await boardModel();
