@@ -11,6 +11,7 @@ const { ObjectId } = require("mongodb");
 const { ApiError } = require("../middleware/errors");
 const { CAP } = require("../auth/capabilities");
 const { targetOf, connectsOf, columnVisible } = require("./relation-guard");
+const { archivedAmong, archivedLinkError } = require("../relations/record-links");
 
 // Explicit bounds (plan 17 §2, D-REL-6). A bound that is hit is reported in `partial: { [key]: reason }`, never silently.
 const LIMITS = Object.freeze({ records: 200, perCell: 100, targetBoards: 10, linked: 10000, mirrors: 30, budgetMS: 2000, timeMS: 5000, parallel: 4, writeIds: 10000 });
@@ -31,7 +32,69 @@ class RelatedService {
   // that check isn't in use (Connect switched off, or a caller that doesn't run it). ok false → Connect / Mirror fail CLOSED.
   // broken: whether the C3.0-a `broken` state is reported (routes: only while JARC_FEATURE_CONNECT_BOARDS is on; with the switch off a
   // deleted target board reads exactly as before — restricted).
-  constructor({ repos, access, relations = null, broken = true }) { this.repos = repos; this.access = access; this.relations = relations; this.brokenState = broken !== false; }
+  // archived: whether C3.0-b applies (routes: only while JARC_FEATURE_CONNECT_BOARDS is on): no NEW link (cell or column) to an
+  // archived board or a board in an archived workspace (400, reason connect-archived, after authorization), and /related lists the
+  // Connect columns whose linked board is archived in `archived: [keys]` (existing links read normally). Off (the default for direct
+  // callers, and the routes with the switch off): reads and refusals exactly as before, no workspace read.
+  constructor({ repos, access, relations = null, broken = true, archived = false }) { this.repos = repos; this.access = access; this.relations = relations; this.brokenState = broken !== false; this.archivedState = archived === true; }
+
+  // C3.0-b: of these loaded linked boards → Map(board hex → "board" | "workspace") for the archived ones (none while off).
+  async archivedOf(boards) {
+    if (!this.archivedState) return new Map();
+    return archivedAmong(boards.filter(Boolean), this.repos?.workspaces?.collection || null, { maxTimeMS: LIMITS.timeMS });
+  }
+
+  // C3.1-5 backlinks (doc 25 §3.1, doc 17 §4 "Backlinks API"): the records that link TO `record` (the caller has record.view on it),
+  // for this reader. links: the RecordLinkService (null while the link index isn't ready → { items: [], status: "unavailable" }).
+  //   (1) the distinct source boards (recordLinks.to_record, DISTINCT_SCAN), (2) ONE ctx.boards $in → board.view + record.view in
+  //   memory: a source board the reader can't open is DROPPED, with no count and no marker (lock only, no count: not even that a
+  //   link from a hidden board exists); deleted boards too, (3) the rows from the visible boards only (to_record, ≤ LIMITS.records
+  //   + 1: `partial: "limit"` counts only rows the reader may see, so it is no oracle), (4) ONE read per visible source board of
+  //   its records (name, archived, the Connect cells): a row counts only if its column is still a live Connect column linking this
+  //   record's board AND the source cell holds the ID (cells are the source of truth; orphan / stale rows are skipped).
+  // Names only (values.serial): no Mirror values, no recursion. Reads: 1 + memberships + 1 + 1 + B.
+  // → { items: [{ boardId, boardName, columnKey, columnLabel, recordId, name, archived }], partial? }
+  async backlinks(ctx, record, links) {
+    if (this.frozen || !links) return { items: [], status: "unavailable" };
+    const toHex = record._id.toHexString(), hostBoard = record.boardId.toHexString();
+    const sourceIds = (await links.inboundBoards(record._id, { maxTimeMS: LIMITS.timeMS })).filter((id) => HEX.test(id)).slice(0, 500);
+    if (!sourceIds.length) return { items: [] };
+    const { viewable } = await this.targets(ctx, sourceIds, { name: 1, columns: 1 });
+    const visible = new Map();
+    for (const id of sourceIds) {
+      const b = viewable(id);
+      if (!b || !ctx.can(CAP.RECORD_VIEW, b)) continue;
+      const columns = connectsOf(b).filter((c) => targetOf(c) === hostBoard && columnVisible(b, c));
+      if (columns.length) visible.set(id, { board: b, columns: new Map(columns.map((c) => [c.key, c])) });
+    }
+    if (!visible.size) return { items: [] };
+    const rows = await links.inboundRows(record._id, [...visible.keys()], { limit: LIMITS.records + 1, maxTimeMS: LIMITS.timeMS });
+    const partial = rows.length > LIMITS.records;
+    const bySource = new Map();
+    for (const r of rows.slice(0, LIMITS.records)) {
+      const b = r.fromBoardId.toHexString(), v = visible.get(b);
+      if (!v || !v.columns.has(r.columnKey) || r.toBoardId?.toHexString?.() !== hostBoard) continue;
+      if (!bySource.has(b)) bySource.set(b, []);
+      bySource.get(b).push(r);
+    }
+    const items = [];
+    const work = [...bySource];
+    for (let i = 0; i < work.length; i += LIMITS.parallel) {
+      await Promise.all(work.slice(i, i + LIMITS.parallel).map(async ([b, list]) => {
+        const v = visible.get(b);
+        const fields = { archived: 1, "values.serial": 1, ...Object.fromEntries([...new Set(list.map((r) => r.columnKey))].map((k) => [`values.${k}`, 1])) };
+        const docs = new Map((await this.repos.records.findByIds(v.board._id, [...new Set(list.map((r) => r.fromRecordId.toHexString()))].map((id) => new ObjectId(id)), { projection: fields, maxTimeMS: LIMITS.timeMS })).map((d) => [d._id.toHexString(), d]));
+        for (const r of list) {
+          const d = docs.get(r.fromRecordId.toHexString()), cell = d?.values?.[r.columnKey];
+          if (!d || !Array.isArray(cell) || !cell.includes(toHex)) continue;
+          const c = v.columns.get(r.columnKey);
+          items.push({ boardId: b, boardName: String(v.board.name ?? ""), columnKey: c.key, columnLabel: label(c), recordId: d._id.toHexString(), name: String(d.values?.serial ?? ""), archived: Boolean(d.archived) });
+        }
+      }));
+    }
+    items.sort((a, b) => (a.boardId === b.boardId ? (a.columnKey === b.columnKey ? a.recordId.localeCompare(b.recordId) : a.columnKey.localeCompare(b.columnKey)) : a.boardId.localeCompare(b.boardId)));
+    return partial ? { items, partial: "limit" } : { items };
+  }
 
   get frozen() { const s = this.relations?.status?.(); return Boolean(s) && s.ok === false; }
 
@@ -58,6 +121,12 @@ class RelatedService {
     if (!fresh.length) return;
     const { viewable } = await this.targets(ctx, fresh.map((c) => String(c.link.boardId)), null);
     for (const c of fresh) if (!HEX.test(String(c.link.boardId)) || !viewable(String(c.link.boardId))) throw new ApiError(403, "FORBIDDEN", `"${label(c)}" can only link to a board you can open.`);
+    // C3.0-b (after authorization): a new Connect column can't link to an archived board / a board in an archived workspace.
+    const archived = await this.archivedOf(fresh.map((c) => viewable(String(c.link.boardId))));
+    for (const c of fresh) {
+      const why = archived.get(String(c.link.boardId));
+      if (why) throw new ApiError(400, "VALIDATION_ERROR", `"${label(c)}" can't link to ${why === "workspace" ? "a board in an archived workspace" : "an archived board"}.`, { reason: "connect-archived", column: c.key });
+    }
   }
 
   // Before records are written. writes: [{ values, current }] — the values object being written and, on update paths, the
@@ -105,7 +174,9 @@ class RelatedService {
       byTarget.set(targetOf(c), set);
     }
     if ([...byTarget.values()].reduce((n, s) => n + s.size, 0) > LIMITS.writeIds) throw new ApiError(400, "VALIDATION_ERROR", `At most ${LIMITS.writeIds} linked records can be written at once.`);
-    if (authorizeOnly) return result;
+    if (authorizeOnly) return result; // C3.0-b then runs in the writer's transaction (stageCells), on the NEWLY added IDs
+    // C3.0-b (switch on, no single writer): linked boards that take no new links (archived / archived workspace).
+    const archivedTargets = await this.archivedOf([...byTarget.keys()].map((t) => viewable(t)));
     const found = new Map(); // target hex → Map(id → { archived })
     await Promise.all([...byTarget].map(async ([t, ids]) => {
       const docs = await this.repos.records.findByIds(new ObjectId(t), [...ids].map((id) => new ObjectId(id)), { projection: { _id: 1, archived: 1 }, maxTimeMS: LIMITS.timeMS });
@@ -119,6 +190,7 @@ class RelatedService {
         const stored = new Set(Array.isArray(w.current?.[c.key]) ? w.current[c.key] : []);
         const added = v.filter((id) => !stored.has(id));
         const missing = added.filter((id) => !there.has(id));
+        if (added.length && archivedTargets.has(targetOf(c))) throw archivedLinkError(c, archivedTargets.get(targetOf(c)));
         if (missing.length) throw new ApiError(400, "VALIDATION_ERROR", `"${label(c)}" links ${missing.length === 1 ? "a record that isn't" : `${missing.length} records that aren't`} on the linked board.`);
         if (added.some((id) => there.get(id).archived)) throw new ApiError(400, "VALIDATION_ERROR", `"${label(c)}" can't link an archived record.`);
         const kept = v.filter((id) => there.has(id));
@@ -153,7 +225,7 @@ class RelatedService {
     const records = await this.repos.records.findByIds(board._id, ids, { projection: Object.fromEntries(connects.map((c) => [`values.${c.key}`, 1])), maxTimeMS: LIMITS.timeMS });
     for (const r of records) out.values[r._id.toHexString()] = {};
     // One boards $in for every linked board, with what the mirrors need (columns, groups) merged into the authorization fields.
-    const { viewable, loaded } = await this.targets(ctx, connects.map(targetOf), { columns: 1, groups: 1 });
+    const { viewable, loaded } = await this.targets(ctx, connects.map(targetOf), { columns: 1, groups: 1, ...(this.archivedState ? { archived: 1 } : {}) });
     const live = mirrors.filter((m) => connectKeys.has(m.mirror?.via));
     const computed = new Set(live.slice(0, LIMITS.mirrors).map((m) => m.key));
     for (const m of live.slice(LIMITS.mirrors)) out.partial[m.key] = "mirror-limit";
@@ -186,6 +258,10 @@ class RelatedService {
       entry.columns.push({ c, sources });
       plan.set(t, entry);
     }
+    // C3.0-b marker (switch on only; +1 workspaces read when a visible linked board isn't archived itself): Connect columns whose
+    // linked board is archived or in an archived workspace. Their links read as usual; the picker takes no new ones.
+    const archived = await this.archivedOf([...plan.values()].map((e) => e.board));
+    for (const [t, entry] of plan) if (archived.has(t)) for (const { c } of entry.columns) (out.archived ||= []).push(c.key);
     // Linked IDs per visible target board, deduplicated across its Connect columns, bounded per cell and in all.
     // A bound hit on a Connect column is also reported on every Mirror computed through it (its count / sum / list is incomplete).
     const mirrorsOf = new Map();

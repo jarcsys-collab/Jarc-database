@@ -19,6 +19,15 @@
 //   node scripts/record-links-reconcile.js --purge-done --all <connection> [--dry-run]   retention (doc 25 §19.3): removes cleanup
 //        jobs FINISHED more than 30 days ago, 500 per batch, paced (--pause-ms); --dry-run counts them only. Approved maintenance step.
 //
+//   node scripts/record-links-reconcile.js --orphans (--board <id> | --all) <connection>   C3.1-3 PACED orphan / drift scan from the
+//        recordLinks side (RecordLinkService.scanOrphans, index from_board_column): every row is checked against its source record,
+//        its source cell and its target record — orphan (I2), foreign / stale (I1), retired (I5), dangling (I3), pending (a job covers
+//        it). --all also finds rows of boards that no longer exist. Report-only by default.
+//        [--batch <n>]        rows per batch (1–500, default 200), with --pause-ms between batches
+//        [--max-batches <n>]  stop after n batches and print `next` (resumable); continue with [--from <next>]
+//        [--delete-orphans]   also deletes ORPHAN rows only (source record gone; re-checked in each batch's transaction). Never a
+//                             cell. Everything else is left to --apply / --resume. Approval A3 per production run
+//        exit codes: 0 clean, 1 drift, 2 pending jobs only, 3 not finished (continue with --from <next>)
 //   <connection>  --local --db <name>  |  --uri-env <VARIABLE> --db <name> [--remote-confirm <name>]  (as record-links-collection.js)
 //   --pause-ms <n>  pause between batches of 200 records (default 800; Atlas Flex pacing)
 // Invariants (doc 25 §19.6): I1 rows = cells, I2 no orphan source rows, I3 no dangling target rows, I4 no dangling cell IDs, I5 no
@@ -33,10 +42,14 @@ const LC = require("../src/relations/link-cleanup");
 const { connectionString } = require("./record-links-collection");
 
 function parseArgs(argv) {
-  const args = { mode: null, local: false, uriEnv: null, db: null, remoteConfirm: null, board: null, all: false, pauseMS: 800, record: false, dryRun: false, repairCells: false };
+  const args = { mode: null, local: false, uriEnv: null, db: null, remoteConfirm: null, board: null, all: false, pauseMS: 800, record: false, dryRun: false, repairCells: false, from: null, maxBatches: null, batch: 200, deleteOrphans: false };
   for (let i = 0; i < argv.length; i += 1) {
     const a = argv[i];
-    if (a === "--report" || a === "--apply" || a === "--verify" || a === "--resume" || a === "--purge-done") { if (args.mode) throw new Error("Choose one of --report, --verify, --apply, --resume, --purge-done."); args.mode = a.slice(2); }
+    if (a === "--report" || a === "--apply" || a === "--verify" || a === "--resume" || a === "--purge-done" || a === "--orphans") { if (args.mode) throw new Error("Choose one of --report, --verify, --apply, --resume, --purge-done, --orphans."); args.mode = a.slice(2); }
+    else if (a === "--from") args.from = argv[++i];
+    else if (a === "--max-batches") args.maxBatches = Number(argv[++i]);
+    else if (a === "--batch") args.batch = Number(argv[++i]);
+    else if (a === "--delete-orphans") args.deleteOrphans = true;
     else if (a === "--dry-run") args.dryRun = true;
     else if (a === "--repair-cells") args.repairCells = true;
     else if (a === "--local") args.local = true;
@@ -59,8 +72,21 @@ function parseArgs(argv) {
   if (args.dryRun && args.mode !== "purge-done") throw new Error("--dry-run goes with --purge-done.");
   if (args.repairCells && args.mode !== "apply") throw new Error("--repair-cells goes with --apply.");
   if (args.mode === "purge-done" && !args.all) throw new Error("--purge-done goes with --all (jobs are not per board).");
+  const orphanOnly = args.from !== null || args.maxBatches !== null || args.deleteOrphans || args.batch !== 200;
+  if (orphanOnly && args.mode !== "orphans") throw new Error("--from, --max-batches, --batch and --delete-orphans go with --orphans.");
+  if (args.from !== null) args.from = parseCursor(args.from);
+  if (args.maxBatches !== null && (!Number.isInteger(args.maxBatches) || args.maxBatches < 1 || args.maxBatches > 1000000)) throw new Error("--max-batches must be a whole number from 1.");
+  if (!Number.isInteger(args.batch) || args.batch < 1 || args.batch > 500) throw new Error("--batch must be 1–500.");
   return args;
 }
+
+// The --orphans resume cursor: <board id>:<column key>:<row id | ->, as printed in `next`.
+function parseCursor(text) {
+  const m = /^([0-9a-f]{24}):([A-Za-z0-9_-]{1,100}):([0-9a-f]{24}|-)$/.exec(String(text || ""));
+  if (!m) throw new Error("--from must be the `next` value a previous --orphans run printed.");
+  return { boardId: m[1], columnKey: m[2], after: m[3] === "-" ? null : m[3] };
+}
+const formatCursor = (c) => (c ? `${c.boardId}:${c.columnKey}:${c.after || "-"}` : null);
 
 // I6 and the pending job count, from the active jobs (index `pending`, bounded).
 async function jobHealth(db, now = new Date()) {
@@ -72,7 +98,7 @@ async function jobHealth(db, now = new Date()) {
 }
 
 // → { ready, reason, boards: [{ boardId, scanned, missing, extra, pending? }], total: { missing, extra }, invariants, pending, ok, exitCode }
-async function run(db, connection, { mode, board, pauseMS = 0, record = false, dryRun = false, repairCells = false, now = new Date() }) {
+async function run(db, connection, { mode, board, pauseMS = 0, record = false, dryRun = false, repairCells = false, from = null, maxBatches = null, batch = 200, deleteOrphans = false, now = new Date() }) {
   const started = Date.now();
   if (mode === "purge-done") { // retention only: the job collection must exist as specified (never created here)
     const jobs = await LC.checkRecordLinkCleanups(db);
@@ -81,6 +107,14 @@ async function run(db, connection, { mode, board, pauseMS = 0, record = false, d
   }
   const ready = await checkRecordLinks(db);
   if (!ready.ok) return { ready: false, reason: ready.reason, boards: [], total: { missing: 0, extra: 0 }, ok: false, exitCode: 1 };
+  if (mode === "orphans") { // C3.1-3: paced, resumable, from the recordLinks side; report-only unless deleteOrphans
+    const links = new RecordLinkService({ db, connection: deleteOrphans ? connection : null });
+    const scan = await links.scanOrphans({ boardId: board, from, batch, pauseMS, maxBatches: maxBatches ?? Infinity, apply: deleteOrphans });
+    const { cursor, done, ...counts } = scan;
+    const drift = counts.orphans - counts.deleted + counts.foreign + counts.stale + counts.retired + counts.dangling > 0;
+    const exitCode = drift ? 1 : !done ? 3 : counts.pending > 0 ? 2 : 0;
+    return { ready: true, reason: null, orphans: { ...counts, deleteOrphans }, complete: done, next: formatCursor(cursor), ok: exitCode === 0, exitCode };
+  }
   // --resume and --record write into recordLinkCleanups: only when it exists as specified (never created implicitly here).
   if (mode === "resume" || record) { const jobs = await LC.checkRecordLinkCleanups(db); if (!jobs.ok) return { ready: false, reason: jobs.reason, boards: [], total: { missing: 0, extra: 0 }, ok: false, exitCode: 1 }; }
   const filter = { "columns.type": "connect", ...(board ? { _id: new ObjectId(board) } : {}) };
@@ -140,7 +174,7 @@ async function main(argv = process.argv.slice(2), out = (s) => process.stdout.wr
   try {
     const db = client.db(args.db);
     const connection = { withTransaction: async (fn) => { const s = client.startSession(); try { return await s.withTransaction(() => fn(s), { readConcern: { level: "snapshot" }, writeConcern: { w: "majority" } }); } finally { await s.endSession(); } } };
-    const result = await run(db, connection, { mode: args.mode, board: args.board, pauseMS: args.pauseMS, record: args.record, dryRun: args.dryRun, repairCells: args.repairCells });
+    const result = await run(db, connection, { mode: args.mode, board: args.board, pauseMS: args.pauseMS, record: args.record, dryRun: args.dryRun, repairCells: args.repairCells, from: args.from, maxBatches: args.maxBatches, batch: args.batch, deleteOrphans: args.deleteOrphans });
     const { exitCode, ...shown } = result;
     out(JSON.stringify({ database: args.db, mode: args.mode, ...shown }, null, 2));
     if (!result.ready) return 1;
@@ -153,4 +187,4 @@ if (require.main === module) {
   main().then((code) => { process.exitCode = code; }, (error) => { process.stderr.write(`record-links-reconcile: ${String(error?.message || error).replace(/mongodb(\+srv)?:\/\/\S+/g, "<uri>")}\n`); process.exitCode = 1; });
 }
 
-module.exports = { parseArgs, run, main };
+module.exports = { parseArgs, parseCursor, formatCursor, run, main };

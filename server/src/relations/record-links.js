@@ -177,8 +177,34 @@ const guardError = (g, column = null) => {
   const name = column ? `"${String(column.label || column.key).slice(0, 60)}" ` : "";
   return g.missing ? failure(400, "VALIDATION_ERROR", name ? `${name}links a record that isn't on the linked board.` : "A linked record isn't on the linked board (deleted or moved).") : failure(400, "VALIDATION_ERROR", name ? `${name}can't link an archived record.` : "An archived record can't be linked.");
 };
+// C3.0-b (doc 25 §6 / doc 17 row "Board / workspace archived", D-REL-4): no NEW link to a record on an archived board, or on a board
+// in an archived workspace. Existing links stay (archive is not deletion) and read normally, with an archived marker on /related.
+// boardDocs: linked boards as loaded ({ _id, archived, workspaceId }); workspaces: the workspaces collection. One read of the
+// workspaces (only when a non-archived board remains to check). → Map(board hex → "board" | "workspace") for the archived ones.
+// Not a write guard: an archive committing while a link save runs gives the same state as "linked, then archived", which is allowed.
+async function archivedAmong(boardDocs, workspaces, { session, maxTimeMS } = {}) {
+  const out = new Map(), byWorkspace = new Map();
+  for (const b of boardDocs) {
+    if (!b?._id) continue;
+    const h = hexOf(b._id);
+    if (b.archived === true) { out.set(h, "board"); continue; }
+    const ws = hexOf(b.workspaceId);
+    if (!ws || !HEX.test(ws)) continue;
+    if (!byWorkspace.has(ws)) byWorkspace.set(ws, []);
+    byWorkspace.get(ws).push(h);
+  }
+  if (byWorkspace.size && workspaces) {
+    const docs = await workspaces.find({ _id: { $in: [...byWorkspace.keys()].map(oid) }, archived: true }, { session, projection: { _id: 1 }, ...(maxTimeMS ? { maxTimeMS } : {}) }).toArray();
+    for (const w of docs) for (const b of byWorkspace.get(hexOf(w._id)) || []) out.set(b, "workspace");
+  }
+  return out;
+}
+// 400, reason connect-archived (after authorization: only someone who can open the linked board learns it is archived — which
+// that board already shows them).
+const archivedLinkError = (column, why) => new ApiError(400, "VALIDATION_ERROR", `"${String(column?.label || column?.key || "").slice(0, 60)}" can't take new links: ${why === "workspace" ? "the board it links to is in an archived workspace" : "the board it links to is archived"}.`, { reason: "connect-archived", column: column?.key ?? null });
+
 const has = (o, k) => Boolean(o) && typeof o === "object" && Object.prototype.hasOwnProperty.call(o, k);
-const connectColumns = (board) => (board.columns || []).filter((c) => c.type === "connect" && HEX.test(String(c.link?.boardId || "")));
+const connectColumns =(board) => (board.columns || []).filter((c) => c.type === "connect" && HEX.test(String(c.link?.boardId || "")));
 // Activity entries for link changes and cascades: IDs only (relation-guard.activityOut redacts them on read like any Connect edit).
 const linkEntry = ({ workspaceId, boardId, recordId, actor, changes, summary = "", now }) => {
   const entry = activityEntry({ workspaceId: workspaceId ?? null, boardId: oid(boardId), recordId: oid(recordId), actorUserId: actor?.userId ?? null, actorName: actor?.displayName ?? null, action: "record.updated", entityType: "record", entityId: oid(recordId), changes, summary, now });
@@ -326,6 +352,12 @@ class RecordLinkService {
     if (distinct > BOUNDS.writeIds) throw failure(400, "VALIDATION_ERROR", `At most ${BOUNDS.writeIds} linked records can be written at once.`);
     await this.step("before-guard");
     if (stored) await this.guardColumns(board, touched, session); // D6 (review I-1): conflicts with a concurrent column delete
+    // C3.0-b: NEWLY added IDs only (kept and carried links to an archived board stay), read in the session.
+    if (added.size) {
+      const docs = await this.db.collection("boards").find({ _id: { $in: [...added.keys()].map(oid) } }, { session, projection: { _id: 1, archived: 1, workspaceId: 1 } }).toArray();
+      const archived = await archivedAmong(docs, this.db.collection("workspaces"), { session });
+      for (const target of added.keys()) if (archived.has(target)) throw archivedLinkError(firstColumn.get(target), archived.get(target));
+    }
     for (const [target, ids] of added) {
       const g = await guardRecords(this.records, target, [...ids], session);
       if (!g.ok) throw guardError(g, firstColumn.get(target));
@@ -607,17 +639,110 @@ class RecordLinkService {
       }
       if (pauseMS) await new Promise((resolve) => setTimeout(resolve, pauseMS));
     }
-    // Rows whose source record no longer exists (deleted without the cascade) — unless a pending job removes them.
-    const orphanRows = await this.links.aggregate([{ $match: { fromBoardId: oid(board._id) } }, { $lookup: { from: "records", localField: "fromRecordId", foreignField: "_id", as: "r", pipeline: [{ $project: { _id: 1 } }] } }, { $match: { r: { $size: 0 } } }, { $project: { _id: 1, fromRecordId: 1, fromBoardId: 1, toRecordId: 1, toBoardId: 1, columnKey: 1 } }]).toArray();
-    const orphans = orphanRows.filter((r) => !cover.covers(r));
-    more.pending += orphanRows.length - orphans.length;
-    more.orphans += orphans.length;
-    report.extra += orphans.length;
-    if (apply && orphans.length) await this.write((session) => this.links.deleteMany({ _id: { $in: orphans.map((r) => r._id) }, fromBoardId: oid(board._id) }, { session }));
+    // Rows whose source record no longer exists (deleted without the cascade) — unless a pending job removes them. C3.1-3: the
+    // PACED scan (scanOrphans: index from_board_column, bounded batches, the same pause), replacing the unpaced $lookup.
+    const scan = await this.scanOrphans({ boardId: board._id, apply, pauseMS, checks: "orphans", cover });
+    more.pending += scan.pending;
+    more.orphans += scan.orphans;
+    report.extra += scan.orphans;
     const out = { ...report };
     for (const [k, v] of Object.entries(more)) if (v) out[k] = v;
     if (collect) out.danglingTargets = danglingTargets;
     return out;
+  }
+
+  // C3.1-3 PACED orphan / drift scan (doc 25 §19.6 I2; §4: "the orphan $lookup must be paced too"). It pages through recordLinks
+  // by the index from_board_column ({ fromBoardId, columnKey, _id }). Per source board (the one asked, or every distinct fromBoardId,
+  // so the rows of a deleted board are found too), per column key (distinct), the rows come in _id order, `batch` rows at a time
+  // (at most BOUNDS.batch), with pauseMS between batches. Per batch: ONE read of the source records by _id; with checks "all" also
+  // ONE read per linked board of the target records (liveTargets) and one board read per source board. Each row is one of:
+  //   orphan    its source record no longer exists (I2)                         apply: deleted (re-checked inside the transaction)
+  //   foreign   its source record is on another board (I1 drift)                report only (reconcile --apply repairs it)
+  //   stale     the source cell no longer holds the link (I1 drift)             report only (reconcile --apply)
+  //   retired   no live Connect column with that key on the source board (I5)  report only (--resume queues its job)
+  //   dangling  its target record no longer exists (I3)                         report only (--resume)
+  //   pending   a pending cleanup job covers it: never drift, never touched
+  // checks "orphans": only orphan / pending (what reconcile needs; no cell or target reads). Resumable: after maxBatches it stops and
+  // returns cursor { boardId, columnKey, after } (board hex, key, row _id hex or null); pass it back as `from` to continue from
+  // there; done is true once every row was visited. Report-only by default; apply needs transactions (503 otherwise). Counts only.
+  async scanOrphans({ boardId = null, from = null, batch = BOUNDS.reconcileBatch, pauseMS = 0, maxBatches = Infinity, apply = false, checks = "all", cover = null } = {}) {
+    if (apply && !this.connection) throw noTransactions();
+    const size = Math.max(1, Math.min(BOUNDS.batch, Math.floor(Number(batch)) || BOUNDS.reconcileBatch));
+    const coverage = cover || await this.activeCoverage();
+    const out = { scanned: 0, batches: 0, boards: 0, orphans: 0, foreign: 0, stale: 0, retired: 0, dangling: 0, pending: 0, deleted: 0, done: false, cursor: null };
+    const start = from?.boardId ? hexOf(oid(from.boardId)) : null;
+    const boards = boardId ? [hexOf(oid(boardId))] : (await this.links.distinct("fromBoardId", start ? { fromBoardId: { $gte: oid(start) } } : {})).map(hexOf).sort();
+    const pause = () => (pauseMS ? new Promise((resolve) => setTimeout(resolve, pauseMS)) : null);
+    for (const b of boards) {
+      if (start && b < start) continue;
+      out.boards += 1;
+      const keys = (await this.links.distinct("columnKey", { fromBoardId: oid(b) })).filter((k) => typeof k === "string").sort();
+      const boardDoc = checks === "all" ? await this.db.collection("boards").findOne({ _id: oid(b) }, { projection: { columns: 1 } }) : null;
+      for (const k of keys) {
+        let after = null;
+        if (start === b && typeof from?.columnKey === "string") {
+          if (k < from.columnKey) continue;
+          if (k === from.columnKey && from.after) after = oid(from.after);
+        }
+        for (;;) {
+          if (out.batches >= maxBatches) { out.cursor = { boardId: b, columnKey: k, after: after ? hexOf(after) : null }; return out; }
+          if (out.batches > 0) await pause();
+          const rows = await this.links.find({ fromBoardId: oid(b), columnKey: k, ...(after ? { _id: { $gt: after } } : {}) }, { sort: { _id: 1 }, limit: size, hint: "from_board_column", projection: { _id: 1, fromBoardId: 1, fromRecordId: 1, columnKey: 1, toBoardId: 1, toRecordId: 1 } }).toArray();
+          if (!rows.length) break;
+          out.batches += 1; out.scanned += rows.length; after = rows.at(-1)._id;
+          await this.#classifyRows(b, k, rows, boardDoc, coverage, checks, apply, out);
+          if (rows.length < size) break;
+        }
+      }
+    }
+    out.done = true;
+    return out;
+  }
+  async #classifyRows(b, k, rows, boardDoc, cover, checks, apply, out) {
+    const all = checks === "all";
+    const srcIds = [...new Set(rows.map((r) => hexOf(r.fromRecordId)))].map(oid);
+    const src = new Map((await this.records.find({ _id: { $in: srcIds } }, { projection: all ? { _id: 1, boardId: 1, [`values.${k}`]: 1 } : { _id: 1 } }).toArray()).map((d) => [hexOf(d._id), d]));
+    const live = all && boardDoc ? connectColumn(boardDoc, k) : null;
+    const alive = all ? await this.liveTargets(rows.filter((r) => src.has(hexOf(r.fromRecordId)))) : null;
+    const orphanRows = [];
+    // A row is classified first; only a row that would be drift and that a pending job covers counts as `pending` instead (a
+    // consistent row is never counted, as in reconcile).
+    const kindOf = (r) => {
+      const s = src.get(hexOf(r.fromRecordId));
+      if (!s) return "orphans";
+      if (!all) return null;
+      if (hexOf(s.boardId) !== b) return "foreign";
+      if (!live) return "retired";
+      if (String(live.link.boardId) !== hexOf(r.toBoardId) || !idsIn(s.values?.[k]).includes(hexOf(r.toRecordId))) return "stale";
+      return alive.has(`${hexOf(r.toBoardId)}|${hexOf(r.toRecordId)}`) ? null : "dangling";
+    };
+    for (const r of rows) {
+      const kind = kindOf(r);
+      if (!kind) continue;
+      if (cover.covers(r)) { out.pending += 1; continue; }
+      out[kind] += 1;
+      if (kind === "orphans") orphanRows.push(r);
+    }
+    if (!apply || !orphanRows.length) return;
+    // Record IDs are never reused, so a missing source record never comes back; re-read in the transaction anyway (fail safe).
+    out.deleted += await this.write(async (session) => {
+      const back = new Set((await this.records.find({ _id: { $in: orphanRows.map((r) => r.fromRecordId) } }, { session, projection: { _id: 1 } }).toArray()).map((d) => hexOf(d._id)));
+      const gone = orphanRows.filter((r) => !back.has(hexOf(r.fromRecordId)));
+      if (!gone.length) return 0;
+      return (await this.links.deleteMany({ _id: { $in: gone.map((r) => r._id) }, fromBoardId: oid(b) }, { session })).deletedCount;
+    });
+  }
+
+  // C3.1-5 backlinks reads (index to_record { toRecordId, fromBoardId }). These only READ rows: the caller authorizes every source
+  // board through the request's context and checks each row against its source cell (services/related-service.js backlinks); a row
+  // is never evidence of access (plan 17 §4.6). inboundBoards: the distinct source boards (≤ the number of boards).
+  async inboundBoards(recordId, { maxTimeMS = 5000 } = {}) {
+    return (await this.links.distinct("fromBoardId", { toRecordId: oid(recordId) }, { maxTimeMS })).map(hexOf);
+  }
+  // The rows to a record from the given (visible) source boards only, in source-board order, at most `limit`.
+  async inboundRows(recordId, boardIds, { limit, maxTimeMS = 5000 } = {}) {
+    if (!boardIds.length) return [];
+    return this.links.find({ toRecordId: oid(recordId), fromBoardId: { $in: boardIds.map(oid) } }, { sort: { fromBoardId: 1 }, limit, hint: "to_record", projection: { _id: 0, fromBoardId: 1, fromRecordId: 1, columnKey: 1, toBoardId: 1 }, maxTimeMS }).toArray();
   }
 
   // One record's rows made equal to its CURRENT cell, under compare-and-set (see reconcile). → "repaired" | "gone" | "conflict".
@@ -901,4 +1026,4 @@ class RecordLinkService {
   }
 }
 
-module.exports = { COLLECTION, VALIDATOR, VALIDATION, INDEXES, BOUNDS, DIRECT_GATE, REPAIR_ACTOR, sameDefinition: same, checkRecordLinks, ensureRecordLinks, checkConnectStorage, RecordLinkStatus, RecordLinkService };
+module.exports = { COLLECTION, VALIDATOR, VALIDATION, INDEXES, BOUNDS, DIRECT_GATE, REPAIR_ACTOR, sameDefinition: same, archivedAmong, archivedLinkError, checkRecordLinks, ensureRecordLinks, checkConnectStorage, RecordLinkStatus, RecordLinkService };
