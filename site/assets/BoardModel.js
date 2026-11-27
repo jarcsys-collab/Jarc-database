@@ -1515,7 +1515,7 @@ class BoardModel {
   // Filter… shortcut all read and write. Older settings (status, personFilter, quickFilter mine / due, columnFilter) are read
   // as rules when a view opens (liftLegacy); a view that is never re-saved keeps them stored exactly as they were. New saves
   // write `filter`, which every older release already reads, so going back to an older release keeps the same records.
-  static FILTER_LIMITS=Object.freeze({rules:25,groups:10,depth:3,values:100,value:500}); // the server's (domain/record-filter.js)
+  static FILTER_LIMITS=Object.freeze({rules:25,groups:10,depth:3,values:100,value:500,text:6000}); // the server's (domain/record-filter.js MAX; text: ?filter= as JSON)
   static filterRules(f){return f?[...(f.rules||[]),...(f.groups||[]).flatMap((g)=>BoardModel.filterRules(g))]:[];}
   static filterLeafCount(f){return BoardModel.filterRules(f).length;}
   // The first limit the server would refuse, in words a person can act on; "" when the conditions fit.
@@ -1530,6 +1530,9 @@ class BoardModel {
     if(deep)return `Groups can be nested at most ${L.depth} levels deep.`;
     if(rules.some((r)=>(r.values||[]).length>L.values))return `A condition can list at most ${L.values} values.`;
     if(rules.some((r)=>(r.values||[]).some((v)=>String(v).length>L.value)))return `A value can be at most ${L.value} characters long.`;
+    // The server refuses ?filter= longer than this (validation/resources.js parseJsonParam), on lists, counts and Quick counts alike.
+    const size=JSON.stringify(f).length;
+    if(size>L.text)return `These conditions are too long to apply (${size.toLocaleString("en-US")} characters; at most ${L.text.toLocaleString("en-US")}). Remove some values or shorten long ones.`;
     return "";
   }
   // A node, or null when it has nothing left (an empty filter is no filter).

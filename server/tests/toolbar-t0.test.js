@@ -144,6 +144,36 @@ describe("T0 → T1: column-header filters are saved with views", () => {
     assert.match(src, /error=this\.model\.setColumnRule\(key,rule\)/, "the column-filter dialog writes the one filter");
   });
 
+  test("a filter too long for the server (6,000 characters) is refused before it is applied", async () => {
+    const { window } = loadBrowser();
+    const m = await boardModel(window);
+    const many = Array.from({ length: 80 }, (_, i) => `A long status label number ${i} `.padEnd(80, "x"));
+    assert.ok(JSON.stringify({ op: "and", rules: [{ key: "status", cmp: "in", values: many }] }).length > window.BoardModel.FILTER_LIMITS.text);
+    assert.match(colFilter(m, { key: "status", op: "in", value: many }), /too long/, "the server's limit the browser mirrors");
+    assert.ok(!m.viewFilter, "nothing applied");
+    assert.equal(window.BoardModel.FILTER_LIMITS.text, require("../src/domain/record-filter").MAX.text, "the same limit as the server");
+    assert.equal(colFilter(m, { key: "status", op: "in", value: many.slice(0, 40) }), "", "a shorter list still applies");
+  });
+
+  test("I4: the browser refuses exactly the filters the list, count and facets validators refuse for their length", () => {
+    const { window } = loadBrowser();
+    const validate = require("../src/validation/resources");
+    const labels = Array.from({ length: 100 }, (_, i) => `Supplier category label ${i}`);
+    const board = { _id: "b", columns: [{ key: "serial", type: "text" }, { key: "owner", type: "owner", multiple: true }, { key: "state", type: "dropdown", options: labels, multiple: true }], groups: [] };
+    for (const n of [40, 100]) {
+      const people = Array.from({ length: n }, (_, i) => `user:${(i + 1).toString(16).padStart(24, "0")}`);
+      const filter = { op: "and", rules: [{ key: "owner", cmp: "in", values: people }, { key: "state", cmp: "in", values: labels }] };
+      const browser = window.BoardModel.filterLimitError(filter);
+      for (const fn of ["recordListQuery", "recordCountQuery", "recordFacetQuery"]) {
+        let server = "";
+        try { validate[fn]({ filter: JSON.stringify(filter), ...(fn === "recordFacetQuery" ? { keys: "state" } : {}), ...(fn === "recordListQuery" ? { orderBy: JSON.stringify([{ key: "position", dir: "asc" }]) } : {}) }, board); }
+        catch (e) { server = e.message; }
+        assert.equal(Boolean(browser), Boolean(server), `${fn}, ${n} people: browser "${browser}" vs server "${server}"`);
+      }
+      if (n === 100) assert.match(browser, /too long/, "the probe's filter (6,188 characters) is now refused in the browser too");
+    }
+  });
+
   const sources = rollbackSources();
   test(`rollback: ${ROLLBACK_REF} opens a view saved by T1 with the same records, and keeps its conditions when it saves it`, { skip: sources ? false : `git can't read ${ROLLBACK_REF}` }, async () => {
     const now = loadBrowser().window;
