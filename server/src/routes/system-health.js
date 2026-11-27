@@ -155,6 +155,8 @@ function viewerView(full) {
     jobs: {
       integration: partView(full.jobs.integration, (j) => ({ monday: { queued: num(j.monday?.queued), running: num(j.monday?.running), retry: num(j.monday?.retry), failed: num(j.monday?.failed) } })),
       imports: partView(full.jobs.imports, (j) => ({ active: num(j.active), failed: num(j.failed) })),
+      // Column conversions: switch, readiness and counts only (no board, column or job identifiers for viewers).
+      conversions: partView(full.jobs.conversions, (c) => ({ enabled: bool(c.enabled), ready: bool(c.ready), active: num(c.counts?.active), running: num(c.counts?.running), paused: num(c.counts?.paused), failed: num(c.counts?.failed), lockedColumns: num(c.counts?.lockedColumns), recoveryAt: isoText(c.recovery?.at), recoveryOk: bool(c.recovery?.ok), backupDocuments: num(c.backups?.documents), backupsHeld: num(c.backups?.heldWithoutExpiry), backupStorageBytes: num(c.backups?.storageBytes) })),
       searchIndex: full.jobs.searchIndex ? { mode: oneOf(full.jobs.searchIndex.mode, SEARCH_MODES), ready: Boolean(full.jobs.searchIndex.ready) } : null,
       recentFailures: { count: (full.jobs.recentFailures || []).length, byKind: countBy(full.jobs.recentFailures, (f) => (/^[a-z0-9._-]{1,60}$/i.test(f.kind || "") ? f.kind : null)) }
     },
@@ -183,7 +185,7 @@ function systemHealthRoutes({ dataLayer, access, environment, version, monitor =
     allowOnly(req.query, [], "the query");
     const db = connection.db;
     const memory = process.memoryUsage();
-    const [pingMs, monday, drive, mid, imports, integrationJobs, fabricRaw, membersOnly, adminReadiness] = await Promise.all([
+    const [pingMs, monday, drive, mid, imports, integrationJobs, fabricRaw, membersOnly, adminReadiness, conversions] = await Promise.all([
       connection.pingMs(),
       part(async () => (services.integration ? summariseMonday(await services.integration.status(req.actor)) : null)),
       part(async () => (services.googleDrive ? summariseDrive(await services.googleDrive.status({ canManage: viewer ? false : canManageDrive(req.actor) })) : null)),
@@ -209,7 +211,8 @@ function systemHealthRoutes({ dataLayer, access, environment, version, monitor =
         const verifications = repos.accountAudit?.listRecent ? await repos.accountAudit.listRecent(READINESS_ACTION, new Date(now - READINESS_WINDOW_MS)) : [];
         const named = verifications.length ? await repos.users.findByIds([...new Map(verifications.map((v) => [String(v.targetUserId), v.targetUserId])).values()]) : [];
         return { ...evidence, fresh: freshAdminReadiness(adminPolicy, { verifications, users: named, superAdmin, now, accountMode: access.accountMode }) };
-      })
+      }),
+      part(async () => (services.conversions ? conversionHealth(services.conversions, repos) : null))
     ]);
     let fabric = null;
     if (fabricHealth) { let detail = false; try { detail = canSeeFabricDetail(req.actor) === true; } catch { detail = false; } fabric = detail ? detailedView(fabricRaw, { admin: !viewer }) : generalView(fabricRaw); }
@@ -231,7 +234,7 @@ function systemHealthRoutes({ dataLayer, access, environment, version, monitor =
         monday: { ...(monday || { enabled: false }), activity: snap.integrations.monday || null },
         googleDrive: { ...(drive || { enabled: false }), activity: snap.integrations["google-drive"] || null }
       },
-      jobs: { integration: integrationJobs, imports, midAttachments: mid, searchIndex: search ? { mode: search.mode, ready: Boolean(search.ready) } : null, recentFailures: snap.jobFailures },
+      jobs: { integration: integrationJobs, imports, conversions, midAttachments: mid, searchIndex: search ? { mode: search.mode, ready: Boolean(search.ready) } : null, recentFailures: snap.jobFailures },
       fabric,
       // Write-path metrics (G4 D7): transaction calls / retries / failures by route class, board-queue waits, record and batch
       // write latency, guard refusals (and, with the conversion engine, its failures by reason and recovery problems).
@@ -257,6 +260,15 @@ function systemHealthRoutes({ dataLayer, access, environment, version, monitor =
     send(res, { items: items.map((i) => activityToAdmin(i, boards)), next: more && last ? `${iso(last.createdAt)}_${last._id.toHexString()}` : null });
   });
   return router;
+}
+
+// Column conversions (G4), as System Health shows administrators: the service's summary (no cell value, no backup content)
+// with the boards' names for the active jobs.
+async function conversionHealth(conversions, repos) {
+  const s = await conversions.healthSummary();
+  const ids = [...new Set(s.active.map((j) => j.boardId))];
+  const names = new Map((ids.length ? await repos.boards.collection.find({ _id: { $in: ids.map((id) => new ObjectId(id)) } }, { projection: { name: 1 } }).toArray() : []).map((b) => [b._id.toHexString(), b.name]));
+  return { ...s, active: s.active.map((j) => ({ ...j, boardName: names.get(j.boardId) ?? null })) };
 }
 
 // monday.com, as System Health shows it: state and counts, no account details beyond the account's name.

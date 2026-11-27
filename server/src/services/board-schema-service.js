@@ -312,4 +312,5 @@ class BoardSchemaService {
   }
 }
 
-module.exports = { BoardSchemaService };
+// assertConvertible / convertedColumn are also used by the column conversion engine (src/conversion/engine.js).
+module.exports = { BoardSchemaService, assertConvertible, convertedColumn };

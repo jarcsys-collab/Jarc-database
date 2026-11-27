@@ -976,6 +976,13 @@ class ResourceApiAdapter {
     const sep = path.includes("?") ? "&" : "?";
     const url = method === "DELETE" ? `/boards/${boardId}${path}${sep}expectedVersion=${s.version}` : `/boards/${boardId}${path}`;
     const result = await this.columnsRequest(method, url, method === "DELETE" ? undefined : { expectedVersion: s.version, ...body }, { kind: "board", id: boardId });
+    // A type change the server's conversion engine took over (202 { conversion }): the column is now locked and converts in
+    // the background, so the board is read again and the app follows the conversion (ConversionPanel).
+    if (!result?.board && result?.conversion) {
+      this.boards.set(boardId, this.boardFrom((await this.request("GET", `/boards/${boardId}`, undefined, { kind: "board", id: boardId })).board));
+      window.dispatchEvent?.(new CustomEvent("jarc-column-converting", { detail: { boardId } }));
+      return result;
+    }
     this.boards.set(boardId, this.boardFrom(result.board));
     return result;
   }

@@ -82,6 +82,8 @@ function loadConfig(env = process.env) {
     recordSearchEngine: loadRecordSearchEngine(env),
     // Optional features, each with its own switch: { nativeForms, spreadsheetImports }. Off in production unless turned on.
     features: loadFeatureSwitches(env, nodeEnv),
+    // Column conversion engine kill switch: { enabled }. Off unless JARC_FEATURE_COLUMN_CONVERSION=true (see loadColumnConversion).
+    columnConversion: loadColumnConversion(env),
     // API tokens for other systems: { enabled, perMinute } and a key kept out of logs and inspection.
     apiTokens: loadApiTokenConfig(env, authMode),
     // Fabric Data (read-only sales data from a separate MongoDB, src/fabric/): off everywhere unless JARC_FEATURE_FABRIC_DATA=true.
@@ -130,6 +132,20 @@ function loadFeatureSwitches(env, nodeEnv) {
     out[feature] = value === undefined || value === "" ? nodeEnv !== "production" : value === "true";
   }
   return Object.freeze(out);
+}
+
+// JARC_FEATURE_COLUMN_CONVERSION (column conversion engine, services/conversion-service.js): the operational kill switch.
+//   "true"            on: new conversions can start (and S0-A's synchronous type change is routed through the engine).
+//   unset, "" or "false"  OFF in EVERY environment: no new conversion starts (503 CONVERSION_DISABLED), the UI hides Start,
+//                     running convert jobs pause between two batches (state "paused", lock held); when it is on again
+//                     they stay paused until a person presses Resume (never automatic). Cancel, undo of finished conversions, lock repair and backup retention keep working while off —
+//                     recovery never depends on the switch. The legacy synchronous type change (≤ 2,000 records) stays.
+//   anything else     stops startup.
+// Unset = off on purpose: the feature stays invisible until the variable is added (an explicit, auditable approval point).
+function loadColumnConversion(env) {
+  const value = env.JARC_FEATURE_COLUMN_CONVERSION;
+  if (value !== undefined && value !== "" && value !== "true" && value !== "false") throw new ConfigError("JARC_FEATURE_COLUMN_CONVERSION must be true or false.");
+  return Object.freeze({ enabled: value === "true" });
 }
 
 // API tokens (auth/api-token.js, routes/external-api.js). Off in every environment unless JARC_FEATURE_API_TOKENS=true, because they
@@ -691,4 +707,4 @@ function assertMongoUri(uri) {
   if (pathDb && pathDb !== JARC_DB_NAME) throw new ConfigError(`MONGODB_URI names a different database in its path. Remove it (or use "${JARC_DB_NAME}"); the database always comes from MONGODB_DB_NAME.`);
 }
 
-module.exports = { MAX_MEMBERS_ONLY, FEATURE_SWITCHES, loadConfig, loadAccountConfig, loadApiWriteConfig, describeApiWrite, MAX_API_WRITE_BOARDS, loadMondayConfig, loadGoogleDriveConfig, loadMidAttachmentsConfig, loadAttachmentConfig, loadApiAdminObjectIds, loadFabricDataConfig, loadEmployeeConfig, assertJarcDatabaseName, ConfigError, JARC_DB_NAME, ACCESS_POLICIES };
+module.exports = { MAX_MEMBERS_ONLY, FEATURE_SWITCHES, loadConfig, loadColumnConversion, loadAccountConfig, loadApiWriteConfig, describeApiWrite, MAX_API_WRITE_BOARDS, loadMondayConfig, loadGoogleDriveConfig, loadMidAttachmentsConfig, loadAttachmentConfig, loadApiAdminObjectIds, loadFabricDataConfig, loadEmployeeConfig, assertJarcDatabaseName, ConfigError, JARC_DB_NAME, ACCESS_POLICIES };

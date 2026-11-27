@@ -253,9 +253,19 @@ function resourceRoutes({ services, access, features = { personalViews: true, co
     if (!result.dryRun) await purgeFiles({ boardId: board._id, columnKey: key });
     await schemaResult(res, result);
   });
+  // With the column conversion engine switched on (JARC_FEATURE_COLUMN_CONVERSION=true), every real type change goes through
+  // the engine: 202 { conversion }, the engine's rights (services/conversion-service.js) and the dry run's previewToken are
+  // required. The dry run itself stays S0-A's. Switched off: S0-A's synchronous change exactly as before.
   router.post("/boards/:boardId/columns/:key/type", async (req, res) => {
-    const { board } = await access.board(req.actor, boardId(req), "WORKSPACE_ADMIN");
+    const engine = services.conversions?.enabled() && queryString(req.query.dryRun, "dryRun") !== "true" ? services.conversions : null;
+    const { board } = await access.board(req.actor, boardId(req), engine ? "VIEWER" : "WORKSPACE_ADMIN");
     writable(board);
+    if (engine) {
+      allowOnly(req.query, ["dryRun"], "the query");
+      const key = columnKey(req);
+      if (!board.columns.some((c) => c.key === key)) throw new ApiError(404, "NOT_FOUND", "This column doesn't exist on the board.");
+      return send(res, 202, { conversion: await engine.start(req.adminFreshUntil !== undefined ? Object.freeze({ ...req.actor, adminFreshUntil: req.adminFreshUntil }) : req.actor, board, key, req.body) });
+    }
     await schemaResult(res, await services.schema.changeType(board._id, columnKey(req), req.body, req.query, req.actor));
   });
   // Adding and renaming options: members. Removing an option (which clears values that use it): admins.
