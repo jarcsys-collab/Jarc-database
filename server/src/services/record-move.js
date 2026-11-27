@@ -14,7 +14,7 @@
 //                 the browser. Mirror cells are never copied (worked out at read time).
 //   unauthorized  a Connect column of the source the mover can't open (restricted) holding a value in a moved record → 403, nothing
 //                 moved: links the mover can't see are never copied and never silently lost. A broken column (its linked board was
-//                 deleted, C3.0-a) holds only IDs of deleted records: those are dropped and counted in droppedLinks.
+//                 deleted, C3.0-a) holds only IDs of deleted records: those are dropped silently (no count, review 32 M-4).
 //   integrity     ONE transaction through the single relationship writer (RecordLinkService): the destination board is guarded by a
 //                 conditional write (a concurrent board delete / archive conflicts), the originals are deleted at their versions
 //                 (stale → 409) with the inbound-link cleanup of their old IDs (links from other records are pulled: their columns link
@@ -79,7 +79,9 @@ async function moveRecords({ records: recordService, links, related, ctx, source
   if (repos.comments && await repos.comments.collection.countDocuments({ recordId: { $in: ids }, deletedAt: null }, { limit: 1 })) throw bad("Records with updates can't move between boards yet.", "move-comments");
   const plan = moveValues(source, target, ordered);
   const dropped = {};
-  for (const p of plan) for (const k of states.broken) if (p.values[k] !== undefined) { dropped[k] = (dropped[k] || 0) + (Array.isArray(p.values[k]) ? p.values[k].length : 1); delete p.values[k]; }
+  // A broken column (its linked board was deleted) holds only IDs of deleted records, and its cells read as restricted: they are
+  // dropped SILENTLY (review 32 M-4, doc 17: no count for a column the reader can't read) — never counted in droppedLinks.
+  for (const p of plan) for (const k of states.broken) delete p.values[k];
   // Review 32 M-1: links BETWEEN records moved together (a Connect column linking the source board itself). The destination column
   // links the source board too (same board required), and the linked records leave it: their old IDs can't be kept and can't be
   // re-pointed to the new IDs (those are on another board). Dropped here with their own count (movedTogether), never reported as

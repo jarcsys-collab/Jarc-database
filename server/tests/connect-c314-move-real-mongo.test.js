@@ -157,13 +157,14 @@ describe("C3.1-4 server-side record move (local test MongoDB)", { concurrency: f
     assert.deepEqual(await w.snapshot(), before);
   });
 
-  test("broken source column (its linked board was deleted, C3.0-a): its dead IDs are dropped and counted, the rest moves", async () => {
+  test("broken source column (its linked board was deleted, C3.0-a): its dead IDs are dropped SILENTLY (no droppedLinks count, M-4), the rest moves", async () => {
     const w = await setup();
     await w.db.collection("boards").deleteOne({ _id: w.T._id });
     const r = await w.move([w.s1], { ctx: fakeCtx([w.S, w.D, w.X]) });
     const n1 = await w.db.collection("records").findOne({ _id: new ObjectId(r.moved[0].to) });
     assert.ok(!(n1.values.client || []).length);
-    assert.deepEqual(r.dropped, { client: 3 });
+    assert.deepEqual(r.dropped, {}, "review 32 M-4: no count for a broken column (doc 17: no count for a column the mover can't read)");
+    assert.deepEqual(r.movedTogether, {});
   });
 
   test("review 32 M-1: links BETWEEN records moved together (a column linking the source board) are removed with their own count (movedTogether), not as links to deleted records", async () => {

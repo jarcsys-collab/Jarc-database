@@ -106,6 +106,11 @@ describe("C3.0-a broken + C3.1-4 move through the app: on vs off", { concurrency
     const clear = await as(on, people.owner, "PATCH", `/api/v1/records/${w.hs[1].id}`, { expectedVersion: w.hs[1].version, values: { client: [] } });
     assert.equal(clear.status, 200, JSON.stringify(clear.body));
     assert.equal(await db().collection(COLLECTION).countDocuments({ fromRecordId: new ObjectId(w.hs[1].id) }), 0, "clearing removed its rows");
+    // Review 32 M-4: a move drops the broken column's dead IDs SILENTLY — no droppedLinks count (doc 17), no IDs served.
+    const move = await as(on, people.owner, "POST", `/api/v1/boards/${w.H.id}/records/move`, { targetBoardId: w.D.id, records: [{ id: w.hs[0].id, expectedVersion: w.hs[0].version }] });
+    assert.equal(move.status, 200, JSON.stringify(move.body));
+    assert.equal("droppedLinks" in move.body, false, "no count for a broken column");
+    for (const id of w.ts) assert.doesNotMatch(JSON.stringify(move.body), new RegExp(id));
   });
 
   test("ON: POST /boards/:id/records/move — one transaction, new IDs, links carried, the inbound link pulled (linksRemoved for viewable boards), rows = cells; mismatch refused with nothing written", async () => {
