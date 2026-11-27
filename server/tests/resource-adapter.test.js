@@ -472,7 +472,8 @@ describe("Conflicts, failures and Retry", () => {
   test("a failed create isn't duplicated by Retry", async () => {
     const model = await tab();
     const board = await newBoard(model);
-    app.fake.failNext({ collection: "records", op: "insertOne", error: new MongoNetworkError("reset (fake)") });
+    // A create is one transaction since G4 R4 (insertMany + column write counter + fence check): the insert is what fails.
+    app.fake.failNext({ collection: "records", op: "insertMany", error: new MongoNetworkError("reset (fake)") });
     model.quickAdd(); await settle(model);
     assert.equal(model.saveState, "error");
     model.retryFailedSave(); await settle(model);
