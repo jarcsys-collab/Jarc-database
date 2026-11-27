@@ -163,14 +163,14 @@ describe("T1: quick controls, the column header and the advanced panel share the
     const or = { op: "or", rules: [{ key: "notes", cmp: "contains", values: ["north"] }, { key: "status", cmp: "in", values: ["Stuck"] }] };
     m.setViewFilter(or);
     assert.equal(m.quickEditable, false);
-    assert.deepEqual(plain(m.quickProjection), { rules: [], advanced: 2, readOnly: true });
+    assert.deepEqual(plain(m.quickProjection), { rules: [], groups: [], advanced: 2, readOnly: true }); // T2 adds groups (date periods)
     assert.equal(m.setQuickStatus("Done") && m.viewFilter === or, true, "nothing changes");
     assert.equal(m.setQuickShow("mine"), false); assert.equal(m.togglePerson(ME), false); assert.equal(m.removeTopRule(0), false);
     assert.equal(m.viewFilter, or);
     assert.equal(m.setColumnRule("owner", { key: "owner", cmp: "in", values: [ANA] }), "");
     assert.deepEqual(plain(m.viewFilter), { op: "and", rules: [{ key: "owner", cmp: "in", values: [ANA] }], groups: [plain(or)] }, "the OR is kept whole");
     assert.equal(m.quickEditable, true);
-    assert.deepEqual(plain(m.quickProjection), { rules: [{ key: "owner", cmp: "in", values: [ANA] }], advanced: 2, readOnly: false });
+    assert.deepEqual(plain(m.quickProjection), { rules: [{ key: "owner", cmp: "in", values: [ANA] }], groups: [], advanced: 2, readOnly: false });
     assert.equal(m.filterConditionCount, 3);
     assert.deepEqual(ids(m), ["r2"], "Ana AND (north OR Stuck)");
     // Removing the chip keeps the advanced group.

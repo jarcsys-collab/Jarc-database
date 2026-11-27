@@ -1074,6 +1074,7 @@ class AppView {
       model.quickFilter!=="all"?chip("quickFilter",({mine:"My records",due:"Due soon",recent:"Recently updated"})[model.quickFilter]||this.escape(model.quickFilter)):"",
       model.columnFilter?chip("columnFilter",this.escape(this.filterSummary(model))):"",
       ...q.rules.map((r,i)=>chip("rule",this.filterRuleText(model,r),` data-index="${i}"`)),
+      ...(q.groups||[]).map((g)=>chip("group",this.filterNodeText(model,g.node,true),` data-index="${g.index}"`)),
       q.advanced?`<button type="button" class="filter-chip filter-chip-advanced" data-action="view-filter">${q.readOnly?`${q.advanced} condition${q.advanced===1?"":"s"} (any of these)`:`+ ${q.advanced} advanced condition${q.advanced===1?"":"s"}`} · Edit in advanced</button>`:""
     ].filter(Boolean);
     return `<div class="filter-chips">${parts.join("")}${parts.length?'<button type="button" class="clear-chip" data-action="clear-all-filters">Clear all</button>':""}</div>`;

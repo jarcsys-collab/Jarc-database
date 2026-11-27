@@ -53,12 +53,13 @@ describe("Phase 9: design system and compact UI (real app)", { skip: BROWSER ? f
     assert.equal(t.old, 0, "no separate filter buttons or native selects");
     await click('[data-action="toolbar-menu"][data-menu="filter"]');
     assert.ok(await b.waitFor("!!document.querySelector('.toolbar-menu-popover')", 3000));
-    const sections = await b.evaluate("[...document.querySelectorAll('.toolbar-menu-popover .menu-section-label')].map((s) => s.textContent.trim())");
-    assert.deepEqual(sections, ["Show", "Status", "Person"]);
-    await click('.toolbar-menu-popover [data-menu=status][data-value="Done"]');
+    // T2: the Quick filters panel: Show, then each column with its values.
+    const sections = await b.evaluate("[...document.querySelectorAll('.quick-filter-panel .quick-col-head strong')].map((s) => s.textContent.trim())");
+    assert.equal(sections[0], "Show"); assert.ok(sections.length > 2, JSON.stringify(sections));
+    await click('.quick-filter-panel [data-action=qf-value][data-value="Done"]');
     assert.ok(await b.waitFor("document.querySelectorAll('tr[data-record-context]').length === 3 && /1/.test(document.querySelector('[data-menu=filter] .tool-count')?.textContent || '')", 3000), "filtered, with an active count");
-    await click('[data-action="toolbar-menu"][data-menu="filter"]'); await b.waitFor("!!document.querySelector('[data-action=toolbar-clear-filters]')", 3000);
-    await click("[data-action=toolbar-clear-filters]");
+    await b.waitFor("!!document.querySelector('[data-action=qf-clear-all]')", 3000); // the panel stays open after a choice
+    await click("[data-action=qf-clear-all]");
     assert.ok(await b.waitFor("document.querySelectorAll('tr[data-record-context]').length === 9", 3000), "Clear filters");
     await click("[data-action=view-overflow]");
     assert.ok(await b.waitFor("!!document.querySelector('#overlay-root .popover')", 3000));

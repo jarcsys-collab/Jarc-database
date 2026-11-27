@@ -107,7 +107,7 @@ describe("Saved view conditions (real app, headless browser)", { skip: BROWSER ?
     await sortBy("asc");
     assert.equal(await firstCell(), "Other 000");
     await mia.evaluate("document.querySelector('[data-action=toolbar-menu][data-menu=filter]').click()"); await sleep(150);
-    assert.equal(await mia.evaluate("(() => { const el = document.querySelector('.toolbar-menu-popover [data-action=toolbar-choose][data-menu=status][data-value=Done]'); el?.click(); return !!el; })()"), true);
+    assert.equal(await mia.evaluate("(() => { const el = document.querySelector('.quick-filter-panel [data-action=qf-value][data-value=Done]'); el?.click(); return !!el; })()"), true);
     assert.ok(await mia.waitFor("/^105 records/.test(document.querySelector('.records-indicator')?.textContent || '')", 8000), `every record counts: ${await notice(mia)}`);
   });
   test("select all takes every record in the view, and export contains them all", async () => {

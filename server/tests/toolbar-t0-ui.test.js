@@ -68,7 +68,8 @@ describe("T0 toolbar fixes (real app, headless browser)", { skip: BROWSER ? fals
       await click('.board-tools [data-action="toolbar-menu"][data-menu="filter"]');
       assert.ok(await b.waitFor("!!document.querySelector('.toolbar-menu-popover')", 3000), "Filter menu opens");
       assert.equal(await inViewport(".toolbar-menu-popover"), "ok", `${theme}: Filter menu inside the viewport`);
-      assert.ok(await b.evaluate("[...document.querySelectorAll('.toolbar-menu-popover .menu-section-label')].map((s) => s.textContent.trim()).includes('Show')"), "the quick filters");
+      // T2: the Quick filters panel (Show is its first column).
+      assert.ok(await b.evaluate("!!document.querySelector('.quick-filter-panel .quick-col-show [data-action=qf-show]')"), "the quick filters");
       await b.key("Escape");
       assert.ok(await b.waitFor("!document.querySelector('.toolbar-menu-popover')", 3000), "Escape closes it");
       await click('.board-tools [data-action="sort"]');

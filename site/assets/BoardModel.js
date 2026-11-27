@@ -1558,7 +1558,15 @@ class BoardModel {
   // Quick controls edit the top level of an AND list (or a single condition). A top-level OR is shown, never edited, there.
   get quickEditable(){const f=this.viewFilter;return !f||f.op!=="or"||((f.rules||[]).length+(f.groups||[]).length)<=1;}
   // The top-level rules (chips) and how many conditions only the advanced panel shows.
-  get quickProjection(){const f=this.liveViewFilter;if(!f)return {rules:[],advanced:0,readOnly:false};if(!this.quickEditable)return {rules:[],advanced:BoardModel.filterLeafCount(f),readOnly:true};const rules=f.rules||[];return {rules,advanced:BoardModel.filterLeafCount(f)-rules.length,readOnly:false};}
+  // T2: a date column's several periods (a group joined by "any of these" on that column only) are a quick choice too (FilterValues).
+  get quickProjection(){const f=this.liveViewFilter;if(!f)return {rules:[],groups:[],advanced:0,readOnly:false};if(!this.quickEditable)return {rules:[],groups:[],advanced:BoardModel.filterLeafCount(f),readOnly:true};const rules=f.rules||[],FV=typeof FilterValues!=="undefined"?FilterValues:null,byKey=new Map((this.board?.columns||[]).map((c)=>[c.key,c]));const groups=FV?(f.groups||[]).map((g,index)=>({index,node:g})).filter(({node})=>{const k=node.rules?.[0]?.key,c=byKey.get(k);return c&&FV.groupChoice(node,c);}):[];return {rules,groups,advanced:BoardModel.filterLeafCount(f)-rules.length-groups.reduce((n,g)=>n+(g.node.rules||[]).length,0),readOnly:false};}
+  removeTopGroup(index){const f=this.viewFilter;if(!f||!this.quickEditable)return false;const groups=[...(f.groups||[])];if(!(index>=0&&index<groups.length))return false;groups.splice(index,1);this.setViewFilter(BoardModel.filterNode(f.op,f.rules,groups));return true;}
+  // T2: the rows every setting except the view's conditions keeps (archived, search text, older separate settings): what Quick
+  // filter counts start from on a completely loaded board (FilterValues.localFacets).
+  quickBaseRows(){
+    const query=this.query.trim().toLowerCase();
+    return this.rows.filter((row)=>(this.showArchived?row.archived:!row.archived)&&(this.status==="All"||!this.statusColumn||row[this.statusColumn.key]===this.status)&&this.matchesQuickFilter(row)&&(!this.personFilter||!this.ownerColumn||this.valueList(row[this.ownerColumn.key]).includes(this.personFilter))&&this.matchesColumnFilter(row)&&(!query||this.board.columns.some((column)=>this.valueText(column,row[column.key]).toLowerCase().includes(query))||(BoardModel.isRecordId(query)&&this.recordIdOf(row)===query)));
+  }
   quickRule(key){const f=this.viewFilter;if(!f||!this.quickEditable||!key)return null;return (f.rules||[]).find((r)=>r.key===key&&r.cmp==="in")||null;}
   // Sets (or with no values removes) the first top-level `in` rule of a column. Never touches any other condition.
   setQuickRule(key,values){

@@ -143,10 +143,13 @@ Object.assign(AppView.prototype, {
     radio.kind = null;
     return html;
   },
-  // Who the Person filter offers: "Me" (whoever is viewing) first, then everyone assigned on this board, then anyone chosen.
+  // Who the Person filter offers: "Me" (whoever is viewing) first, then everyone assigned on this board, then the workspace's
+  // other people (GET /workspaces/:id/people: its members, or everyone under shared access — never more than that list shows),
+  // then anyone chosen. The viewer's own entry is "Me".
   peopleChoices(model) {
-    const key = model.ownerColumn?.key, chosen = model.quickPeople || [];
-    return [...new Set(["@me", ...model.rows.flatMap((r) => model.valueList(r[key])), ...chosen])];
+    const key = model.ownerColumn?.key, chosen = model.quickPeople || [], me = model.me;
+    const assigned = model.rows.flatMap((r) => model.valueList(r[key])), workspace = [...(model.people?.keys?.() || [])].sort((a, b) => model.personLabel(a).localeCompare(model.personLabel(b)));
+    return [...new Set(["@me", ...assigned, ...workspace, ...chosen])].filter((p) => p !== me || chosen.includes(p));
   },
   personChoiceLabel(model, p) {
     const name = p === "@me" ? "Me" : model.personLabel(p);
@@ -170,6 +173,7 @@ Object.assign(AppView.prototype, {
     if (kind === "quick") { title = "Show"; body = [["all", "All records"], ["mine", "My records"], ["due", "Due soon"], ["recent", "Recently updated"]].map(([v, t]) => radio(v, t, model.quickFilter === v)).join(""); }
     if (kind === "status") { const statuses = model.statusColumn?.options?.length ? model.statusColumn.options : [...new Set(model.rows.map((r) => r[model.statusColumn?.key]).filter(Boolean))]; title = model.statusColumn?.label || "Status"; body = radio("All", "All statuses", model.status === "All") + statuses.map((s) => radio(s, this.pill(s, model.optionColor?.(model.statusColumn, s)), model.status === s)).join(""); }
     if (kind === "person") { title = "Person"; const people = [...new Set(model.rows.flatMap((r) => model.valueList(r[model.ownerColumn?.key])))]; body = radio("", "Everyone", !model.personFilter) + (people.length ? people.map((p) => radio(p, `<span class="person-avatar" aria-hidden="true">${this.escape(this.initials(model.personLabel(p)))}</span> ${this.escape(model.personLabel(p))}`, model.personFilter === p)).join("") : `<p class="menu-note">No one is assigned yet.</p>`); }
+    if (kind === "filter" && this.quickFilters) { this.quickFilters.open(); return; } // T2: values with counts (QuickFilters.js)
     if (kind === "filter") {
       // Sections keep their own data-menu (person / status / quick), so each choice applies like its own menu.
       const sub = (k, t) => { const saved = kind; kind = k; const html = this.toolbarMenuSection(model, k, radio); kind = saved; return html ? `<div class="menu-section-label" role="presentation">${t}</div>${html}` : ""; };

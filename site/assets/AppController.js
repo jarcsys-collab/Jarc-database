@@ -10,6 +10,7 @@ class AppController {
     this.accounts = typeof AccountsPanel === "function" ? new AccountsPanel(this) : null; this.view.accountsPanel = this.accounts;
     this.apiTokens = typeof ApiTokensPanel === "function" ? new ApiTokensPanel(this) : null; this.view.apiTokensPanel = this.apiTokens;
     this.groupActions = typeof BoardGroupActions === "function" ? new BoardGroupActions(this) : null;
+    this.quickFilters = typeof QuickFilters === "function" && typeof FilterValues !== "undefined" ? new QuickFilters(this) : null; this.view.quickFilters = this.quickFilters; // T2 Quick filters panel
     this.appearance = typeof AppearanceActions === "function" ? new AppearanceActions(this) : null;
     this.comments = typeof CommentsPanel === "function" ? new CommentsPanel(this) : null;
     this.forms = typeof FormsPanel === "function" ? new FormsPanel(this) : null;
@@ -694,6 +695,9 @@ class AppController {
   refreshWhenIdle() {
     if (!this.ready || !this.auth.authenticated) return;
     const active = document.activeElement, overlay = this.root.querySelector("#overlay-root");
+    // T2: the Quick filters panel stays open while the board behind it follows the choices (and live changes); it is drawn again
+    // where it was (scroll positions and focus kept).
+    if (!this.navOpen && !this.tapping && this.quickFilters?.isOpen() && overlay?.children.length === 1) { const saved = this.quickFilters.snapshot(); this.update(); this.quickFilters.refresh(saved); return; }
     if (this.navOpen || this.tapping || overlay?.children.length || (active && this.root.contains(active) && active.matches('input:not([type="checkbox"]),textarea,select'))) { this.pendingRefresh = true; return; }
     this.update();
   }
@@ -791,6 +795,7 @@ class AppController {
     if (action.startsWith("apitok-") && this.apiTokens) { if (!["SELECT", "INPUT", "FORM"].includes(target.tagName)) this.apiTokens.onAction(action, target); return; }
     if (action.startsWith("acct-") && this.accounts) { if (!["SELECT", "INPUT", "FORM"].includes(target.tagName)) this.accounts.onAction(action, target); return; }
     if ((action.startsWith("appearance-") || (["icon-picker", "icon-tab", "icon-choose"].includes(action))) && this.appearance) { if (target.tagName !== "INPUT") this.appearance.onAction(action, target); return; }
+    if (action.startsWith("qf-") && this.quickFilters) { if (action !== "qf-search") this.quickFilters.onAction(action, target); return; } // T2 Quick filters panel (the Filter button stays its anchor)
     if ((action.startsWith("group-") || action.startsWith("toolbar-")) && this.groupActions) { this.lastTrigger = target; this.groupActions.onAction(action, target); return; }
     if (action.startsWith("xl-import-")) { if (target.tagName === "INPUT" && target.type !== "checkbox") return; if (this.imports?.enabled) this.imports.onAction(action, target); return; }
     if (action.startsWith("form-") && !["form-design-form", "form-fill-form"].includes(action)) { if (action === "form-menu") this.lastTrigger = target.closest(".view-overflow") ? (this.root.querySelector(".board-tools [data-action=view-overflow]") || target) : target; if (this.model.features?.nativeForms) { this.forms?.onAction(action, target); if (action === "form-menu") { const root = this.root.querySelector("#overlay-root"); if (root?.querySelector(".forms-menu")) root.dataset.open = "forms"; } } return; } // the menu is placed under its button (enhanceOverlay): T1 moved Forms into ⋯, so under ⋯
@@ -851,6 +856,7 @@ class AppController {
     if(action==="remove-filter"){
       const key=target.dataset.key,inPanel=Boolean(target.closest?.("#overlay-root .quick-filter-panel"));
       if(key==="rule")this.model.removeTopRule(Number(target.dataset.index));
+      else if(key==="group")this.model.removeTopGroup(Number(target.dataset.index));
       else if(key==="columnFilter")this.model.columnFilter=null;
       else this.model[key]=key==="status"?"All":key==="quickFilter"?"all":"";
       this.model.selected?.clear?.();this.update();
@@ -1073,6 +1079,7 @@ class AppController {
     if (this.appearance?.onInput(event.target)) return;
     if (event.target.closest?.(".form-wizard")) { this.forms?.onInput?.(event.target); return; }
     if (event.target.dataset?.action === "comment-input") { this.comments?.onInput(event.target); return; }
+    if (event.target.dataset?.action === "qf-search") { this.quickFilters?.onInput(event.target); return; }
     if (event.target.dataset?.action === "acct-search") { this.accounts?.onSearch(event.target); return; }
     if (event.target.dataset?.action?.startsWith("apitok-")) { this.apiTokens?.onInput(event.target); return; }
     if (this.employees && this.peopleAction(event.target.dataset?.action, event.target)) { this.employees.onInput(event.target, event); return; }
@@ -1267,6 +1274,7 @@ class AppController {
   }
   onChange(event) {
     if (event.target.dataset?.action === "comment-input") return;
+    if (event.target.dataset?.action?.startsWith("qf-")) return; // T2 Quick filters: handled on click / input
     if (event.target.closest?.(".form-fill")) { this.forms?.onChange(event.target); return; }
     if (event.target.closest?.(".form-designer")) return;
     if (event.target.dataset?.action === "cc-filter") { this.command?.onFilterChange(event.target); return; }
@@ -1463,7 +1471,7 @@ class AppController {
     if(root?.children.length){
       const palette=root.querySelector(".command-results"), menu=root.querySelector(".popover,.profile-popover");
       const list=palette||menu;
-      if(list&&["ArrowDown","ArrowUp","Enter"].includes(event.key)&&!event.target.matches('select,textarea,input[type="date"]')&&!(palette&&event.target.closest?.(".cc-filters"))){
+      if(list&&["ArrowDown","ArrowUp","Enter"].includes(event.key)&&!event.target.matches('select,textarea,input[type="date"],.quick-filter-panel input')&&!(palette&&event.target.closest?.(".cc-filters"))){
         const buttons=[...list.querySelectorAll('button:not(:disabled)')].filter(b=>!b.hidden&&b.offsetParent!==null);if(!buttons.length)return;
         const index=buttons.findIndex(b=>b===document.activeElement||b.classList.contains("keyboard-selected"));
         event.preventDefault();if(event.key==="Enter"){buttons[Math.max(0,index)].click();return;}

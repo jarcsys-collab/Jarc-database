@@ -129,7 +129,7 @@ describe("T1 rollback on the real older releases (headless browser)", { skip: BR
           // Quick panel (Filter): Status Done.
           assert.equal(await click('.board-tools [data-action="toolbar-menu"][data-menu="filter"]'), true);
           assert.ok(await b.waitFor("!!document.querySelector('.quick-filter-panel')", 3000), "quick filters open");
-          assert.equal(await click('.quick-filter-panel [data-menu=status][data-value="Done"]'), true);
+          assert.equal(await click('.quick-filter-panel [data-action=qf-value][data-value="Done"], .quick-filter-panel [data-menu=status][data-value="Done"]'), true); // T2 panel, or T1's
           assert.ok(await b.waitFor("document.querySelectorAll('tr[data-record-context]').length === 3", 5000), "Done: 3 rows");
           // Column header Filter…: Notes contains north (the same filter).
           await b.evaluate("document.querySelector('th[data-column-key=notes] [data-action=column-menu]').click()"); await sleep(150);

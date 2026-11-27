@@ -18,7 +18,7 @@ function loadBrowser({ localStorage = memoryStorage() } = {}) {
     window, console, URLSearchParams, AbortController, setTimeout, clearTimeout, structuredClone, crypto: globalThis.crypto,
     CustomEvent: class CustomEvent { constructor(type, init) { this.type = type; this.detail = init?.detail; } }
   });
-  for (const file of ["ResourceApiAdapter.js", "StorageService.js", "BoardModel.js"]) vm.runInContext(fs.readFileSync(path.join(ASSETS, file), "utf8"), context, { filename: file });
+  for (const file of ["ResourceApiAdapter.js", "StorageService.js", "FilterValues.js", "BoardModel.js"]) vm.runInContext(fs.readFileSync(path.join(ASSETS, file), "utf8"), context, { filename: file });
   const newResourceModel = ({ baseUrl, fetchImpl = (...args) => fetch(...args), timeoutMs = 5000 } = {}) => {
     const adapter = new window.ResourceApiAdapter({ baseUrl, fetch: fetchImpl, timeoutMs });
     const storage = new window.StorageService(adapter);

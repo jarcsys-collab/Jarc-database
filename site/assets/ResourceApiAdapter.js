@@ -407,6 +407,21 @@ class ResourceApiAdapter {
     const nameOf = new Map(board.groups.map((g) => [g.id, g.name]));
     return { total, groups: Object.fromEntries(Object.entries(groups).map(([id, n]) => [nameOf.get(id) ?? id, n])) };
   }
+  // T2 Quick filter counts: GET /boards/:id/records/facets for up to 8 columns. → { total, facets: { key: { values: [{ value,
+  // count }], more } }, today }. Group values are group names ("" = no group), as the filter's group conditions use.
+  async facets(boardId, { keys, filter = null, also = null, q = null, archived = false, search = null, limit = null } = {}) {
+    const board = this.boards.get(this.resolve(boardId));
+    if (!board) throw new StorageError(StorageError.CODES.NOT_FOUND, "This board no longer exists. Reload to see the latest data.");
+    const query = new URLSearchParams({ keys: keys.join(",") });
+    if (filter) query.set("filter", JSON.stringify(filter));
+    if (also) query.set("also", JSON.stringify(also));
+    if (q) query.set("q", q);
+    if (archived) query.set("archived", "true");
+    if (search) query.set("search", search);
+    if (limit) query.set("limit", String(limit));
+    const r = await this.background(`/boards/${board.id}/records/facets?${query}`);
+    return { total: r.total, facets: r.facets || {}, today: r.today || null };
+  }
   // Connect picker: up to 20 records of a linked board by name (contains), as { id, name }. Read straight from the server:
   // nothing is cached here or added to any board on screen.
   async linkable(boardId, text = "") {

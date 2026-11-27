@@ -108,7 +108,7 @@ describe("T1 toolbar (real app, headless browser)", { timeout: 240000, skip: BRO
     // Quick panel: Status Done.
     await press('.board-tools [data-menu="filter"]', "Filter");
     assert.match(await b.evaluate("document.querySelector('.quick-filter-panel .quick-filter-count').textContent"), /Showing 6 of 6 records/);
-    await press('.quick-filter-panel [data-menu=status][data-value="Done"]', "Status Done");
+    await press('.quick-filter-panel [data-action=qf-value][data-key="state"][data-value="Done"]', "Status Done"); // T2: the Quick filters panel
     await waitRows(3, "State is Done");
     assert.equal(await badge('.board-tools [data-menu="filter"]'), "1");
     // Person: Me first; Me, then Ana as well (any of them), the menu stays open.
@@ -147,8 +147,9 @@ describe("T1 toolbar (real app, headless browser)", { timeout: 240000, skip: BRO
     // "Quick filters" applies and opens the quick panel: the group shows as + 2 advanced conditions, the chips are there.
     await press("form.view-filter-panel [data-action=view-filter-quick]", "Quick filters");
     assert.ok(await b.waitFor("!!document.querySelector('.quick-filter-panel')", 3000), "the quick panel");
-    assert.match(await b.evaluate("document.querySelector('.quick-filter-panel').textContent"), /\+ 2 advanced conditions · Edit in advanced/);
-    assert.equal(await b.evaluate("document.querySelectorAll('.quick-filter-panel .quick-chip[data-key=rule]').length"), 3);
+    // T2: Status and Person are choices in the panel; Notes contains and the group only Advanced can show.
+    assert.match(await b.evaluate("document.querySelector('.quick-filter-panel').textContent"), /\+ 3 advanced conditions · Edit in advanced/);
+    assert.deepEqual(await b.evaluate(`["[data-key=state][data-value=Done]", "[data-key=owner][data-value='@me']", "[data-key=owner][data-value='user:${ana}']"].map((s) => document.querySelector('.quick-filter-panel [data-action=qf-value]' + s)?.getAttribute('aria-checked'))`), ["true", "true", "true"]);
     assert.equal(await badge('.board-tools [data-menu="filter"]'), "5");
     await waitRows(0, "Done AND people AND south AND (Open OR empty notes)");
     // Back to advanced from the quick panel: everything still there.
