@@ -369,7 +369,12 @@ class StorageService {
   // server hasn't said yet. Storage without a server (local mode) restricts nothing.
   restrictedColumns(boardId) { return typeof this.adapter.restrictedColumns === "function" ? this.adapter.restrictedColumns(boardId) : new Set(); }
   get related() { return typeof this.adapter.related === "function" ? (boardId, ids) => this.adapter.related(boardId, ids) : undefined; }
-  linkable(boardId, text) { return this.adapter.linkable(boardId, text); }
+  linkable(boardId, text, cursor) { return this.adapter.linkable(boardId, text, cursor); }
+  // C3.0-a: the board's Connect columns whose linked board was deleted (a Set; empty without a server or while Connect is off).
+  brokenColumns(boardId) { return typeof this.adapter.brokenColumns === "function" ? this.adapter.brokenColumns(boardId) : new Set(); }
+  backlinks(id) { return typeof this.adapter.backlinks === "function" ? this.adapter.backlinks(id) : Promise.resolve(null); }
+  // One linked record for the linked-record drawer (the server decides whether this person may see it).
+  linkedRecord(id) { return typeof this.adapter.linkedRecord === "function" ? this.adapter.linkedRecord(id) : Promise.reject(new StorageError(StorageError.CODES.NOT_FOUND, "Unavailable record")); }
   searchStatus() { return this.adapter.searchStatus?.() ?? Promise.resolve({ boardSearch: false }); }
   features() { return this.adapter.features?.() ?? Promise.resolve({ features: {} }); }
   searchBoard(boardId, q) { return this.adapter.searchBoard?.(boardId, q) ?? Promise.resolve({ records: [], more: false }); }

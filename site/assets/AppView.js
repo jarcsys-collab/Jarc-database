@@ -439,7 +439,7 @@ class AppView {
   initials(name){ const parts=String(name||"").trim().split(/\s+/).filter(Boolean); return ((parts[0]?.[0]||"")+(parts.length>1?parts[1][0]:parts[0]?.[1]||"")).toUpperCase()||"?"; }
   person(name){ return `<span class="person"><span class="person-avatar" aria-hidden="true">${this.escape(this.initials(name))}</span><span class="person-name">${this.escape(name)}</span></span>`; }
   isChoiceColumn(column){ return ["status","priority","dropdown","group","owner"].includes(column.type); }
-  cellText(row,column){ const value=row[column.key]; if(column.type==="connect"){const ids=this.model?.valueList?.(value)||[];return ids.map((id)=>this.model.linkedName(id)?.name||"linked record").join(", ");} if(column.type==="mirror"){const v=this.model?.relatedFor?.(row)?.[column.key];return Array.isArray(v)?v.join(", "):v===null||v===undefined?"":String(v);} if(column.type==="files"){const n=this.model?.attachmentsFor?.(row.id,column.key).length||0;return n?`${n} file${n===1?"":"s"}`:"";} if(column.type==="checkbox")return value?"checked":"not checked"; if(column.type==="date"&&value)return this.formatted(column,value)??this.date(value); if(this.model?.isMultiColumn?.(column))return this.model.valueText(column,value); return String(value??"").trim(); }
+  cellText(row,column){ const value=row[column.key]; if(column.type==="connect"){const access=this.model?.relatedAccess?.(column.key);if(access==="restricted"||access==="broken")return ""; /* S0-B / C3.0-a: no count in labels either */ const ids=this.model?.valueList?.(value)||[],known=this.model?.relatedKnown?.(row,column.key);return ids.map((id)=>this.model.linkedName(id)?.name||(known?"":"linked record")).filter(Boolean).join(", ");} if(column.type==="mirror"){const v=this.model?.relatedFor?.(row)?.[column.key];return Array.isArray(v)?v.join(", "):v===null||v===undefined?"":String(v);} if(column.type==="files"){const n=this.model?.attachmentsFor?.(row.id,column.key).length||0;return n?`${n} file${n===1?"":"s"}`:"";} if(column.type==="checkbox")return value?"checked":"not checked"; if(column.type==="date"&&value)return this.formatted(column,value)??this.date(value); if(this.model?.isMultiColumn?.(column))return this.model.valueText(column,value); return String(value??"").trim(); }
   cellDisplay(row,column,model){
     const value=row[column.key], has=model.hasValue(value), hint=EMPTY_HINT[column.type]||"", empty=(text="")=>`<span class="cell-empty" ${hint?`data-hint="${this.attr(hint)}"`:""}>${text}</span>`;
     if(column.type==="files")return this.filesCell(model,row,column);
@@ -616,17 +616,28 @@ class AppView {
   // Why a Connect / Mirror value is incomplete (the server's partial reasons, services/related-service.js LIMITS).
   static PARTIAL_REASONS={"cell-limit":"Only the first 100 linked records are included","linked-limit":"Too many linked records on screen: some are not included","target-boards":"Links to more than 10 boards: some are not included","time-budget":"This took too long: some linked records are not included","mirror-limit":"Too many Mirror columns: this one isn't worked out","rows":"Too many rows at once: scroll to load the rest",other:"Some linked records are not included"};
   // Connect cell: the linked records' names (asked for in the background); Mirror cell: the linked board's values.
-  relationDisplay(row,column,model){
+  // drawer: the record drawer's copy — linked records are buttons that open the linked-record drawer, and states are spelled out.
+  relationDisplay(row,column,model,{drawer=false}={}){
     const access=model.relatedAccess(column.key);
     // S0-B (X2): a lock only, never a count (a count of links is a disclosure too).
     if(access==="restricted")return `<span class="cell-empty relation-locked" title="You can't open the linked board">${icon("lock")}</span>`;
+    // C3.0-a: the linked board was deleted — empty (the server leaves the cells out), no chips; the column's settings explain why.
+    if(access==="broken")return `<span class="cell-empty relation-broken" title="Linked board was deleted" aria-label="Linked board was deleted">${icon("link")}${drawer?'<span class="relation-broken-text">Linked board was deleted</span>':""}</span>`;
+    if(access==="connect-broken")return `<span class="cell-empty relation-broken" title="Its Connect column's linked board was deleted" aria-label="Its Connect column's linked board was deleted">—${drawer?'<span class="relation-broken-text">Linked board was deleted</span>':""}</span>`;
     if(access==="unavailable")return `<span class="cell-empty" title="This mirror can't be shown (it points at a linked or mirrored column, or one that was removed)">—</span>`;
     // S0-B: the server stopped at one of its bounds for this cell: say so, never show a cut list / count / sum as complete.
     const partial=()=>{const why=model.relatedPartial?.(row,column.key);return why?`<span class="relation-partial" title="${this.attr(AppView.PARTIAL_REASONS[why]||AppView.PARTIAL_REASONS.other)}" aria-label="Partial: ${this.attr(AppView.PARTIAL_REASONS[why]||AppView.PARTIAL_REASONS.other)}">partial</span>`:"";};
     if(column.type==="connect"){
       const ids=model.valueList(row[column.key]);if(!ids.length)return `<span class="cell-empty" data-hint="Link">${icon("link")}</span>`;
-      model.relatedFor(row);const names=ids.map((id)=>model.linkedName(id)?.name||"…");
-      return `<span class="chip-list relation-chips" title="${this.attr(names.join(", "))}">${names.slice(0,3).map((n)=>this.pill(n)).join("")}${ids.length>3?`<span class="chip-more">+${ids.length-3}</span>`:""}</span>${partial()}`;
+      model.relatedFor(row);
+      // Once the server has answered for this row, a linked ID without a name is a record that no longer exists: no chip for it
+      // (the next save drops it, droppedLinks). Archived linked records are struck through. Names only, never IDs.
+      const known=model.relatedKnown?.(row,column.key),links=ids.map((id)=>({id,hit:model.linkedName(id)})).filter((l)=>l.hit||!known);
+      if(!links.length)return `<span class="cell-empty" data-hint="Link">${icon("link")}</span>${partial()}`;
+      const names=links.map((l)=>l.hit?.name||"…"),chip=(l)=>{const name=l.hit?.name||"…",archived=l.hit?.archived===true,cls=`pill link-chip${archived?" link-chip--archived":""}`,title=archived?`${name} (archived)`:name;
+        return drawer&&l.hit?`<button type="button" class="${cls}" data-tone="${this.tone(name)}" data-action="open-linked-record" data-link="${this.attr(l.id)}" data-board="${this.attr(column.link?.boardId||"")}" title="${this.attr(title)}">${this.escape(name)}</button>`:`<span class="${cls}" data-tone="${this.tone(name)}" title="${this.attr(title)}">${this.escape(name)}</span>`;};
+      const shown=drawer?links:links.slice(0,3);
+      return `<span class="chip-list relation-chips${drawer?" is-drawer":""}" title="${this.attr(names.join(", "))}">${shown.map(chip).join("")}${links.length>shown.length?`<span class="chip-more">+${links.length-shown.length}</span>`:""}</span>${partial()}`;
     }
     const values=model.relatedFor(row);if(values===undefined)return `<span class="cell-empty relation-loading" aria-label="Loading">…</span>`;
     const v=values[column.key];if(v===null||v===undefined||(Array.isArray(v)&&!v.length))return `<span class="cell-empty"></span>${partial()}`;
@@ -634,15 +645,51 @@ class AppView {
     return `<span class="cell-number relation-mirror">${this.escape(typeof v==="number"?this.number(String(Math.round(v*100)/100)):String(v))}</span>${partial()}`;
   }
   // Pick linked records: search the linked board by name; chosen records listed first. Saving replaces the cell's links.
+  // Keyboard: ↓ / ↑ move between the search box and the records, Space ticks, Enter saves, Esc closes (AppController.connectKey).
+  // A chosen link that can't be shown (deleted, or on a record this person can't read) is a locked "Unavailable record": no name,
+  // no ID. Archived records are struck through and can be removed but never newly picked. At most 100 links per cell.
   showConnectPicker(model,draft){
-    const chosen=draft.ids.map((id)=>`<label class="relation-option is-chosen"><input type="checkbox" data-action="connect-toggle" data-link="${this.attr(id)}" checked> ${this.escape(draft.names.get(id)||model.linkedName(id)?.name||"Unavailable record")}</label>`).join("");
-    const results=(draft.results||[]).filter((r)=>!draft.ids.includes(r.id)).map((r)=>`<label class="relation-option"><input type="checkbox" data-action="connect-toggle" data-link="${this.attr(r.id)}"> ${this.escape(r.name||"Untitled")}</label>`).join("");
-    this.overlay(`<form class="modal connect-picker" data-action="connect-picker-form"><div class="modal-head"><div><div class="eyebrow">${this.escape(draft.label)}</div><h2>Linked records</h2></div>${this.closeButton()}</div>
+    this.overlay(`<form class="modal connect-picker" data-action="connect-picker-form" aria-label="Linked records"><div class="modal-head"><div><div class="eyebrow">${this.escape(draft.label)}</div><h2>Linked records</h2></div>${this.closeButton()}</div>
       <label class="chooser-search">${icon("search")}<input data-action="connect-search" value="${this.attr(draft.query||"")}" placeholder="Search ${this.attr(draft.boardName||"the linked board")} by name" aria-label="Search linked board" autocomplete="off" autofocus></label>
+      <div class="connect-picker-body">${this.connectPickerBody(model,draft)}</div>
+      <div class="modal-actions"><button type="button" class="button secondary" data-action="close-overlay">Cancel</button><button class="button primary" type="submit" data-action="connect-save">Save links</button></div></form>`);
+  }
+  static CONNECT_MAX=100;
+  connectPickerBody(model,draft){
+    const full=(draft.multiple&&draft.ids.length>=AppView.CONNECT_MAX)||draft.boardArchived===true;
+    const chosen=draft.ids.map((id,i)=>{const hit=draft.names.has(id)?{name:draft.names.get(id),archived:false}:model.linkedName(id);
+      if(!hit)return `<label class="relation-option is-chosen link-chip--restricted" title="This record can't be shown: it was deleted, or you can't open it"><input type="checkbox" data-action="connect-toggle" data-slot="${i}" checked aria-label="Unavailable record"> ${icon("lock")} <span>Unavailable record</span></label>`;
+      return `<label class="relation-option is-chosen${hit.archived?" link-chip--archived":""}"><input type="checkbox" data-action="connect-toggle" data-link="${this.attr(id)}" checked> <span>${this.escape(hit.name||"Untitled")}</span>${hit.archived?'<small class="field-note">Archived</small>':""}</label>`;}).join("");
+    const results=(draft.results||[]).filter((r)=>!draft.ids.includes(r.id)&&!r.archived).map((r)=>`<label class="relation-option${full?" is-disabled":""}"><input type="checkbox" data-action="connect-toggle" data-link="${this.attr(r.id)}" ${full?"disabled":""}> <span>${this.escape(r.name||"Untitled")}</span></label>`).join("");
+    const shown=(draft.results||[]).length,why=draft.partial?(AppView.PARTIAL_REASONS[draft.partial]||AppView.PARTIAL_REASONS.other):"";
+    return `${why?`<p class="field-note relation-notice" role="note">${icon("info")} ${this.escape(why)}: some linked records may not be listed here.</p>`:""}
       <div class="relation-list" role="group" aria-label="Linked records">${chosen||'<p class="menu-note">Nothing linked yet.</p>'}</div>
-      <div class="relation-list relation-results" role="group" aria-label="Records you can link">${draft.loading?'<p class="menu-note">Searching…</p>':draft.error?`<p class="field-error" role="alert">${this.escape(draft.error)}</p>`:results||'<p class="menu-note">No other records match.</p>'}</div>
-      <p class="menu-note">${draft.multiple?"Several records can be linked.":"One record can be linked; choosing another replaces it."} Nothing is copied: the records stay on their own board.</p>
-      <div class="modal-actions"><button type="button" class="button secondary" data-action="close-overlay">Cancel</button><button class="button primary" type="submit">Save links</button></div></form>`);
+      <div class="relation-list relation-results" role="group" aria-label="Records you can link">${draft.loading&&!shown?'<p class="menu-note">Searching…</p>':draft.error?`<p class="field-error" role="alert">${this.escape(draft.error)}</p>`:results||'<p class="menu-note">No other records match.</p>'}${draft.next&&!draft.error?`<button type="button" class="button ghost small relation-more" data-action="connect-more" ${draft.loading?"disabled":""}>${draft.loading?"Loading…":"Load more"}</button>`:""}</div>
+      <p class="menu-note relation-count" aria-live="polite">${draft.error?"":`${shown} record${shown===1?"":"s"} of ${this.escape(draft.boardName||"the linked board")} shown${draft.next?" · more available":""}`}</p>
+      ${draft.boardArchived?'<p class="field-note relation-notice relation-archived" role="status">The linked board is archived: existing links stay, new ones can\'t be added.</p>':full?`<p class="field-note relation-notice relation-limit" role="status">A cell can hold at most ${AppView.CONNECT_MAX} links. Remove one to link another.</p>`:""}
+      <p class="menu-note">${draft.multiple?"Several records can be linked.":"One record can be linked; choosing another replaces it."} Archived records can't be linked. Nothing is copied: the records stay on their own board.</p>`;
+  }
+  // Backlinks panel ("Linked from", C3.1-5): records on boards this person can open that link here, grouped by board. Hidden boards
+  // are left out by the server (no count, no marker). Names only.
+  backlinksPanel(out){
+    const groups=new Map();for(const it of out.items||[]){const k=String(it.boardId);if(!groups.has(k))groups.set(k,{name:it.boardName,items:[]});groups.get(k).items.push(it);}
+    const body=[...groups.entries()].map(([boardId,g])=>`<div class="backlinks-group"><span class="drawer-field-label">${this.escape(g.name||"Board")}</span><span class="chip-list relation-chips is-drawer">${g.items.map((it)=>`<button type="button" class="pill link-chip${it.archived?" link-chip--archived":""}" data-tone="${this.tone(it.name||"")}" data-action="open-linked-record" data-link="${this.attr(it.recordId)}" data-board="${this.attr(boardId)}" title="${this.attr(`${it.name||"Untitled"}${it.columnLabel?` · ${it.columnLabel}`:""}${it.archived?" (archived)":""}`)}">${this.escape(it.name||"Untitled")}</button>`).join("")}</span></div>`).join("");
+    return `<section class="drawer-backlinks full" aria-labelledby="drawer-backlinks-title"><h3 id="drawer-backlinks-title" class="drawer-field-label">Linked from</h3>${body||'<p class="menu-note">No links from boards you can open.</p>'}${out.partial?'<p class="field-note">Showing the first 200.</p>':""}</section>`;
+  }
+  // Linked-record drawer (from a linked record in the record drawer): the linked record read-only, as the server returns it for
+  // this person (403 / 404 → "Unavailable record"). Back returns to the record it came from.
+  showLinkedRecord(model,{state,record=null,board=null,back=null}){
+    const title=state==="ready"?this.escape(String(record.values?.serial??"")||"Untitled"):state==="loading"?"Loading…":"Unavailable record";
+    const head=`<div class="modal-head"><div><div class="eyebrow">${icon("link")} Linked record${board?` · ${this.escape(board.name)}`:""}</div><h2>${title}</h2></div>${this.closeButton()}</div>`;
+    let body;
+    if(state==="loading")body='<p class="menu-note">Loading the linked record…</p>';
+    else if(state!=="ready")body=`<p class="menu-note linked-unavailable">This record can't be shown: it was deleted, or you can't open its board.</p>`;
+    else{
+      const cols=(board?.columns||[]).filter((c)=>c.key!=="serial"&&!["connect","mirror","files"].includes(c.type)&&c.visible!==false);
+      const text=(c)=>{const v=record.values?.[c.key];if(v===null||v===undefined||v==="")return "";if(Array.isArray(v))return v.map((x)=>model.isUserRef?.(x)?model.personName(x):String(x)).join(", ");if(typeof v==="boolean")return v?"Yes":"No";return model.isUserRef?.(v)?model.personName(v):String(v);};
+      body=`${record.archived?'<p class="field-note linked-archived">Archived</p>':""}<dl class="linked-fields">${cols.map((c)=>`<div><dt>${this.escape(c.label)}</dt><dd>${this.escape(text(c))||'<span class="cell-empty">—</span>'}</dd></div>`).join("")||'<p class="menu-note">No other fields.</p>'}</dl>`;
+    }
+    this.overlay(`<section class="modal linked-record-drawer" role="dialog" aria-modal="true" aria-label="Linked record">${head}<div class="linked-record-body">${body}</div><div class="modal-actions">${back?`<button type="button" class="button secondary" data-action="linked-record-back" data-id="${this.attr(back)}">Back</button>`:""}${state==="ready"&&board?`<button type="button" class="button primary" data-action="open-linked-board" data-board="${this.attr(board.id)}">Open ${this.escape(board.name)}</button>`:""}</div></section>`);
   }
   // insertAfter: the column it goes next to (Add column to the right); otherwise it is added at the end.
   showColumnNameStep(model,type,{insertAfter=""}={}) {
@@ -798,7 +845,7 @@ class AppView {
       const label=`${this.escape(c.label)}${c.required?' <span class="required-mark" aria-hidden="true">*</span>':""}${!model.columnShown(c)?' <small class="field-note">Hidden in this view</small>':""}`;
       // Files: the record's attachments (download here; add, preview or remove in the Files panel).
       // Connect / Mirror: shown as in the table (names, mirrored values, lock, partial mark); links are changed from the table.
-      if(c.type==="connect"||c.type==="mirror"){if(!editing)return "";return `<div class="full drawer-relation" ${attrs}><span class="drawer-field-label">${label}</span><div class="drawer-relation-value">${this.relationDisplay(row,c,model)}</div></div>`;}
+      if(c.type==="connect"||c.type==="mirror"){if(!editing)return "";return `<div class="full drawer-relation" ${attrs}><span class="drawer-field-label">${label}</span><div class="drawer-relation-value">${this.relationDisplay(row,c,model,{drawer:true})}</div></div>`;}
       if(c.type==="files"){if(!editing)return "";const list=model.attachmentsFor(row.id,c.key);return `<div class="full drawer-files" ${attrs}><span class="drawer-field-label">${label}</span><div class="drawer-file-list">${list.map((a)=>`<span class="drawer-file">${this.fileThumb(model,a)}<span class="file-meta"><strong>${this.escape(a.name)}</strong><small>${this.fileKind(a.type,a.name)} · ${this.fileSize(a.size)}${a.uploadedByName?` · ${this.escape(a.uploadedByName)}`:""}</small></span><a class="icon-button" data-action="download-file" data-name="${this.attr(a.name)}" href="${this.attr(model.attachmentUrl(a.id,{download:true}))}" download="${this.attr(a.name)}" aria-label="Download ${this.attr(a.name)}" title="Download">${icon("download")}</a></span>`).join("")||'<small class="field-note">No files yet.</small>'}</div><button type="button" class="button secondary small" data-action="drawer-files" data-id="${this.attr(row.id)}" data-field="${this.attr(c.key)}">${icon("paperclip")} ${list.length?"Manage files":"Add files"}</button></div>`;}
       let input, layout=primary?"full":"";
       if(model.isMultiColumn(c)){const chosen=model.valueList(val),pool=c.type==="owner"?this.cellOptions(model,c):model.effectiveOptions(c),choices=[...new Set([...chosen,...pool])];input=`<span class="choice-group" role="group" aria-label="${this.escape(c.label)}">${choices.map(o=>`<label class="choice-chip"><input type="checkbox" name="${this.attr(c.key)}" value="${this.escape(o)}" ${chosen.includes(o)?"checked":""}><span>${c.type==="owner"?this.escape(model.personLabel(o)):this.pill(o,model.optionColor(c,o))}</span></label>`).join("")||`<small class="field-note">${c.type==="owner"?"No one to assign yet.":"No labels yet."}</small>`}</span>`;layout="full";}

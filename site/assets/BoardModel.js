@@ -1045,7 +1045,9 @@ class BoardModel {
   relationMoveReason(target){
     const rel=(this.board.columns||[]).filter((c)=>c.type==="connect"||c.type==="mirror");
     if(!rel.length)return "";
-    if(rel.some((c)=>this.relatedAccess?.(c.key)==="restricted")||(this.storage?.restrictedColumns?.(this.board.id)||[]).length)return "Records with links you can't open can't move between boards.";
+    // Connect on: the server move decides (it refuses with 403 only when a restricted column holds a value, which the browser can't
+    // see) and drops links of a broken column; the browser refusal stays as it was while Connect is off.
+    if(!this.serverMoves&&(rel.some((c)=>this.relatedAccess?.(c.key)==="restricted")||(this.storage?.restrictedColumns?.(this.board.id)||[]).length))return "Records with links you can't open can't move between boards.";
     const clash=rel.find((c)=>{const t=(target.columns||[]).find((x)=>x.key===c.key);if(!t)return false;if(t.type!==c.type)return true;return c.type==="connect"?String(t.link?.boardId)!==String(c.link?.boardId):JSON.stringify(t.mirror||null)!==JSON.stringify(c.mirror||null);});
     return clash?`"${clash.label||clash.key}" links a different board there.`:"";
   }
@@ -1283,7 +1285,9 @@ class BoardModel {
   // Reading linked names and mirror values works whenever the server has them; adding or editing links needs the switch
   // (JARC_FEATURE_CONNECT_BOARDS): while it is off, existing Connect columns are shown read-only.
   get relationsReadable(){return Boolean(this.serverBacked&&typeof this.storage?.related==="function");}
-  get relationsAvailable(){return this.relationsReadable&&this.features?.connectBoards===true;}
+  get relationsAvailable(){return this.relationsReadable&&this.features?.connectBoards===true&&this.features?.connectStatus!=="unavailable";}
+  // Connect on: record moves between boards go through the server's move route (links kept, ResourceApiAdapter.moveRecords).
+  get serverMoves(){return this.relationsAvailable&&this.storage?.adapter?.serverMove===true;}
   static RELATED_TTL=30000;
   relatedState(){return (this.relatedStore||={values:new Map(),names:new Map(),access:new Map(),wanted:new Set(),pending:new Set(),timer:null});}
   // A row's mirror values ({ key: value }), or undefined while they're on their way (asked for now if missing or old).
@@ -1308,7 +1312,13 @@ class BoardModel {
   static RELATED_PER_CELL=100;
   // This board's columns the server didn't fill in for this person: restricted (no access to the linked board) or
   // unavailable (a mirror of a Connect/Mirror column, or of a column that no longer exists).
-  relatedAccess(key){const a=this.relatedState().access.get(String(this.board?.id));return a?.restricted.has(key)?"restricted":a?.unavailable.has(key)?"unavailable":null;}
+  // "broken": a Connect column whose linked board was deleted (from /related or the records page's brokenColumns); "connect-broken":
+  // a Mirror that follows one. Both are shown empty with an explanation, never as a lock.
+  relatedAccess(key){const a=this.relatedState().access.get(String(this.board?.id));if(a?.restricted.has(key))return "restricted";if(a?.broken?.has(key)||this.storage?.brokenColumns?.(this.board?.id)?.has?.(key))return "broken";if(a?.reasons?.[key]==="connect-broken")return "connect-broken";return a?.unavailable.has(key)?"unavailable":null;}
+  linkedBoardArchived(key){const t=String((this.board?.columns||[]).find((c)=>c.key===key)?.link?.boardId||"");if(this.relatedState().access.get(String(this.board?.id))?.archived?.has(key))return true;return this.workspaces.some((w)=>w.boards.some((b)=>String(this.serverId(b.id))===t&&(b.archived||w.archived)));}
+  // Did /related answer completely for this row's column (no error, row not cut, no partial reason for the column)? Only then is a
+  // linked ID without a name a record that no longer exists; otherwise its name may simply not have been included.
+  relatedKnown(row,key){const hit=this.relatedState().values.get(this.serverId(row.id));return Boolean(hit&&!hit.error&&!hit.cut&&!Object.hasOwn(hit.partial||{},key)&&!Object.hasOwn(hit.partial||{},"_rows"));}
   async flushRelated(){
     const s=this.relatedState(),board=this.board;s.timer=null;
     // At most 200 per request; the overflow is re-queued (S0-B: never dropped until the next redraw).
@@ -1319,7 +1329,11 @@ class BoardModel {
     try{
       const r=await this.storage.related(board.id,ids),at=Date.now();
       for(const map of Object.values(r.linked||{}))for(const [id,v] of Object.entries(map))s.names.set(id,v);
-      s.access.set(String(board.id),{restricted:new Set(r.restricted||[]),unavailable:new Set(r.unavailable||[])});
+      // C3.0-a: why a column can't be shown (unavailableReasons): "broken" = its linked board was deleted, "connect-broken" = a Mirror
+      // following such a column. Only keys and fixed reasons: no IDs, no names.
+      const reasons=r.unavailableReasons&&typeof r.unavailableReasons==="object"?r.unavailableReasons:{},broken=new Set([...(Array.isArray(r.broken)?r.broken:[]),...Object.keys(reasons).filter((k)=>reasons[k]==="broken")]);
+      // C3.0-b: Connect columns whose linked board (or its workspace) is archived — existing links read, new ones are refused.
+      s.access.set(String(board.id),{restricted:new Set(r.restricted||[]),unavailable:new Set(r.unavailable||[]),broken,reasons,archived:new Set(Array.isArray(r.archived)?r.archived:[])});
       // S0-B: names learned earlier for a column that is restricted now (access revoked) are forgotten.
       for(const key of r.restricted||[])for(const row of this.rows||[])for(const id of (Array.isArray(row?.[key])?row[key]:[]))s.names.delete(String(id));
       // S0-B: a bound the server hit (cell-limit, linked-limit, target-boards, time-budget, mirror-limit, rows) is kept with the
@@ -1334,7 +1348,13 @@ class BoardModel {
   invalidateRelated(rowId=null){const s=this.relatedState();if(rowId===null)s.values.clear();else s.values.delete(this.serverId(rowId));}
   // Records of the linked board for the picker: by name (contains), 20 at a time, straight from the server (nothing cached,
   // nothing added to the board on screen).
-  async linkableRecords(column,text=""){return this.storage.linkable(column.link.boardId,String(text||"").trim().slice(0,200));}
+  // → { items: [{ id, name }], next } (next: the cursor for "Load more", or null).
+  async linkableRecords(column,text="",cursor=null){const out=await this.storage.linkable(column.link.boardId,String(text||"").trim().slice(0,200),cursor);return Array.isArray(out)?{items:out,next:null}:{items:out?.items||[],next:out?.next||null};}
+  // Boards (this person can open) with a Connect column that links to this board: deleting records / the board removes those links.
+  // Only what this browser already knows (board settings); nothing is asked of the server and no count of links is shown.
+  inboundLinkBoards(boardId=this.board?.id){const id=String(this.serverId(boardId));return this.workspaces.flatMap((w)=>w.boards).filter((b)=>String(this.serverId(b.id))!==id&&(b.columns||[]).some((c)=>c.type==="connect"&&String(c.link?.boardId)===id));}
+  // Does deleting records of this board (or the board) touch links? Connect on only; off, no warning (nothing is cleaned up).
+  deletionTouchesLinks(boardId=this.board?.id,{board=false}={}){if(!this.relationsAvailable)return false;const b=this.workspaces.flatMap((w)=>w.boards).find((x)=>String(x.id)===String(boardId));return this.inboundLinkBoards(boardId).length>0||(board&&(b?.columns||[]).some((c)=>c.type==="connect"));}
   // The boards a Connect column can link to: every board this person can open (the server checks again).
   get linkableBoards(){return this.workspaces.filter((w)=>!w.archived).flatMap((w)=>w.boards.filter((b)=>!b.archived).map((b)=>({id:this.serverId(b.id),name:b.name,workspace:w.name,columns:b.columns||[]}))).filter((b)=>/^[0-9a-f]{24}$/.test(b.id));}
   valueList(value){return Array.isArray(value)?value.filter((v)=>typeof v==="string"&&v.trim()):this.hasValue(value)&&typeof value!=="boolean"&&value!=="Unassigned"?[String(value)]:[];}

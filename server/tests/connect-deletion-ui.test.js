@@ -15,30 +15,34 @@ describe("Connect deletion: browser texts and states (static)", () => {
     W.assertHas(asset("AppController.js"), /onDroppedLinks = \(n\) =>.*to deleted records/);
   });
 
-  test("delete confirm warns about inbound links that Undo can't restore (only when the board has inbound rows)", { todo: "C3.1-4 / D: delete-confirm inbound warning (needs B's probe)" }, () => {
+  test("delete confirm warns about inbound links that Undo can't restore (only when the board has inbound rows)", () => {
     W.assertHas(W.siteText(), /Links from other boards to (these records|this record) are removed; Undo can.t restore them/);
   });
 
-  test("a Connect column whose target board was deleted shows `broken` (empty cells, no chips, settings explain why)", { todo: "C3.0-a / D: broken column state" }, () => {
+  test("a Connect column whose target board was deleted shows `broken` (empty cells, no chips, settings explain why)", () => {
     const text = W.siteText();
     W.assertHas(text, /unavailableReasons\?*\.?\[?[^\n]*["']broken["']/, "the grid reads the broken reason from /related");
     W.assertHas(text, /linked board (was|has been) deleted/i);
   });
 
-  test("a record move reports 'N links removed' — counted only for boards the mover can view (no count otherwise)", { todo: "C3.1-4 server move / D" }, () => {
+  test("a record move reports 'N links removed' — counted only for boards the mover can view (no count otherwise)", () => {
     const text = W.siteText();
     W.assertHas(text, /links? removed/);
     W.assertHas(asset("ResourceApiAdapter.js"), /linksRemoved/);
   });
 
-  test("archived linked records render struck through and can't be picked; deleted ones never render a chip", { todo: "C3.0-c / D: chips (restricted / archived / broken)" }, () => {
+  test("archived linked records render struck through and can't be picked; deleted ones never render a chip", () => {
     const text = W.siteText();
     W.assertHas(text, /link-chip--archived/, "struck-through archived chip");
     W.assertHas(text, /link-chip--restricted/, "restricted chip (no name, no ID)");
   });
 
-  test("headless: confirm text, broken column after a board delete, move toast, no counts / IDs for invisible boards", { todo: "D: headless suite (JARC_CONNECT_UI_TESTS=1)", skip: HEADLESS ? false : "set JARC_CONNECT_UI_TESTS=1 (launches a headless browser)" }, async () => {
-    require("./support/headless-browser");
-    assert.fail("written by stream D with the UI");
+  // The headless suite is tests/connect-ui.test.js (one browser, local test MongoDB): it runs on its own in the normal suite; here it
+  // runs once more as a child process only on request, so this file never launches a browser by default.
+  test("headless: confirm text, broken column after a board delete, move toast, no counts / IDs for invisible boards", { skip: HEADLESS ? false : "set JARC_CONNECT_UI_TESTS=1 (launches a headless browser; the same suite is tests/connect-ui.test.js)" }, () => {
+    const run = require("child_process").spawnSync(process.execPath, ["--test", "--test-concurrency=1", path.join(__dirname, "connect-ui.test.js")], { encoding: "utf8", timeout: 600000, env: Object.fromEntries(Object.entries(process.env).filter(([k]) => k !== "NODE_TEST_CONTEXT")) }); // a plain run, not a child of this runner
+    assert.equal(run.status, 0, (run.stdout || "").split("\n").filter((l) => /✖|fail \d/.test(l)).slice(0, 20).join("\n"));
+    assert.match(run.stdout, /ℹ fail 0/);
+    assert.doesNotMatch(run.stdout, /ℹ pass 0/, "the suite really ran (not skipped)");
   });
 });
