@@ -160,18 +160,22 @@ describe("write guard (R4) on every record write path", () => {
     assert.deepEqual(guard.countedKeys({ columns: [{ key: "serial", type: "text" }, { key: "g", type: "group" }, { key: "f", type: "files" }, { key: "c", type: "connect" }, { key: "m", type: "mirror" }, { key: "t", type: "text" }] }, ["serial", "g", "f", "c", "m", "t", "unknown"]), ["t", "unknown"]);
   });
 
-  test("per-board write queue (performance only): one board's counted transactions run one at a time, other boards in parallel, a slow one never blocks past maxWait, errors release it", async () => {
+  test("per-board write queue (performance only): at most N of one board's counted transactions at once, other boards in parallel, a slow one never blocks past maxWait, errors release it", async () => {
     const pause = (ms) => new Promise((r) => setTimeout(r, ms));
+    assert.equal(guard.QUEUE_CONCURRENCY, 2); assert.ok(guard.QUEUE_MAX_WAIT_MS < guard.FENCE_MS, "inside the write fence");
     const log = [];
-    const job = (board, name, ms, fail = false) => guard.onBoardQueue(board, async () => { log.push(`+${name}`); await pause(ms); log.push(`-${name}`); if (fail) throw new Error(name); return name; });
-    const results = await Promise.allSettled([job("A", "a1", 30, true), job("A", "a2", 10), job("B", "b1", 5), job("A", "a3", 1)]);
+    let inFlight = 0, maxInFlight = 0;
+    const job = (board, name, ms, { fail = false, concurrency } = {}) => guard.onBoardQueue(board, async () => { inFlight += board === "A" || board === "D" ? 1 : 0; maxInFlight = Math.max(maxInFlight, inFlight); log.push(`+${name}`); await pause(ms); log.push(`-${name}`); inFlight -= board === "A" || board === "D" ? 1 : 0; if (fail) throw new Error(name); return name; }, concurrency ? { concurrency } : {});
+    const results = await Promise.allSettled([job("A", "a1", 30, { fail: true, concurrency: 1 }), job("A", "a2", 10, { concurrency: 1 }), job("B", "b1", 5, { concurrency: 1 }), job("A", "a3", 1, { concurrency: 1 })]);
     assert.deepEqual(results.map((r) => r.status), ["rejected", "fulfilled", "fulfilled", "fulfilled"]);
-    const a = log.filter((x) => x.includes("a"));
-    assert.deepEqual(a, ["+a1", "-a1", "+a2", "-a2", "+a3", "-a3"], "same board: one after another, also after an error");
+    assert.deepEqual(log.filter((x) => x.includes("a")), ["+a1", "-a1", "+a2", "-a2", "+a3", "-a3"], "concurrency 1: one after another, also after an error");
     assert.ok(log.indexOf("+b1") < log.indexOf("-a1"), "another board doesn't wait");
-    const slow = guard.onBoardQueue("C", () => pause(300));
+    maxInFlight = 0;
+    await Promise.all(Array.from({ length: 6 }, (_, i) => job("D", `d${i}`, 15)));
+    assert.equal(maxInFlight, 2, "default: two of one board's transactions at once, never more");
+    const slow = guard.onBoardQueue("C", () => pause(300), { concurrency: 1 });
     const t0 = Date.now();
-    await guard.onBoardQueue("C", async () => {}, { maxWaitMs: 50 });
+    await guard.onBoardQueue("C", async () => {}, { maxWaitMs: 50, concurrency: 1 });
     assert.ok(Date.now() - t0 < 250, "waits at most maxWaitMs, then runs anyway (MongoDB still decides)");
     await slow;
   });

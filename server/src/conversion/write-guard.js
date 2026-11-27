@@ -124,28 +124,31 @@ function prepareNewRecords(board, rawValueSets) {
 
 // Per-board write queue (performance only; 19-G4-GUARD-PERFORMANCE.md). Counted writes to ONE board all update that board's
 // document, so concurrent transactions on it abort each other (WriteConflict) and the driver re-runs them — under load most
-// of the work is retries. Running this process's counted transactions for a board one after another removes those
-// conflicts; MongoDB still decides atomicity and ordering (the queue is never relied on for correctness: other instances,
-// the engine and imports aren't in it). A write waits at most maxWaitMs (well inside the 5 s write fence) and then runs
-// anyway, so a slow transaction can't hold others back. Different boards never wait for each other.
+// of the work is retries. Letting at most `concurrency` (2) of this process's counted transactions per board run at once
+// removes the retry storms while keeping two in flight (one commits while the next does its work); MongoDB still decides
+// atomicity and ordering (the queue is never relied on for correctness: other instances, the engine and imports aren't in
+// it). A write waits at most maxWaitMs (inside the 5 s write fence: a write that waited longer would be refused by its fence
+// anyway) and then runs regardless, so a slow transaction can't hold others back. Different boards never wait for each other.
 const boardQueues = new Map();
-const QUEUE_MAX_WAIT_MS = 1000;
-async function onBoardQueue(boardId, fn, { maxWaitMs = QUEUE_MAX_WAIT_MS } = {}) {
+const QUEUE_MAX_WAIT_MS = 3000, QUEUE_CONCURRENCY = 2;
+async function onBoardQueue(boardId, fn, { maxWaitMs = QUEUE_MAX_WAIT_MS, concurrency = QUEUE_CONCURRENCY } = {}) {
   const key = String(boardId);
-  const before = boardQueues.get(key) || Promise.resolve();
-  let release;
-  const mine = new Promise((resolve) => { release = resolve; });
-  const tail = before.then(() => mine);
-  boardQueues.set(key, tail);
-  let timer = null;
-  try {
-    await Promise.race([before, new Promise((resolve) => { timer = setTimeout(resolve, maxWaitMs); timer.unref?.(); })]);
-    clearTimeout(timer);
-    return await fn();
-  } finally {
-    clearTimeout(timer);
-    release();
-    if (boardQueues.get(key) === tail) boardQueues.delete(key);
+  let q = boardQueues.get(key);
+  if (!q) { q = { active: 0, waiting: [] }; boardQueues.set(key, q); }
+  if (q.active >= concurrency) {
+    await new Promise((resolve) => {
+      const waiter = { resolve, timer: null };
+      waiter.timer = setTimeout(() => { const i = q.waiting.indexOf(waiter); if (i >= 0) q.waiting.splice(i, 1); resolve(); }, maxWaitMs);
+      waiter.timer.unref?.();
+      q.waiting.push(waiter);
+    });
+  }
+  q.active += 1;
+  try { return await fn(); } finally {
+    q.active -= 1;
+    const next = q.waiting.shift();
+    if (next) { clearTimeout(next.timer); next.resolve(); }
+    if (!q.active && !q.waiting.length && boardQueues.get(key) === q) boardQueues.delete(key);
   }
 }
 
@@ -257,7 +260,7 @@ class GuardedRecordWriter {
 
 module.exports = {
   FENCE_MS, MAX_CLOCK_SKEW_MS, COMMIT_SLACK_MS, MIN_GRACE_MS, FROZEN_FIELDS, CONVERSION_JOBS, MAX_PENDING_DEFAULTS,
-  onBoardQueue, QUEUE_MAX_WAIT_MS, lockOf, lockedKeys, columnWrites, keysOf, createdKeys, countedKeys, changedKeys, sameCell, NEVER_CONVERTED_TYPES, defaultFor, typeName, convertingMessage, frozenDefinition,
+  onBoardQueue, QUEUE_MAX_WAIT_MS, QUEUE_CONCURRENCY, lockOf, lockedKeys, columnWrites, keysOf, createdKeys, countedKeys, changedKeys, sameCell, NEVER_CONVERTED_TYPES, defaultFor, typeName, convertingMessage, frozenDefinition,
   assertColumnsWritable, assertValuesWritable, prepareNewRecords, countColumnWrites, notePendingDefaults, assertBoardUnlocked, assertSchemaWritable,
   fenceDeadline, fenced, beforeDeadline, GuardedRecordWriter
 };
