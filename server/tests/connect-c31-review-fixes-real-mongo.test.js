@@ -124,4 +124,48 @@ describe("C3.1 review fixes (local test MongoDB)", { concurrency: false }, async
     assert.deepEqual(await cellOf(db, h._id), [hex(t._id)]);
     assert.equal(await rowsTo(db, t._id), 1);
   });
+
+  // ---- I-2 --------------------------------------------------------------------------------------------------------------------
+  // Backoff is time-based; the passes shortcut it by clearing leaseUntil on released jobs.
+  async function passes(db, links, n) {
+    for (let i = 0; i < n; i += 1) {
+      await links.runCleanups({ until: "idle" }).catch(() => {});
+      await db.collection(W.CLEANUPS).updateMany({ leaseOwner: null }, { $set: { leaseUntil: null } });
+    }
+  }
+
+  test("I-2 (probe P2): a long job with transient failures spread over its life (every retry makes progress) finishes — attempts counts consecutive failures only", async () => {
+    const { db, connection } = await world.fresh({ cleanups: true });
+    const { host, target } = boards();
+    const t = rec(target);
+    await db.collection("boards").insertMany([host, target]);
+    await db.collection("records").insertOne(t);
+    let n = 0;
+    const links = new RecordLinkService({ db, connection, limits: { immediate: 1, batch: 2, pauseMS: 0 }, pause: async (s) => { if (s === "before-batch" && ++n % 2 === 0) throw Object.assign(new Error("x"), { codeName: "WriteConflict" }); } });
+    const hosts = await W.seedInbound(db, links, host, t, 20);
+    await links.deleteRecord(target._id, t._id, { expectedVersion: 1, actor: ACTOR });
+    await passes(db, links, 20);
+    const job = await db.collection(W.CLEANUPS).findOne({ kind: "records" });
+    assert.equal(job.phase, "done", `held although each retry made progress (attempts=${job.attempts}, rows=${job.counts.rows})`);
+    assert.equal(job.attempts, 0);
+    assert.equal(job.counts.rows, 20);
+    for (const h of hosts) assert.deepEqual(await cellOf(db, h._id), []);
+  });
+
+  test("I-2: the SAME batch failing maxAttempts times in a row still holds the job (never dropped, never retried until --resume)", async () => {
+    const { db, connection } = await world.fresh({ cleanups: true });
+    const { host, target } = boards();
+    const t = rec(target);
+    await db.collection("boards").insertMany([host, target]);
+    await db.collection("records").insertOne(t);
+    let batches = 0;
+    const links = new RecordLinkService({ db, connection, limits: { immediate: 1, batch: 2, pauseMS: 0 }, pause: async (s) => { if (s === "before-batch" && ++batches > 2) throw Object.assign(new Error("x"), { codeName: "WriteConflict" }); } });
+    await W.seedInbound(db, links, host, t, 20);
+    await links.deleteRecord(target._id, t._id, { expectedVersion: 1, actor: ACTOR });
+    await passes(db, links, 12);
+    const job = await db.collection(W.CLEANUPS).findOne({ kind: "records" });
+    assert.equal(job.phase, "inbound");
+    assert.equal(job.attempts, 5, "held after 5 consecutive failures");
+    assert.equal(job.counts.rows, 4, "the two committed batches are kept");
+  });
 });

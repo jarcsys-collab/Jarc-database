@@ -248,9 +248,11 @@ async function runBatch(svc, jobId, limits) {
     const step = await phaseStep(svc, job, session, limits);
     await svc.step("before-batch-commit");
     const now = svc.now(), done = step.next.phase === "done";
+    // attempts counts CONSECUTIVE failures (review 30 I-2): a committed batch is progress, so it resets the count. A job is held only
+    // when the same batch keeps failing, never because transient failures were spread over a long run.
     const set = done
-      ? { phase: "done", cursor: null, leaseOwner: null, leaseUntil: null, doneAt: now, updatedAt: now }
-      : { phase: step.next.phase, cursor: step.next.cursor, leaseUntil: new Date(now.getTime() + limits.leaseMS), updatedAt: now };
+      ? { phase: "done", cursor: null, attempts: 0, leaseOwner: null, leaseUntil: null, doneAt: now, updatedAt: now }
+      : { phase: step.next.phase, cursor: step.next.cursor, attempts: 0, leaseUntil: new Date(now.getTime() + limits.leaseMS), updatedAt: now };
     const ck = await svc.cleanups.updateOne({ _id: jobId, leaseOwner: svc.workerId }, { $set: set, $inc: { "counts.rows": step.rows, "counts.cells": step.cells, "counts.activity": step.activity } }, { session });
     if (ck.matchedCount !== 1) throw new CleanupError("LeaseLost"); // aborts the whole batch: a stale worker writes nothing
     return { done };
@@ -258,7 +260,7 @@ async function runBatch(svc, jobId, limits) {
   return { ...result, retried: tries > 1, ms: Date.now() - started };
 }
 
-// A failed attempt: attempts + 1, lastError = class only, lease released with the backoff as the retry time (filtered by our lease,
+// A failed attempt: attempts + 1 (consecutive: every committed batch resets it to 0), lastError = class only, lease released with the backoff as the retry time (filtered by our lease,
 // so a worker that lost the job records nothing). attempts ≥ maxAttempts → held: never dropped, never retried until --resume.
 async function recordFailure(svc, jobId, error) {
   const job = await svc.cleanups.findOne({ _id: jobId, leaseOwner: svc.workerId }, { projection: { attempts: 1 } }).catch(() => null);
