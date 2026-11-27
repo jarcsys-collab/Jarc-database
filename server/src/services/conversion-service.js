@@ -245,7 +245,7 @@ class ConversionService {
       // for System Health (time, result, counts; no values).
       try {
         const r = await this.engine.recover();
-        this.recovery = { at: this.now(), ok: true, repaired: r.repaired.length, released: r.released.length, error: null };
+        this.recovery = { at: this.now(), ok: true, repaired: r.repaired.length, released: r.released.length, expired: (r.expired || []).length, error: null };
       } catch (error) {
         this.recovery = { at: this.now(), ok: false, repaired: 0, released: 0, error: String(error?.codeName || error?.code || error?.name || "ERROR").slice(0, 64) };
         throw error;

@@ -80,11 +80,17 @@ async function migrate(db, before) {
   }
   const validators = { [CONVERSION_COLLECTIONS.jobs]: JOB_VALIDATOR, [CONVERSION_COLLECTIONS.backups]: BACKUP_VALIDATOR };
   const updated = [], dropped = [];
-  for (const name of before.validatorDiffers) { await db.command({ collMod: name, validator: validators[name], ...VALIDATION }); updated.push(name); }
   for (const full of before.obsoleteIndexes) {
     const o = OBSOLETE_INDEXES.find((x) => `${x.collection}.${x.name}` === full);
     await db.collection(o.collection).dropIndex(o.name);
     dropped.push(full);
+  }
+  for (const name of before.validatorDiffers) {
+    try { await db.command({ collMod: name, validator: validators[name], ...VALIDATION }); updated.push(name); }
+    catch (error) {
+      if (error?.code === 13) throw new Error(`Updating the validator of ${name} needs a database user allowed to run collMod (the dbAdmin role).${dropped.length ? ` Already done: removed ${dropped.join(", ")}.` : ""}`);
+      throw error;
+    }
   }
   return { validatorsUpdated: updated, obsoleteDropped: dropped };
 }

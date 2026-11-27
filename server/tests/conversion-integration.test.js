@@ -489,3 +489,53 @@ describe("open access never qualifies (development_shared and beta open editing)
   }
 });
 
+
+// API keys (token API) during a conversion: read-only as always, reads keep working, the column's key is unchanged and is
+// flagged state "converting" (values as stored, old type) until publication; the token's scopes are unchanged; there is no
+// write path to guard. Synthetic data.
+describe("API-key compatibility during a conversion (token API, read-only)", () => {
+  let app, issuer, admin, b, ws, svc;
+  const KEY = require("crypto").randomBytes(32);
+  const ext = async (token, url, method = "GET") => { const res = await fetch(`${app.url}/api/v1/external${url}`, { method, headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" }, ...(method === "GET" || method === "HEAD" ? {} : { body: "{}" }) }); const text = await res.text(); return { status: res.status, body: text ? JSON.parse(text) : null }; };
+  before(async () => {
+    issuer = await createTokenIssuer();
+    app = await startEntraApp({ issuer, apiTokens: { key: KEY, issuePerHour: 1000, maxActive: 1000 } });
+    svc = app.dataLayer.services.conversions; await prepare(svc, app.db, { on: true });
+    admin = issuer.person("Token Admin", { admin: true });
+    const c = new SessionClient(app.url, app.entra.appOrigin); assert.equal((await c.signIn(admin)).status, 201);
+    app.client = c;
+    app.dataLayer.services.apiTokens.adminObjectIds = Object.freeze([admin.oid.toLowerCase()]);
+    ws = (await c.request("POST", "/api/v1/workspaces", { name: "Tokens" })).body.workspace;
+    b = (await c.request("POST", `/api/v1/workspaces/${ws.id}/boards`, { name: "Token board", columns: COLUMNS })).body.board;
+    await c.request("POST", `/api/v1/boards/${b.id}/records/batch`, { records: Array.from({ length: 12 }, (_, i) => ({ values: { serial: `S${i}`, kind: LETTERS[i % 3] } })) });
+  });
+  after(async () => { svc.stopWorker(); await app.close(); });
+
+  test("reads during the job: state converting + pendingType, old-type values, same key; scopes unchanged; no write path; after: new type", async () => {
+    const c = app.client;
+    const issued = await c.request("POST", "/api/v1/me/api-tokens", { name: "Synthetic BI", workspaceId: ws.id, boardIds: [b.id], scopes: ["read"], expiresAt: new Date(Date.now() + 5 * 86400000).toISOString() });
+    assert.equal(issued.status, 201, issued.text);
+    const { secret } = issued.body;
+    const before = await ext(secret, `/boards/${b.id}/columns`);
+    assert.equal(before.status, 200);
+    const p = (await c.request("POST", `/api/v1/boards/${b.id}/columns/kind/conversions/preview`, { type: "dropdown", multiple: true })).body.preview;
+    assert.equal(p.apiImpact.activeTokens, 1);
+    const unconfirmed = await c.request("POST", `/api/v1/boards/${b.id}/columns/kind/conversions`, { type: "dropdown", multiple: true, previewToken: p.previewToken });
+    assert.equal(unconfirmed.status, 409); assert.equal(unconfirmed.body.error.code, "API_CONFIRMATION_REQUIRED", "a key used recently needs the person's confirmation");
+    const started = await c.request("POST", `/api/v1/boards/${b.id}/columns/kind/conversions`, { type: "dropdown", multiple: true, previewToken: p.previewToken, confirmApiImpact: true });
+    assert.equal(started.status, 202, started.text);
+    const during = (await ext(secret, `/boards/${b.id}/columns`)).body;
+    const col = (during.items || during.columns || []).find((x) => x.id === "kind");
+    assert.equal(col.state, "converting"); assert.equal(col.pendingType, "dropdown_multiple"); assert.equal(col.type, "dropdown");
+    const recs = await ext(secret, `/boards/${b.id}/records`);
+    assert.equal(recs.status, 200);
+    assert.ok(JSON.stringify(recs.body).includes("\"S1\""), "records are readable during the job");
+    for (const method of ["POST", "PATCH", "PUT", "DELETE"]) assert.ok([403, 404, 405].includes((await ext(secret, `/boards/${b.id}/records`, method)).status), `${method} is not a token path`);
+    const token = await app.db.collection("apiTokens").findOne({ _id: new ObjectId(issued.body.token.id) });
+    assert.deepEqual(token.scopes, ["read"], "scopes unchanged");
+    await svc.tick();
+    const after = (await ext(secret, `/boards/${b.id}/columns`)).body;
+    const published = (after.items || after.columns || []).find((x) => x.id === "kind");
+    assert.equal(published.state, undefined); assert.equal(published.multiple, true); assert.equal(published.previousType, "dropdown");
+  });
+});

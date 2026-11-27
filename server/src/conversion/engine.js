@@ -647,10 +647,19 @@ class ConversionEngine {
         if (res.modifiedCount) repaired.push({ boardId: hex(b._id), columnKey: key, jobId: hex(lock.jobId) });
       }
     }
+    // The 14-day limit (rollbackAfterMs) also applies to jobs nobody runs any more: a paused or failed job whose lock is
+    // older than that is cancelled here (its cells are restored from the backups by the worker), so no column stays
+    // read-only for ever. Running jobs check the limit themselves before every step.
+    const limit = new Date(this.now().getTime() - this.options.rollbackAfterMs), expired = [];
+    for (const j of await this.jobs.find({ active: true, state: { $in: ["paused", "failed"] }, lockedAt: { $lt: limit } }, { projection: { _id: 1, state: 1 }, limit: 200 }).toArray()) {
+      const res = await this.jobs.updateOne({ _id: j._id, state: j.state }, { $set: { state: "cancelling", cancelRequested: true, cursor: { lastId: null, pass: 0 }, leaseOwner: null, leaseUntil: null, lastError: { code: "AGE_LIMIT", at: this.now() }, updatedAt: this.now() } });
+      if (res.modifiedCount) expired.push(hex(j._id));
+    }
+    for (const id of expired) this.logger?.warn?.(`[conversion] ${id} reached the 14-day limit while paused or failed: cancelling (originals restored)`);
     const pending = await this.jobs.find({ state: { $in: ["done", "undone", "cancelled"] }, backupsReleasedAt: { $exists: false } }, { projection: { _id: 1 }, limit: 200 }).toArray();
     for (const { _id } of pending) { const j = await this.releaseBackups(_id); if (j?.backupsReleasedAt) released.push(hex(_id)); }
     for (const r of repaired) this.logger?.warn?.(`[conversion] released an orphan lock: board ${r.boardId} column ${r.columnKey} job ${r.jobId}`);
-    return { repaired, released };
+    return { repaired, released, expired };
   }
 
   log(job, what) { this.logger?.log?.(`[conversion] ${hex(job._id)} ${hex(job.boardId)} ${job.columnKey} ${job.kind} ${what}`); }
