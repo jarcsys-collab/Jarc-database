@@ -156,7 +156,7 @@ describe("write metrics on System Health (real app, fake MongoDB)", () => {
     assert.equal(refused.status, 409); assert.equal(refused.body.error.code, "COLUMN_CONVERTING");
     // Two counted writes of one board at once: the second waits for the in-process queue.
     let release; const gate = new Promise((res) => { release = res; });
-    const first = onBoardQueue("metrics-test-board", () => gate), second = onBoardQueue("metrics-test-board", async () => {});
+    const first = onBoardQueue("metrics-test-board", () => gate, { source: "batch" }), second = onBoardQueue("metrics-test-board", async () => {}, { source: "engine" });
     setTimeout(release, 15); await Promise.all([first, second]);
 
     const h = await call("GET", "/admin/system-health");
@@ -168,6 +168,11 @@ describe("write metrics on System Health (real app, fake MongoDB)", () => {
     assert.equal(w.timings["write.record"].create.count, 1);
     assert.equal(w.timings["write.record"].update.count, 1, "the refused update isn't timed (it is counted as a refusal)");
     assert.ok(w.timings["queue.wait"].all.count >= 2 && w.timings["queue.wait"].all.maxMs >= 10, JSON.stringify(w.timings["queue.wait"]));
+    // The split by writer: the PATCH and the single create waited as "record", the batch create as "batch", the engine's turn as
+    // "engine" (it waited behind the gated write); the totals equal the sum of the split.
+    const by = w.timings["queue.waitBy"];
+    assert.ok(by.record.count >= 2 && by.batch.count >= 2 && by.engine.count === 1 && by.engine.maxMs >= 10, JSON.stringify(by));
+    assert.equal(Object.values(by).reduce((n, x) => n + x.count, 0), w.timings["queue.wait"].all.count);
     const leaks = [b.id, ws.id, r.id, VALUE, "Metrics board", P.owner.oid, P.v.oid, "metrics-test-board"];
     assertClean(JSON.stringify(w), leaks);
     const v = await viewer.request("GET", "/api/v1/admin/system-health");

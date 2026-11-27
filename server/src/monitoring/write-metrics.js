@@ -129,6 +129,7 @@ function summary(h) {
   return { count: h.count, avgMs: h.count ? r1(h.sumMs / h.count) : 0, p50Ms: quantile(h, 0.5), p95Ms: quantile(h, 0.95), maxMs: r1(h.maxMs), buckets: [...h.buckets] };
 }
 
+const QUEUE_SOURCES = ["record", "batch", "engine"];
 // The process-wide registry and the write guard's metrics (R4). The conversion engine (R5) declares its own.
 const writeMetrics = new WriteMetrics();
 const TX_CLASSES = ["record", "batch", "conversion"]; // route classes (record writes, batch writes, the conversion engine); anything else → "other"
@@ -138,6 +139,10 @@ writeMetrics
   .declare("tx.failures", "counter", TX_CLASSES, "transactions that failed after the driver's retries")
   .declare("queue.wait", "timing", [], "time a counted write waited for its board's in-process queue")
   .declare("queue.timeouts", "counter", [], "queue waits that reached the 3 s limit (the write then ran anyway)")
+  // The same waits split by who waited: employee single-record writes, employee batch writes (and imports), and the
+  // conversion engine (its retried batches, publish and release). queue.wait / queue.timeouts stay the totals.
+  .declare("queue.waitBy", "timing", QUEUE_SOURCES, "board-queue wait by writer: record, batch or engine")
+  .declare("queue.timeoutsBy", "counter", QUEUE_SOURCES, "board-queue waits that reached the 3 s limit, by writer")
   .declare("write.record", "timing", ["create", "update"], "single-record write latency (server side)")
   .declare("write.batch", "timing", ["create", "update", "delete"], "batch write latency (server side)")
   .declare("guard.refusals", "counter", ["COLUMN_CONVERTING", "BOARD_BUSY", "CONFLICT"], "writes refused by the conversion guard");

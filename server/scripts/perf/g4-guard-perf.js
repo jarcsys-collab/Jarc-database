@@ -28,6 +28,8 @@
 //   e  spreadsheet import jobs (new board, worker path)    (upload → review → start → poll until done; fixed count = writers)
 //   e2 batch create, 50 records per request, one board     (POST /boards/:id/records/batch — the browser's paste/CSV path)
 //   f  token API reads during scenario-a writes            (5 readers GET /external/boards/:id/records; the token API is read-only)
+//   f0 token API reads alone, no writers                  (writers = readers; the read-path baseline for f: a slower f with an
+//                                                           equal f0 means the writers, not the read path, take the time)
 //   g  concurrent conversion starts (engine only)          (writers distinct boards: preview, then all start at once; plus
 //                                                           writers columns of ONE board: one start wins, the rest BOARD_BUSY)
 //   h  writes DURING a running conversion (engine only)    (a fresh board of --h-records records; its dropdown column is being
@@ -291,7 +293,7 @@ function writesOf(w) {
   const t = (name) => { const by = w.timings?.[name] || {}; const out = {}; for (const [l, h] of Object.entries(by)) out[l] = { count: h.count, avgMs: h.avgMs, p50Ms: h.p50Ms, p95Ms: h.p95Ms, maxMs: h.maxMs }; return out; };
   const c = (name) => w.counters?.[name] || { total: 0, by: {} };
   const q = w.timings?.["queue.wait"]?.all || { count: 0, avgMs: 0, p50Ms: 0, p95Ms: 0, maxMs: 0 };
-  return { queueWait: { count: q.count, avgMs: q.avgMs, p50Ms: q.p50Ms, p95Ms: q.p95Ms, maxMs: q.maxMs }, queueTimeouts: c("queue.timeouts").total, txCalls: c("tx.calls").by, txRetries: c("tx.retries").by, txFailures: c("tx.failures").by, guardRefusals: c("guard.refusals").by, writeRecord: t("write.record"), writeBatch: t("write.batch"), engine: engineOf(w) };
+  return { queueWait: { count: q.count, avgMs: q.avgMs, p50Ms: q.p50Ms, p95Ms: q.p95Ms, maxMs: q.maxMs }, queueWaitBy: w.timings?.["queue.waitBy"] ? t("queue.waitBy") : null, queueTimeouts: c("queue.timeouts").total, txCalls: c("tx.calls").by, txRetries: c("tx.retries").by, txFailures: c("tx.failures").by, guardRefusals: c("guard.refusals").by, writeRecord: t("write.record"), writeBatch: t("write.batch"), engine: engineOf(w) };
 }
 // The conversion engine's batch figures (null for a checkout without them): transaction re-runs as the driver counted them
 // (tx.retries conversion — the only figure a checkout before the contention fix has), and with the fix the batch retries,
@@ -385,6 +387,8 @@ async function cell(s, scenario, writers, data) {
       const wall = (performance.now() - t0) / 1000, okd = per.filter((p) => p.ok), lat = okd.map((p) => p.ms);
       const errors = {}; for (const p of per.filter((x) => !x.ok)) errors[`${p.status} ${p.code || ""}`.trim()] = (errors[`${p.status} ${p.code || ""}`.trim()] || 0) + 1;
       result = { rps: +(okd.length / wall).toFixed(2), ok: okd.length, total: per.length, p50: +(pct(lat, 50) ?? NaN).toFixed(0), p95: +(pct(lat, 95) ?? NaN).toFixed(0), p99: +(pct(lat, 99) ?? NaN).toFixed(0), errorRate: +((per.length - okd.length) / per.length).toFixed(4), timeouts: per.filter((p) => p.status === "timeout").length, errors, rowsPerSecond: +(okd.reduce((n, p) => n + (p.imported || 0), 0) / wall).toFixed(1), wallSeconds: +wall.toFixed(2) };
+    } else if (scenario === "f0") {
+      result = summarize(await loop(writers, async () => s.call("GET", `/api/v1/external/boards/${data.A.id}/records?limit=50`, undefined, { bearer: data.token })));
     } else if (scenario === "f") {
       // Writers on board A (scenario a) + 5 token-API readers of board A's records, concurrently.
       result = await withReaders(s, data, data.A.id, () => loop(writers, patchStep(s, own(data.A.recs), () => "note")), extra);
@@ -490,7 +494,7 @@ async function main() {
               const r = await cell(s, scenario, writers, data[v.name]);
               if (!r) continue;
               results.push({ rep, variant: v.name, scenario, writers, ...r });
-              process.stdout.write(`rep ${rep} ${v.name.padEnd(7)} ${scenario.padEnd(6)} w=${String(writers).padStart(2)} rps=${r.rps} p50=${r.p50} p95=${r.p95} p99=${r.p99} err=${r.errorRate} retries=${r.tx.retries} wc=${r.writeConflicts} qwait95=${r.writes ? r.writes.queueWait.p95Ms : "n/a"} cpu=${r.node.cpuPercentOfCore}%\n`);
+              process.stdout.write(`rep ${rep} ${v.name.padEnd(7)} ${scenario.padEnd(6)} w=${String(writers).padStart(2)} ${r.tokenReads ? `tokenReads rps=${r.tokenReads.rps} p95=${r.tokenReads.p95} | writers ` : ""}rps=${r.rps} p50=${r.p50} p95=${r.p95} p99=${r.p99} err=${r.errorRate} retries=${r.tx.retries} wc=${r.writeConflicts} qwait95=${r.writes ? r.writes.queueWait.p95Ms : "n/a"} cpu=${r.node.cpuPercentOfCore}%\n`);
               save();
               if (QUIET) await sleep(QUIET);
             }

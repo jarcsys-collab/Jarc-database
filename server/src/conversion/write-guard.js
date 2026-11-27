@@ -132,7 +132,8 @@ function prepareNewRecords(board, rawValueSets) {
 // anyway) and then runs regardless, so a slow transaction can't hold others back. Different boards never wait for each other.
 const boardQueues = new Map();
 const QUEUE_MAX_WAIT_MS = 3000, QUEUE_CONCURRENCY = 1;
-async function onBoardQueue(boardId, fn, { maxWaitMs = QUEUE_MAX_WAIT_MS, concurrency = QUEUE_CONCURRENCY } = {}) {
+// source ("record" | "batch" | "engine"): who waits, for the split metrics queue.waitBy / queue.timeoutsBy (other → "other").
+async function onBoardQueue(boardId, fn, { maxWaitMs = QUEUE_MAX_WAIT_MS, concurrency = QUEUE_CONCURRENCY, source = null } = {}) {
   const key = String(boardId);
   let q = boardQueues.get(key);
   if (!q) { q = { active: 0, waiting: [] }; boardQueues.set(key, q); }
@@ -140,12 +141,14 @@ async function onBoardQueue(boardId, fn, { maxWaitMs = QUEUE_MAX_WAIT_MS, concur
   if (q.active >= concurrency) {
     await new Promise((resolve) => {
       const waiter = { resolve, timer: null };
-      waiter.timer = setTimeout(() => { const i = q.waiting.indexOf(waiter); if (i >= 0) q.waiting.splice(i, 1); writeMetrics.count("queue.timeouts"); resolve(); }, maxWaitMs);
+      waiter.timer = setTimeout(() => { const i = q.waiting.indexOf(waiter); if (i >= 0) q.waiting.splice(i, 1); writeMetrics.count("queue.timeouts"); writeMetrics.count("queue.timeoutsBy", source); resolve(); }, maxWaitMs);
       waiter.timer.unref?.();
       q.waiting.push(waiter);
     });
   }
-  writeMetrics.time("queue.wait", performance.now() - queuedAt); // 0 when the board was free: the distribution of every counted write
+  const waited = performance.now() - queuedAt;
+  writeMetrics.time("queue.wait", waited); // 0 when the board was free: the distribution of every counted write
+  writeMetrics.time("queue.waitBy", waited, source);
   q.active += 1;
   try { return await fn(); } finally {
     q.active -= 1;

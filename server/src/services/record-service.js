@@ -169,7 +169,7 @@ class RecordService {
     };
     if (outer) return run(outer);
     // Creates that count a column queue per board in this process (write-guard onBoardQueue: fewer WriteConflict retries).
-    if ((board ? countedKeys(board, keys) : keys).length) return onBoardQueue(boardId, () => this.connection.withTransaction(run, { metric: "record" }));
+    if ((board ? countedKeys(board, keys) : keys).length) return onBoardQueue(boardId, () => this.connection.withTransaction(run, { metric: "record" }), { source: "record" });
     return this.connection.withTransaction(run, { metric: "record" });
   }
 
@@ -195,7 +195,7 @@ class RecordService {
         const prior = await this.repos.records.updateVersioned(id, expectedVersion, set, { deadline, session });
         if (prior) await countColumnWrites(this.connection.db, record.boardId, changedKeys(board, prior, change.values), { session });
         return prior;
-      }, { metric: "record" }))
+      }, { metric: "record" }), { source: "record" })
       : await this.repos.records.updateVersioned(id, expectedVersion, set, { deadline });
     if (!before) throw await missingOrStale(this.repos.records, id, "record");
     const after = { ...applyVersionedUpdate(before, set), workspaceId: board.workspaceId };
@@ -238,7 +238,7 @@ RecordService.prototype.createManyNow = async function createManyNow(boardId, ra
   const insert = () => this.connection.withTransaction(async (session) => {
     await this.insertFenced(docs, fenceDeadline(startedAt), { session, boardId, board, deferred: guard.deferred, also: (s) => this.repos.activities.append(activityEntry({ workspaceId: board.workspaceId, boardId, actorUserId: actor.userId, actorName: actor.displayName, action: "records.created", entityType: "board", entityId: boardId, summary: `Added ${docs.length} records`, now }), { session: s }) });
   }, { metric: "batch" });
-  await (counted ? onBoardQueue(boardId, insert) : insert());
+  await (counted ? onBoardQueue(boardId, insert, { source: "batch" }) : insert());
   // Read the board again: gone → remove its records; moved meanwhile → these records follow it.
   const current = await settleRecords(this.repos, boardId, board.workspaceId, docs.map((d) => d._id));
   if (!current) { await this.repos.records.deleteByBoard(boardId); throw notFound("board"); }
@@ -267,7 +267,7 @@ RecordService.prototype.updateManyNow = async function updateManyNow(boardId, ra
   await this.checkPeople(board, items.map((i) => i.change.values), people);
   const now = new Date(), deadline = fenceDeadline(startedAt);
   const counted = items.some((i) => countedKeys(board, Object.keys(i.change.values || {})).length);
-  const updated = await (counted ? (fn) => onBoardQueue(boardId, fn) : (fn) => fn())(() => this.connection.withTransaction(async (session) => {
+  const updated = await (counted ? (fn) => onBoardQueue(boardId, fn, { source: "batch" }) : (fn) => fn())(() => this.connection.withTransaction(async (session) => {
     const found = await checkVersions(this.repos, boardId, items, { session });
     const entries = [];
     const updates = items.map(({ id, expectedVersion, change }) => {

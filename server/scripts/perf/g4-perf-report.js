@@ -16,7 +16,7 @@ const variants = [...new Set(rows.map((r) => r.variant))].sort((a, b) => (a === 
 const groups = new Map();
 for (const r of rows) { const k = `${r.scenario}|${r.writers}`; if (!groups.has(k)) groups.set(k, []); groups.get(k).push(r); }
 const metric = (rs, f) => med(rs.map((r) => { try { return f(r); } catch { return null; } }));
-const order = ["a", "a0", "b", "c", "d", "e", "e2", "f", "g", "h"];
+const order = ["a", "a0", "b", "c", "d", "e", "e2", "f0", "f", "g", "h"];
 const rank = (scen) => { const [id, ds] = scen.split(":"); return order.indexOf(id) * 1000 + (ds ? 100 + (parseInt(ds.slice(1), 10) || 0) : 0); };
 const out = [], summary = [];
 if (docs.length) {
