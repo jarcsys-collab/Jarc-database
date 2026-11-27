@@ -33,6 +33,7 @@ class ActivityStream {
   constructor({ activities, logger = console, pollMs = POLL_MS, overlapMs = OVERLAP_MS, sweepEveryMs = SWEEP_EVERY_MS, sweepWindowMs = SWEEP_WINDOW_MS, now = () => new Date() }) {
     Object.assign(this, { activities, logger, pollMs, overlapMs, sweepEveryMs, sweepWindowMs, now });
     this.subscribers = new Set();
+    this.observers = new Set(); // observe(fn): told of the same new entries while the stream runs, without keeping it running
     this.seen = new Map(); // activity ID → log time (ms); kept for the sweep window
     this.cursor = null;     // newest log time delivered (ms)
     this.lastSweep = 0;
@@ -53,6 +54,10 @@ class ActivityStream {
     };
   }
 
+  // fn(events): called with each batch of new entries (for instance to drop cached Quick counts of the boards they name). It never
+  // starts the stream by itself: entries are read only while a browser is connected. Returns a function that stops it.
+  observe(fn) { this.observers.add(fn); return () => this.observers.delete(fn); }
+
   // Reads new entries and delivers them. Exposed for tests (and called by the timer).
   async poll() {
     if (this.polling || !this.subscribers.size) return;
@@ -72,6 +77,7 @@ class ActivityStream {
       for (const [id, at] of this.seen) if (at < now - this.sweepWindowMs - this.overlapMs) this.seen.delete(id);
       if (fresh.length) {
         const events = fresh.map(toEvent);
+        for (const fn of this.observers) { try { fn(events); } catch { /* an observer never stops delivery */ } }
         await Promise.all([...this.subscribers].map((s) => s.deliver(events).catch(() => s.close("error"))));
       }
       // A full batch means more are waiting: read again straight away.

@@ -249,24 +249,31 @@ describe("T2 facets API (fake MongoDB)", () => {
 
   test("cache: a repeat is served from it; a record change is seen at once; other permission scopes and other @me never share", async () => {
     const P = w.people, q = { keys: "state,owner", filter: { op: "and", rules: [{ key: "notes", cmp: "contains", values: ["yard"] }] } };
-    const first = await w.facets(P.owner, q), again = await w.facets(P.owner, q);
-    assert.equal(first.body.cached, false); assert.equal(again.body.cached, true); assert.deepEqual({ ...again.body, cached: false }, first.body);
+    // Whether an answer came from the cache is read from the cache's own counters: the response no longer says (review 12 minor 2).
+    const hits = () => svc.facetCache.stats.hits, served = async (fn) => { const h = hits(); const r = await fn(); return { r, fromCache: hits() > h }; };
+    const one = await served(() => w.facets(P.owner, q)), two = await served(() => w.facets(P.owner, q));
+    const first = one.r, again = two.r;
+    assert.equal(one.fromCache, false); assert.equal(two.fromCache, true); assert.deepEqual(again.body, first.body);
+    assert.equal("cached" in first.body || "cached" in again.body, false, "the response never says whether someone else asked the same");
     // Isolation: the same request by a MEMBER and by a VIEWER (other role = other scope) is computed for each, never reused.
-    const asMember = await w.facets(P.member, q), asViewer = await w.facets(P.viewer, q);
-    assert.equal(asMember.body.cached, false, "member: own entry"); assert.equal(asViewer.body.cached, false, "viewer: own entry");
-    assert.equal((await w.facets(P.member, q)).body.cached, true);
+    const asMember = await served(() => w.facets(P.member, q)), asViewer = await served(() => w.facets(P.viewer, q));
+    assert.equal(asMember.fromCache, false, "member: own entry"); assert.equal(asViewer.fromCache, false, "viewer: own entry");
+    assert.equal((await served(() => w.facets(P.member, q))).fromCache, true);
     // "@me": each reader's own records, never someone else's cached answer.
     const mine = { keys: "state", filter: { op: "and", rules: [{ key: "owner", cmp: "in", values: ["@me"] }] } };
-    const a = await w.facets(P.owner, mine), b = await w.facets(P.both, mine);
-    assert.equal(b.body.cached, false); assert.notEqual(a.body.total, b.body.total, "owner has records, Both Reader none");
+    const a = await w.facets(P.owner, mine), bServed = await served(() => w.facets(P.both, mine)), b = bServed.r;
+    assert.equal(bServed.fromCache, false); assert.notEqual(a.body.total, b.body.total, "owner has records, Both Reader none");
     assert.equal(b.body.total, 0);
     // A record change: the next request recounts (the board's change stamp moved) and shows it.
     const rec = w.records.find((r) => r.values.state === "Waiting" && /yard/.test(r.values.notes));
+    const boardEntries = () => [...svc.facetCache.entries.values()].filter((e) => e.boardId === w.board.id).length;
+    assert.ok(boardEntries() > 0);
     const patched = await w.as(P.owner, "PATCH", `/api/v1/records/${rec.id}`, { expectedVersion: rec.version, values: { state: "Open" } });
     assert.equal(patched.status, 200, JSON.stringify(patched.body).slice(0, 200));
+    assert.equal(boardEntries(), 0, "a record write in this process drops the board's cached counts at once (invalidate; the stamp stays)");
     rec.version = patched.body.record.version;
-    const after = await w.facets(P.owner, q);
-    assert.equal(after.body.cached, false, "recounted after the change");
+    const afterServed = await served(() => w.facets(P.owner, q)), after = afterServed.r;
+    assert.equal(afterServed.fromCache, false, "recounted after the change");
     const n = (body, value) => body.facets.state.values.find((x) => x.value === value)?.count || 0;
     assert.equal(n(after.body, "Open"), n(first.body, "Open") + 1); assert.equal(n(after.body, "Waiting"), n(first.body, "Waiting") - 1);
     // Concurrent writes and counts: once settled, the counts agree with the count of records.
@@ -282,8 +289,23 @@ describe("T2 facets API (fake MongoDB)", () => {
     await svc.facets(bid(), enc({ keys: "kind" }), { ...reading, scope: "MEMBER|client" });
     await svc.facets(bid(), enc({ keys: "kind" }), { me: `user:${w.ids.member}`, scope: "MEMBER|" });
     assert.equal(cache.entries.size, before + 2, "another scope = another entry; another reader without @me = the same entry");
-    const r = await svc.facets(bid(), enc({ keys: "kind" }), { me: `user:${w.ids.member}`, scope: "MEMBER|" });
-    assert.equal(r.cached, true);
+    const h = cache.stats.hits, r = await svc.facets(bid(), enc({ keys: "kind" }), { me: `user:${w.ids.member}`, scope: "MEMBER|" });
+    assert.equal(cache.stats.hits, h + 1); assert.equal("cached" in r, false);
+  });
+
+  test("live change events (other server instances' writes) drop the board's cached counts; observing never starts the stream", async () => {
+    const { ActivityStream } = require("../src/realtime/activity-stream");
+    const cache = new FacetCache(), board = new ObjectId(), other = new ObjectId(), t = Date.now();
+    cache.set("k1", { boardId: board, stamp: "s", value: { n: 1 } }); cache.set("k2", { boardId: other, stamp: "s", value: { n: 2 } });
+    const docs = [{ _id: new ObjectId(), action: "record.updated", boardId: board, createdAt: new Date(t + 50) }, { _id: new ObjectId(), action: "board.updated", boardId: other, createdAt: new Date(t + 60) }];
+    const stream = new ActivityStream({ activities: { listSince: async () => docs }, logger: { error() {} }, now: () => new Date(t) });
+    stream.observe((events) => { for (const e of events) if (e.boardId && /^record/.test(e.action || "")) cache.invalidate(e.boardId); });
+    assert.equal(stream.timer, null, "an observer alone doesn't start polling");
+    const stop = stream.subscribe({ deliver: async () => {}, close() {} });
+    await stream.poll(); stop();
+    assert.equal(cache.entries.has("k1"), false, "the changed board's entry is gone");
+    assert.equal(cache.entries.has("k2"), true, "other boards (and non-record changes) keep theirs");
+    assert.match(require("fs").readFileSync(require("path").join(__dirname, "../src/app.js"), "utf8"), /stream\.observe\(\(events\) => \{ for \(const e of events\) if \(e\.boardId && \/\^record\/\.test\(e\.action \|\| ""\)\) facetCache\.invalidate\(e\.boardId\)/, "the app wires it");
   });
 
   test("FacetCache: TTL, change stamp, invalidate, size bound", () => {

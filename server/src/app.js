@@ -322,6 +322,10 @@ function createApp({ securityHeadersOptions = {}, employees: employeesOption = n
     api.use(identify, systemHealthRoutes({ dataLayer, access, environment, version, monitor, enabled, canManageDrive: googleDrive ? (actor) => actorCanManageDrive(actor, googleDrive.config, auth.entra.tenantId) : () => false, viewerObjectIds: healthViewers, tenantId: auth?.entra?.tenantId || null, fabricHealth, canSeeFabricDetail }));
     const stream = new ActivityStream({ activities: dataLayer.repos.activities, logger, ...(live.pollMs ? { pollMs: live.pollMs } : {}), ...(live.overlapMs ? { overlapMs: live.overlapMs } : {}) });
     app.locals.realtime = stream;
+    // Changes made through other server instances: their activity entries drop this instance's cached Quick counts of those boards
+    // (the change stamp checked on every read stays the guarantee; this just frees the entries sooner).
+    const facetCache = dataLayer.services?.records?.facetCache;
+    if (facetCache) stream.observe((events) => { for (const e of events) if (e.boardId && /^record/.test(e.action || "")) facetCache.invalidate(e.boardId); });
     liveEvents = eventRoutes({ stream, access, repos: dataLayer.repos, sessionCheck: auth ? entraSessionCheck({ sessions: dataLayer.repos.sessions, users: dataLayer.repos.users }) : null, timings: live.timings, logger });
     api.use(identify, liveEvents);
   }

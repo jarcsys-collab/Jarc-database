@@ -123,7 +123,7 @@ class RecordService {
     // The board's change stamp is read BEFORE counting: a write that lands meanwhile changes it, so that answer is never reused.
     const stamp = await this.repos.activities.latestStamp(board._id);
     const cached = this.facetCache?.get(key, stamp);
-    if (cached) return { ...cached, cached: true };
+    if (cached) return cached; // the answer never says it was cached: that would tell that someone with the same rights asked
     const searchParts = (await this.filterParts(board, { filter: null, also: null, q, archived }, reading)).slice(1);
     const run = (cols, maxTimeMS) => this.repos.records.facets(board._id, recordFacets.facetPipeline(board, cols, { filter, also, searchParts, archived }, { ctx, search, limit }), { maxTimeMS });
     let doc, failed = [];
@@ -146,7 +146,7 @@ class RecordService {
     const value = { ...recordFacets.facetResult(board, columns, doc, { limit }), today };
     for (const key of failed) value.facets[key] = { values: [], more: false, failed: true };
     if (!failed.length) this.facetCache?.set(key, { boardId: board._id, stamp, value }); // a partial answer is asked again next time
-    return { ...value, cached: false };
+    return value;
   }
 
   async exists(id) { return Boolean(await this.repos.records.findById(id)); }
@@ -178,6 +178,7 @@ class RecordService {
     }
     doc.workspaceId = current.workspaceId;
     await appendActivity(this.repos.activities, this.logger, activityEntry({ workspaceId: doc.workspaceId, boardId, recordId: doc._id, actorUserId: actor.userId, actorName: actor.displayName, action: "record.created", entityType: "record", entityId: doc._id, now }));
+    this.facetCache?.invalidate(boardId);
     this.searchIndex?.refresh(boardId, [doc._id]);
     return doc;
   }
@@ -201,6 +202,7 @@ class RecordService {
       ...["groupId", "position", "archived", "pinned"].filter((f) => change[f] !== undefined && before[f] !== change[f]).map((f) => ({ field: f, from: before[f] ?? null, to: change[f] }))
     ];
     await appendActivity(this.repos.activities, this.logger, activityEntry({ workspaceId: board.workspaceId, boardId: record.boardId, recordId: id, actorUserId: actor.userId, actorName: actor.displayName, action: "record.updated", entityType: "record", entityId: id, changes, now }));
+    this.facetCache?.invalidate(record.boardId);
     this.searchIndex?.refresh(record.boardId, [id]);
     return after;
   }
@@ -210,6 +212,7 @@ class RecordService {
     if (!await this.repos.records.deleteVersioned(id, expectedVersion)) throw await missingOrStale(this.repos.records, id, "record");
     const board = await this.repos.boards.workspaceOf(record.boardId); // the entry goes to the board's workspace, not the copy's
     await appendActivity(this.repos.activities, this.logger, activityEntry({ workspaceId: board?.workspaceId ?? record.workspaceId, boardId: record.boardId, recordId: id, actorUserId: actor.userId, actorName: actor.displayName, action: "record.deleted", entityType: "record", entityId: id, summary: String(record.values?.serial ?? "").slice(0, 200), now: new Date() }));
+    this.facetCache?.invalidate(record.boardId);
     this.searchIndex?.refresh(record.boardId, [id]);
   }
 }
@@ -237,6 +240,7 @@ RecordService.prototype.createMany = async function createMany(boardId, raw, act
   if (!current) { await this.repos.records.deleteByBoard(boardId); throw notFound("board"); }
   for (const d of docs) d.workspaceId = current.workspaceId;
   this.searchIndex?.refresh(boardId, docs.map((d) => d._id));
+  this.facetCache?.invalidate(boardId); // Quick counts of this board are asked again (the change stamp would also tell)
   return docs;
 };
 
@@ -278,6 +282,7 @@ RecordService.prototype.updateMany = async function updateMany(boardId, raw, act
     return items.map((i) => after.get(i.id.toHexString()));
   });
   this.searchIndex?.refresh(boardId, items.map((i) => i.id));
+  this.facetCache?.invalidate(boardId); // Quick counts of this board are asked again (the change stamp would also tell)
   return updated;
 };
 
@@ -295,6 +300,7 @@ RecordService.prototype.deleteMany = async function deleteMany(boardId, raw, act
     return { deleted, alreadyDeleted: items.length - present.length };
   });
   this.searchIndex?.refresh(boardId, items.map((i) => i.id));
+  this.facetCache?.invalidate(boardId); // Quick counts of this board are asked again (the change stamp would also tell)
   return result;
 };
 

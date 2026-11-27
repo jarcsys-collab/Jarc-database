@@ -126,7 +126,7 @@ describe("T2 facets on real MongoDB (local test instance)", { timeout: 600000 },
       const warm = []; for (let i = 0; i < 3; i += 1) warm.push((await time(() => run({ keys })))[0]);
       const filtered = []; for (let i = 0; i < 3; i += 1) filtered.push((await time(() => run({ keys, filter })))[0]);
       const [cachedMs, cachedRes] = await time(() => s.records.facets(board._id, enc({ keys, filter }), reading));
-      assert.equal(cachedRes.cached, true);
+      assert.equal("cached" in cachedRes, false);
       const counts = []; for (let i = 0; i < 3; i += 1) counts.push((await time(() => s.records.count(board._id, enc({ filter }), reading)))[0]);
       // explain: the whole aggregation as the service runs it.
       const columns = facetsDomain.facetKeys(keys, board), ctx = { me: reading.me, today: F.dayIn() };
