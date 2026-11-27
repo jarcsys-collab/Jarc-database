@@ -50,6 +50,9 @@ describe("Connect deletion cleanup × G4 conversions", { concurrency: false }, a
     const updates = [];
     const real = links.records.updateOne.bind(links.records);
     links.records.updateOne = (filter, update, ...rest) => { updates.push(update); return real(filter, update, ...rest); };
+    // D4 (C3.1-1): the cascade groups its pulls into one bulkWrite; every update in it is checked the same way.
+    const realBulk = links.records.bulkWrite.bind(links.records);
+    links.records.bulkWrite = (ops, ...rest) => { for (const op of ops) if (op.updateOne) updates.push(op.updateOne.update); return realBulk(ops, ...rest); };
     await links.deleteRecord(target._id, t._id);
     assert.ok(updates.length >= 1);
     for (const u of updates) {

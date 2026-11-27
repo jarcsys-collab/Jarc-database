@@ -69,7 +69,10 @@ class RelatedService {
   //     record.editValues on the target, or the whole write is refused.
   // allowWrite false (switched off): links stay as they are; any Connect value in the request is refused.
   // → { dropped: { [connectKey]: count } }
-  async checkLinks(ctx, board, writes, { allowWrite = true, mode = "update" } = {}) {
+  // authorizeOnly (C3.1-1): the single relationship writer (relations/record-links.js stageCells) does the existence / archived /
+  // tolerant-drop checks INSIDE the write transaction; this then only authorizes (and applies the switch, readiness and the ID
+  // bound), with no database read of the linked records.
+  async checkLinks(ctx, board, writes, { allowWrite = true, mode = "update", authorizeOnly = false } = {}) {
     const connects = connectsOf(board);
     const result = { dropped: {} };
     const touched = connects.filter((c) => writes.some((w) => has(w.values, c.key)));
@@ -91,6 +94,7 @@ class RelatedService {
       byTarget.set(targetOf(c), set);
     }
     if ([...byTarget.values()].reduce((n, s) => n + s.size, 0) > LIMITS.writeIds) throw new ApiError(400, "VALIDATION_ERROR", `At most ${LIMITS.writeIds} linked records can be written at once.`);
+    if (authorizeOnly) return result;
     const found = new Map(); // target hex → Map(id → { archived })
     await Promise.all([...byTarget].map(async ([t, ids]) => {
       const docs = await this.repos.records.findByIds(new ObjectId(t), [...ids].map((id) => new ObjectId(id)), { projection: { _id: 1, archived: 1 }, maxTimeMS: LIMITS.timeMS });

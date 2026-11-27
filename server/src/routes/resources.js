@@ -17,6 +17,7 @@ const { workspaceToApi, boardToApi } = require("../api/serialize");
 const { ApiError } = require("../middleware/errors");
 const { RelatedService } = require("../services/related-service");
 const { authzFor, recordsOut, activityOut, connectsOf, restrictedFor } = require("../services/relation-guard");
+const { RecordLinkService } = require("../relations/record-links");
 
 // Boards synchronized from monday.com are read-only here: their records and schema change only through the sync.
 const readOnly = () => new ApiError(403, "READ_ONLY_BOARD", "This board is synchronized from monday.com and is read-only in JARC.");
@@ -54,6 +55,21 @@ function resourceRoutes({ services, access, features = { personalViews: true, co
   const ctxOf = (req) => authzFor(req, access);
   const out = (req, board, docs) => recordsOut(ctxOf(req), board, docs);
   const withDropped = (body, dropped) => (Object.keys(dropped).length ? { ...body, droppedLinks: dropped } : body);
+  // C3.1-1 the single relationship writer (relations/record-links.js): ONLY while Connect is on AND the record link index check
+  // exists and passed (server.js runs it only while Connect is on) AND the records service has a database connection. Built on
+  // first use, never while Connect is off (with the switch off no Connect key reaches a write: checkLinks refuses it first).
+  // When it is in use, checkLinks only authorizes; the existence / archived checks, the tolerant drop, the cell and the
+  // link index rows happen together in the write's transaction (services/record-service.js). Without it (tests without the
+  // index check) the R6 behaviour is unchanged: checkLinks validates and nothing writes the link index.
+  let linkService = null;
+  const linkWriter = () => {
+    if (!features.connectBoards || !relations || relations.status?.()?.ok !== true || !services?.records?.connection) return null;
+    return (linkService ??= new RecordLinkService({ db: services.records.connection.db, connection: services.records.connection }));
+  };
+  // The dropped counts: from the writer (inside the transaction) when it ran, otherwise from checkLinks.
+  const linking = (links) => ({ links, report: {} });
+  const droppedOf = (checked, linkOpts) => linkOpts.report.dropped || checked.dropped;
+  const itemWrites = (body) => (isObject(body) && Array.isArray(body.items) ? body.items.filter((i) => isObject(i) && isObject(i.values)).map((i) => ({ values: i.values, current: null })) : []);
   // The writes of a body for checkLinks: create paths carry no stored values; update paths the stored values of each record.
   const createWrites = (body) => valuesIn(body).map((values) => ({ values, current: null }));
   const bulkWrites = async (board, body) => {
@@ -161,23 +177,29 @@ function resourceRoutes({ services, access, features = { personalViews: true, co
     const { board } = await access.board(req.actor, boardId(req), "MEMBER");
     writable(board);
     noQuery(req);
-    const { dropped } = await related.checkLinks(ctxOf(req), board, createWrites(req.body), { allowWrite: features.connectBoards, mode: "create" });
-    const [record] = await out(req, board, [await services.records.create(board._id, req.body, req.actor, peopleRule(req))]);
-    send(res, 201, withDropped({ record }, dropped));
+    const linkOpts = linking(linkWriter());
+    const checked = await related.checkLinks(ctxOf(req), board, createWrites(req.body), { allowWrite: features.connectBoards, mode: "create", authorizeOnly: Boolean(linkOpts.links) });
+    const [record] = await out(req, board, [await services.records.create(board._id, req.body, req.actor, peopleRule(req), linkOpts)]);
+    send(res, 201, withDropped({ record }, droppedOf(checked, linkOpts)));
   });
   router.post("/boards/:boardId/records/batch", async (req, res) => {
     const { board } = await access.board(req.actor, boardId(req), "MEMBER");
     writable(board);
     noQuery(req);
-    const { dropped } = await related.checkLinks(ctxOf(req), board, createWrites(req.body), { allowWrite: features.connectBoards, mode: "create" });
-    send(res, 201, withDropped({ items: await out(req, board, await services.records.createMany(board._id, req.body, req.actor, peopleRule(req))) }, dropped));
+    const linkOpts = linking(linkWriter());
+    const checked = await related.checkLinks(ctxOf(req), board, createWrites(req.body), { allowWrite: features.connectBoards, mode: "create", authorizeOnly: Boolean(linkOpts.links) });
+    const items = await out(req, board, await services.records.createMany(board._id, req.body, req.actor, peopleRule(req), linkOpts));
+    send(res, 201, withDropped({ items }, droppedOf(checked, linkOpts)));
   });
   router.patch("/boards/:boardId/records", async (req, res) => {
     const { board } = await access.board(req.actor, boardId(req), "MEMBER");
     writable(board);
     noQuery(req);
-    const { dropped } = await related.checkLinks(ctxOf(req), board, await bulkWrites(board, req.body), { allowWrite: features.connectBoards, mode: "update" });
-    send(res, 200, withDropped({ items: await out(req, board, await services.records.updateMany(board._id, req.body, req.actor, peopleRule(req))) }, dropped));
+    const linkOpts = linking(linkWriter());
+    // With the writer, the stored values come from the write transaction itself (no read of them here).
+    const checked = await related.checkLinks(ctxOf(req), board, linkOpts.links ? itemWrites(req.body) : await bulkWrites(board, req.body), { allowWrite: features.connectBoards, mode: "update", authorizeOnly: Boolean(linkOpts.links) });
+    const items = await out(req, board, await services.records.updateMany(board._id, req.body, req.actor, peopleRule(req), linkOpts));
+    send(res, 200, withDropped({ items }, droppedOf(checked, linkOpts)));
   });
   router.post("/boards/:boardId/records/delete", async (req, res) => {
     const { board } = await access.board(req.actor, boardId(req), "MEMBER");
@@ -258,10 +280,11 @@ function resourceRoutes({ services, access, features = { personalViews: true, co
     const { record } = await access.record(req.actor, recordId(req), "MEMBER");
     const recordBoard = await services.records.board(record.boardId);
     writable(recordBoard);
-    const { dropped } = await related.checkLinks(ctxOf(req), recordBoard, valuesIn(req.body).map((values) => ({ values, current: record.values || {} })), { allowWrite: features.connectBoards, mode: "update" });
+    const linkOpts = linking(linkWriter());
+    const checked = await related.checkLinks(ctxOf(req), recordBoard, valuesIn(req.body).map((values) => ({ values, current: record.values || {} })), { allowWrite: features.connectBoards, mode: "update", authorizeOnly: Boolean(linkOpts.links) });
     noQuery(req);
-    const [updated] = await out(req, recordBoard, [await services.records.update(record._id, req.body, req.actor, peopleRule(req))]);
-    send(res, 200, withDropped({ record: updated }, dropped));
+    const [updated] = await out(req, recordBoard, [await services.records.update(record._id, req.body, req.actor, peopleRule(req), linkOpts)]);
+    send(res, 200, withDropped({ record: updated }, droppedOf(checked, linkOpts)));
   });
   // Connect / Mirror: for up to 200 records of this board (those on screen), the names of their linked records and their
   // mirror values, from linked boards this person may see. ?ids=<recordId>,<recordId>,…

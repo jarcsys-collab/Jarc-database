@@ -47,7 +47,7 @@ describe("Connect deletion cleanup per path (local test MongoDB)", { concurrency
     assert.equal(await versionOf(db, h._id), 1);
   });
 
-  test("row 1, D3: every cell changed by the cascade gets ONE record.updated entry on its own board — IDs only, actor = the deleter", { todo: "D3 / C3.1-4: cascade activity (principle 6) in link-cleanup.js" }, async () => {
+  test("row 1, D3: every cell changed by the cascade gets ONE record.updated entry on its own board — IDs only, actor = the deleter", async () => {
     const { db, connection } = await world.fresh();
     const { host, target } = boards();
     const t = rec(target), h1 = rec(host, { client: [] }), h2 = rec(host, { client: [] });
@@ -66,7 +66,7 @@ describe("Connect deletion cleanup per path (local test MongoDB)", { concurrency
     }
   });
 
-  test("row 1, D2: a repeated cascade (crash-retry shape: a stale row re-read) bumps no version — pulls are filtered by the ID", { todo: "D2: cascade filter must include \"values.<k>\": id (principle 4)" }, async () => {
+  test("row 1, D2: a repeated cascade (crash-retry shape: a stale row re-read) bumps no version — pulls are filtered by the ID", async () => {
     const { db, connection } = await world.fresh();
     const { host, target } = boards();
     const t = rec(target), h = rec(host, { client: [] });
@@ -82,7 +82,7 @@ describe("Connect deletion cleanup per path (local test MongoDB)", { concurrency
     assert.equal(await rowsTo(db, t._id), 0);
   });
 
-  test("row 1, D4: a record linking the deleted ID from two Connect columns is written ONCE (one version bump, one bulkWrite)", { todo: "D4: group rows by fromRecordId → one update per source record" }, async () => {
+  test("row 1, D4: a record linking the deleted ID from two Connect columns is written ONCE (one version bump, one bulkWrite)", async () => {
     const { db, connection } = await world.fresh();
     const { host, target } = boards({ extraConnect: ["billTo"] });
     const t = rec(target), h = rec(host, { client: [], billTo: [] });

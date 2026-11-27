@@ -12,6 +12,8 @@
 //
 // Security (plan 17 §4.6): no route returns a link document; a row is never evidence of access.
 const { ObjectId } = require("mongodb");
+const { activityEntry } = require("../services/shared");
+const { ApiError } = require("../middleware/errors");
 
 const COLLECTION = "recordLinks";
 const SAFE_KEY_PATTERN = "^[A-Za-z0-9_-]{1,100}$";
@@ -44,7 +46,15 @@ const INDEXES = Object.freeze([
   { name: "to_board", key: { toBoardId: 1, _id: 1 } },
   { name: "from_board_column", key: { fromBoardId: 1, columnKey: 1, _id: 1 } }
 ]);
-const BOUNDS = Object.freeze({ cascade: 2000, batch: 500, reconcileBatch: 200 });
+// write: link row operations (added + removed links) one request may cause (doc 25 §4 Bounds; beyond → 400, nothing written).
+// writeIds: distinct linked IDs one request may name (the guard / liveness reads stay bounded; same as LIMITS.writeIds).
+const BOUNDS = Object.freeze({ cascade: 2000, batch: 500, reconcileBatch: 200, write: 2000, writeIds: 10000 });
+
+// G4 SEAM (doc 25 §20 / §22.3, R4 is not on this branch): every relationship write runs through gate.onBoard(boardId, fn). When R4
+// merges, the gate becomes R4's per-board queue (onBoardQueue) and its fenced update helper, so Connect writes line up with the
+// counted writes on that board and respect the conversion fence. Until then it is a pass-through (no behaviour of its own).
+// Connect is never convertible (board-schema-service.js) and not a counted column, so the fence can never refuse a Connect key.
+const DIRECT_GATE = Object.freeze({ kind: "direct", onBoard: (_boardId, fn) => fn() });
 
 // Canonical JSON (sorted keys) so a validator read back from the server compares equal regardless of key order.
 const canon = (v) => (Array.isArray(v) ? v.map(canon) : v && typeof v === "object" && !(v instanceof Date) ? Object.fromEntries(Object.keys(v).sort().map((k) => [k, canon(v[k])])) : v);
@@ -104,7 +114,8 @@ const MAX_PER_CELL = 100; // domain/board-schema.js MAX_MULTI_VALUES (single: 1)
 const oid = (v) => (v instanceof ObjectId ? v : new ObjectId(String(v)));
 const hexOf = (v) => (typeof v === "string" ? v : v?.toHexString?.());
 const idsIn = (cell) => (Array.isArray(cell) ? [...new Set(cell.filter((id) => typeof id === "string" && HEX.test(id)))] : []);
-const failure = (status, code, message) => Object.assign(new Error(message), { status, code });
+// ApiError (status, code, message) so the routes answer with the same error shape as every other refusal.
+const failure = (status, code, message) => new ApiError(status, code, message);
 const connectColumn = (board, key) => (board.columns || []).find((c) => c.key === key && c.type === "connect" && HEX.test(String(c.link?.boardId || "")));
 const noTransactions = () => failure(503, "RELATIONS_UNAVAILABLE", "Link writes need MongoDB transactions.");
 
@@ -123,15 +134,85 @@ async function guardRecords(records, boardId, ids, session) {
   const there = await records.find({ _id: { $in: ids.map(oid) }, boardId: oid(boardId) }, { session, projection: { _id: 1, archived: 1 } }).toArray();
   return { ok: false, missing: ids.length - there.length, archived: there.filter((d) => d.archived === true).length };
 }
-const guardError = (g) => (g.missing ? failure(400, "VALIDATION_ERROR", "A linked record isn't on the linked board (deleted or moved).") : failure(400, "VALIDATION_ERROR", "An archived record can't be linked."));
+const guardError = (g, column = null) => {
+  const name = column ? `"${String(column.label || column.key).slice(0, 60)}" ` : "";
+  return g.missing ? failure(400, "VALIDATION_ERROR", name ? `${name}links a record that isn't on the linked board.` : "A linked record isn't on the linked board (deleted or moved).") : failure(400, "VALIDATION_ERROR", name ? `${name}can't link an archived record.` : "An archived record can't be linked.");
+};
+const has = (o, k) => Boolean(o) && typeof o === "object" && Object.prototype.hasOwnProperty.call(o, k);
+const connectColumns = (board) => (board.columns || []).filter((c) => c.type === "connect" && HEX.test(String(c.link?.boardId || "")));
+// Activity entries for link changes and cascades: IDs only (relation-guard.activityOut redacts them on read like any Connect edit).
+const linkEntry = ({ workspaceId, boardId, recordId, actor, changes, summary = "", now }) => {
+  const entry = activityEntry({ workspaceId: workspaceId ?? null, boardId: oid(boardId), recordId: oid(recordId), actorUserId: actor?.userId ?? null, actorName: actor?.displayName ?? null, action: "record.updated", entityType: "record", entityId: oid(recordId), changes, summary, now });
+  entry.loggedAt = now;
+  return entry;
+};
 
 // The single writer and the maintenance operations. connection: MongoConnection (withTransaction) or null (no transactions:
 // reads and reports only; every write refuses with 503, because the link guard needs a transaction).
 // activities: optional activities collection (default db.collection("activities")) for the two-way entries.
 class RecordLinkService {
-  constructor({ db, connection = null, now = () => new Date(), pause = null }) { this.db = db; this.connection = connection; this.links = db.collection(COLLECTION); this.records = db.collection("records"); this.activities = db.collection("activities"); this.now = now; this.pause = pause; }
+  // gate: the G4 seam (DIRECT_GATE until R4; see above).
+  constructor({ db, connection = null, now = () => new Date(), pause = null, gate = DIRECT_GATE }) { this.db = db; this.connection = connection; this.links = db.collection(COLLECTION); this.records = db.collection("records"); this.activities = db.collection("activities"); this.now = now; this.pause = pause; this.gate = gate; }
   // Test seam: an awaited hook between the steps of a write (concurrency tests widen the race window with it).
   async step(name) { if (this.pause) await this.pause(name); }
+  // Runs a relationship write for one host board through the G4 gate (the R4 per-board queue + fence once merged).
+  onBoard(boardId, fn) { return this.gate.onBoard(hexOf(oid(boardId)), fn); }
+
+  // Whether a record write needs this writer: on update paths, any values object carrying a Connect key of the board (whatever
+  // the value: clearing removes rows); on create paths (create: true) only a non-empty Connect value — a new record's defaults
+  // ("" / null / []) link nothing, so such a create stays exactly as before (no transaction, no link index access; D-C-2).
+  touches(board, valueSets, { create = false } = {}) {
+    const keys = connectColumns(board).map((c) => c.key);
+    return keys.length > 0 && valueSets.some((v) => keys.some((k) => has(v, k) && (!create || (Array.isArray(v[k]) && v[k].length > 0))));
+  }
+
+  // C3.1-1 THE single relationship writer, step 1 of 2, INSIDE the caller's write transaction (session required):
+  //   writes: [{ recordId, values, current }] — values: the values object about to be written (its Connect keys are rewritten in
+  //   place to the value that will be stored); current: the record's STORED values read in this same session (null on create).
+  // (1) validation (Connect column, distinct lowercase 24-hex, ≤ 1 single / ≤ 100 multiple, no self link) and the bounds (≤
+  // BOUNDS.write added + removed links, ≤ BOUNDS.writeIds distinct IDs), (2) every NEWLY added ID is guarded on its linked board
+  // (guardRecords: a conditional write, so a concurrent delete / archive conflicts instead of slipping past a read — the TOCTOU
+  // fix), (3) stored IDs that no longer exist on the linked board are dropped (tolerant write) and counted.
+  // Authorization (host record.editValues + linked board.view) is the caller's (routes, AuthzContext), done BEFORE this.
+  // → { dropped: { [connectKey]: count }, ops }. Step 2 is syncRecords(board, docsAfterTheWrite, { session }).
+  async stageCells(board, writes, { session } = {}) {
+    if (!session) throw noTransactions();
+    const touched = connectColumns(board).filter((c) => writes.some((w) => has(w.values, c.key)));
+    const dropped = {};
+    if (!touched.length) return { dropped, ops: 0 };
+    const added = new Map(), kept = new Map(), firstColumn = new Map(); // target hex → Set(ids) / the first column linking it
+    let ops = 0;
+    for (const w of writes) for (const c of touched) {
+      if (!has(w.values, c.key)) continue;
+      const v = w.values[c.key], target = String(c.link.boardId);
+      const stored = new Set(idsIn(w.current?.[c.key]));
+      if (v === null || v === "") { ops += stored.size; continue; } // cleared (stored as sent)
+      if (!Array.isArray(v) || v.some((id) => typeof id !== "string" || !HEX.test(id)) || new Set(v).size !== v.length) throw failure(400, "VALIDATION_ERROR", "Links must be a list of distinct record IDs.");
+      if (v.length > (c.multiple ? MAX_PER_CELL : 1)) throw failure(400, "VALIDATION_ERROR", c.multiple ? "Too many linked records." : "This column links only one record.");
+      if (w.recordId && v.includes(hexOf(oid(w.recordId)))) throw failure(400, "VALIDATION_ERROR", "A record can't link to itself.");
+      if (!firstColumn.has(target)) firstColumn.set(target, c);
+      for (const id of v) { const into = stored.has(id) ? kept : added; if (!into.has(target)) into.set(target, new Set()); into.get(target).add(id); }
+      ops += v.filter((id) => !stored.has(id)).length + [...stored].filter((id) => !v.includes(id)).length;
+    }
+    if (ops > BOUNDS.write) throw failure(400, "VALIDATION_ERROR", `At most ${BOUNDS.write} links can be added or removed at once.`);
+    const distinct = [...new Set([...added, ...kept].map(([t]) => t))].reduce((n, t) => n + new Set([...(added.get(t) || []), ...(kept.get(t) || [])]).size, 0);
+    if (distinct > BOUNDS.writeIds) throw failure(400, "VALIDATION_ERROR", `At most ${BOUNDS.writeIds} linked records can be written at once.`);
+    await this.step("before-guard");
+    for (const [target, ids] of added) {
+      const g = await guardRecords(this.records, target, [...ids], session);
+      if (!g.ok) throw guardError(g, firstColumn.get(target));
+    }
+    const live = new Map();
+    for (const [target, ids] of kept) live.set(target, new Set((await this.records.find({ _id: { $in: [...ids].map(oid) }, boardId: oid(target) }, { session, projection: { _id: 1 } }).toArray()).map((d) => hexOf(d._id))));
+    for (const w of writes) for (const c of touched) {
+      const v = w.values?.[c.key];
+      if (!Array.isArray(v)) continue;
+      const stored = new Set(idsIn(w.current?.[c.key])), alive = live.get(String(c.link.boardId)) || new Set();
+      const value = v.filter((id) => !stored.has(id) || alive.has(id));
+      if (value.length !== v.length) { dropped[c.key] = (dropped[c.key] || 0) + (v.length - value.length); w.values[c.key] = value; }
+    }
+    return { dropped, ops };
+  }
 
   // The rows a record's Connect cells imply.
   desired(board, record, origin = "cell") {
@@ -149,19 +230,26 @@ class RecordLinkService {
 
   // Makes the rows of ONE record equal to its cells (idempotent: unique upserts with $setOnInsert, deletes of extras). A row from
   // another board, or pointing at a board other than the column's linked board, is an extra too (integrity).
-  async syncRecord(board, record, { session, origin = "cell" } = {}) {
-    const want = this.desired(board, record, origin);
-    const keys = new Set(want.map((r) => `${r.columnKey}|${hexOf(r.toRecordId)}|${hexOf(r.toBoardId)}`));
+  async syncRecord(board, record, options = {}) { return this.syncRecords(board, [record], options); }
+
+  // The same for a batch of records of ONE board, in two round trips whatever the size (D4: no per-record loop): one read of their
+  // rows (uniq_link prefix fromRecordId) and one ordered bulkWrite. Rows already right are untouched ($setOnInsert upserts).
+  async syncRecords(board, records, { session, origin = "cell" } = {}) {
+    if (!records.length) return { upserted: 0, deleted: 0 };
     const connectKeys = (board.columns || []).filter((c) => c.type === "connect").map((c) => c.key);
-    const have = await this.links.find({ fromRecordId: oid(record._id) }, { session, projection: { _id: 1, fromBoardId: 1, columnKey: 1, toBoardId: 1, toRecordId: 1, pairId: 1 } }).toArray();
-    const extra = have.filter((r) => !connectKeys.includes(r.columnKey) || hexOf(r.fromBoardId) !== hexOf(board._id) || !keys.has(`${r.columnKey}|${hexOf(r.toRecordId)}|${hexOf(r.toBoardId)}`));
+    const want = records.flatMap((record) => this.desired(board, record, origin));
+    const keys = new Set(want.map((r) => `${hexOf(r.fromRecordId)}|${r.columnKey}|${hexOf(r.toRecordId)}|${hexOf(r.toBoardId)}`));
+    const have = await this.links.find({ fromRecordId: { $in: records.map((r) => oid(r._id)) } }, { session, projection: { _id: 1, fromRecordId: 1, fromBoardId: 1, columnKey: 1, toBoardId: 1, toRecordId: 1, pairId: 1 } }).toArray();
+    const extra = have.filter((r) => !connectKeys.includes(r.columnKey) || hexOf(r.fromBoardId) !== hexOf(board._id) || !keys.has(`${hexOf(r.fromRecordId)}|${r.columnKey}|${hexOf(r.toRecordId)}|${hexOf(r.toBoardId)}`));
+    const present = new Set(have.filter((r) => !extra.includes(r)).map((r) => `${hexOf(r.fromRecordId)}|${r.columnKey}|${hexOf(r.toRecordId)}|${hexOf(r.toBoardId)}`));
+    const missing = want.filter((r) => !present.has(`${hexOf(r.fromRecordId)}|${r.columnKey}|${hexOf(r.toRecordId)}|${hexOf(r.toBoardId)}`));
     // Extras first: a wrong-board row holds the unique key its correct replacement needs.
     const ops = [
       ...(extra.length ? [{ deleteMany: { filter: { _id: { $in: extra.map((r) => r._id) } } } }] : []),
-      ...want.map((r) => ({ updateOne: { filter: { fromRecordId: r.fromRecordId, columnKey: r.columnKey, toRecordId: r.toRecordId }, update: { $setOnInsert: r }, upsert: true } }))
+      ...missing.map((r) => ({ updateOne: { filter: { fromRecordId: r.fromRecordId, columnKey: r.columnKey, toRecordId: r.toRecordId }, update: { $setOnInsert: r }, upsert: true } }))
     ];
     if (ops.length) await this.links.bulkWrite(ops, { session, ordered: true });
-    return { upserted: want.length, deleted: extra.length };
+    return { upserted: missing.length, deleted: extra.length };
   }
 
   async run(fn) { return this.connection ? this.connection.withTransaction(fn) : fn(undefined); }
@@ -173,32 +261,31 @@ class RecordLinkService {
   // board (guardRecords: exists there and isn't archived, as a conflicting write), (4) stored ids that no longer exist on the
   // linked board are dropped (tolerant write, reported), (5) the cell ($set + $inc version, matched on version) and (6) its rows.
   // Authorization (host record.editValues + linked board.view) stays with the caller (routes, through the AuthzContext).
-  // → { record, dropped }
-  async setLinks(board, recordId, columnKey, ids, expectedVersion) {
+  // One cell through the same stageCells / syncRecords steps the record service uses, plus (when an actor is given) its activity
+  // entry (IDs only) in the same transaction. → { record, dropped }
+  async setLinks(board, recordId, columnKey, ids, expectedVersion, { actor = null } = {}) {
     const column = connectColumn(board, columnKey);
     if (!column) throw failure(400, "VALIDATION_ERROR", "Not a Connect column of this board.");
     if (!Array.isArray(ids) || ids.some((id) => typeof id !== "string" || !HEX.test(id)) || new Set(ids).size !== ids.length) throw failure(400, "VALIDATION_ERROR", "Links must be a list of distinct record IDs.");
     if (ids.length > (column.multiple ? MAX_PER_CELL : 1)) throw failure(400, "VALIDATION_ERROR", column.multiple ? "Too many linked records." : "This column links only one record.");
     if (ids.includes(hexOf(oid(recordId)))) throw failure(400, "VALIDATION_ERROR", "A record can't link to itself.");
-    const target = String(column.link.boardId);
-    return this.write(async (session) => {
-      const current = await this.records.findOne({ _id: oid(recordId), boardId: oid(board._id) }, { session, projection: { _id: 1, version: 1, [`values.${columnKey}`]: 1 } });
+    return this.onBoard(board._id, () => this.write(async (session) => {
+      const current = await this.records.findOne({ _id: oid(recordId), boardId: oid(board._id) }, { session, projection: { _id: 1, version: 1, workspaceId: 1, [`values.${columnKey}`]: 1 } });
       if (!current) throw failure(404, "NOT_FOUND", "The record no longer exists.");
       if (current.version !== expectedVersion) throw failure(409, "CONFLICT", "The record was changed by someone else.");
-      const stored = new Set(idsIn(current.values?.[columnKey]));
-      const added = ids.filter((id) => !stored.has(id)), kept = ids.filter((id) => stored.has(id));
-      await this.step("before-guard");
-      const g = await guardRecords(this.records, target, added, session);
-      if (!g.ok) throw guardError(g);
-      const live = kept.length ? new Set((await this.records.find({ _id: { $in: kept.map(oid) }, boardId: oid(target) }, { session, projection: { _id: 1 } }).toArray()).map((d) => hexOf(d._id))) : new Set();
-      const value = ids.filter((id) => !stored.has(id) || live.has(id));
+      const values = { [columnKey]: [...ids] };
+      await this.stageCells({ ...board, columns: [column] }, [{ recordId, values, current: current.values || {} }], { session });
+      const value = values[columnKey];
       await this.step("before-write");
-      const after = await this.records.findOneAndUpdate({ _id: oid(recordId), boardId: oid(board._id), version: expectedVersion }, { $set: { [`values.${columnKey}`]: value, updatedAt: this.now() }, $inc: { version: 1 } }, { session, returnDocument: "after" });
+      const now = this.now();
+      const after = await this.records.findOneAndUpdate({ _id: oid(recordId), boardId: oid(board._id), version: expectedVersion }, { $set: { [`values.${columnKey}`]: value, updatedAt: now }, $inc: { version: 1 } }, { session, returnDocument: "after" });
       const doc = after && after.value !== undefined && !after._id ? after.value : after; // driver 5/6 shapes
       if (!doc) throw failure(409, "CONFLICT", "The record was changed by someone else.");
       await this.syncRecord(board, doc, { session });
+      const before = idsIn(current.values?.[columnKey]);
+      if (actor && JSON.stringify(before) !== JSON.stringify(value)) await this.activities.insertOne(linkEntry({ workspaceId: board.workspaceId ?? current.workspaceId, boardId: board._id, recordId, actor, changes: [{ field: `values.${columnKey}`, from: before, to: value }], now }), { session });
       return { record: doc, dropped: ids.length - value.length };
-    });
+    }));
   }
 
   // C3.2 prototype (NOT reachable from any route; two-way stays off): a two-way pair. Both cells, both rows (one per direction,
@@ -322,25 +409,54 @@ class RecordLinkService {
 
   // Record deleted (already, by the caller): its own rows go; links TO it are pulled from the source cells (≤ BOUNDS.cascade in
   // this call; beyond that the caller schedules a paced sweep) and their rows go, in one transaction.
-  async onRecordDeleted(recordId) { return this.write((session) => this.cascade(recordId, session)); }
+  // actor: { userId, displayName } of the person deleting, for the cascade's activity entries.
+  async onRecordDeleted(recordId, { actor = null } = {}) { return this.write((session) => this.cascade(recordId, session, { actor })); }
 
   // The record delete AND its cascade in ONE transaction (the L2 wiring target for RSV.delete / deleteMany): a link save racing
   // it either commits first (the cascade, reading after it, pulls it) or loses the guard write (refused). boardId scopes it.
-  async deleteRecord(boardId, recordId, { expectedVersion } = {}) {
+  // NOT wired to any route yet (C3.1-4).
+  async deleteRecord(boardId, recordId, { expectedVersion, actor = null } = {}) {
     return this.write(async (session) => {
       const res = await this.records.deleteOne({ _id: oid(recordId), boardId: oid(boardId), ...(expectedVersion === undefined ? {} : { version: expectedVersion }) }, { session });
       if (res.deletedCount !== 1) throw failure(404, "NOT_FOUND", "The record no longer exists or was changed.");
-      return this.cascade(recordId, session);
+      return this.cascade(recordId, session, { actor });
     });
   }
 
-  async cascade(recordId, session) {
+  // Inside the caller's transaction: the deleted record's own rows go; links TO it (≤ BOUNDS.cascade rows) are pulled from the
+  // source cells and their rows go. Doc 25 §19.2:
+  //   D2 each pull is filtered by the ID ("values.<k>": id), so a repeat (a stale row re-read after a crash) matches nothing and
+  //      bumps no version;
+  //   D3 every source record changed gets ONE record.updated entry on its own board (IDs only, actor = the deleter,
+  //      summary "Linked record deleted"), in the same transaction;
+  //   D4 rows are grouped by source record: one read of those records and ONE unordered bulkWrite with one update per record
+  //      ($pull on every affected key, one $inc), never an updateOne per row.
+  // → { own, pulled (inbound rows handled), more (beyond the bound: the caller schedules the sweep, C3.1-4) }
+  async cascade(recordId, session, { actor = null } = {}) {
+    const id = hexOf(oid(recordId));
     const own = await this.links.deleteMany({ fromRecordId: oid(recordId) }, { session });
     const inbound = await this.links.find({ toRecordId: oid(recordId) }, { session, limit: BOUNDS.cascade + 1, projection: { _id: 1, fromRecordId: 1, fromBoardId: 1, columnKey: 1 } }).toArray();
-    const now = inbound.slice(0, BOUNDS.cascade);
-    for (const r of now) await this.records.updateOne({ _id: r.fromRecordId, boardId: r.fromBoardId }, { $pull: { [`values.${r.columnKey}`]: hexOf(recordId) }, $inc: { version: 1 } }, { session });
-    if (now.length) await this.links.deleteMany({ _id: { $in: now.map((r) => r._id) } }, { session });
-    return { own: own.deletedCount, pulled: now.length, more: inbound.length > BOUNDS.cascade };
+    const rows = inbound.slice(0, BOUNDS.cascade);
+    if (rows.length) {
+      const bySource = new Map(); // fromRecordId hex → { boardId, keys }
+      for (const r of rows) { const k = hexOf(r.fromRecordId); const s = bySource.get(k) || { boardId: r.fromBoardId, keys: new Set() }; s.keys.add(r.columnKey); bySource.set(k, s); }
+      const fields = { _id: 1, boardId: 1, workspaceId: 1 };
+      for (const s of bySource.values()) for (const key of s.keys) fields[`values.${key}`] = 1;
+      const sources = await this.records.find({ _id: { $in: [...bySource.keys()].map(oid) } }, { session, projection: fields }).toArray();
+      const now = this.now(), ops = [], entries = [];
+      for (const doc of sources) {
+        const s = bySource.get(hexOf(doc._id));
+        if (!s || hexOf(doc.boardId) !== hexOf(s.boardId)) continue; // a row naming the wrong board never edits a cell
+        const keys = [...s.keys].filter((k) => idsIn(doc.values?.[k]).includes(id)).sort();
+        if (!keys.length) continue; // already pulled (D2)
+        ops.push({ updateOne: { filter: { _id: doc._id, boardId: s.boardId, $or: keys.map((k) => ({ [`values.${k}`]: id })) }, update: { $pull: Object.fromEntries(keys.map((k) => [`values.${k}`, id])), $inc: { version: 1 }, $set: { updatedAt: now } } } });
+        entries.push(linkEntry({ workspaceId: doc.workspaceId, boardId: doc.boardId, recordId: doc._id, actor, changes: keys.map((k) => { const cell = Array.isArray(doc.values?.[k]) ? doc.values[k] : []; return { field: `values.${k}`, from: cell, to: cell.filter((x) => x !== id) }; }), summary: "Linked record deleted", now }));
+      }
+      if (ops.length) await this.records.bulkWrite(ops, { session, ordered: false });
+      await this.links.deleteMany({ _id: { $in: rows.map((r) => r._id) } }, { session });
+      if (entries.length) await this.activities.insertMany(entries, { session });
+    }
+    return { own: own.deletedCount, pulled: rows.length, more: inbound.length > BOUNDS.cascade };
   }
 
   // Board deleted: its outgoing rows (from_board_column prefix) and the rows pointing at it (to_board), paced in batches by _id.
@@ -369,4 +485,4 @@ class RecordLinkService {
   }
 }
 
-module.exports = { COLLECTION, VALIDATOR, VALIDATION, INDEXES, BOUNDS, sameDefinition: same, checkRecordLinks, ensureRecordLinks, RecordLinkStatus, RecordLinkService };
+module.exports = { COLLECTION, VALIDATOR, VALIDATION, INDEXES, BOUNDS, DIRECT_GATE, sameDefinition: same, checkRecordLinks, ensureRecordLinks, RecordLinkStatus, RecordLinkService };
