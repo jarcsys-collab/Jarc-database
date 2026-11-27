@@ -307,7 +307,8 @@ describe("C3.1-1 single relationship writer: dual-write on real MongoDB", { conc
   // ---- Static: one writer ----------------------------------------------------------------------------------------------------------
   test("single writer: only relations/record-links.js names the collection; every record write path stages then syncs through it", () => {
     const files = fs.readdirSync(SRC, { recursive: true }).map(String).filter((f) => f.endsWith(".js"));
-    const naming = files.filter((f) => fs.readFileSync(path.join(SRC, f), "utf8").includes(COLLECTION)).map((f) => f.split(path.sep).join("/"));
+    // The collection NAME as a string literal (services hold a `recordLinks` service property since C3.1-4).
+    const naming = files.filter((f) => new RegExp(`["'\x60]${COLLECTION}["'\x60]`).test(fs.readFileSync(path.join(SRC, f), "utf8"))).map((f) => f.split(path.sep).join("/"));
     assert.deepEqual(naming, ["relations/record-links.js"]);
     const rs = fs.readFileSync(path.join(SRC, "services", "record-service.js"), "utf8");
     assert.equal((rs.match(/links\.stageCells\(/g) || []).length, 4, "create, update, createMany, updateMany");

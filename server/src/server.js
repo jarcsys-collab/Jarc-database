@@ -11,6 +11,7 @@ const { MemoryStateRepository } = require("./repositories/memory-state-repositor
 const { MongoConnection, redact } = require("./db/connection");
 const { ensureDatabase } = require("./db/bootstrap");
 const { checkRecordLinks, RecordLinkStatus } = require("./relations/record-links");
+const { checkRecordLinkCleanups } = require("./relations/link-cleanup");
 const { createDataLayer } = require("./data-layer");
 const { ensureDevelopmentActor } = require("./context/dev-actor");
 const { createEntraVerifier } = require("./auth/entra-token");
@@ -31,8 +32,10 @@ async function main() {
     // Record link index (prototype, Column System plan 17 §4): only while Connect / Mirror are switched on. Missing or inconsistent →
     // Connect / Mirror fail CLOSED (read-only, unresolved) and the rest of JARC serves normally; startup never stops for it.
     // CHECK ONLY: startup never creates the collection or its indexes (that is scripts/record-links-collection.js, run on approval).
+    // C3.1-4: the check covers the cleanup-job collection too (recordLinkCleanups); jobs are queued only when it is ready.
     if (config.features.connectBoards) {
-      const check = await checkRecordLinks(connection.db);
+      const links = await checkRecordLinks(connection.db), jobs = await checkRecordLinkCleanups(connection.db);
+      const check = { ok: links.ok && jobs.ok, reason: links.ok ? jobs.reason : links.reason, jobs: jobs.ok };
       relations = new RecordLinkStatus(check);
       if (check.ok) console.log("Record link index ready (checked, nothing created).");
       else console.warn(`Record link index NOT ready (${check.reason}): Connect and Mirror columns are read-only. Startup creates nothing; run scripts/record-links-collection.js --apply (approval required), then restart.`);
@@ -78,6 +81,11 @@ async function main() {
   // never every record), repeated every 10 minutes; search uses the records until it has finished.
   dataLayer?.searchIndex.start();
 
+  // Connect deletion cleanup worker (doc 25 §19.3 / §22): only while JARC_FEATURE_CONNECT_BOARDS is on (createApp attached the service);
+  // one job and one batch at a time on this instance, waiting while readiness is off; stopped between batches on shutdown.
+  const cleanupWorker = app.locals.recordLinks || null;
+  cleanupWorker?.startCleanupWorker({ logger: console });
+
   // Files: remove interrupted uploads and files left behind by deletions, shortly after start and every 15 minutes.
   const files = dataLayer?.services.files;
   const sweep = files ? setInterval(() => files.sweep(), 15 * 60 * 1000) : null;
@@ -99,7 +107,7 @@ async function main() {
 
   let stopping = false;
   const shutdown = () => {
-    clearInterval(sweep); clearTimeout(firstSweep); integrationWorker?.stop(); dataLayer?.services.importJobs.stopWorker(); midAttachments?.stopWorker();
+    clearInterval(sweep); clearTimeout(firstSweep); integrationWorker?.stop(); dataLayer?.services.importJobs.stopWorker(); midAttachments?.stopWorker(); cleanupWorker?.stopCleanupWorker().catch(() => {});
     app.locals.realtime?.closeAll(); // open live-update streams would otherwise keep the server from closing
     if (stopping) return;
     stopping = true;

@@ -1,7 +1,7 @@
 // Connect deletion paths (doc 25 finding 5, §6): EVERY code path that deletes records, boards, workspaces or Connect columns is
 // listed here with what must happen to Connect cells / recordLinks rows. Today (Connect off in production, recordLinks not
 // written by any route) nothing is cascaded: readers ignore dangling IDs, tolerant writes drop them and report droppedLinks.
-// The cascades are C3.1-4 (required before Connect activation); their tests are prepared as todo below, and the real-Mongo
+// The cascades are C3.1-4 (required before Connect activation); wired through RecordLinkService (route-level proofs in connect-deletion-route-wiring.test.js), and the real-Mongo
 // building blocks (RecordLinkService.deleteRecord / cascade / onBoardDeleted / onColumnDeleted) are proven in
 // record-links-real-mongo / record-links-concurrency. A NEW deletion call site anywhere in server/src fails this test until it is
 // classified here. Static scan only (no database).
@@ -69,11 +69,10 @@ describe("Connect: every record / board / workspace / column deletion path is cl
     assert.equal(ROUTE_PATHS.length, 4);
   });
 
-  // Prepared for C3.1-4 (required before Connect activation; wiring is gated on JARC_FEATURE_CONNECT_BOARDS + a ready index):
-  test.todo("DELETE /records/:id: the deleted record's ID is pulled from every source cell and its rows go, in the delete transaction (activity IDs only, SSE per source board)");
-  test.todo("POST /boards/:id/records/delete (bulk, group delete with records, move originals): the same cascade for every deleted ID; > 2,000 inbound → paced job, resumable");
-  test.todo("DELETE /boards/:id and DELETE /workspaces/:id: onBoardDeleted for each board (from + to rows); source cells keep the IDs and /related reports `broken`");
-  test.todo("DELETE /boards/:id/columns/:key on a Connect column: onColumnDeleted; the retired column's activity stays redacted");
-  test.todo("POST /imports/:id/remove-board and the monday rollback: per-batch cascade for inbound links, then the board sweep");
-  test.todo("reconcile --verify reports 0 after every path above under concurrent link saves (real Mongo)");
+  // C3.1-4: the six route-level statements prepared here are real tests now in connect-deletion-route-wiring.test.js (real app,
+  // switch on and off, command-monitored) and connect-deletion-concurrency.test.js (the races).
+  test("the route-level deletion proofs exist (connect-deletion-route-wiring.test.js)", () => {
+    const text = fs.readFileSync(path.join(__dirname, "connect-deletion-route-wiring.test.js"), "utf8");
+    for (const route of ["DELETE /records/:id", "POST /boards/:id/records/delete", "DELETE /boards/:id and DELETE /workspaces/:id", "DELETE /boards/:id/columns/:key", "POST /imports/:id/remove-board and the monday rollback", "reconcile --verify reports 0 after every path above"]) assert.ok(text.includes(route), route);
+  });
 });

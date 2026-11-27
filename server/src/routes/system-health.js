@@ -154,7 +154,9 @@ function viewerView(full) {
 // plus scope: "admin"); a listed viewer gets viewerView (scope: "viewer"); Activity History stays JARC administrators only.
 // fabricHealth: FabricIndexHealth (src/fabric/health.js) while Fabric Data is on, else null (no "fabric" part).
 // canSeeFabricDetail(actor): a Fabric reader (detailedView); anyone else gets generalView (healthy | degraded | unavailable).
-function systemHealthRoutes({ dataLayer, access, environment, version, monitor = defaultMonitor, canManageDrive = () => false, enabled = {}, viewerObjectIds = [], tenantId = null, fabricHealth = null, canSeeFabricDetail = () => false }) {
+// recordLinks: the RecordLinkService while JARC_FEATURE_CONNECT_BOARDS is on, else null (no relationCleanup part at all). Its summary
+// (doc 25 §21: counts, words, ages and cleanup job IDs only) is for JARC administrators only: viewerView leaves it out.
+function systemHealthRoutes({ dataLayer, access, environment, version, monitor = defaultMonitor, canManageDrive = () => false, enabled = {}, viewerObjectIds = [], tenantId = null, fabricHealth = null, canSeeFabricDetail = () => false, recordLinks = null }) {
   const router = express.Router();
   const send = (res, body) => res.status(200).set("Cache-Control", "no-store").json(body);
   const admin = (req) => access.requireSystemAdmin(req.actor);
@@ -166,14 +168,15 @@ function systemHealthRoutes({ dataLayer, access, environment, version, monitor =
     allowOnly(req.query, [], "the query");
     const db = connection.db;
     const memory = process.memoryUsage();
-    const [pingMs, monday, drive, mid, imports, integrationJobs, fabricRaw] = await Promise.all([
+    const [pingMs, monday, drive, mid, imports, integrationJobs, fabricRaw, relationCleanup] = await Promise.all([
       connection.pingMs(),
       part(async () => (services.integration ? summariseMonday(await services.integration.status(req.actor)) : null)),
       part(async () => (services.googleDrive ? summariseDrive(await services.googleDrive.status({ canManage: viewer ? false : canManageDrive(req.actor) })) : null)),
       part(async () => (!viewer && services.midAttachments && canManageDrive(req.actor) ? midRuns(db) : null)),
       part(async () => (enabled.spreadsheetImports ? importSummary(db) : null)),
       part(async () => jobSummary(repos.integrations)),
-      part(async () => (fabricHealth ? fabricHealth.snapshot() : null))
+      part(async () => (fabricHealth ? fabricHealth.snapshot() : null)),
+      part(async () => (!viewer && recordLinks ? recordLinks.healthSummary() : null))
     ]);
     let fabric = null;
     if (fabricHealth) { let detail = false; try { detail = canSeeFabricDetail(req.actor) === true; } catch { detail = false; } fabric = detail ? detailedView(fabricRaw, { admin: !viewer }) : generalView(fabricRaw); }
@@ -192,7 +195,7 @@ function systemHealthRoutes({ dataLayer, access, environment, version, monitor =
         monday: { ...(monday || { enabled: false }), activity: snap.integrations.monday || null },
         googleDrive: { ...(drive || { enabled: false }), activity: snap.integrations["google-drive"] || null }
       },
-      jobs: { integration: integrationJobs, imports, midAttachments: mid, searchIndex: search ? { mode: search.mode, ready: Boolean(search.ready) } : null, recentFailures: snap.jobFailures },
+      jobs: { integration: integrationJobs, imports, midAttachments: mid, searchIndex: search ? { mode: search.mode, ready: Boolean(search.ready) } : null, recentFailures: snap.jobFailures, ...(recordLinks && !viewer ? { relationCleanup } : {}) },
       fabric
     };
     send(res, viewer ? viewerView(full) : full);

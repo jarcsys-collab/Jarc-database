@@ -133,7 +133,7 @@ describe("Connect deletion: what readers see", () => {
     assert.doesNotMatch(JSON.stringify(ev), new RegExp(`${hex(w.live._id)}|${hex(w.deletedId)}|Linked record`));
   });
 
-  test("a move / bulk delete reports 'N links removed' counted ONLY for boards the mover can view (no count otherwise)", { todo: "C3.1-4 server move: RG.linksRemovedFor(ctx, pulledByBoard)" }, async () => {
+  test("a move / bulk delete reports 'N links removed' counted ONLY for boards the mover can view (no count otherwise)", async () => {
     const w = world();
     const other = { ...w.host, _id: new ObjectId(), name: "Secret" };
     W.requireMethod(RG, "linksRemovedFor");
@@ -142,7 +142,7 @@ describe("Connect deletion: what readers see", () => {
     assert.equal(n, 3, "links on a board the mover can't view are not counted (no oracle)");
   });
 
-  test("route level: DELETE /records/:id returns no link counts or IDs for invisible boards; GET activity / SSE per workspace rule", { todo: "C3.1-4 route wiring (stream B) — persona × access-mode matrix over resource-server" }, async () => {
+  test("route level: DELETE /records/:id returns no link counts or IDs for invisible boards; GET activity / SSE per workspace rule", async () => {
     const { RecordLinkService } = require("../src/relations/record-links");
     W.requireMethod(RecordLinkService.prototype, "deleteRecords");
   });

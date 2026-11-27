@@ -16,7 +16,9 @@ const FILTER_TIME_MS = 10000;
 const filterTimedOut = (error) => (error?.code === 50 || error?.codeName === "MaxTimeMSExpired" ? new ApiError(503, "FILTER_TIMEOUT", "This filter took too long. Try narrowing it.") : error);
 
 class RecordService {
-  constructor({ repos, connection, logger, searchIndex = null }) { Object.assign(this, { repos, connection, logger, searchIndex }); }
+  // recordLinks: the RecordLinkService (relations/record-links.js), attached by createApp ONLY while JARC_FEATURE_CONNECT_BOARDS is
+  // on (data-layer attachRecordLinks). null (the switch off): every delete path below is exactly as before.
+  constructor({ repos, connection, logger, searchIndex = null, recordLinks = null }) { Object.assign(this, { repos, connection, logger, searchIndex, recordLinks }); }
 
   // People cells may only name real, active JARC users ("user:<id>") who may be assigned in this workspace:
   // { everyone: true } (development_shared) → any active user; otherwise → the workspace's active members.
@@ -180,11 +182,33 @@ class RecordService {
     return after;
   }
 
+  // Connect on (recordLinks attached, doc 25 §19.4 row 1): the delete, the link cleanup (its ID pulled from every source cell + the
+  // rows, ≤ the immediate limit, else one durable job) and the record.deleted entry run in ONE transaction. The probe for links is
+  // the cleanup's own indexed read INSIDE that transaction, so a link saved concurrently either is seen or conflicts.
+  // → { pulledByBoard? } (links pulled per source board, for the response; never returned to the client as is)
   async delete(id, expectedVersion, actor) {
     const record = await this.get(id);
+    const entryFor = (board, now) => activityEntry({ workspaceId: board?.workspaceId ?? record.workspaceId, boardId: record.boardId, recordId: id, actorUserId: actor.userId, actorName: actor.displayName, action: "record.deleted", entityType: "record", entityId: id, summary: String(record.values?.serial ?? "").slice(0, 200), now });
+    if (this.recordLinks) {
+      const links = this.recordLinks;
+      let result;
+      try {
+        result = await links.onBoard(record.boardId, () => this.connection.withTransaction(async (session) => {
+          const r = await this.recordLinks.deleteRecord(record.boardId, id, { expectedVersion, actor, session });
+          const board = await this.repos.boards.workspaceOf(record.boardId, { session });
+          await this.repos.activities.append(entryFor(board, new Date()), { session });
+          return r;
+        }));
+      } catch (error) {
+        if (error?.status === 404 && error?.code === "NOT_FOUND") throw await missingOrStale(this.repos.records, id, "record");
+        throw error;
+      }
+      this.searchIndex?.refresh(record.boardId, [id]);
+      return { pulledByBoard: result.pulledByBoard || new Map() };
+    }
     if (!await this.repos.records.deleteVersioned(id, expectedVersion)) throw await missingOrStale(this.repos.records, id, "record");
     const board = await this.repos.boards.workspaceOf(record.boardId); // the entry goes to the board's workspace, not the copy's
-    await appendActivity(this.repos.activities, this.logger, activityEntry({ workspaceId: board?.workspaceId ?? record.workspaceId, boardId: record.boardId, recordId: id, actorUserId: actor.userId, actorName: actor.displayName, action: "record.deleted", entityType: "record", entityId: id, summary: String(record.values?.serial ?? "").slice(0, 200), now: new Date() }));
+    await appendActivity(this.repos.activities, this.logger, entryFor(board, new Date()));
     this.searchIndex?.refresh(record.boardId, [id]);
   }
 }
@@ -268,19 +292,30 @@ RecordService.prototype.updateMany = async function updateMany(boardId, raw, act
 };
 
 // Records that are already gone are skipped, so repeating a delete is safe.
+// Connect on (recordLinks attached, doc 25 §19.4 rows 2 / 8): the same transaction deletes through recordLinks.deleteRecords, which
+// cleans every inbound link of the whole batch (≤ the immediate limit, else ONE records job) — also the browser's group delete with
+// records and the originals of a record move. Off: exactly as before. The result gains pulledByBoard only while on (internal).
 RecordService.prototype.deleteMany = async function deleteMany(boardId, raw, actor) {
   const board = await this.board(boardId);
   const items = validate.recordBatchDelete(raw);
   const now = new Date();
-  const result = await this.connection.withTransaction(async (session) => {
+  const links = this.recordLinks;
+  let pulledByBoard = null;
+  const write = () => this.connection.withTransaction(async (session) => {
     const found = await checkVersions(this.repos, boardId, items, { session, skipMissing: true });
     const present = items.filter((i) => found.has(i.id.toHexString()));
-    const deleted = await this.repos.records.bulkDelete(present.map((i) => ({ _id: i.id, boardId, version: i.expectedVersion })), { session });
+    let deleted;
+    if (links) {
+      const r = await this.recordLinks.deleteRecords(boardId, present.map((i) => i.id), { session, actor, versions: new Map(present.map((i) => [i.id.toHexString(), i.expectedVersion])) });
+      deleted = r.deleted; pulledByBoard = r.pulledByBoard;
+    } else deleted = await this.repos.records.bulkDelete(present.map((i) => ({ _id: i.id, boardId, version: i.expectedVersion })), { session });
     if (deleted !== present.length) throw new ApiError(409, "CONFLICT", "Some records were changed by someone else. Reload them and try again.");
     await this.repos.activities.appendMany(present.map((i) => activityEntry({ workspaceId: board.workspaceId, boardId, recordId: i.id, actorUserId: actor.userId, actorName: actor.displayName, action: "record.deleted", entityType: "record", entityId: i.id, summary: String(found.get(i.id.toHexString()).values?.serial ?? "").slice(0, 200), now })), { session });
     return { deleted, alreadyDeleted: items.length - present.length };
   });
+  const result = await (links ? links.onBoard(boardId, write) : write());
   this.searchIndex?.refresh(boardId, items.map((i) => i.id));
+  if (links && pulledByBoard) Object.defineProperty(result, "pulledByBoard", { value: pulledByBoard, enumerable: false });
   return result;
 };
 

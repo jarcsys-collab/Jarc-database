@@ -33,7 +33,7 @@ describe("Connect deletion paths are wired through RecordLinkService", () => {
     assert.deepEqual(offenders, []);
   });
 
-  test("D7: workspace delete lists its board IDs in the transaction ALWAYS (not only with search on) and hands each to onBoardDeleted in that session", { todo: "D7: workspace-service.delete → recordLinks.onBoardDeleted per board" }, async () => {
+  test("D7: workspace delete lists its board IDs in the transaction ALWAYS (not only with search on) and hands each to onBoardDeleted in that session", async () => {
     const ws = new ObjectId(), boardIds = [new ObjectId(), new ObjectId()];
     const repos = {
       workspaces: { findById: async () => ({ _id: ws, name: "W", version: 1 }), deleteVersioned: async () => true },
@@ -49,7 +49,7 @@ describe("Connect deletion paths are wired through RecordLinkService", () => {
     W.assertLacks(W.readSrc("services/workspace-service.js"), /listBoards = async \(session\) => \{ if \(this\.searchIndex\?\.enabled\)/, "D7: the listing isn't gated on search");
   });
 
-  test("board delete hands the board to onBoardDeleted INSIDE its transaction (a rolled-back delete never has a job)", { todo: "C3.1-4: board-service.delete → recordLinks.onBoardDeleted" }, async () => {
+  test("board delete hands the board to onBoardDeleted INSIDE its transaction (a rolled-back delete never has a job)", async () => {
     const id = new ObjectId();
     const repos = { boards: { findById: async () => ({ _id: id, workspaceId: new ObjectId(), name: "B", version: 4 }), deleteVersioned: async () => true }, records: { deleteByBoard: async () => 0 }, activities: { append: async () => {} } };
     const connection = fakeConnection(), recordLinks = linksSpy();
@@ -57,26 +57,26 @@ describe("Connect deletion paths are wired through RecordLinkService", () => {
     assert.deepEqual(recordLinks.calls.map((c) => [c.boardId, c.session === connection.session, c.actor?.userId]), [[String(id), true, ACTOR.userId]]);
   });
 
-  test("record deletes (single, bulk, move originals) go through RecordLinkService.deleteRecord / deleteRecords", { todo: "C3.1-4: record-service delete paths" }, () => {
+  test("record deletes (single, bulk, move originals) go through RecordLinkService.deleteRecord / deleteRecords", () => {
     const text = W.readSrc("services/record-service.js");
     W.assertHas(text, /recordLinks\.deleteRecord\(/, "DELETE /records/:id");
     W.assertHas(text, /recordLinks\.deleteRecords\(/, "POST /boards/:id/records/delete (bulk, group delete, move originals)");
   });
 
-  test("D8: import remove-board, import leftovers and the monday rollback delete records through deleteRecords (inbound links pulled per batch)", { todo: "D8: import-job-service.js runRemoval / leftovers + migration/monday/rollback.js" }, () => {
+  test("D8: import remove-board, import leftovers and the monday rollback delete records through deleteRecords (inbound links pulled per batch)", () => {
     const imports = W.readSrc("services/import-job-service.js");
     assert.equal((imports.match(/deleteRecords\(/g) || []).length >= 2, true, "runRemoval and the leftovers sweep");
     W.assertLacks(imports, /records\.deleteMany\(\{ \.\.\.mine/, "no plain deleteMany outside a transaction");
     W.assertHas(W.readSrc("migration/monday/rollback.js"), /deleteRecords\(|cleanupInbound\(/, "monday rollback pulls inbound JARC links per batch");
   });
 
-  test("D6: Connect column delete calls onColumnDeleted in its transaction; re-adding the retired key (undo) is refused 409 CLEANUP_PENDING while the column job runs", { todo: "D6: board-schema-service.deleteColumn + validation/resources.js" }, () => {
+  test("D6: Connect column delete calls onColumnDeleted in its transaction; re-adding the retired key (undo) is refused 409 CLEANUP_PENDING while the column job runs", () => {
     W.assertHas(W.readSrc("services/board-schema-service.js"), /recordLinks\??\.onColumnDeleted\(/);
     const both = W.readSrc("services/board-schema-service.js") + W.readSrc("validation/resources.js");
     W.assertHas(both, /CLEANUP_PENDING/);
   });
 
-  test("record-links-collection.js --apply creates recordLinkCleanups together with recordLinks (approval A1 extended); never at startup", { todo: "E: collection script" }, () => {
+  test("record-links-collection.js --apply creates recordLinkCleanups together with recordLinks (approval A1 extended); never at startup", () => {
     const script = fs.readFileSync(path.join(W.ROOT, "server", "scripts", "record-links-collection.js"), "utf8");
     W.assertHas(script, /ensureRecordLinkCleanups/);
     W.assertLacks(fs.readFileSync(path.join(W.SRC, "server.js"), "utf8"), /ensureRecordLinkCleanups/, "startup stays check-only");

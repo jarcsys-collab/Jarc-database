@@ -19,7 +19,7 @@ describe("Connect cleanup jobs (local test MongoDB)", { concurrency: false }, as
     assert.ok(Object.isFrozen(BOUNDS));
   });
 
-  test("CLEANUP_LIMITS are named constants (not variables), frozen, and overridable per service instance for tests and staging tuning", { todo: "C3.1-4: link-cleanup.js CLEANUP_LIMITS + RecordLinkService({ limits })" }, () => {
+  test("CLEANUP_LIMITS are named constants (not variables), frozen, and overridable per service instance for tests and staging tuning", () => {
     const { CLEANUP_LIMITS } = requireCleanup();
     assert.deepEqual({ ...CLEANUP_LIMITS }, { immediate: 2000, batch: 500, pauseMS: 200, leaseMS: 60000, maxAttempts: 5, maxRecordIds: 5000 });
     assert.ok(Object.isFrozen(CLEANUP_LIMITS));
@@ -58,7 +58,7 @@ describe("Connect cleanup jobs (local test MongoDB)", { concurrency: false }, as
     assert.deepEqual(sizes, [500, 500, 100]);
   });
 
-  test("D5: a crash during a board sweep leaves DURABLE work (a job), and a new worker finishes it", { todo: "D5: onBoardDeleted inserts a board job; nothing in memory only" }, async () => {
+  test("D5: a crash during a board sweep leaves DURABLE work (a job), and a new worker finishes it", async () => {
     const { db, connection } = await world.fresh({ cleanups: true });
     const { host, target } = boards();
     const ts = Array.from({ length: 3 }, () => rec(target));
@@ -79,7 +79,7 @@ describe("Connect cleanup jobs (local test MongoDB)", { concurrency: false }, as
     assert.equal(await cellsPointingAt(db, ts.map((t) => t._id)), 0);
   });
 
-  test("the job is inserted IFF the delete commits (forced abort after the insert → no job, no delete)", { todo: "C3.1-4: job insert inside the deleting transaction" }, async () => {
+  test("the job is inserted IFF the delete commits (forced abort after the insert → no job, no delete)", async () => {
     const { db, connection } = await world.fresh({ cleanups: true });
     const { target, t, links } = await seeded(db, connection, 12);
     const deleteRecords = requireMethod(links, "deleteRecords");
@@ -96,7 +96,7 @@ describe("Connect cleanup jobs (local test MongoDB)", { concurrency: false }, as
     assert.equal(await rowsTo(db, t._id), 12, "all-or-job: nothing pulled in the transaction");
   });
 
-  test("interrupted job: crash after batch 2, a restarted worker resumes from the job's counters; result equals an uninterrupted run; no record bumped twice", { todo: "C3.1-4: runCleanups + resumable phases" }, async () => {
+  test("interrupted job: crash after batch 2, a restarted worker resumes from the job's counters; result equals an uninterrupted run; no record bumped twice", async () => {
     const { db, connection } = await world.fresh({ cleanups: true });
     let batches = 0;
     const { target, t, hosts, links } = await seeded(db, connection, 23, { pause: async (s) => { if (s === "after-batch" && ++batches === 2) throw new Error("crash"); } });
@@ -117,7 +117,7 @@ describe("Connect cleanup jobs (local test MongoDB)", { concurrency: false }, as
     assert.equal(await db.collection("activities").countDocuments({ action: "record.updated", recordId: { $in: hosts.map((h) => h._id) } }), 23, "one activity entry per changed cell, none duplicated by the resume");
   });
 
-  test("lease: a worker that lost its lease writes NOTHING (its batch aborts on the leaseOwner filter)", { todo: "C3.1-4: lease-filtered cursor write" }, async () => {
+  test("lease: a worker that lost its lease writes NOTHING (its batch aborts on the leaseOwner filter)", async () => {
     const { db, connection } = await world.fresh({ cleanups: true });
     let stolen = false;
     const { target, t, hosts, links } = await seeded(db, connection, 12, { pause: async (s) => {
@@ -133,7 +133,7 @@ describe("Connect cleanup jobs (local test MongoDB)", { concurrency: false }, as
     assert.deepEqual([...new Set(await bumps(db, hosts))], [0], "no source record touched by the stale worker");
   });
 
-  test("duplicate workers: two workers on one job never process the same rows (lease); every record bumped once, counts exact", { todo: "C3.1-4: lease protection" }, async () => {
+  test("duplicate workers: two workers on one job never process the same rows (lease); every record bumped once, counts exact", async () => {
     const { db, connection } = await world.fresh({ cleanups: true });
     const { target, t, hosts, links } = await seeded(db, connection, 31);
     await requireMethod(links, "deleteRecord")(target._id, t._id, { expectedVersion: 1, actor: ACTOR });
@@ -147,7 +147,7 @@ describe("Connect cleanup jobs (local test MongoDB)", { concurrency: false }, as
     assert.equal(await db.collection("activities").countDocuments({ recordId: { $in: hosts.map((h) => h._id) } }), 31);
   });
 
-  test("poison job: after maxAttempts the job is HELD (phase kept, lastError = class only), never dropped; --verify exits 1; --resume + a fix finishes it", { todo: "C3.1-4: attempts / held + reconcile --resume" }, async () => {
+  test("poison job: after maxAttempts the job is HELD (phase kept, lastError = class only), never dropped; --verify exits 1; --resume + a fix finishes it", async () => {
     const { db, dbName, connection } = await world.fresh({ cleanups: true });
     const failing = { pause: async (s) => { if (s === "before-batch") throw Object.assign(new Error(`cell ${"secret-value"} broke`), { codeName: "WriteConflict" }); } };
     const { host, target, t, links } = await seeded(db, connection, 12, failing);
@@ -171,7 +171,7 @@ describe("Connect cleanup jobs (local test MongoDB)", { concurrency: false }, as
     assert.equal(await cellsPointingAt(db, [t._id]), 0);
   });
 
-  test("readiness off: the delete still succeeds and ALWAYS queues a job; the worker waits until readiness passes", { todo: "C3.1-4: fail closed (principle 5)" }, async () => {
+  test("readiness off: the delete still succeeds and ALWAYS queues a job; the worker waits until readiness passes", async () => {
     const { db, connection } = await world.fresh({ cleanups: true });
     const status = new RecordLinkStatus({ ok: false, reason: "index-missing:to_board" });
     const { target, t, links } = await seeded(db, connection, 3, { status });
@@ -187,7 +187,7 @@ describe("Connect cleanup jobs (local test MongoDB)", { concurrency: false }, as
     assert.equal(await rowsTo(db, t._id), 0);
   });
 
-  test("idempotent insert: the same subject queued twice is ONE job (unique key; 11000 = already queued)", { todo: "C3.1-4: uniq_key" }, async () => {
+  test("idempotent insert: the same subject queued twice is ONE job (unique key; 11000 = already queued)", async () => {
     const { db, connection } = await world.fresh({ cleanups: true });
     const { target } = boards();
     const links = service(db, connection);
@@ -197,7 +197,7 @@ describe("Connect cleanup jobs (local test MongoDB)", { concurrency: false }, as
     assert.equal(jobs[0].key, `board:${hex(target._id)}`);
   });
 
-  test("idempotent reprocessing: re-running a finished job from the start changes nothing (no version bump, no activity, no rows)", { todo: "C3.1-4: idempotent-by-filter steps (principle 4)" }, async () => {
+  test("idempotent reprocessing: re-running a finished job from the start changes nothing (no version bump, no activity, no rows)", async () => {
     const { db, connection } = await world.fresh({ cleanups: true });
     const { target, t, hosts, links } = await seeded(db, connection, 12);
     await requireMethod(links, "deleteRecord")(target._id, t._id, { expectedVersion: 1, actor: ACTOR });
@@ -210,7 +210,7 @@ describe("Connect cleanup jobs (local test MongoDB)", { concurrency: false }, as
     assert.equal((await db.collection(CLEANUPS).findOne({})).phase, "done");
   });
 
-  test("retention: done jobs are kept (no TTL index) for the reconcile script to remove with approval", { todo: "C3.1-4: CLEANUP_INDEXES" }, async () => {
+  test("retention: done jobs are kept (no TTL index) for the reconcile script to remove with approval", async () => {
     const { CLEANUP_INDEXES, CLEANUP_COLLECTION } = requireCleanup();
     assert.equal(CLEANUP_COLLECTION, CLEANUPS);
     assert.deepEqual(CLEANUP_INDEXES.map((i) => i.name).sort(), ["pending", "uniq_key"]);
@@ -221,7 +221,7 @@ describe("Connect cleanup jobs (local test MongoDB)", { concurrency: false }, as
     assert.deepEqual(await db.listCollections({ name: CLEANUPS }).toArray(), [], "never created by the check");
   });
 
-  test("a sweep of a records job keeps cells the employee changed meanwhile (pull only the deleted ID)", { todo: "C3.1-4: runCleanups" }, async () => {
+  test("a sweep of a records job keeps cells the employee changed meanwhile (pull only the deleted ID)", async () => {
     const { db, connection } = await world.fresh({ cleanups: true });
     const { host, target, t, hosts, links } = await seeded(db, connection, 12);
     const extra = rec(target);

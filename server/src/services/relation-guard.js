@@ -98,4 +98,15 @@ async function activityOut(ctx, entries) {
   });
 }
 
-module.exports = { authzFor, relatedAccess, restrictedFor, recordsOut, activityOut, columnVisible, targetOf, connectsOf, mirrorsVia };
+// Connect deletion cleanup (doc 25 §19.4 rows 2 / 8): how many links a delete / move removed, counted ONLY on boards the person can
+// view (links on other boards are not counted: no oracle). pulledByBoard: Map(source board hex → IDs pulled). → number
+async function linksRemovedFor(ctx, pulledByBoard) {
+  if (!pulledByBoard?.size) return 0;
+  await ctx.visibility();
+  const boards = await ctx.boards([...pulledByBoard.keys()], AUTHZ_FIELDS);
+  let n = 0;
+  for (const [id, count] of pulledByBoard) { const b = boards.get(id); if (b && ctx.can(CAP.BOARD_VIEW, b)) n += count; }
+  return n;
+}
+
+module.exports = { linksRemovedFor, authzFor, relatedAccess, restrictedFor, recordsOut, activityOut, columnVisible, targetOf, connectsOf, mirrorsVia };

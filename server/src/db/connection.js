@@ -100,10 +100,11 @@ class MongoConnection {
 
   // Runs fn(session) inside a transaction (Atlas is a replica set, so transactions are available). The driver may
   // retry fn on transient errors, so fn must only depend on its inputs.
-  async withTransaction(fn) {
+  // options: extra transaction options (maxCommitTimeMS, for the Connect cleanup worker); read / write concerns stay fixed.
+  async withTransaction(fn, options = {}) {
     const session = this.client.startSession();
     try {
-      return await session.withTransaction(() => fn(session), { readConcern: { level: "snapshot" }, writeConcern: { w: "majority" } });
+      return await session.withTransaction(() => fn(session), { ...(options.maxCommitTimeMS ? { maxCommitTimeMS: options.maxCommitTimeMS } : {}), readConcern: { level: "snapshot" }, writeConcern: { w: "majority" } });
     } finally {
       await session.endSession();
     }

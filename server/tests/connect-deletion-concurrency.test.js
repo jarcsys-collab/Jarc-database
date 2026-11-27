@@ -109,7 +109,7 @@ describe("Connect deletion cleanup concurrency (local test MongoDB)", { concurre
     }
   });
 
-  test("D6: a link save racing a Connect column delete is refused 409 — no cell and no rows for the deleted key", { todo: "D6: setLinks re-reads the host board's columns inside the transaction" }, async () => {
+  test("D6: a link save racing a Connect column delete is refused 409 — no cell and no rows for the deleted key", async () => {
     const { db, connection } = await world.fresh();
     const { host, target } = boards();
     const t = rec(target), h = rec(host, { client: [] });
@@ -128,7 +128,7 @@ describe("Connect deletion cleanup concurrency (local test MongoDB)", { concurre
     assert.equal(await rowsTo(db, t._id), 0, "D6: no rows for the deleted key");
   });
 
-  test(`board deletion ∥ link saves into the board (${ITERATIONS}×): the board job pulls every link that committed; none to its records remains`, { todo: "D1/D5 / C3.1-4: onBoardDeleted in the board-delete transaction + runCleanups" }, async () => {
+  test(`board deletion ∥ link saves into the board (${ITERATIONS}×): the board job pulls every link that committed; none to its records remains`, async () => {
     const { db, connection } = await world.fresh({ cleanups: true });
     for (let i = 0; i < ITERATIONS; i += 1) {
       const { host, target } = boards();
@@ -150,7 +150,7 @@ describe("Connect deletion cleanup concurrency (local test MongoDB)", { concurre
     }
   });
 
-  test("workspace deletion ∥ link saves from another workspace: every board job runs; nothing points into the deleted workspace", { todo: "D7 / C3.1-4" }, async () => {
+  test("workspace deletion ∥ link saves from another workspace: every board job runs; nothing points into the deleted workspace", async () => {
     const { db, connection } = await world.fresh({ cleanups: true });
     const a = boards(), b = boards();
     b.target.workspaceId = a.target.workspaceId; // two target boards in one workspace
@@ -172,7 +172,7 @@ describe("Connect deletion cleanup concurrency (local test MongoDB)", { concurre
     assert.equal(await db.collection("recordLinks").countDocuments({}), 0);
   });
 
-  test("cleanup job ∥ employee edits on the source records: every edit kept, every pull applied (WriteConflict → retry, never a lost update)", { todo: "C3.1-4: runCleanups" }, async () => {
+  test("cleanup job ∥ employee edits on the source records: every edit kept, every pull applied (WriteConflict → retry, never a lost update)", async () => {
     const { db, connection } = await world.fresh({ cleanups: true });
     const { host, target } = boards();
     const t = rec(target);
@@ -185,7 +185,7 @@ describe("Connect deletion cleanup concurrency (local test MongoDB)", { concurre
     for (const [i, h] of hosts.entries()) { const d = docs.find((x) => x._id.equals(h._id)); assert.equal(d.values.serial, `e${i}`); assert.deepEqual(d.values.client, []); assert.equal(d.version, 3); }
   });
 
-  test("two workers ∥ one job ∥ employee edits: no double processing, no lost update", { todo: "C3.1-4: lease" }, async () => {
+  test("two workers ∥ one job ∥ employee edits: no double processing, no lost update", async () => {
     const { db, connection } = await world.fresh({ cleanups: true });
     const { host, target } = boards();
     const t = rec(target);
@@ -198,7 +198,7 @@ describe("Connect deletion cleanup concurrency (local test MongoDB)", { concurre
     assert.equal(await db.collection("activities").countDocuments({ recordId: { $in: hosts.map((h) => h._id) } }), 17);
   });
 
-  test("reconcile --apply ∥ a running job: rows covered by the job are reported `pending`, not drift, and never repaired", { todo: "C3.1-4: reconcile pending" }, async () => {
+  test("reconcile --apply ∥ a running job: rows covered by the job are reported `pending`, not drift, and never repaired", async () => {
     const { db, connection } = await world.fresh({ cleanups: true });
     const { host, target } = boards();
     const t = rec(target);
@@ -214,7 +214,8 @@ describe("Connect deletion cleanup concurrency (local test MongoDB)", { concurre
     assert.equal(await rowsTo(db, t._id), 12, "reconcile leaves the job's rows to the job");
     await Promise.all([links.reconcile(host, { apply: true }), requireMethod(links, "runCleanups")({ until: "idle" })]);
     assert.equal(await rowsTo(db, t._id), 0);
-    assert.deepEqual(await links.reconcile(host), { scanned: 12, missing: 0, extra: 0, pending: 0, applied: false });
+    // `pending` appears in the report only when non-zero (the other reconcile reports keep their exact shape).
+    assert.deepEqual(await links.reconcile(host), { scanned: 12, missing: 0, extra: 0, applied: false });
     assert.equal(await db.collection(CLEANUPS).countDocuments({ phase: { $ne: "done" } }), 0);
   });
 });

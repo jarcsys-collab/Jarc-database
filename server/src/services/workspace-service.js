@@ -4,7 +4,8 @@ const validate = require("../validation/resources");
 const { notFound, conflict, missingOrStale, activityEntry, appendActivity, fieldChanges, sweepAfterCommit } = require("./shared");
 
 class WorkspaceService {
-  constructor({ repos, connection, logger, searchIndex = null }) { Object.assign(this, { repos, connection, logger, searchIndex }); }
+  // recordLinks: RecordLinkService, attached only while JARC_FEATURE_CONNECT_BOARDS is on (null: delete exactly as before).
+  constructor({ repos, connection, logger, searchIndex = null, recordLinks = null }) { Object.assign(this, { repos, connection, logger, searchIndex, recordLinks }); }
 
   list() { return this.repos.workspaces.list(); }
 
@@ -45,15 +46,25 @@ class WorkspaceService {
   // commit removes any board or record created concurrently while the transaction ran, so no orphans remain.
   async delete(id, expectedVersion, actor) {
     const now = new Date();
-    // Search index: the boards removed, listed inside the transaction and again before the sweep, so a board created
-    // concurrently is covered too (IDs only, at most MAX_BOARDS_PER_WORKSPACE each time).
+    // The boards removed, listed inside the transaction and again before the sweep, so a board created concurrently is covered
+    // too (IDs only, at most MAX_BOARDS_PER_WORKSPACE each time) — for the search index, and (D7) ALWAYS while Connect is on: each
+    // board gets its cleanup job (recordLinks.onBoardDeleted), in the transaction for the boards listed there, after the commit for
+    // boards created meanwhile. Switch off and search off: nothing is listed (as before).
     const boardIds = [];
-    const listBoards = async (session) => { if (this.searchIndex?.enabled) boardIds.push(...(await this.repos.boards.collection.find({ workspaceId: id }, { projection: { _id: 1 }, session }).toArray()).map((b) => b._id)); };
+    const listed = () => Boolean(this.searchIndex?.enabled || this.recordLinks);
+    const listBoards = async (session) => {
+      if (!listed()) return [];
+      const found = (await this.repos.boards.collection.find({ workspaceId: id }, { projection: { _id: 1 }, session }).toArray()).map((b) => b._id);
+      boardIds.push(...found.filter((b) => !boardIds.some((x) => String(x) === String(b))));
+      return found;
+    };
+    let inTransaction = []; // the boards the committed attempt queued jobs for (a retried attempt lists and queues again)
     const removed = await this.connection.withTransaction(async (session) => {
       const workspace = await this.repos.workspaces.findById(id, { session });
       if (!workspace) throw notFound("workspace");
       if (workspace.version !== expectedVersion) throw conflict("workspace", workspace);
-      await listBoards(session);
+      inTransaction = await listBoards(session);
+      if (this.recordLinks) for (const boardId of inTransaction) await this.recordLinks.onBoardDeleted(boardId, { session, actor });
       const records = await this.repos.records.deleteByWorkspace(id, { session });
       const boards = await this.repos.boards.deleteByWorkspace(id, { session });
       const memberships = await this.repos.memberships.deleteByWorkspace(id, { session });
@@ -62,7 +73,8 @@ class WorkspaceService {
       return { boards, records, memberships };
     });
     removed.records += await sweepAfterCommit(this.logger, "workspace records", () => this.repos.records.deleteByWorkspace(id));
-    await listBoards().catch(() => {});
+    const late = (await listBoards().catch(() => [])).filter((b) => !inTransaction.some((x) => String(x) === String(b)));
+    if (this.recordLinks) for (const boardId of late) await sweepAfterCommit(this.logger, "workspace board cleanup job", () => this.recordLinks.onBoardDeleted(boardId, { actor }));
     removed.boards += await sweepAfterCommit(this.logger, "workspace boards", () => this.repos.boards.deleteByWorkspace(id));
     this.searchIndex?.removeBoards(boardIds);
     return removed;

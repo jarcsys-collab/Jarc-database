@@ -14,6 +14,7 @@
 const { ObjectId } = require("mongodb");
 const { activityEntry } = require("../services/shared");
 const { ApiError } = require("../middleware/errors");
+const LC = require("./link-cleanup");
 
 const COLLECTION = "recordLinks";
 const SAFE_KEY_PATTERN = "^[A-Za-z0-9_-]{1,100}$";
@@ -100,13 +101,22 @@ async function inspect(db, { create }) {
 async function checkRecordLinks(db) { return inspect(db, { create: false }); }
 // The explicit script only: creates the collection / missing indexes (never changes a differing validator or index), then verifies.
 async function ensureRecordLinks(db) { return inspect(db, { create: true }); }
+// Startup (Connect on only): BOTH collections, check only — recordLinks and the cleanup jobs (recordLinkCleanups, C3.1-4).
+// → { ok, reason, jobs } — jobs: whether the job collection is ready (a deletion queues a job only then; otherwise it still
+// succeeds and --verify / --resume pick the rest up later). Nothing is ever created here.
+async function checkConnectStorage(db) {
+  const [links, jobs] = await Promise.all([checkRecordLinks(db), LC.checkRecordLinkCleanups(db)]);
+  return { ok: links.ok && jobs.ok, reason: links.ok ? jobs.reason : links.reason, jobs: jobs.ok };
+}
 
 // The status handed to the routes: status() → { ok, reason } (frozen copy). set() after a re-check.
+// jobsReady(): whether recordLinkCleanups exists as specified (default true when not given, e.g. tests).
 class RecordLinkStatus {
-  #value;
-  constructor(value = { ok: true, reason: null }) { this.#value = Object.freeze({ ok: Boolean(value.ok), reason: value.reason ?? null }); }
+  #value; #jobs;
+  constructor(value = { ok: true, reason: null }) { this.#value = Object.freeze({ ok: Boolean(value.ok), reason: value.reason ?? null }); this.#jobs = value.jobs === undefined ? true : Boolean(value.jobs); }
   status() { return this.#value; }
-  set(value) { this.#value = Object.freeze({ ok: Boolean(value.ok), reason: value.reason ?? null }); }
+  jobsReady() { return this.#jobs; }
+  set(value) { this.#value = Object.freeze({ ok: Boolean(value.ok), reason: value.reason ?? null }); if (value.jobs !== undefined) this.#jobs = Boolean(value.jobs); }
 }
 
 const HEX = /^[0-9a-f]{24}$/;
@@ -152,7 +162,20 @@ const linkEntry = ({ workspaceId, boardId, recordId, actor, changes, summary = "
 // activities: optional activities collection (default db.collection("activities")) for the two-way entries.
 class RecordLinkService {
   // gate: the G4 seam (DIRECT_GATE until R4; see above).
-  constructor({ db, connection = null, now = () => new Date(), pause = null, gate = DIRECT_GATE }) { this.db = db; this.connection = connection; this.links = db.collection(COLLECTION); this.records = db.collection("records"); this.activities = db.collection("activities"); this.now = now; this.pause = pause; this.gate = gate; }
+  // C3.1-4: limits (overrides of link-cleanup CLEANUP_LIMITS for this instance only: tests, staging tuning), workerId (the lease
+  // owner name of this instance's cleanup worker), status (RecordLinkStatus: readiness; null = ready, as in tests).
+  constructor({ db, connection = null, now = () => new Date(), pause = null, gate = DIRECT_GATE, limits = null, workerId = null, status = null }) {
+    this.db = db; this.connection = connection; this.links = db.collection(COLLECTION); this.records = db.collection("records"); this.activities = db.collection("activities"); this.now = now; this.pause = pause; this.gate = gate;
+    this.cleanups = db.collection(LC.CLEANUP_COLLECTION);
+    this.limits = Object.freeze({ ...LC.CLEANUP_LIMITS, ...(limits || {}) });
+    this.workerId = typeof workerId === "string" && workerId ? workerId.slice(0, 100) : `w-${process.pid}-${new ObjectId().toHexString().slice(-8)}`;
+    this.status = status;
+    this.worker = null; this.healthCache = null;
+  }
+  // Readiness (RecordLinkStatus.status().ok): the index and the job collection checked at startup. Not ready → deletions still
+  // succeed and always queue a job (principle 5); the worker waits.
+  ready() { return !this.status || this.status.status?.().ok === true; }
+  jobsReady() { return !this.status || typeof this.status.jobsReady !== "function" || this.status.jobsReady() === true; }
   // Test seam: an awaited hook between the steps of a write (concurrency tests widen the race window with it).
   async step(name) { if (this.pause) await this.pause(name); }
   // Runs a relationship write for one host board through the G4 gate (the R4 per-board queue + fence once merged).
@@ -180,6 +203,7 @@ class RecordLinkService {
     const touched = connectColumns(board).filter((c) => writes.some((w) => has(w.values, c.key)));
     const dropped = {};
     if (!touched.length) return { dropped, ops: 0 };
+    await this.assertLiveColumns(board, touched, session); // D6
     const added = new Map(), kept = new Map(), firstColumn = new Map(); // target hex → Set(ids) / the first column linking it
     let ops = 0;
     for (const w of writes) for (const c of touched) {
@@ -214,6 +238,20 @@ class RecordLinkService {
     return { dropped, ops };
   }
 
+  // D6: the caller's board was read BEFORE the transaction; a Connect column deleted (or relinked) meanwhile must not get a cell or
+  // rows. Re-read the stored board's columns IN the transaction: every touched column must still be a Connect column linking the
+  // same board, else 409 CONFLICT. The column delete $unsets the same records in its own transaction, so a write that read the
+  // old column either conflicts with it or commits first (and the delete removes what it wrote). A board document that isn't
+  // stored (internal callers) leaves the caller's board as it is; a deleted board has no records left to write anyway.
+  async assertLiveColumns(board, columns, session) {
+    const stored = await this.db.collection("boards").findOne({ _id: oid(board._id) }, { session, projection: { columns: 1 } });
+    if (!stored) return;
+    for (const c of columns) {
+      const live = (stored.columns || []).find((x) => x.key === c.key && x.type === "connect");
+      if (!live || String(live.link?.boardId || "") !== String(c.link?.boardId || "")) throw failure(409, "CONFLICT", "This Connect column was changed or deleted meanwhile. Reload the board and try again.");
+    }
+  }
+
   // The rows a record's Connect cells imply.
   desired(board, record, origin = "cell") {
     const rows = [];
@@ -234,13 +272,19 @@ class RecordLinkService {
 
   // The same for a batch of records of ONE board, in two round trips whatever the size (D4: no per-record loop): one read of their
   // rows (uniq_link prefix fromRecordId) and one ordered bulkWrite. Rows already right are untouched ($setOnInsert upserts).
-  async syncRecords(board, records, { session, origin = "cell" } = {}) {
+  // Repair options (reconcile, C3.1-4): skip(row) → true for a row the cell implies that must be neither created nor deleted (its
+  // target is gone, or a pending cleanup job covers it: the job does that work); keep(row) → true for an existing row that must not
+  // be deleted (covered by a pending job).
+  async syncRecords(board, records, { session, origin = "cell", skip = null, keep = null } = {}) {
     if (!records.length) return { upserted: 0, deleted: 0 };
     const connectKeys = (board.columns || []).filter((c) => c.type === "connect").map((c) => c.key);
-    const want = records.flatMap((record) => this.desired(board, record, origin));
-    const keys = new Set(want.map((r) => `${hexOf(r.fromRecordId)}|${r.columnKey}|${hexOf(r.toRecordId)}|${hexOf(r.toBoardId)}`));
+    const keyOf = (r) => `${hexOf(r.fromRecordId)}|${r.columnKey}|${hexOf(r.toRecordId)}|${hexOf(r.toBoardId)}`;
+    const implied = records.flatMap((record) => this.desired(board, record, origin));
+    const skipped = new Set(skip ? implied.filter((r) => skip(r)).map(keyOf) : []);
+    const want = skipped.size ? implied.filter((r) => !skipped.has(keyOf(r))) : implied;
+    const keys = new Set(want.map(keyOf));
     const have = await this.links.find({ fromRecordId: { $in: records.map((r) => oid(r._id)) } }, { session, projection: { _id: 1, fromRecordId: 1, fromBoardId: 1, columnKey: 1, toBoardId: 1, toRecordId: 1, pairId: 1 } }).toArray();
-    const extra = have.filter((r) => !connectKeys.includes(r.columnKey) || hexOf(r.fromBoardId) !== hexOf(board._id) || !keys.has(`${hexOf(r.fromRecordId)}|${r.columnKey}|${hexOf(r.toRecordId)}|${hexOf(r.toBoardId)}`));
+    const extra = have.filter((r) => !skipped.has(keyOf(r)) && !(keep && keep(r)) && (!connectKeys.includes(r.columnKey) || hexOf(r.fromBoardId) !== hexOf(board._id) || !keys.has(keyOf(r))));
     const present = new Set(have.filter((r) => !extra.includes(r)).map((r) => `${hexOf(r.fromRecordId)}|${r.columnKey}|${hexOf(r.toRecordId)}|${hexOf(r.toBoardId)}`));
     const missing = want.filter((r) => !present.has(`${hexOf(r.fromRecordId)}|${r.columnKey}|${hexOf(r.toRecordId)}|${hexOf(r.toBoardId)}`));
     // Extras first: a wrong-board row holds the unique key its correct replacement needs.
@@ -350,6 +394,29 @@ class RecordLinkService {
     });
   }
 
+  // The pending cleanup work (active jobs: records, boards, Connect columns), so reconcile reports what a job will still do as
+  // `pending` (not drift) and never repairs it. Bounded (active jobs are few; ≥ 1,000 is itself a System Health warning).
+  async activeCoverage() {
+    const jobs = await this.cleanups.find({ phase: { $in: [...LC.ACTIVE_PHASES] } }, { projection: { kind: 1, subject: 1 }, limit: 1000 }).toArray().catch(() => []);
+    const cover = { records: new Set(), boards: new Set(), columns: new Set(), jobs: jobs.length };
+    for (const j of jobs) {
+      if (j.kind === "records") for (const id of j.subject?.recordIds || []) cover.records.add(hexOf(id));
+      else if (j.kind === "board" && j.subject?.boardId) cover.boards.add(hexOf(j.subject.boardId));
+      else if (j.kind === "column" && j.subject?.boardId) cover.columns.add(`${hexOf(j.subject.boardId)}|${j.subject.columnKey}`);
+    }
+    cover.covers = (r) => cover.records.has(hexOf(r.toRecordId)) || cover.records.has(hexOf(r.fromRecordId)) || cover.boards.has(hexOf(r.toBoardId)) || cover.boards.has(hexOf(r.fromBoardId)) || cover.columns.has(`${hexOf(r.fromBoardId)}|${r.columnKey}`);
+    return cover;
+  }
+
+  // Which linked records still exist ("board|id" set), one indexed read per linked board.
+  async liveTargets(rows, session) {
+    const byBoard = new Map();
+    for (const r of rows) { const b = hexOf(r.toBoardId); if (!byBoard.has(b)) byBoard.set(b, new Set()); byBoard.get(b).add(hexOf(r.toRecordId)); }
+    const alive = new Set();
+    for (const [b, ids] of byBoard) for (const d of await this.records.find({ _id: { $in: [...ids].map(oid) }, boardId: oid(b) }, { session, projection: { _id: 1 } }).toArray()) alive.add(`${b}|${hexOf(d._id)}`);
+    return alive;
+  }
+
   // Reconciliation (report by default): streams the board's records in batches and diffs their cells against their rows (key
   // fromRecord | column | toRecord | toBoard, so a row pointing at the wrong board counts as extra + missing).
   // apply (finding 2): only records with a difference are repaired, each in its OWN transaction that re-reads the record and
@@ -358,10 +425,19 @@ class RecordLinkService {
   // repair uses the newer cell) or conflicts (WriteConflict → withTransaction retries with a fresh read) or waits for this commit
   // and then applies its own rows after it. Reconcile never writes a cell — only rows — so it can never overwrite an employee's
   // edit, and it can never write rows from a cell value that has since changed. apply without transactions refuses (503).
-  // pauseMS: a pause between batches (the CLI paces production runs). → counts only (no IDs, no values).
-  async reconcile(board, { apply = false, pauseMS = 0 } = {}) {
+  // C3.1-4 (doc 25 §19.6): a link a pending cleanup job covers is `pending` (reported, never repaired: cells change only through the
+  // job); a cell ID whose record no longer exists is `dangling` (I3: its row still exists) or `dead` (I4: no row) — never missing,
+  // and repair never creates a row to it (D1); rows of a retired Connect column are `retired` (I5), rows whose source record is gone
+  // `orphans` (I2) — both also counted in `extra` as before. Those keys appear only when non-zero.
+  // pauseMS: a pause between batches (the CLI paces production runs). collect: also return danglingTargets (Map board → Set of IDs,
+  // for --resume; never printed). → counts only (no IDs, no values).
+  async reconcile(board, { apply = false, pauseMS = 0, collect = false } = {}) {
     if (apply && !this.connection) throw noTransactions();
     const report = { scanned: 0, missing: 0, extra: 0, applied: apply };
+    const more = { pending: 0, dangling: 0, dead: 0, retired: 0, orphans: 0 };
+    const danglingTargets = new Map();
+    const cover = await this.activeCoverage();
+    const liveKeys = new Set(connectColumns(board).map((c) => c.key));
     const connectKeys = (board.columns || []).filter((c) => c.type === "connect").map((c) => c.key);
     const fields = Object.fromEntries([["_id", 1], ["version", 1], ...connectKeys.map((k) => [`values.${k}`, 1])]);
     const keyOf = (r) => `${hexOf(r.fromRecordId)}|${r.columnKey}|${hexOf(r.toRecordId)}|${hexOf(r.toBoardId)}`;
@@ -373,108 +449,222 @@ class RecordLinkService {
       report.scanned += page.length;
       const ids = page.map((r) => r._id);
       const rows = await this.links.find({ fromRecordId: { $in: ids } }, { projection: { fromRecordId: 1, fromBoardId: 1, columnKey: 1, toRecordId: 1, toBoardId: 1 } }).toArray();
-      const have = new Set(rows.filter((r) => hexOf(r.fromBoardId) === hexOf(board._id)).map(keyOf));
-      const foreign = rows.filter((r) => hexOf(r.fromBoardId) !== hexOf(board._id)).length;
-      const want = new Set();
-      for (const r of page) for (const row of this.desired(board, r)) want.add(keyOf(row));
-      const missing = [...want].filter((k) => !have.has(k)), extra = [...have].filter((k) => !want.has(k));
-      report.missing += missing.length;
-      report.extra += extra.length + foreign;
-      if (apply && (missing.length || extra.length || foreign)) {
-        const drifted = new Set([...missing, ...extra].map((k) => k.split("|")[0]));
-        for (const r of rows) if (hexOf(r.fromBoardId) !== hexOf(board._id)) drifted.add(hexOf(r.fromRecordId));
-        for (const id of drifted) await this.repairRecord(board, id, fields);
+      const mine = rows.filter((r) => hexOf(r.fromBoardId) === hexOf(board._id)), foreign = rows.filter((r) => hexOf(r.fromBoardId) !== hexOf(board._id));
+      const have = new Set(mine.map(keyOf));
+      const implied = page.flatMap((r) => this.desired(board, r));
+      const alive = await this.liveTargets(implied);
+      const want = new Set(), drifted = new Set();
+      for (const w of implied) {
+        const k = keyOf(w);
+        want.add(k);
+        if (cover.covers(w)) { more.pending += 1; continue; }
+        if (!alive.has(`${hexOf(w.toBoardId)}|${hexOf(w.toRecordId)}`)) {
+          if (have.has(k)) { more.dangling += 1; if (collect) { const b = hexOf(w.toBoardId); if (!danglingTargets.has(b)) danglingTargets.set(b, new Set()); danglingTargets.get(b).add(hexOf(w.toRecordId)); } }
+          else more.dead += 1;
+          continue;
+        }
+        if (!have.has(k)) { report.missing += 1; drifted.add(hexOf(w.fromRecordId)); }
       }
+      for (const h of mine) {
+        if (want.has(keyOf(h))) continue;
+        if (cover.covers(h)) { more.pending += 1; continue; }
+        if (!liveKeys.has(h.columnKey)) more.retired += 1;
+        report.extra += 1; drifted.add(hexOf(h.fromRecordId));
+      }
+      for (const f of foreign) { report.extra += 1; drifted.add(hexOf(f.fromRecordId)); }
+      if (apply && drifted.size) for (const id of drifted) await this.repairRecord(board, id, fields, cover);
       if (pauseMS) await new Promise((resolve) => setTimeout(resolve, pauseMS));
     }
-    // Rows whose source record no longer exists (deleted without the cascade).
-    const orphanRows = await this.links.aggregate([{ $match: { fromBoardId: oid(board._id) } }, { $lookup: { from: "records", localField: "fromRecordId", foreignField: "_id", as: "r", pipeline: [{ $project: { _id: 1 } }] } }, { $match: { r: { $size: 0 } } }, { $project: { _id: 1 } }]).toArray();
-    report.extra += orphanRows.length;
-    if (apply && orphanRows.length) await this.write((session) => this.links.deleteMany({ _id: { $in: orphanRows.map((r) => r._id) }, fromBoardId: oid(board._id) }, { session }));
-    return report;
+    // Rows whose source record no longer exists (deleted without the cascade) — unless a pending job removes them.
+    const orphanRows = await this.links.aggregate([{ $match: { fromBoardId: oid(board._id) } }, { $lookup: { from: "records", localField: "fromRecordId", foreignField: "_id", as: "r", pipeline: [{ $project: { _id: 1 } }] } }, { $match: { r: { $size: 0 } } }, { $project: { _id: 1, fromRecordId: 1, fromBoardId: 1, toRecordId: 1, toBoardId: 1, columnKey: 1 } }]).toArray();
+    const orphans = orphanRows.filter((r) => !cover.covers(r));
+    more.pending += orphanRows.length - orphans.length;
+    more.orphans += orphans.length;
+    report.extra += orphans.length;
+    if (apply && orphans.length) await this.write((session) => this.links.deleteMany({ _id: { $in: orphans.map((r) => r._id) }, fromBoardId: oid(board._id) }, { session }));
+    const out = { ...report };
+    for (const [k, v] of Object.entries(more)) if (v) out[k] = v;
+    if (collect) out.danglingTargets = danglingTargets;
+    return out;
   }
 
   // One record's rows made equal to its CURRENT cell, under compare-and-set (see reconcile). → "repaired" | "gone" | "conflict".
-  async repairRecord(board, recordId, fields) {
+  // cover (activeCoverage): rows a pending job covers are left to it; a row is never created to a record that no longer exists.
+  async repairRecord(board, recordId, fields, cover = null) {
     return this.write(async (session) => {
       const fresh = await this.records.findOne({ _id: oid(recordId), boardId: oid(board._id) }, { session, projection: fields });
-      if (!fresh) { await this.links.deleteMany({ fromRecordId: oid(recordId), fromBoardId: oid(board._id) }, { session }); return "gone"; }
+      if (!fresh) { if (!cover?.records.has(hexOf(oid(recordId)))) await this.links.deleteMany({ fromRecordId: oid(recordId), fromBoardId: oid(board._id) }, { session }); return "gone"; }
       await this.step("repair-after-read");
       const cas = await this.records.updateOne({ _id: fresh._id, boardId: oid(board._id), version: fresh.version ?? null }, { $inc: { linkGuard: 1 } }, { session });
       if (cas.matchedCount !== 1) return "conflict"; // changed since the read: the writer that changed it keeps its own rows
-      await this.syncRecord(board, fresh, { session, origin: "rebuild" });
+      const alive = await this.liveTargets(this.desired(board, fresh), session);
+      const covered = (r) => Boolean(cover?.covers(r));
+      await this.syncRecord(board, fresh, { session, origin: "rebuild", skip: (r) => covered(r) || !alive.has(`${hexOf(r.toBoardId)}|${hexOf(r.toRecordId)}`), keep: covered });
       return "repaired";
     });
   }
 
-  // Record deleted (already, by the caller): its own rows go; links TO it are pulled from the source cells (≤ BOUNDS.cascade in
-  // this call; beyond that the caller schedules a paced sweep) and their rows go, in one transaction.
-  // actor: { userId, displayName } of the person deleting, for the cascade's activity entries.
-  async onRecordDeleted(recordId, { actor = null } = {}) { return this.write((session) => this.cascade(recordId, session, { actor })); }
+  // ---- Deletion cleanup (doc 25 §19, C3.1-4). Every path goes through cleanupDeleted / onBoardDeleted / onColumnDeleted, inside
+  // the deleting transaction: at most limits.immediate link operations there (all-or-job), otherwise ONE durable job
+  // (relations/link-cleanup.js) inserted in the same transaction — a committed delete always has its job, a rolled-back one never.
 
-  // The record delete AND its cascade in ONE transaction (the L2 wiring target for RSV.delete / deleteMany): a link save racing
-  // it either commits first (the cascade, reading after it, pulls it) or loses the guard write (refused). boardId scopes it.
-  // NOT wired to any route yet (C3.1-4).
-  async deleteRecord(boardId, recordId, { expectedVersion, actor = null } = {}) {
-    return this.write(async (session) => {
-      const res = await this.records.deleteOne({ _id: oid(recordId), boardId: oid(boardId), ...(expectedVersion === undefined ? {} : { version: expectedVersion }) }, { session });
-      if (res.deletedCount !== 1) throw failure(404, "NOT_FOUND", "The record no longer exists or was changed.");
-      return this.cascade(recordId, session, { actor });
-    });
-  }
-
-  // Inside the caller's transaction: the deleted record's own rows go; links TO it (≤ BOUNDS.cascade rows) are pulled from the
-  // source cells and their rows go. Doc 25 §19.2:
-  //   D2 each pull is filtered by the ID ("values.<k>": id), so a repeat (a stale row re-read after a crash) matches nothing and
-  //      bumps no version;
-  //   D3 every source record changed gets ONE record.updated entry on its own board (IDs only, actor = the deleter,
-  //      summary "Linked record deleted"), in the same transaction;
-  //   D4 rows are grouped by source record: one read of those records and ONE unordered bulkWrite with one update per record
-  //      ($pull on every affected key, one $inc), never an updateOne per row.
-  // → { own, pulled (inbound rows handled), more (beyond the bound: the caller schedules the sweep, C3.1-4) }
-  async cascade(recordId, session, { actor = null } = {}) {
-    const id = hexOf(oid(recordId));
-    const own = await this.links.deleteMany({ fromRecordId: oid(recordId) }, { session });
-    const inbound = await this.links.find({ toRecordId: oid(recordId) }, { session, limit: BOUNDS.cascade + 1, projection: { _id: 1, fromRecordId: 1, fromBoardId: 1, columnKey: 1 } }).toArray();
-    const rows = inbound.slice(0, BOUNDS.cascade);
-    if (rows.length) {
-      const bySource = new Map(); // fromRecordId hex → { boardId, keys }
-      for (const r of rows) { const k = hexOf(r.fromRecordId); const s = bySource.get(k) || { boardId: r.fromBoardId, keys: new Set() }; s.keys.add(r.columnKey); bySource.set(k, s); }
-      const fields = { _id: 1, boardId: 1, workspaceId: 1 };
-      for (const s of bySource.values()) for (const key of s.keys) fields[`values.${key}`] = 1;
-      const sources = await this.records.find({ _id: { $in: [...bySource.keys()].map(oid) } }, { session, projection: fields }).toArray();
-      const now = this.now(), ops = [], entries = [];
-      for (const doc of sources) {
-        const s = bySource.get(hexOf(doc._id));
-        if (!s || hexOf(doc.boardId) !== hexOf(s.boardId)) continue; // a row naming the wrong board never edits a cell
-        const keys = [...s.keys].filter((k) => idsIn(doc.values?.[k]).includes(id)).sort();
-        if (!keys.length) continue; // already pulled (D2)
-        ops.push({ updateOne: { filter: { _id: doc._id, boardId: s.boardId, $or: keys.map((k) => ({ [`values.${k}`]: id })) }, update: { $pull: Object.fromEntries(keys.map((k) => [`values.${k}`, id])), $inc: { version: 1 }, $set: { updatedAt: now } } } });
-        entries.push(linkEntry({ workspaceId: doc.workspaceId, boardId: doc.boardId, recordId: doc._id, actor, changes: keys.map((k) => { const cell = Array.isArray(doc.values?.[k]) ? doc.values[k] : []; return { field: `values.${k}`, from: cell, to: cell.filter((x) => x !== id) }; }), summary: "Linked record deleted", now }));
-      }
-      if (ops.length) await this.records.bulkWrite(ops, { session, ordered: false });
-      await this.links.deleteMany({ _id: { $in: rows.map((r) => r._id) } }, { session });
-      if (entries.length) await this.activities.insertMany(entries, { session });
+  // Pulls the rows' target IDs out of their source cells (rows: { fromRecordId, fromBoardId, columnKey, toRecordId }), inside the
+  // caller's transaction. Doc 25 §19.2:
+  //   D2 each pull is filtered by the IDs ("values.<k>": { $in }), so a repeat matches nothing and bumps no version;
+  //   D3 every source record changed gets ONE record.updated entry on its own board (IDs only, actor = the deleter, a fixed summary);
+  //   D4 rows are grouped by source record: one read of those records and ONE unordered bulkWrite per source board (ascending board
+  //      _id, each through the G4 gate) with one update per record ($pull on every affected key, one $inc), never a per-row loop.
+  // A row naming another board than its source record's is never used to edit a cell. The rows themselves are the caller's.
+  // → { cells: pulled (record, key) pairs, activity: entries, pulledByBoard: Map(source board hex → IDs pulled) }
+  async pullRows(rows, session, { actor = null, summary = "Linked record deleted" } = {}) {
+    const out = { cells: 0, activity: 0, pulledByBoard: new Map() };
+    if (!rows.length) return out;
+    const bySource = new Map(); // fromRecordId hex → { boardId, keys: Map(key → Set(target hex)) }
+    for (const r of rows) {
+      const k = hexOf(r.fromRecordId);
+      const s = bySource.get(k) || { boardId: r.fromBoardId, keys: new Map() };
+      if (!s.keys.has(r.columnKey)) s.keys.set(r.columnKey, new Set());
+      s.keys.get(r.columnKey).add(hexOf(r.toRecordId));
+      bySource.set(k, s);
     }
-    return { own: own.deletedCount, pulled: rows.length, more: inbound.length > BOUNDS.cascade };
-  }
-
-  // Board deleted: its outgoing rows (from_board_column prefix) and the rows pointing at it (to_board), paced in batches by _id.
-  // Source cells that pointed at the board keep their IDs (readers tolerate dangling IDs; tolerant writes drop them).
-  async onBoardDeleted(boardId) {
-    const out = { from: 0, to: 0 };
-    for (const [field, count] of [["fromBoardId", "from"], ["toBoardId", "to"]]) {
-      for (;;) {
-        const batch = await this.links.find({ [field]: oid(boardId) }, { sort: { [field]: 1, _id: 1 }, limit: BOUNDS.batch, projection: { _id: 1 } }).toArray();
-        if (!batch.length) break;
-        out[count] += (await this.links.deleteMany({ _id: { $in: batch.map((r) => r._id) } })).deletedCount;
+    const fields = { _id: 1, boardId: 1, workspaceId: 1 };
+    for (const s of bySource.values()) for (const key of s.keys.keys()) fields[`values.${key}`] = 1;
+    const sources = await this.records.find({ _id: { $in: [...bySource.keys()].map(oid) } }, { session, projection: fields }).toArray();
+    const now = this.now(), perBoard = new Map(), entries = [];
+    for (const doc of sources) {
+      const s = bySource.get(hexOf(doc._id));
+      if (!s || hexOf(doc.boardId) !== hexOf(s.boardId)) continue;
+      const hits = [], changes = [];
+      for (const key of [...s.keys.keys()].sort()) {
+        const ids = s.keys.get(key), cell = Array.isArray(doc.values?.[key]) ? doc.values[key] : [];
+        const hit = [...new Set(cell.filter((x) => ids.has(x)))];
+        if (!hit.length) continue; // already pulled (D2)
+        hits.push([key, hit]);
+        changes.push({ field: `values.${key}`, from: cell, to: cell.filter((x) => !ids.has(x)) });
       }
+      if (!hits.length) continue;
+      const b = hexOf(doc.boardId);
+      if (!perBoard.has(b)) perBoard.set(b, []);
+      perBoard.get(b).push({ updateOne: { filter: { _id: doc._id, boardId: doc.boardId, $or: hits.map(([k, hit]) => ({ [`values.${k}`]: { $in: hit } })) }, update: { $pull: Object.fromEntries(hits.map(([k, hit]) => [`values.${k}`, { $in: hit }])), $inc: { version: 1 }, $set: { updatedAt: now } } } });
+      out.cells += hits.length;
+      out.pulledByBoard.set(b, (out.pulledByBoard.get(b) || 0) + hits.reduce((n, [, hit]) => n + hit.length, 0));
+      entries.push(linkEntry({ workspaceId: doc.workspaceId, boardId: doc.boardId, recordId: doc._id, actor, changes, summary, now }));
     }
+    for (const b of [...perBoard.keys()].sort()) await this.onBoard(b, () => this.records.bulkWrite(perBoard.get(b), { session, ordered: false }));
+    if (entries.length) await this.activities.insertMany(entries, { session });
+    out.activity = entries.length;
     return out;
   }
 
-  // Connect column deleted: its rows, paced by from_board_column.
-  async onColumnDeleted(boardId, columnKey) {
+  // Queues a job inside the caller's session (none while the job collection isn't ready: the delete still succeeds; --verify /
+  // --resume find what is left). → the job, or null.
+  async queue(kind, subject, key, session, actor) {
+    if (!this.jobsReady()) return null;
+    return LC.queueJob(this.cleanups, LC.newJob(kind, subject, key, actor, this.now()), session);
+  }
+  async queueRecords(boardId, ids, session, actor) {
+    let board = boardId ? oid(boardId) : null;
+    if (!board) board = (await this.links.findOne({ toRecordId: { $in: ids } }, { session, projection: { toBoardId: 1 } }))?.toBoardId || null;
+    if (!board) return null; // nothing links to these records (and no board known): nothing to clean
+    let first = null;
+    for (let i = 0; i < ids.length; i += this.limits.maxRecordIds) {
+      const job = await this.queue("records", { boardId: board, recordIds: ids.slice(i, i + this.limits.maxRecordIds) }, LC.jobKey.records(), session, actor);
+      first ??= job;
+    }
+    return first;
+  }
+
+  // Records deleted IN THE CALLER'S TRANSACTION (session required): their own rows go and every link TO them is pulled from the
+  // source cells (+ rows, + one activity entry per changed record), all in this transaction when the total ≤ limits.immediate;
+  // otherwise NONE of it here and one `records` job instead (all-or-job: the outcome never depends on where a limit cut a list).
+  // Not ready (index check failed) → always the job. → { own, pulled, more, job, pulledByBoard }
+  async cleanupDeleted(boardId, ids, session, { actor = null } = {}) {
+    const oids = [...new Set(ids.map((x) => hexOf(oid(x))))].map(oid);
+    const none = { own: 0, pulled: 0, more: false, job: null, pulledByBoard: new Map() };
+    if (!oids.length) return none;
+    if (!this.ready()) return { ...none, more: true, job: await this.queueRecords(boardId, oids, session, actor) };
+    const limit = this.limits.immediate;
+    const inbound = await this.links.find({ toRecordId: { $in: oids } }, { session, limit: limit + 1, projection: { _id: 1, fromRecordId: 1, fromBoardId: 1, columnKey: 1, toRecordId: 1, toBoardId: 1 } }).toArray();
+    const ownCount = inbound.length > limit ? 0 : await this.links.countDocuments({ fromRecordId: { $in: oids } }, { session, limit: limit + 1 - inbound.length });
+    if (inbound.length + ownCount > limit) return { ...none, more: true, job: await this.queueRecords(boardId || inbound[0]?.toBoardId, oids, session, actor) };
+    const own = ownCount ? (await this.links.deleteMany({ fromRecordId: { $in: oids } }, { session })).deletedCount : 0;
+    const pulled = await this.pullRows(inbound, session, { actor, summary: "Linked record deleted" });
+    if (inbound.length) await this.links.deleteMany({ _id: { $in: inbound.map((r) => r._id) } }, { session });
+    return { own, pulled: inbound.length, more: false, job: null, pulledByBoard: pulled.pulledByBoard };
+  }
+  // The monday rollback's name for it (records of one board already deleted in its session).
+  async cleanupInbound(boardId, ids, session, options = {}) { return this.cleanupDeleted(boardId, ids, session, options); }
+
+  // Record deleted (already, by the caller): its own rows go; links TO it are pulled from the source cells and their rows go, in
+  // one transaction (all-or-job as cleanupDeleted). actor: { userId, displayName } of the person deleting.
+  async onRecordDeleted(recordId, { actor = null } = {}) { return this.write((session) => this.cascade(recordId, session, { actor })); }
+
+  // The record delete AND its cleanup in ONE transaction (DELETE /records/:id): a link save racing it either commits first (the
+  // cleanup, reading after it, pulls it) or loses the guard write (refused). boardId scopes it. session: run inside the caller's
+  // transaction (the caller adds its own record.deleted entry there). → { own, pulled, more } (+ job when one was queued)
+  async deleteRecord(boardId, recordId, { expectedVersion, actor = null, session = null } = {}) {
+    const run = async (s) => {
+      const res = await this.records.deleteOne({ _id: oid(recordId), boardId: oid(boardId), ...(expectedVersion === undefined ? {} : { version: expectedVersion }) }, { session: s });
+      if (res.deletedCount !== 1) throw failure(404, "NOT_FOUND", "The record no longer exists or was changed.");
+      const r = await this.cleanupDeleted(boardId, [recordId], s, { actor });
+      const out = { own: r.own, pulled: r.pulled, more: r.more, ...(r.job ? { job: r.job } : {}) };
+      Object.defineProperty(out, "pulledByBoard", { value: r.pulledByBoard, enumerable: false }); // for the route count (never serialized)
+      return out;
+    };
+    return session ? run(session) : this.onBoard(boardId, () => this.write(run));
+  }
+
+  // Many records of ONE board deleted with their cleanup in one transaction (bulk delete, group delete with records, the originals
+  // of a move, import removal, D8). IDs not on the board (already deleted) are skipped. guard: extra filter fields every deleted
+  // record must match (import / monday: { version: 1, ... }); versions: Map(id hex → expectedVersion) (bulk delete: a record
+  // changed meanwhile is not deleted; the caller compares `deleted`). session: inside the caller's transaction.
+  // → { deleted, deletedIds, pulled, job, pulledByBoard }
+  async deleteRecords(boardId, ids, { actor = null, session = null, guard = null, versions = null } = {}) {
+    const run = async (s) => {
+      const want = [...new Set((ids || []).map((x) => hexOf(oid(x))))].map(oid);
+      const empty = { deleted: 0, deletedIds: [], pulled: 0, job: null, pulledByBoard: new Map() };
+      if (!want.length) return empty;
+      const scope = { boardId: oid(boardId), ...(guard || {}) };
+      const found = await this.records.find({ _id: { $in: want }, ...scope }, { session: s, projection: { _id: 1, version: 1 } }).toArray();
+      const doomed = versions ? found.filter((d) => versions.get(hexOf(d._id)) === d.version) : found;
+      if (!doomed.length) return empty;
+      const res = versions
+        ? await this.records.bulkWrite(doomed.map((d) => ({ deleteOne: { filter: { _id: d._id, ...scope, version: d.version } } })), { session: s, ordered: false })
+        : await this.records.deleteMany({ _id: { $in: doomed.map((d) => d._id) }, ...scope }, { session: s });
+      const deletedIds = doomed.map((d) => d._id);
+      const r = await this.cleanupDeleted(boardId, deletedIds, s, { actor });
+      return { deleted: res.deletedCount, deletedIds, pulled: r.pulled, job: r.job, pulledByBoard: r.pulledByBoard };
+    };
+    return session ? run(session) : this.onBoard(boardId, () => this.write(run));
+  }
+
+  // Inside the caller's transaction (legacy shape of the prototype, used by onRecordDeleted): cleanupDeleted for one record.
+  // → { own, pulled, more }
+  async cascade(recordId, session, { actor = null } = {}) {
+    const r = await this.cleanupDeleted(null, [recordId], session, { actor });
+    return { own: r.own, pulled: r.pulled, more: r.more };
+  }
+
+  // Board deleted (path 4 / 5 / import remove-board; D1, D5): ONE `board` job, inserted in the caller's transaction (session) or in
+  // its own: inbound (pull the board's record IDs from source cells on other boards + rows) → outbound (the board's own rows; the
+  // cells went with the records) → final (inbound once more) → done. Idempotent per board. → the job (null: job collection not ready)
+  async onBoardDeleted(boardId, { session = null, actor = null } = {}) {
+    const run = (s) => this.queue("board", { boardId: oid(boardId) }, LC.jobKey.board(boardId), s, actor);
+    return session ? run(session) : this.write(run);
+  }
+
+  // Connect column deleted (path 6). With session (board-schema-service.deleteColumn, whose transaction $unsets the cells): its rows
+  // go in that transaction when ≤ limits.immediate, else ONE `column` job (rows, then a final cell pass for D6). → { rows, job }
+  // Without a session (maintenance): the rows only, paced by from_board_column (the cells must already be gone). → number of rows
+  async onColumnDeleted(boardId, columnKey, { session = null, actor = null } = {}) {
+    if (session) {
+      const filter = { fromBoardId: oid(boardId), columnKey };
+      const queueIt = async () => ({ rows: 0, job: await this.queue("column", { boardId: oid(boardId), columnKey }, LC.jobKey.column(boardId, columnKey), session, actor) });
+      if (!this.ready()) return queueIt();
+      const n = await this.links.countDocuments(filter, { session, limit: this.limits.immediate + 1 });
+      if (n > this.limits.immediate) return queueIt();
+      return { rows: n ? (await this.links.deleteMany(filter, { session })).deletedCount : 0, job: null };
+    }
     let n = 0;
     for (;;) {
       const batch = await this.links.find({ fromBoardId: oid(boardId), columnKey }, { sort: { fromBoardId: 1, columnKey: 1, _id: 1 }, limit: BOUNDS.batch, projection: { _id: 1 } }).toArray();
@@ -483,6 +673,49 @@ class RecordLinkService {
     }
     return n;
   }
+
+  // D6: whether a Connect column's cleanup job still runs (re-adding the retired key is refused 409 CLEANUP_PENDING meanwhile).
+  async columnCleanupPending(boardId, columnKey, session = null) {
+    return Boolean(await this.cleanups.findOne({ key: LC.jobKey.column(boardId, columnKey), phase: { $in: [...LC.ACTIVE_PHASES] } }, { session, projection: { _id: 1 } }));
+  }
+
+  // The cleanup worker (relations/link-cleanup.js): runCleanups({ until: "idle" }) → { jobs, batches, waiting }.
+  async runCleanups(options = {}) { return LC.runCleanups(this, options); }
+
+  // Background worker (server.js, only while Connect is on): one pass every intervalMS (unref'd), one job at a time per instance,
+  // stopped between batches by stopCleanupWorker (SIGTERM). A failing pass is logged by error class only.
+  startCleanupWorker({ intervalMS = 5000, logger = console } = {}) {
+    if (this.worker) return;
+    const w = { stopping: false, timer: null, running: null };
+    this.worker = w;
+    const tick = async () => {
+      w.timer = null;
+      if (w.stopping) return;
+      w.running = this.runCleanups({ until: "idle", stop: () => w.stopping }).catch((error) => logger.warn?.(`[connect-cleanup] pass failed: ${LC.errorClass(error)}`));
+      await w.running;
+      w.running = null;
+      if (!w.stopping) { w.timer = setTimeout(tick, intervalMS); w.timer.unref?.(); }
+    };
+    w.timer = setTimeout(tick, Math.min(intervalMS, 1000));
+    w.timer.unref?.();
+  }
+  async stopCleanupWorker() {
+    const w = this.worker;
+    if (!w) return;
+    w.stopping = true;
+    if (w.timer) clearTimeout(w.timer);
+    await w.running?.catch(() => {});
+    this.worker = null;
+  }
+
+  // System Health (doc 25 §21): counts only, cached 30 s in process; never board / record / column IDs, names, values or actors.
+  async healthSummary() {
+    const t = Date.now();
+    if (this.healthCache && t - this.healthCache.at < LC.CLEANUP_TUNING.healthCacheMS) return this.healthCache.value;
+    const value = await LC.cleanupHealth(this.db, { now: this.now(), limits: this.limits, ready: { ok: this.ready() }, linksCollection: this.links });
+    this.healthCache = { at: t, value };
+    return value;
+  }
 }
 
-module.exports = { COLLECTION, VALIDATOR, VALIDATION, INDEXES, BOUNDS, DIRECT_GATE, sameDefinition: same, checkRecordLinks, ensureRecordLinks, RecordLinkStatus, RecordLinkService };
+module.exports = { COLLECTION, VALIDATOR, VALIDATION, INDEXES, BOUNDS, DIRECT_GATE, sameDefinition: same, checkRecordLinks, ensureRecordLinks, checkConnectStorage, RecordLinkStatus, RecordLinkService };

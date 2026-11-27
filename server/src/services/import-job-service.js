@@ -104,8 +104,10 @@ function rowToInput(cells, job, board, context) {
 }
 
 class ImportJobService {
-  constructor({ boards = null, repos, connection, logger = console, searchIndex = null, pauseMs = PAUSE_MS, pollMs = POLL_MS, leaseMs = LEASE_MS }) {
-    Object.assign(this, { boards, repos, connection, logger, searchIndex, pauseMs, pollMs, leaseMs, workerId: crypto.randomBytes(6).toString("hex"), running: false, timer: null });
+  // recordLinks: RecordLinkService, attached only while JARC_FEATURE_CONNECT_BOARDS is on (D8: removals then pull inbound Connect links
+  // per batch, in a transaction). null: removals exactly as before.
+  constructor({ boards = null, repos, connection, logger = console, searchIndex = null, pauseMs = PAUSE_MS, pollMs = POLL_MS, leaseMs = LEASE_MS, recordLinks = null }) {
+    Object.assign(this, { boards, repos, connection, logger, searchIndex, pauseMs, pollMs, leaseMs, recordLinks, workerId: crypto.randomBytes(6).toString("hex"), running: false, timer: null });
     this.jobs = connection.db.collection(COLLECTIONS.importJobs);
     this.batches = connection.db.collection(COLLECTIONS.importBatches);
   }
@@ -287,11 +289,16 @@ class ImportJobService {
     if (!board) return done({ status: "removed", removedAt: new Date() });
     if (!board.importJobId?.equals?.(job._id)) return done({ status: "failed", lastError: "This board wasn't made by this import, so it wasn't removed." });
     const records = this.repos.records.collection, mine = { boardId: board._id, version: 1, legacyId: { $regex: `^import:${job._id.toHexString()}:` } };
+    const scoped = (ids) => ({ ...mine, _id: { $in: ids } });
     let removed = job.removedRecords || 0;
     while (!this.stopping) {
       const ids = (await records.find(mine, { projection: { _id: 1 }, limit: REMOVE_BATCH }).toArray()).map((r) => r._id);
       if (!ids.length) break;
-      const { deletedCount } = await records.deleteMany({ ...mine, _id: { $in: ids } });
+      // D8 (Connect on): each batch in ONE transaction through the single writer — the same version-1 guard, and every inbound Connect
+      // link from other boards pulled (≤ the immediate limit, else a durable records job). Off: the plain delete as before.
+      const { deletedCount } = this.recordLinks
+        ? { deletedCount: (await this.recordLinks.deleteRecords(board._id, ids, { guard: { version: 1, legacyId: mine.legacyId }, actor: { userId: job.removedBy, displayName: job.removedByName } })).deleted }
+        : await records.deleteMany(scoped(ids));
       this.searchIndex?.refresh(board._id, ids); // their index documents go too, even if the removal stops later
       removed += deletedCount;
       const held = await this.jobs.findOneAndUpdate({ _id: job._id, leaseOwner: this.workerId }, { $set: { removedRecords: removed, leaseUntil: new Date(Date.now() + this.leaseMs), updatedAt: new Date() } });
@@ -438,7 +445,9 @@ class ImportJobService {
       if (!board) { // a batch on its way when the board was deleted may have written after that: nothing stays on a board that no longer exists
         if (job.target === "new-board" && job.boardId) {
           const records = this.repos.records.collection, mine = { boardId: job.boardId, legacyId: { $regex: `^import:${job._id.toHexString()}:` } }, left = (await records.find(mine, { projection: { _id: 1 } }).toArray()).map((r) => r._id);
-          if (left.length) { await records.deleteMany({ ...mine, _id: { $in: left } }); this.searchIndex?.refresh(job.boardId, left); }
+          const leftovers = (ids) => ({ ...mine, _id: { $in: ids } });
+          // D8 (Connect on): through the single writer in a transaction (the board's cleanup job covers the rest). Off: as before.
+          if (left.length) { if (this.recordLinks) await this.recordLinks.deleteRecords(job.boardId, left, { guard: { legacyId: mine.legacyId }, actor: { userId: job.createdBy, displayName: job.actorName } }); else await records.deleteMany(leftovers(left)); this.searchIndex?.refresh(job.boardId, left); }
         }
         return this.finish(job, "failed", "The board was deleted.");
       }

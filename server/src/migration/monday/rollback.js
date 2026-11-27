@@ -58,7 +58,10 @@ async function planRollback(db, plan) {
 }
 
 // approval: { kind: "migration-rollback-approval", version: 1, runId, planDigest, expectedCounts, approvedBy, expiresAt }
-async function executeRollback({ client, target, plan, planDigest, approval, storage = null, now = () => new Date() }) {
+// recordLinks (optional, D8 / doc 25 §19.4 row 11): a RecordLinkService on the same database, passed only where Connect is on. JARC
+// Connect cells may link migrated records (monday relations themselves are text): inbound links to the records removed in a batch
+// are pulled in that batch's transaction (≤ the immediate limit, else a durable records job). Absent: exactly as before.
+async function executeRollback({ client, target, plan, planDigest, approval, storage = null, now = () => new Date(), recordLinks = null }) {
   if (require("./production-target").isVerifiedProductionTarget(target)) throw new MigrationLockedError("Rollback in production is disabled in this phase.");
   if (!isVerifiedTarget(target)) throw new MigrationError("MIGRATION_TARGET_UNVERIFIED", "The target was not verified as a permitted local test database.");
   const db = client.db(target.dbName), col = (n) => db.collection(COLLECTIONS[n]);
@@ -98,9 +101,15 @@ async function executeRollback({ client, target, plan, planDigest, approval, sto
       let r = 0, s = 0; // set by the last (committed) attempt of the transaction
       try {
         await session.withTransaction(async () => {
+          const boardOf = recordLinks ? new Map((await col("records").find({ _id: { $in: part } }, { projection: { _id: 1, boardId: 1 }, session }).toArray()).map((d) => [d._id.toHexString(), d.boardId])) : null;
           r = (await col("records").deleteMany({ _id: { $in: part }, importId: plan.runId, version: 1 }, { session })).deletedCount;
           const kept = new Set((await col("records").find({ _id: { $in: part } }, { projection: { _id: 1 }, session }).toArray()).map((d) => d._id.toHexString()));
           const gone = part.filter((id) => !kept.has(id.toHexString()));
+          if (recordLinks && gone.length) {
+            const byBoard = new Map();
+            for (const id of gone) { const b = boardOf.get(id.toHexString()); if (!b) continue; const k = b.toHexString(); if (!byBoard.has(k)) byBoard.set(k, { boardId: b, ids: [] }); byBoard.get(k).ids.push(id); }
+            for (const { boardId, ids } of byBoard.values()) await recordLinks.cleanupInbound(boardId, ids, session, { actor: { userId: null, displayName: approval.approvedBy } });
+          }
           s = gone.length ? (await col("recordSearch").deleteMany({ _id: { $in: gone } }, { session })).deletedCount : 0;
         });
       } finally { await session.endSession(); }

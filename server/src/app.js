@@ -143,6 +143,11 @@ function createApp({ securityHeadersOptions = {}, employees: employeesOption = n
     if (!dataLayer) throw new Error("createApp needs a data layer for the resource API.");
     if (enableDevResourceApi && !devActor) throw new Error("createApp needs the development actor for the development resource API.");
     const access = new Access(dataLayer.repos, { policy: accessPolicy, betaOpenEditing, accountMode, logger });
+    // Connect deletion cleanup (doc 25 §19, C3.1-4): ONE RecordLinkService for every deletion path and the cleanup worker, created and
+    // attached ONLY while JARC_FEATURE_CONNECT_BOARDS is on and the startup check ran (relations). Off: nothing is attached, every
+    // delete path is unchanged, no job is queued, the worker never starts, recordLinks / recordLinkCleanups are never touched.
+    const recordLinks = enabled.connectBoards && relations && dataLayer.connection && typeof dataLayer.attachRecordLinks === "function" ? new (require("./relations/record-links").RecordLinkService)({ db: dataLayer.connection.db, connection: dataLayer.connection, status: relations }) : null;
+    if (recordLinks) { dataLayer.attachRecordLinks(recordLinks); app.locals.recordLinks = recordLinks; }
     // P4-0: the usable-workspace-admin rule follows ACCOUNT_MANAGEMENT (blocked / pending / capped admins don't count).
     dataLayer.services?.members?.configure?.({ accountMode });
     const accountService = accountMode !== "off" ? dataLayer.services.accounts.configure({ mode: accountMode, superAdmin: accounts.superAdmin || null, entra: auth.entra, environment }) : null;
@@ -260,7 +265,7 @@ function createApp({ securityHeadersOptions = {}, employees: employeesOption = n
     // administrators are readers too); everyone else who may see System Health gets the overall status only.
     const fabricHealth = fabric?.health || null;
     const canSeeFabricDetail = fabric ? (actor) => canReadFabric(actor, fabric.config, auth.entra.tenantId) || canManageFabricApi(actor, fabric.config, auth.entra.tenantId) : () => false;
-    api.use(identify, systemHealthRoutes({ dataLayer, access, environment, version, monitor, enabled, canManageDrive: googleDrive ? (actor) => actorCanManageDrive(actor, googleDrive.config, auth.entra.tenantId) : () => false, viewerObjectIds: healthViewers, tenantId: auth?.entra?.tenantId || null, fabricHealth, canSeeFabricDetail }));
+    api.use(identify, systemHealthRoutes({ dataLayer, access, environment, version, monitor, enabled, canManageDrive: googleDrive ? (actor) => actorCanManageDrive(actor, googleDrive.config, auth.entra.tenantId) : () => false, viewerObjectIds: healthViewers, tenantId: auth?.entra?.tenantId || null, fabricHealth, canSeeFabricDetail, recordLinks }));
     const stream = new ActivityStream({ activities: dataLayer.repos.activities, logger, ...(live.pollMs ? { pollMs: live.pollMs } : {}), ...(live.overlapMs ? { overlapMs: live.overlapMs } : {}) });
     app.locals.realtime = stream;
     liveEvents = eventRoutes({ stream, access, repos: dataLayer.repos, sessionCheck: auth ? entraSessionCheck({ sessions: dataLayer.repos.sessions, users: dataLayer.repos.users }) : null, timings: live.timings, logger });

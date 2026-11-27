@@ -1,5 +1,6 @@
 #!/usr/bin/env node
-// recordLinks (Column System plan 17 §4): creates the collection (strict $jsonSchema validator) and its four indexes. Startup
+// recordLinks (Column System plan 17 §4): creates the collection (strict $jsonSchema validator) and its four indexes, and (approval A1
+// extended, doc 25 §19.3 / C3.1-4) the cleanup-job collection recordLinkCleanups with its validator and two indexes. Startup
 // NEVER creates them (server.js only checks; missing → Connect / Mirror fail closed), so this is the one explicit, approved step.
 // Idempotent; never drops, renames or modifies anything: a validator or index that differs is REPORTED and the run stops with
 // nothing changed. Never reads server/.env.
@@ -22,14 +23,39 @@ const fs = require("fs");
 const path = require("path");
 const { MongoClient } = require("mongodb");
 const { COLLECTION, VALIDATOR, VALIDATION, INDEXES, sameDefinition, checkRecordLinks, ensureRecordLinks } = require("../src/relations/record-links");
+const { CLEANUP_COLLECTION, CLEANUP_VALIDATOR, CLEANUP_VALIDATION, CLEANUP_INDEXES, checkRecordLinkCleanups, ensureRecordLinkCleanups } = require("../src/relations/link-cleanup");
 
 const ROOT = path.resolve(__dirname, "../..");
 
 function definitions() {
   return {
     collection: { name: COLLECTION, options: { validator: VALIDATOR, ...VALIDATION } },
-    indexes: INDEXES.map(({ name, key, ...options }) => ({ name, key, options }))
+    indexes: INDEXES.map(({ name, key, ...options }) => ({ name, key, options })),
+    cleanups: { collection: { name: CLEANUP_COLLECTION, options: { validator: CLEANUP_VALIDATOR, ...CLEANUP_VALIDATION } }, indexes: CLEANUP_INDEXES.map(({ name, key, ...options }) => ({ name, key, options })) }
   };
+}
+
+// The same for recordLinkCleanups (index keys compared IN ORDER; a TTL index would be a conflict: done jobs are kept).
+async function planCleanups(db) {
+  const out = { createCollection: false, createIndexes: [], conflicts: [], present: [] };
+  const [info] = await db.listCollections({ name: CLEANUP_COLLECTION }).toArray();
+  if (!info) return { ...out, createCollection: true, createIndexes: CLEANUP_INDEXES.map((i) => i.name) };
+  const o = info.options || {};
+  if (!sameDefinition(o.validator || null, CLEANUP_VALIDATOR) || o.validationLevel !== CLEANUP_VALIDATION.validationLevel || o.validationAction !== CLEANUP_VALIDATION.validationAction) out.conflicts.push("cleanups-validator-differs");
+  else out.present.push(CLEANUP_COLLECTION);
+  const existing = new Map((await db.collection(CLEANUP_COLLECTION).listIndexes().toArray()).map((i) => [i.name, i]));
+  for (const i of CLEANUP_INDEXES) {
+    const e = existing.get(i.name);
+    if (!e) out.createIndexes.push(i.name);
+    else if (JSON.stringify(Object.entries(e.key)) !== JSON.stringify(Object.entries(i.key)) || Boolean(e.unique) !== Boolean(i.unique) || e.expireAfterSeconds !== undefined) out.conflicts.push(`cleanups-index-differs:${i.name}`);
+    else out.present.push(i.name);
+  }
+  return out;
+}
+// Both collections must be ready.
+async function verifyAll(db) {
+  const [links, jobs] = await Promise.all([checkRecordLinks(db), checkRecordLinkCleanups(db)]);
+  return { ok: links.ok && jobs.ok, reason: links.ok ? jobs.reason : links.reason, recordLinks: links.ok, cleanups: jobs.ok };
 }
 
 // Read-only: what exists and what --apply would do. A drifted validator or index is a conflict (apply refuses, changes nothing).
@@ -51,10 +77,12 @@ async function plan(db) {
 }
 
 async function apply(db) {
-  const before = await plan(db);
-  if (before.conflicts.length) return { before, created: [], verify: await checkRecordLinks(db), refused: `existing definition differs (${before.conflicts.join(", ")}); nothing was changed` };
+  const before = await plan(db), beforeCleanups = await planCleanups(db);
+  const conflicts = [...before.conflicts, ...beforeCleanups.conflicts];
+  if (conflicts.length) return { before, beforeCleanups, created: [], verify: await verifyAll(db), refused: `existing definition differs (${conflicts.join(", ")}); nothing was changed` };
   const result = await ensureRecordLinks(db);
-  return { before, created: result.created, verify: await checkRecordLinks(db) };
+  const jobs = await ensureRecordLinkCleanups(db);
+  return { before, beforeCleanups, created: [...result.created, ...jobs.created], verify: await verifyAll(db) };
 }
 
 function parseArgs(argv) {
@@ -98,8 +126,8 @@ async function main(argv = process.argv.slice(2), out = (s) => process.stdout.wr
   await client.connect();
   try {
     const db = client.db(args.db);
-    if (args.mode === "dry-run") { out(JSON.stringify({ database: args.db, definitions: definitions(), plan: await plan(db) }, null, 2)); return 0; }
-    if (args.mode === "verify") { const v = await checkRecordLinks(db); out(JSON.stringify({ database: args.db, ok: v.ok, reason: v.reason }, null, 2)); return v.ok ? 0 : 1; }
+    if (args.mode === "dry-run") { out(JSON.stringify({ database: args.db, definitions: definitions(), plan: await plan(db), planCleanups: await planCleanups(db) }, null, 2)); return 0; }
+    if (args.mode === "verify") { const v = await verifyAll(db); out(JSON.stringify({ database: args.db, ok: v.ok, reason: v.reason }, null, 2)); return v.ok ? 0 : 1; }
     const r = await apply(db);
     out(JSON.stringify({ database: args.db, ...r }, null, 2));
     return r.verify.ok && !r.refused ? 0 : 1;
@@ -110,4 +138,4 @@ if (require.main === module) {
   main().then((code) => { process.exitCode = code; }, (error) => { process.stderr.write(`record-links-collection: ${String(error?.message || error).replace(/mongodb(\+srv)?:\/\/\S+/g, "<uri>")}\n`); process.exitCode = 1; });
 }
 
-module.exports = { definitions, plan, apply, parseArgs, connectionString, main };
+module.exports = { definitions, plan, planCleanups, verifyAll, apply, parseArgs, connectionString, main };

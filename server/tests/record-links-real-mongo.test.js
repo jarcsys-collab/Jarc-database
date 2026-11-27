@@ -107,7 +107,9 @@ describe("recordLinks prototype on the local test MongoDB", { concurrency: false
     assert.deepEqual(JSON.parse(lines.at(-1)).plan, { createCollection: true, createIndexes: INDEXES.map((i) => i.name), conflicts: [], present: [] });
     assert.deepEqual(await db.listCollections({ name: COLLECTION }).toArray(), [], "dry-run and verify created nothing");
     assert.equal(await script.main(["--apply", "--uri-env", "RL_TEST_URI", "--db", name], out, env), 0);
-    assert.deepEqual(JSON.parse(lines.at(-1)).created, [COLLECTION, ...INDEXES.map((i) => i.name)]);
+    // A1 extended (C3.1-4): the same run creates the cleanup-job collection and its two indexes.
+    const LC = require("../src/relations/link-cleanup");
+    assert.deepEqual(JSON.parse(lines.at(-1)).created, [COLLECTION, ...INDEXES.map((i) => i.name), LC.CLEANUP_COLLECTION, ...LC.CLEANUP_INDEXES.map((i) => i.name)]);
     assert.equal(await script.main(["--apply", "--uri-env", "RL_TEST_URI", "--db", name], out, env), 0);
     assert.deepEqual(JSON.parse(lines.at(-1)).created, [], "idempotent");
     assert.equal(await script.main(["--verify", "--uri-env", "RL_TEST_URI", "--db", name], out, env), 0);
@@ -227,11 +229,15 @@ describe("recordLinks prototype on the local test MongoDB", { concurrency: false
     assert.equal(await links.onColumnDeleted(host._id, "client"), 3);
     await links.reconcile(host, { apply: true });
     assert.ok(await db.collection(COLLECTION).countDocuments({ fromBoardId: host._id }) > 0);
-    // Board deleted: from- and to- rows swept.
-    const swept = await links.onBoardDeleted(target._id);
-    assert.equal(swept.from, 0);
-    assert.ok(swept.to > 0);
+    // Board deleted (C3.1-4, D1 / D5): a durable board job, then the worker removes the to- and from- rows AND pulls the IDs from the
+    // source cells (the prototype swept the rows only and left the IDs in the cells).
+    await require("../src/relations/link-cleanup").ensureRecordLinkCleanups(db);
+    const job = await links.onBoardDeleted(target._id);
+    assert.equal(job.kind, "board");
+    await db.collection("records").deleteMany({ boardId: target._id });
+    await links.runCleanups({ until: "idle" });
     assert.equal(await db.collection(COLLECTION).countDocuments({ $or: [{ toBoardId: target._id }, { fromBoardId: target._id }] }), 0);
+    assert.equal(await db.collection("records").countDocuments({ boardId: host._id, "values.client.0": { $exists: true } }), 0, "no source cell keeps an ID of the deleted board");
   });
 
   test("storage per link (measured) and rollback: the rest of JARC never creates or touches recordLinks", async (t) => {
@@ -253,7 +259,9 @@ describe("recordLinks prototype on the local test MongoDB", { concurrency: false
     assert.deepEqual(await plain.listCollections({ name: COLLECTION }).toArray(), [], "the bootstrap never creates it");
     await ensureDatabase(db);
     assert.equal(await db.collection(COLLECTION).countDocuments(), n, "an existing collection is left as it is (inert)");
-    const src = fs.readdirSync(path.join(__dirname, "../src"), { recursive: true }).filter((f) => String(f).endsWith(".js")).filter((f) => fs.readFileSync(path.join(__dirname, "../src", String(f)), "utf8").includes("recordLinks"));
-    assert.deepEqual(src.map((f) => String(f).split(path.sep).join("/")).sort(), ["relations/record-links.js"], "only the prototype module names the collection");
+    // The collection NAME (a string literal) appears only in the module that owns it (services may hold a `recordLinks` service property).
+    const names = (re) => fs.readdirSync(path.join(__dirname, "../src"), { recursive: true }).filter((f) => String(f).endsWith(".js")).filter((f) => re.test(fs.readFileSync(path.join(__dirname, "../src", String(f)), "utf8"))).map((f) => String(f).split(path.sep).join("/")).sort();
+    assert.deepEqual(names(/["'`]recordLinks["'`]/), ["relations/record-links.js"], "only the prototype module names the collection");
+    assert.deepEqual(names(/["'`]recordLinkCleanups["'`]/), ["relations/link-cleanup.js"], "only the cleanup module names the job collection");
   });
 });

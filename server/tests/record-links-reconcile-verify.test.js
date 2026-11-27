@@ -84,7 +84,7 @@ describe("reconcile --verify for deletion cleanup (local test MongoDB)", { concu
   });
 
   // ---- C3.1-4 / tooling (stream E) -----------------------------------------------------------------------------------------
-  test("exit 2 = pending cleanup jobs ONLY (not drift): reported with counts, nothing repaired by --apply", { todo: "C3.1-4 / E: verify reads recordLinkCleanups" }, async () => {
+  test("exit 2 = pending cleanup jobs ONLY (not drift): reported with counts, nothing repaired by --apply", async () => {
     const { db, dbName, target, ts, hs } = await linked({ cleanups: true });
     // A committed delete whose job hasn't swept yet: the record is gone, its rows / the cells still point at it, the job covers it.
     await db.collection("records").deleteOne({ _id: ts[0]._id });
@@ -101,7 +101,7 @@ describe("reconcile --verify for deletion cleanup (local test MongoDB)", { concu
     assert.equal((await reconcileCli(dbName, ["--verify", "--all"])).code, 1);
   });
 
-  test("I3 dangling target rows (record deleted, no job covers it) → exit 1; --resume creates the job; after the sweep → 0", { todo: "C3.1-4 / E: I3 + --resume" }, async () => {
+  test("I3 dangling target rows (record deleted, no job covers it) → exit 1; --resume creates the job; after the sweep → 0", async () => {
     const { db, dbName, connection, ts } = await linked({ cleanups: true });
     await db.collection("records").deleteOne({ _id: ts[0]._id }); // deleted without the cascade (pre-C3.1 path)
     const v = await reconcileCli(dbName, ["--verify", "--all"]);
@@ -113,7 +113,7 @@ describe("reconcile --verify for deletion cleanup (local test MongoDB)", { concu
     assert.equal((await reconcileCli(dbName, ["--verify", "--all"])).code, 0);
   });
 
-  test("I4 dangling cell IDs (no row, no live record): exit 1, and --apply NEVER creates a row to the deleted record", { todo: "D1/I4: desired() / reconcile skip IDs with no live target" }, async () => {
+  test("I4 dangling cell IDs (no row, no live record): exit 1, and --apply NEVER creates a row to the deleted record", async () => {
     const { db, dbName, ts, hs } = await linked();
     await db.collection(COLLECTION).deleteOne({ fromRecordId: hs[0]._id });
     await db.collection("records").deleteOne({ _id: ts[0]._id });
@@ -123,7 +123,7 @@ describe("reconcile --verify for deletion cleanup (local test MongoDB)", { concu
     assert.equal(await rowsTo(db, ts[0]._id), 0, "backfill / repair never re-creates a link to a deleted target");
   });
 
-  test("I6 jobs healthy: a job pending > 15 min without progress, or attempts > 5, fails verify (exit 1) and is listed by ID for SYSTEM_ADMIN", { todo: "C3.1-4 / E: I6" }, async () => {
+  test("I6 jobs healthy: a job pending > 15 min without progress, or attempts > 5, fails verify (exit 1) and is listed by ID for SYSTEM_ADMIN", async () => {
     const { db, dbName, target } = await linked({ cleanups: true });
     const old = new Date(Date.now() - 16 * 60 * 1000);
     const { insertedId } = await db.collection(CLEANUPS).insertOne({ v: 1, kind: "board", subject: { boardId: target._id }, key: `board:${hex(target._id)}`, phase: "inbound", cursor: null, counts: { rows: 0, cells: 0, activity: 0 }, attempts: 6, lastError: "WriteConflict", actor: ACTOR, leaseOwner: null, leaseUntil: null, createdAt: old, updatedAt: old, doneAt: null });
@@ -132,13 +132,13 @@ describe("reconcile --verify for deletion cleanup (local test MongoDB)", { concu
     assert.deepEqual(v.out.invariants.I6, { stalled: 1, held: 1, jobIds: [hex(insertedId)] });
   });
 
-  test("verify reports each invariant separately (I1–I6) so the runbook knows which repair applies", { todo: "E: per-invariant output" }, async () => {
+  test("verify reports each invariant separately (I1–I6) so the runbook knows which repair applies", async () => {
     const { dbName } = await linked();
     const v = await reconcileCli(dbName, ["--verify", "--all"]);
     assert.deepEqual(Object.keys(v.out.invariants || {}).sort(), ["I1", "I2", "I3", "I4", "I5", "I6"]);
   });
 
-  test("explain: cleanup job queries use IXSCAN on `pending` and `uniq_key` (no collection scan)", { todo: "C3.1-4: ensureRecordLinkCleanups" }, async () => {
+  test("explain: cleanup job queries use IXSCAN on `pending` and `uniq_key` (no collection scan)", async () => {
     const { ensureRecordLinkCleanups } = requireCleanup();
     const { db } = await world.fresh();
     await ensureRecordLinkCleanups(db);

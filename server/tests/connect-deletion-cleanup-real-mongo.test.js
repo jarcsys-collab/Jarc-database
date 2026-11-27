@@ -114,7 +114,7 @@ describe("Connect deletion cleanup per path (local test MongoDB)", { concurrency
     assert.equal(await cellsPointingAt(db, [t._id]), 0);
   });
 
-  test(`all-or-job: ${BOUNDS.cascade + 1} inbound links → NOTHING pulled in the transaction, one durable job, the worker finishes, rows = cells`, { todo: "C3.1-4: all-or-job (principle 3) + recordLinkCleanups + runCleanups" }, async () => {
+  test(`all-or-job: ${BOUNDS.cascade + 1} inbound links → NOTHING pulled in the transaction, one durable job, the worker finishes, rows = cells`, async () => {
     const { db, connection } = await world.fresh({ cleanups: true });
     const { host, target } = boards();
     const t = rec(target);
@@ -131,7 +131,7 @@ describe("Connect deletion cleanup per path (local test MongoDB)", { concurrency
   });
 
   // ---- Row 2 / 8 / 10 / 11: many records at once (bulk, move originals, import removal, monday rollback) -------------------------
-  test("rows 2/8/10/11, D8: deleteRecords removes a batch and pulls every inbound link in the same transaction (≤ the limit), skipping already-deleted IDs", { todo: "D8 / C3.1-4: RecordLinkService.deleteRecords" }, async () => {
+  test("rows 2/8/10/11, D8: deleteRecords removes a batch and pulls every inbound link in the same transaction (≤ the limit), skipping already-deleted IDs", async () => {
     const { db, connection } = await world.fresh({ cleanups: true });
     const { host, target } = boards();
     const t1 = rec(target), t2 = rec(target), keep = rec(target), h = rec(host, { client: [] });
@@ -152,7 +152,7 @@ describe("Connect deletion cleanup per path (local test MongoDB)", { concurrency
     assert.equal(g.deleted, 0, "a record changed since import is kept");
   });
 
-  test("row 2: a bulk delete whose TOTAL inbound exceeds the limit inserts ONE records job for the whole batch (recordIds ≤ 5,000)", { todo: "C3.1-4: all-or-job for bulk deletes" }, async () => {
+  test("row 2: a bulk delete whose TOTAL inbound exceeds the limit inserts ONE records job for the whole batch (recordIds ≤ 5,000)", async () => {
     const { db, connection } = await world.fresh({ cleanups: true });
     const { host, target } = boards();
     const ts = [rec(target), rec(target), rec(target)];
@@ -186,7 +186,7 @@ describe("Connect deletion cleanup per path (local test MongoDB)", { concurrency
   });
 
   // ---- Row 4 / 5: board and workspace delete ------------------------------------------------------------------------------------
-  test("row 4, D1: after a board delete the IDs are pulled from source cells too — verify reports nothing missing and repair re-creates nothing", { todo: "D1: board job pulls source cells; desired() skips a column whose target board is gone" }, async () => {
+  test("row 4, D1: after a board delete the IDs are pulled from source cells too — verify reports nothing missing and repair re-creates nothing", async () => {
     const { db, connection } = await world.fresh({ cleanups: true });
     const { host, target } = boards();
     const t1 = rec(target), t2 = rec(target), h = rec(host, { client: [] });
@@ -207,7 +207,7 @@ describe("Connect deletion cleanup per path (local test MongoDB)", { concurrency
     assert.equal(await rowsTo(db, t1._id), 0, "D1: --apply never re-creates rows pointing at deleted records");
   });
 
-  test("row 5: workspace delete — one board job per board (IDs listed in the transaction); links WITHIN the workspace need no pulls", { todo: "D7 / C3.1-4: workspace-service lists board IDs always; onBoardDeleted per board" }, async () => {
+  test("row 5: workspace delete — one board job per board (IDs listed in the transaction); links WITHIN the workspace need no pulls", async () => {
     const { db, connection } = await world.fresh({ cleanups: true });
     const { host, target } = boards();
     target.workspaceId = host.workspaceId; // both boards in one workspace
@@ -231,7 +231,7 @@ describe("Connect deletion cleanup per path (local test MongoDB)", { concurrency
   });
 
   // ---- Row 6: Connect column delete ---------------------------------------------------------------------------------------------
-  test("row 6: a Connect column delete removes its rows INSIDE the deleting transaction (an aborted delete leaves cells and rows together)", { todo: "C3.1-4: onColumnDeleted(boardId, key, { session, actor })" }, async () => {
+  test("row 6: a Connect column delete removes its rows INSIDE the deleting transaction (an aborted delete leaves cells and rows together)", async () => {
     const { db, connection } = await world.fresh({ cleanups: true });
     const { host, target } = boards();
     const t = rec(target), h = rec(host, { client: [] });

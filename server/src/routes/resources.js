@@ -16,7 +16,7 @@ const { Access, forbidden } = require("../auth/access");
 const { workspaceToApi, boardToApi } = require("../api/serialize");
 const { ApiError } = require("../middleware/errors");
 const { RelatedService } = require("../services/related-service");
-const { authzFor, recordsOut, activityOut, connectsOf, restrictedFor } = require("../services/relation-guard");
+const { authzFor, recordsOut, activityOut, connectsOf, restrictedFor, linksRemovedFor } = require("../services/relation-guard");
 const { RecordLinkService } = require("../relations/record-links");
 
 // Boards synchronized from monday.com are read-only here: their records and schema change only through the sync.
@@ -64,7 +64,8 @@ function resourceRoutes({ services, access, features = { personalViews: true, co
   let linkService = null;
   const linkWriter = () => {
     if (!features.connectBoards || !relations || relations.status?.()?.ok !== true || !services?.records?.connection) return null;
-    return (linkService ??= new RecordLinkService({ db: services.records.connection.db, connection: services.records.connection }));
+    // The deletion paths and these writes share the one RecordLinkService createApp attached while Connect is on.
+    return (linkService ??= services.records.recordLinks || new RecordLinkService({ db: services.records.connection.db, connection: services.records.connection }));
   };
   // The dropped counts: from the writer (inside the transaction) when it ran, otherwise from checkLinks.
   const linking = (links) => ({ links, report: {} });
@@ -209,7 +210,9 @@ function resourceRoutes({ services, access, features = { personalViews: true, co
     const ids = validate.recordBatchDelete(req.body).map((i) => i.id);
     const gone = (await Promise.all(ids.map(async (id) => (await services.records.exists(id)) ? null : id))).filter(Boolean);
     if (gone.length) { await purgeFiles({ boardId: board._id, recordId: { $in: gone } }); await purgeComments({ boardId: board._id, recordId: { $in: gone } }); }
-    send(res, 200, result);
+    // Connect on: links removed from other records, counted only on boards this person can view (doc 25 §19.4 rows 2 / 8).
+    const linksRemoved = result.pulledByBoard ? await linksRemovedFor(ctxOf(req), result.pulledByBoard) : 0;
+    send(res, 200, linksRemoved ? { ...result, linksRemoved } : result);
   });
 
   // ---- Board schema changes (each one transaction; ?dryRun=true → { affected })
@@ -298,10 +301,11 @@ function resourceRoutes({ services, access, features = { personalViews: true, co
   router.delete("/records/:recordId", async (req, res) => {
     const { record } = await access.record(req.actor, recordId(req), "MEMBER");
     writable(await services.records.board(record.boardId));
-    await services.records.delete(record._id, deleteQuery(req), req.actor);
+    const done = await services.records.delete(record._id, deleteQuery(req), req.actor);
     await purgeFiles({ recordId: record._id });
     await purgeComments({ recordId: record._id });
-    send(res, 200, { deleted: true });
+    const linksRemoved = done?.pulledByBoard ? await linksRemovedFor(ctxOf(req), done.pulledByBoard) : 0;
+    send(res, 200, linksRemoved ? { deleted: true, linksRemoved } : { deleted: true });
   });
 
   // ---- Migration of a legacy state document or browser backup (creates workspaces): JARC administrators only.
