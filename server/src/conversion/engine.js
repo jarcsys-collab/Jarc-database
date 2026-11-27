@@ -43,6 +43,21 @@ const { conversionPlanner, convertCell, emptyNext, describeType, maskValue } = r
 const { assertConvertible, convertedColumn } = require("../services/board-schema-service");
 const { ApiError } = require("../middleware/errors");
 const { activityEntry } = require("../services/shared");
+const { writeMetrics } = require("../monitoring/write-metrics");
+
+// Monitoring (G4 D7, monitoring/write-metrics.js): counts by fixed reason codes and batch timings only — never a board,
+// column, job or record ID, never a value. Anything outside the declared codes is recorded as "other".
+const FAILURE_REASONS = ["TRANSIENT", "CAS_MISMATCH", "LEASE_LOST", "LOCK_LOST", "SCHEMA_CHANGED", "UNDO_TARGET_CHANGED", "VERIFY", "PREVIEW_STALE", "VALUES_REFUSED", "INVALID_DEFINITION", "ERROR"];
+writeMetrics
+  .declare("conversion.failures", "counter", FAILURE_REASONS, "conversion step errors, blocked jobs and failed verifications, by reason")
+  .declare("conversion.batch", "timing", ["apply", "restore"], "one conversion batch transaction (apply or cancel-restore)")
+  .declare("recovery.runs", "counter", [], "conversion recovery passes (start-up and periodic)")
+  .declare("recovery.failures", "counter", [], "recovery passes that threw")
+  .declare("locks.orphansFound", "counter", [], "column locks whose job is missing or finished")
+  .declare("locks.orphansRepaired", "counter", [], "orphan locks removed by recovery")
+  .declare("recovery.backupsReleased", "counter", [], "finished jobs whose backups recovery released (crash between publish and release)")
+  .declare("recovery.ageLimitCancels", "counter", [], "paused / failed jobs cancelled by the 14-day limit");
+const failureReason = (code) => (FAILURE_REASONS.includes(code) ? code : "ERROR");
 
 const DAY = 86400000;
 const DEFAULTS = Object.freeze({
@@ -139,6 +154,7 @@ class ConversionEngine {
   }
 
   get db() { return this.connection.db; }
+  tx(fn) { return this.connection.withTransaction(fn, { metric: "conversion" }); }
   get jobs() { return this.db.collection(CC.jobs); }
   get backups() { return this.db.collection(CC.backups); }
   get boards() { return this.db.collection(COLLECTIONS.boards); }
@@ -205,7 +221,7 @@ class ConversionEngine {
     target = { type: target.type, multiple: target.multiple === true };
     if (typeof previewToken !== "string" || !/^[0-9a-f]{32}$/.test(previewToken)) throw new ApiError(400, "PREVIEW_REQUIRED", "Check the column first (preview), then start the conversion with the preview's token.");
     const now = this.now();
-    const job = await this.connection.withTransaction(async (session) => {
+    const job = await this.tx(async (session) => {
       const board = await this.boards.findOne({ _id: boardId }, { session });
       if (!board) throw new ApiError(404, "NOT_FOUND", "The board doesn't exist.");
       const column = columnOf(board, key);
@@ -310,7 +326,7 @@ class ConversionEngine {
 
   async startUndo(jobId, { actor, expectedVersion }) {
     const now = this.now();
-    const undo = await this.connection.withTransaction(async (session) => {
+    const undo = await this.tx(async (session) => {
       const { job, column } = await this.undoCheck(jobId);
       const board = await this.boards.findOne({ _id: job.boardId }, { session });
       if (board.version !== expectedVersion) throw new ApiError(409, "CONFLICT", "The board changed. Check the undo preview again.");
@@ -357,8 +373,9 @@ class ConversionEngine {
       return result;
     } catch (error) {
       if (error instanceof Crash) throw error; // the process "died": nothing more is written
-      if (error?.code === "LEASE_LOST") return { stop: true };
+      if (error?.code === "LEASE_LOST") { writeMetrics.count("conversion.failures", "LEASE_LOST"); return { stop: true }; }
       const transient = error?.code === "CAS_MISMATCH" || error?.code === 112 || error?.hasErrorLabel?.("TransientTransactionError");
+      writeMetrics.count("conversion.failures", error?.code === "CAS_MISMATCH" ? "CAS_MISMATCH" : transient ? "TRANSIENT" : failureReason(error?.code));
       if (transient) this.batchSize = Math.max(this.options.minBatchSize, Math.floor(this.batchSize / 2)); // back off
       const attempts = (job.attempts || 0) + 1, code = String(transient ? "TRANSIENT" : error?.codeName || error?.code || error?.name || "ERROR").slice(0, 64);
       const failed = attempts >= this.options.maxAttempts && TRANSITIONS[job.state]?.includes("failed");
@@ -464,7 +481,7 @@ class ConversionEngine {
     if (!reason && stale) reason = "PREVIEW_STALE";
     let to = null;
     if (!reason) { try { to = normalizeColumn(options ? { ...toColumn, options } : toColumn, `Column "${job.columnKey}"`); } catch { reason = "INVALID_DEFINITION"; } }
-    if (reason) return this.release(job, "blocked", { counts, reasons: { ...reasons, [reason]: 1 }, examples: details.examples.slice(0, 3) });
+    if (reason) { writeMetrics.count("conversion.failures", reason === "PREVIEW_STALE" || reason === "INVALID_DEFINITION" ? reason : "VALUES_REFUSED"); return this.release(job, "blocked", { counts, reasons: { ...reasons, [reason]: 1 }, examples: details.examples.slice(0, 3) }); }
     await this.move(job, details.rewrites ? "applying" : "verifying", { to, counts, cursor: { lastId: null, pass: 0 } }); // no rewrites: metadata-only (path M)
     return { attemptsReset: true };
   }
@@ -492,7 +509,7 @@ class ConversionEngine {
     // D4: backups whose record was deleted (or moved off the board) since: nothing to restore — skipped and reported, never re-inserted.
     const priorBackups = await this.backups.countDocuments({ jobId: job.undoOf });
     const counts = { ...job.counts, unresolved: t.unresolved, priorBackups, missing: Math.max(0, priorBackups - t.restored - t.skipped) };
-    if (t.unresolved) return this.release(job, "blocked", { counts, reasons: t.reasons, examples: t.examples });
+    if (t.unresolved) { writeMetrics.count("conversion.failures", "VALUES_REFUSED"); return this.release(job, "blocked", { counts, reasons: t.reasons, examples: t.examples }); }
     let to = { ...original.from };
     if (to.type === "dropdown") to.options = [...new Set([...(original.from.options || []), ...t.options])].slice(0, LIMITS.options + 1);
     try { to = normalizeColumn(to, `Column "${job.columnKey}"`); } catch { return this.release(job, "blocked", { counts, reasons: { INVALID_DEFINITION: 1 } }); }
@@ -511,7 +528,7 @@ class ConversionEngine {
     const key = job.columnKey, path = `values.${key}`, decide = this.ruleOf(job), size = this.batchSize;
     let writes = 0, empty = false;
     const started = Date.now();
-    await this.connection.withTransaction(async (session) => {
+    await this.tx(async (session) => {
       writes = 0; empty = false;
       const live = await this.jobs.findOne({ _id: job._id, state: "applying", leaseOwner: this.instanceId }, { session });
       if (!live) throw leaseLost();
@@ -551,6 +568,7 @@ class ConversionEngine {
     });
     this.fault("apply:afterCommit");
     if (empty) return {};
+    writeMetrics.time("conversion.batch", Date.now() - started, "apply");
     if (this.batchSize < this.options.batchSize) this.batchSize = Math.min(this.options.batchSize, this.batchSize * 2); // recover after back-off
     const budget = (writes / this.options.opsPerSecond) * 1000 - (Date.now() - started);
     return { attemptsReset: true, pause: writes > 1 ? Math.max(this.options.pauseMs, budget) : this.options.idlePauseMs };
@@ -579,6 +597,7 @@ class ConversionEngine {
     }
     if (!leftovers) { await this.move(job, "publishing", { "counts.leftovers": 0, ...removedCounts(job, present, withPrior) }); return {}; }
     if (conflicts === 0 && job.cursor.pass < this.options.verifyPasses) { await this.move(job, "applying", { cursor: { lastId: null, pass: job.cursor.pass + 1 }, "counts.leftovers": leftovers }); return {}; }
+    writeMetrics.count("conversion.failures", "VERIFY");
     await this.move(job, "failed", { "counts.leftovers": leftovers, resumeState: "applying", lastError: { code: "VERIFY", at: this.now() }, leaseOwner: null, leaseUntil: null });
     return { stop: true };
   }
@@ -586,7 +605,7 @@ class ConversionEngine {
   // ---- publishing: one transaction (definition + rev + lock removal + job done + activity).
   async publish(job) {
     const key = job.columnKey;
-    await this.connection.withTransaction(async (session) => {
+    await this.tx(async (session) => {
       const live = await this.jobs.findOne({ _id: job._id, state: "publishing", leaseOwner: this.instanceId }, { session });
       if (!live) throw leaseLost();
       const { board, column } = await this.lockedBoard(job, session);
@@ -655,6 +674,17 @@ class ConversionEngine {
   //   - jobs that ended well but whose backups have no expiresAt yet get it (crash between publish and releaseBackups).
   // Active jobs with an expired lease need nothing here: the worker's claim takes them over.
   async recover() {
+    writeMetrics.count("recovery.runs");
+    try {
+      const r = await this.recoverNow();
+      writeMetrics.count("locks.orphansRepaired", r.repaired.length);
+      writeMetrics.count("recovery.backupsReleased", r.released.length);
+      writeMetrics.count("recovery.ageLimitCancels", r.expired.length);
+      return r;
+    } catch (error) { writeMetrics.count("recovery.failures"); throw error; }
+  }
+
+  async recoverNow() {
     const repaired = [], released = [];
     const boards = await this.boards.find({ columnMeta: { $exists: true } }, { projection: { _id: 1, columnMeta: 1 } }).toArray();
     for (const b of boards) {
@@ -663,6 +693,7 @@ class ConversionEngine {
         if (!lock?.jobId) continue;
         const job = await this.jobs.findOne({ _id: lock.jobId }, { projection: { state: 1, active: 1 } });
         if (job && job.active === true && !TERMINAL.has(job.state)) continue;
+        writeMetrics.count("locks.orphansFound");
         const res = await this.boards.updateOne({ _id: b._id, [`columnMeta.${key}.lock.jobId`]: lock.jobId }, { $unset: { [`columnMeta.${key}.lock`]: "" }, $set: { updatedAt: this.now() }, $inc: { version: 1 } });
         if (res.modifiedCount) repaired.push({ boardId: hex(b._id), columnKey: key, jobId: hex(lock.jobId) });
       }
@@ -686,9 +717,9 @@ class ConversionEngine {
 
   // ---- cancelling: restore this job's backups (compare-and-set on what the job wrote), then release the lock.
   async rollbackBatch(job) {
-    const key = job.columnKey, path = `values.${key}`;
+    const key = job.columnKey, path = `values.${key}`, started = Date.now();
     let finished = false;
-    await this.connection.withTransaction(async (session) => {
+    await this.tx(async (session) => {
       const live = await this.jobs.findOne({ _id: job._id, state: "cancelling", leaseOwner: this.instanceId }, { session });
       if (!live) throw leaseLost();
       const after = live.cursor.lastId;
@@ -714,13 +745,14 @@ class ConversionEngine {
       const res = await this.jobs.updateOne({ _id: job._id, state: "cancelling", leaseOwner: this.instanceId }, update, { session });
       if (!res.matchedCount) throw leaseLost();
     });
+    if (!finished) writeMetrics.time("conversion.batch", Date.now() - started, "restore");
     if (finished) { this.log(job, "cancelled"); await this.releaseBackups(job._id).catch(() => {}); } // kept when any cell conflicted
     return finished ? { stop: true } : { attemptsReset: true, pause: this.options.idlePauseMs };
   }
 
   // Ends a job without publishing (blocked / cancelled): removes the lock (board version + 1) and drops `active`.
   async release(job, state, set = {}) {
-    await this.connection.withTransaction((session) => this.releaseIn(job, state, set, session));
+    await this.tx((session) => this.releaseIn(job, state, set, session));
     return { stop: true };
   }
 
