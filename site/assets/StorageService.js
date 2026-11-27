@@ -27,6 +27,7 @@ StorageError.CODES = Object.freeze({
   ACCOUNT_PENDING: "ACCOUNT_PENDING",   // Account Management: the JARC account is waiting for approval
   CONVERSION_REFUSED: "CONVERSION_REFUSED", // a column type change the server refused (values incompatible or lossy); nothing changed
   REAUTH_REQUIRED: "REAUTH_REQUIRED",   // P4-0: a sensitive administrator write needs a recent sign-in (the session stays valid)
+  COLUMN_CONVERTING: "COLUMN_CONVERTING", // a write to a column the server is converting to another type (409); nothing changed
   CANCELLED: "CANCELLED"              // internal: a queued save skipped because an earlier save failed
 });
 // CONVERSION_REFUSED (and a type-change dry run) carry counts in `details`. Only numbers, known reason codes and at most
@@ -74,6 +75,7 @@ StorageError.describe = (codeOrError) => {
     [C.ACCOUNT_PENDING]: ["Your JARC account is waiting for approval by a JARC administrator.", false],
     [C.CONVERSION_REFUSED]: ["This column can't be converted because some existing values are incompatible or could lose information. Your data has not been changed.", false],
     [C.REAUTH_REQUIRED]: ["For security, sign in again to continue this administrator action.", false],
+    [C.COLUMN_CONVERTING]: ["This column is being converted to another type, so it can't be edited right now. Your change wasn't saved — try again when the conversion has finished.", false],
     [C.FORBIDDEN]: ["You don't have permission to make this change.", false],
     [C.CONFLICT]: ["Someone else changed this item. Reload to see the latest version.", false],
     [C.PAYLOAD_TOO_LARGE]: ["This is too large to save.", false],
@@ -240,6 +242,10 @@ class ApiAdapter {
           // A refused link / email / phone value: which field and why (a known reason code), never the value or any text.
           error = fail(StorageError.CODES.VALIDATION_ERROR, null, { status: response.status, serverCode });
           error.details = StorageError.valueDetails(serverDetails);
+        } else if (serverCode === StorageError.CODES.COLUMN_CONVERTING && response.status === 409) {
+          // Column conversion engine: the column is locked. The app shows why and the conversion's progress (ConversionPanel).
+          error = fail(StorageError.CODES.COLUMN_CONVERTING, null, { status: response.status, serverCode });
+          window.dispatchEvent?.(new CustomEvent("jarc-column-converting"));
         } else if (serverCode === StorageError.CODES.ACCOUNT_DISABLED) {
           error = fail(StorageError.CODES.ACCOUNT_DISABLED, null, { status: response.status });
           window.dispatchEvent?.(new CustomEvent("jarc-access-denied"));

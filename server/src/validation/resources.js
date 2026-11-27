@@ -99,7 +99,9 @@ function boardPatch(raw, board, { actorId, now, canEditShared = true }) {
 // ---- Records
 // values: { <column key>: value }. Keys must be columns of this board; the board's group column is set through
 // groupId instead. Each value is checked against its column type.
-function recordValues(values, board, { creating }) {
+// skipDefaults (creates only): column keys that get NO default here — the columns a conversion is converting (O10,
+// conversion/write-guard.js prepareNewRecords decides what happens to them).
+function recordValues(values, board, { creating, skipDefaults = null }) {
   if (!isObject(values)) fail("values must be an object keyed by column key.");
   const entries = Object.entries(values);
   if (entries.length > LIMITS.recordFields) fail("values has too many fields.");
@@ -120,7 +122,7 @@ function recordValues(values, board, { creating }) {
   if (creating) {
     // Like the frontend: columns without a value start with their default (checkboxes start unticked).
     for (const column of board.columns) {
-      if (column.key === groupKey || clean[column.key] !== undefined) continue;
+      if (column.key === groupKey || clean[column.key] !== undefined || skipDefaults?.has(column.key)) continue;
       // People and multi-select Dropdown cells start as an empty list (or their default as a one-item list).
       clean[column.key] = column.type === "checkbox" ? false : isMultiColumn(column) ? valueList(column.defaultValue) : column.defaultValue ?? "";
       if (column.required && !hasValue(clean[column.key])) fail(`${column.label || column.key} is required.`);
@@ -135,12 +137,12 @@ function groupIdFor(value, board) {
   return value;
 }
 
-function recordCreate(raw, board) {
+function recordCreate(raw, board, { skipDefaults = null } = {}) {
   const body = requireBody(raw);
   allowOnly(body, ["values", "groupId", "position", "archived", "pinned"], "the record");
   if (body.values === undefined) fail(`values is required and must include ${PRIMARY_KEY}.`);
   return {
-    values: recordValues(body.values, board, { creating: true }),
+    values: recordValues(body.values, board, { creating: true, skipDefaults }),
     groupId: body.groupId === undefined ? null : groupIdFor(body.groupId, board),
     position: body.position === undefined ? undefined : finiteNumber(body.position, "position", POSITION),
     archived: body.archived === undefined ? false : bool(body.archived, "archived"),
@@ -348,10 +350,10 @@ function batchList(body, field, label) {
   return body[field];
 }
 
-function recordBatchCreate(raw, board) {
+function recordBatchCreate(raw, board, { skipDefaults = null } = {}) {
   const body = requireBody(raw);
   allowOnly(body, ["records"], "the batch");
-  return batchList(body, "records", "records").map((item, index) => { try { return recordCreate(item, board); } catch (error) { error.message = `Record ${index + 1}: ${error.message}`; throw error; } });
+  return batchList(body, "records", "records").map((item, index) => { try { return recordCreate(item, board, { skipDefaults }); } catch (error) { error.message = `Record ${index + 1}: ${error.message}`; throw error; } });
 }
 
 function uniqueIds(items) {

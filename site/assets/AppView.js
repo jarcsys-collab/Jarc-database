@@ -796,6 +796,8 @@ class AppView {
     const fields=columns.map(c=>{
       const primary=c===primaryColumn, val=row?.[c.key]??prefill?.[c.key]??c.defaultValue??"", required=c.required?"required":"", attrs=`data-column-key="${this.escape(c.key)}" data-column-type="${this.escape(c.type)}"`;
       const label=`${this.escape(c.label)}${c.required?' <span class="required-mark" aria-hidden="true">*</span>':""}${!model.columnShown(c)?' <small class="field-note">Hidden in this view</small>':""}`;
+      // A column the server is converting (G4): shown, never submitted (no name), so new and edited records leave it out.
+      if(model.isConvertingColumn?.(c.key))return `<div class="${primary?"full":""} converting-field" ${attrs}><span class="drawer-field-label">${label}</span><small class="field-note">Being converted to another type. It can't be edited until the conversion finishes.</small></div>`;
       // Files: the record's attachments (download here; add, preview or remove in the Files panel).
       // Connect / Mirror: shown as in the table (names, mirrored values, lock, partial mark); links are changed from the table.
       if(c.type==="connect"||c.type==="mirror"){if(!editing)return "";return `<div class="full drawer-relation" ${attrs}><span class="drawer-field-label">${label}</span><div class="drawer-relation-value">${this.relationDisplay(row,c,model)}</div></div>`;}

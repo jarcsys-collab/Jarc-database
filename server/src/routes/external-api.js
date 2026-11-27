@@ -60,7 +60,10 @@ function workspaceToExternal(doc) { return { id: hex(doc._id), name: doc.name, d
 // A column's API ID is its stored key: unique on its board, and unchanged by renaming, reordering, hiding or a change of type. Together
 // with the board's ID it names one column anywhere in JARC.
 const columnToExternal = (c) => ({ id: c.key, name: c.label, type: c.type, required: Boolean(c.required), visible: c.visible !== false, options: [...(c.options || [])], ...(c.multiple ? { multiple: true } : {}), ...(c.description ? { description: c.description } : {}) });
-const columnsOf = (board) => board.columns.map((c, position) => ({ ...columnToExternal(c), position }));
+// Column conversion (additive, only for columns that have conversion metadata): state "converting" + pendingType while a
+// conversion holds the column (values are still returned as stored, in the old type); typeChangedAt / previousType after.
+const conversionOf = (board, key) => { const m = board.columnMeta?.[key]; return !m ? {} : { ...(m.lock ? { state: "converting", pendingType: m.lock.to ?? null } : {}), ...(m.typeChangedAt ? { typeChangedAt: iso(m.typeChangedAt), previousType: m.previousType ?? null } : {}) }; };
+const columnsOf = (board) => board.columns.map((c, position) => ({ ...columnToExternal(c), position, ...conversionOf(board, c.key) }));
 const groupsOf = (board) => board.groups.map(({ id, name, color, archived, position }) => ({ id, name, color: color ?? "", archived: Boolean(archived), position }));
 function boardSummary(board, recordCount) { return { id: hex(board._id), workspaceId: hex(board.workspaceId), name: board.name, description: board.description ?? "", archived: Boolean(board.archived), position: board.position, recordCount, createdAt: iso(board.createdAt), updatedAt: iso(board.updatedAt), version: board.version }; }
 // A cell exactly as stored, with its type. Never set: null. The board's main group column is kept on the record as groupId, so

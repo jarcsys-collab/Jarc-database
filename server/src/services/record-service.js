@@ -11,6 +11,22 @@ const { sameValue, valueList, USER_REF } = require("../domain/board-schema");
 
 const { ApiError } = require("../middleware/errors");
 const recordFilter = require("../domain/record-filter");
+// Column conversion write guard (conversion/write-guard.js): a write naming a column that is being converted is refused
+// (409 COLUMN_CONVERTING); every write that changes a column's data counts it on the board (columnMeta.<key>.writes) in the
+// same transaction (O9); new records leave a converting column out (O10); every write carries the fence deadline
+// (board read time + 5 s) checked by the server.
+const { assertValuesWritable, prepareNewRecords, countColumnWrites, notePendingDefaults, createdKeys, fenceDeadline, fenced, beforeDeadline } = require("../conversion/write-guard");
+const fenceMissed = () => new ApiError(409, "CONFLICT", "The board changed while saving. Reload and try again.");
+// The raw create body with the converting columns taken care of (prepareNewRecords), and the validation option that goes with it.
+function guardedCreate(board, raw, { many = false } = {}) {
+  const items = many ? (Array.isArray(raw?.records) ? raw.records : null) : [raw];
+  if (!items) return { raw, skipDefaults: null, deferred: [] };
+  const isObj = (v) => v && typeof v === "object" && !Array.isArray(v);
+  const prepared = prepareNewRecords(board, items.map((i) => (isObj(i) ? i.values : undefined)));
+  if (!prepared.skipDefaults.size) return { raw, skipDefaults: null, deferred: [] };
+  const next = items.map((i, n) => (isObj(i) && isObj(i.values) ? { ...i, values: prepared.valueSets[n] } : i));
+  return { raw: many ? { ...raw, records: next } : next[0], skipDefaults: prepared.skipDefaults, deferred: prepared.deferred };
+}
 
 const FILTER_TIME_MS = 10000;
 const filterTimedOut = (error) => (error?.code === 50 || error?.codeName === "MaxTimeMSExpired" ? new ApiError(503, "FILTER_TIMEOUT", "This filter took too long. Try narrowing it.") : error);
@@ -108,8 +124,10 @@ class RecordService {
   // If the board is deleted while the record is being written, the record is removed again (the board delete also
   // sweeps after committing), so a record never outlives its board.
   async create(boardId, raw, actor, people) {
+    const startedAt = Date.now(); // before the board is read: the write fence's start
     const board = await this.board(boardId);
-    const input = validate.recordCreate(raw, board);
+    const guard = guardedCreate(board, raw);
+    const input = validate.recordCreate(guard.raw, board, { skipDefaults: guard.skipDefaults });
     await this.checkPeople(board, [input.values], people);
     const now = new Date();
     const doc = {
@@ -117,7 +135,7 @@ class RecordService {
       position: input.position ?? await this.repos.records.firstPosition(boardId), archived: input.archived, pinned: input.pinned,
       createdBy: actor.userId, updatedBy: actor.userId, createdAt: now, updatedAt: now, version: 1
     };
-    await this.repos.records.insert(doc);
+    await this.insertFenced([doc], fenceDeadline(startedAt), { boardId, deferred: guard.deferred });
     // Read the board again: gone → remove the record; moved meanwhile → this record follows it.
     const current = await settleRecords(this.repos, boardId, doc.workspaceId, [doc._id]);
     if (!current) {
@@ -130,18 +148,43 @@ class RecordService {
     return doc;
   }
 
-  // Partial update: only the values sent are changed ($set on values.<column key>), with $inc on version, matched on
-  // _id AND expectedVersion in one atomic operation.
+  // Inserts new records in one short transaction: the inserts, `also` (e.g. the activity entry), the column write counts of
+  // the columns they give a value (O9), the note on a conversion job for records whose converting column has a default
+  // (O10), and last the write fence checked with the server's clock: past the deadline nothing is written (409, the
+  // browser reloads the board and sees the column lock).
+  async insertFenced(docs, deadline, { session: outer = null, also = null, boardId = docs[0].boardId, deferred = [] } = {}) {
+    const db = this.connection?.db;
+    const run = async (session) => {
+      await this.repos.records.insertMany(docs, { session });
+      if (also) await also(session);
+      await countColumnWrites(db, boardId, createdKeys(docs.map((d) => d.values)), { session });
+      if (deferred.length) await notePendingDefaults(db, deferred, docs.map((d) => d._id), { session });
+      if (!await this.repos.records.collection.findOne({ _id: docs[0]._id, ...beforeDeadline(deadline) }, { session, projection: { _id: 1 } })) throw fenceMissed();
+    };
+    if (outer) return run(outer);
+    return this.connection.withTransaction(run);
+  }
+
   async update(id, raw, actor, people) {
     const record = await this.get(id);
+    const startedAt = Date.now();
     const board = await this.board(record.boardId);
     const { expectedVersion, change } = validate.recordPatch(raw, board);
+    assertValuesWritable(board, [change.values]);
     await this.checkPeople(board, [change.values], people);
     const now = new Date();
     const set = { updatedBy: actor.userId, updatedAt: now };
     for (const [key, value] of Object.entries(change.values || {})) set[`values.${key}`] = value; // validated column keys
     for (const field of ["groupId", "position", "archived", "pinned"]) if (change[field] !== undefined) set[field] = change[field];
-    const before = await this.repos.records.updateVersioned(id, expectedVersion, set);
+    const deadline = fenceDeadline(startedAt), keys = Object.keys(change.values || {});
+    // A change of values: one transaction with the column write count (O9; refused while a column is locked). Group moves,
+    // reorders, archive and pin don't touch column data: one conditional update as before.
+    const before = keys.length
+      ? await this.connection.withTransaction(async (session) => {
+        await countColumnWrites(this.connection.db, record.boardId, keys, { session });
+        return this.repos.records.updateVersioned(id, expectedVersion, set, { deadline, session });
+      })
+      : await this.repos.records.updateVersioned(id, expectedVersion, set, { deadline });
     if (!before) throw await missingOrStale(this.repos.records, id, "record");
     const after = { ...applyVersionedUpdate(before, set), workspaceId: board.workspaceId };
     const changes = [
@@ -166,8 +209,10 @@ class RecordService {
 // transaction: every record is validated first, versions are checked for all of them, and either everything is
 // written or nothing is. A stale version anywhere → 409 CONFLICT listing the records.
 RecordService.prototype.createMany = async function createMany(boardId, raw, actor, people) {
+  const startedAt = Date.now();
   const board = await this.board(boardId);
-  const inputs = validate.recordBatchCreate(raw, board);
+  const guard = guardedCreate(board, raw, { many: true });
+  const inputs = validate.recordBatchCreate(guard.raw, board, { skipDefaults: guard.skipDefaults });
   await this.checkPeople(board, inputs.map((i) => i.values), people);
   const now = new Date();
   let next = await this.repos.records.firstPosition(boardId) - 1000 * (inputs.length + 1);
@@ -177,8 +222,7 @@ RecordService.prototype.createMany = async function createMany(boardId, raw, act
     createdBy: actor.userId, updatedBy: actor.userId, createdAt: now, updatedAt: now, version: 1
   }));
   await this.connection.withTransaction(async (session) => {
-    await this.repos.records.insertMany(docs, { session });
-    await this.repos.activities.append(activityEntry({ workspaceId: board.workspaceId, boardId, actorUserId: actor.userId, actorName: actor.displayName, action: "records.created", entityType: "board", entityId: boardId, summary: `Added ${docs.length} records`, now }), { session });
+    await this.insertFenced(docs, fenceDeadline(startedAt), { session, boardId, deferred: guard.deferred, also: (s) => this.repos.activities.append(activityEntry({ workspaceId: board.workspaceId, boardId, actorUserId: actor.userId, actorName: actor.displayName, action: "records.created", entityType: "board", entityId: boardId, summary: `Added ${docs.length} records`, now }), { session: s }) });
   });
   // Read the board again: gone → remove its records; moved meanwhile → these records follow it.
   const current = await settleRecords(this.repos, boardId, board.workspaceId, docs.map((d) => d._id));
@@ -200,10 +244,12 @@ async function checkVersions(repos, boardId, items, { session, skipMissing = fal
 }
 
 RecordService.prototype.updateMany = async function updateMany(boardId, raw, actor, people) {
+  const startedAt = Date.now();
   const board = await this.board(boardId);
   const items = validate.recordBatchUpdate(raw, board);
+  assertValuesWritable(board, items.map((i) => i.change.values));
   await this.checkPeople(board, items.map((i) => i.change.values), people);
-  const now = new Date();
+  const now = new Date(), deadline = fenceDeadline(startedAt);
   const updated = await this.connection.withTransaction(async (session) => {
     const found = await checkVersions(this.repos, boardId, items, { session });
     const entries = [];
@@ -217,11 +263,14 @@ RecordService.prototype.updateMany = async function updateMany(boardId, raw, act
         ...["groupId", "archived", "pinned"].filter((f) => change[f] !== undefined && before[f] !== change[f]).map((f) => ({ field: f, from: before[f] ?? null, to: change[f] }))
       ];
       if (changes.length) entries.push(activityEntry({ workspaceId: board.workspaceId, boardId, recordId: id, actorUserId: actor.userId, actorName: actor.displayName, action: "record.updated", entityType: "record", entityId: id, changes, now }));
-      return { filter: { _id: id, boardId, version: expectedVersion }, update: { $set: set, $inc: { version: 1 } } };
+      return { filter: fenced({ _id: id, boardId, version: expectedVersion }, deadline), update: { $set: set, $inc: { version: 1 } } };
     });
+    // Activity entries and column write counts first, the fenced record writes last (the fence is checked as close to the
+    // commit as possible).
+    await this.repos.activities.appendMany(entries, { session });
+    await countColumnWrites(this.connection.db, boardId, items.flatMap((i) => Object.keys(i.change.values || {})), { session });
     const matched = await this.repos.records.bulkUpdate(updates, { session });
     if (matched !== items.length) throw new ApiError(409, "CONFLICT", "Some records were changed by someone else. Reload them and try again.");
-    await this.repos.activities.appendMany(entries, { session });
     const after = new Map((await this.repos.records.findManyInBoard(boardId, items.map((i) => i.id), { session })).map((r) => [r._id.toHexString(), r]));
     return items.map((i) => after.get(i.id.toHexString()));
   });

@@ -11,6 +11,7 @@ const { normalizeColumn, normalizeColumns, groupColumnOf, hasValue, optionsPlan,
 const { SYNC_LIMITS, MESSAGES, conversionPlanner, convertCell, describeType } = require("../domain/column-conversion");
 const { ApiError } = require("../middleware/errors");
 const { notFound, conflict, activityEntry } = require("./shared");
+const { assertColumnsWritable, assertBoardUnlocked } = require("../conversion/write-guard");
 const { alignBoardWorkspace } = require("./board-workspace-sync");
 
 const invalid = (message) => new ApiError(400, "VALIDATION_ERROR", message);
@@ -84,9 +85,12 @@ class BoardSchemaService {
     return result;
   }
 
+  // Used by delete column, edit options and change type: all refused (409 COLUMN_CONVERTING) while the column is locked by
+  // a conversion (conversion/write-guard.js).
   column(board, key) {
     const column = board.columns.find((c) => c.key === key);
     if (!column) throw new ApiError(404, "NOT_FOUND", "This column doesn't exist on the board.");
+    assertColumnsWritable(board, [key]);
     return column;
   }
 
@@ -107,6 +111,8 @@ class BoardSchemaService {
     return this.change(boardId, expectedVersion, actor, {
       action: "column.added",
       build: (current, records) => {
+        // Duplicating a column that is being converted would copy a mix of old- and new-type values: refused until it ends.
+        if (copyFrom) assertColumnsWritable(current, [copyFrom.key]);
         const columns = [...current.columns];
         columns.splice(index, 0, column);
         const primaryBefore = groupColumnOf(current.columns);
@@ -286,6 +292,7 @@ class BoardSchemaService {
       if (!board) throw notFound("board");
       if (board.version !== expectedVersion) throw conflict("board", board);
       if (board.workspaceId.equals(workspaceId)) throw invalid("The board is already in that workspace.");
+      assertBoardUnlocked(board, "moved");
       if (!await this.repos.workspaces.findById(workspaceId, { session })) throw notFound("workspace");
       const now = new Date();
       const position = await this.repos.boards.nextPosition(workspaceId, { session });
