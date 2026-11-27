@@ -457,7 +457,10 @@ class ResourceApiAdapter {
   async searchStatus() { return this.background("/search/status"); }
   // serverMove: Connect is on and its storage is ready, so record moves between boards go through POST /boards/:id/records/move
   // (one server transaction that keeps links intact). Off: the browser's move (create there + delete here) as before.
-  async features() { const out = await this.background("/features"); this.columnSettings = out?.features?.columnSettings === true; this.serverMove = out?.features?.connectBoards === true && out?.features?.connectStatus !== "unavailable"; return out; }
+  // connectWrites: false once the server has said Connect is switched off. Then an EMPTY Connect cell that adds nothing (a new
+  // record, or a stored cell that is empty or missing) is not sent: the switched-off server refuses every write that names a Connect
+  // key, even [], and such a cell changes no link. undefined (not asked yet) or true: cells are sent as before.
+  async features() { const out = await this.background("/features"); this.columnSettings = out?.features?.columnSettings === true; this.serverMove = out?.features?.connectBoards === true && out?.features?.connectStatus !== "unavailable"; this.connectWrites = out?.features?.connectBoards === true; return out; }
   // Board search beyond what's loaded (a large board): the server finds matches among all the board's records, and those
   // not loaded here are fetched so they appear like any other row. { records: model rows newly loaded, more }.
   async searchBoard(boardId, q) {
@@ -1066,6 +1069,8 @@ class ResourceApiAdapter {
     for (const column of columns) {
       if (row[column.key] === undefined || column.type === "mirror") continue; // mirror cells are read-only: worked out by the server
       const value = ResourceApiAdapter.coerce(column, row[column.key]);
+      // Connect switched off: an empty Connect cell over an empty / missing stored one is left out (see features()).
+      if (column.type === "connect" && this.connectWrites === false && Array.isArray(value) && !value.length && !(Array.isArray(current?.values?.[column.key]) && current.values[column.key].length)) continue;
       values[column.key] = value;
       if (!current || !resourceSame(value, current.values[column.key] ?? (Array.isArray(value) ? undefined : current.values[column.key]))) changed[column.key] = value;
     }

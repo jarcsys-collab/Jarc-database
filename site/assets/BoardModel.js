@@ -1032,7 +1032,7 @@ class BoardModel {
     return this.workspaces.filter((w)=>!w.archived).flatMap((w)=>w.boards.filter((b)=>b!==this.board&&!b.archived).map((b)=>{
       const missing=used.filter((c)=>!(b.columns||[]).some((t)=>t.key===c.key&&t.type===c.type&&Boolean(t.multiple)===Boolean(c.multiple)&&(c.type!=="connect"||String(t.link?.boardId)===String(c.link?.boardId))));
       const discussed=[...set].some((id)=>this.commentCount(id)>0);
-      const blocked=this.relationMoveReason(b);
+      const blocked=this.relationMoveReason(b,rows);
       const reason=files?"Records with files can't move between boards yet.":discussed?"Records with updates can't move between boards yet.":blocked||(missing.length?`Needs matching column${missing.length===1?"":"s"}: ${missing.map((c)=>c.label).join(", ")}`:"");
       return {board:b,workspace:w,reason};
     }));
@@ -1042,9 +1042,19 @@ class BoardModel {
   // (2) a Connect column of the same key on the target must link the SAME board (IDs of one board never land in a column of
   // another); a Mirror of the same key must follow the same Connect column and show the same thing. The server checks every
   // linked ID again on the copy (existence, archived, the mover's access) and refuses new Connect / Mirror columns it shouldn't add.
-  relationMoveReason(target){
+  // (3) Connect switched off (server-backed, /features connectBoards not true): the server refuses any write that changes links
+  // and any new Connect / Mirror column, so a record whose Connect cells hold links can't be copied, and a single move that would
+  // add this board's Connect / Mirror columns to the target (addsColumns) can't either — both refused here, before anything is
+  // sent. Records with empty Connect cells move (the browser leaves those empty cells out of the copy, ResourceApiAdapter).
+  relationMoveReason(target,rows=null,{addsColumns=false}={}){
     const rel=(this.board.columns||[]).filter((c)=>c.type==="connect"||c.type==="mirror");
     if(!rel.length)return "";
+    if(this.serverBacked&&this.features?.connectBoards!==true){
+      const linked=rel.filter((c)=>c.type==="connect").find((c)=>(rows||[]).some((r)=>this.valueList(r?.[c.key]).length));
+      if(linked)return `Connect columns are switched off: records with links in "${linked.label||linked.key}" can't move between boards.`;
+      const absent=addsColumns&&rel.find((c)=>!(target.columns||[]).some((t)=>t.key===c.key));
+      if(absent)return `Connect columns are switched off: "${absent.label||absent.key}" can't be added to ${target.name||"that board"}.`;
+    }
     // Connect on: the server move decides (it refuses with 403 only when a restricted column holds a value, which the browser can't
     // see) and drops links of a broken column; the browser refusal stays as it was while Connect is off.
     if(!this.serverMoves&&(rel.some((c)=>this.relatedAccess?.(c.key)==="restricted")||(this.storage?.restrictedColumns?.(this.board.id)||[]).length))return "Records with links you can't open can't move between boards.";
@@ -1155,7 +1165,7 @@ class BoardModel {
   }
   isDueSoon(row,key="dueDate"){const value=row[key];if(!value)return false;const days=(new Date(value+"T00:00:00")-new Date(new Date().toDateString()))/86400000;return days>=0&&days<=7&&!row.archived&&!row.boardArchived&&!row.workspaceArchived;}
   archiveWorkspace(id,archived=true){const w=this.workspaces.find(w=>w.id===id);if(!w)return; if(archived&&this.workspaces.filter(w=>!w.archived).length<2)throw Error("Keep at least one active workspace.");this.snapshot("Workspace archive undone");w.archived=archived;if(archived&&this.currentWorkspaceId===id)this.switchWorkspace(this.workspaces.find(w=>!w.archived).id);this.save({op:"updateWorkspace",workspaceId:id,fields:["archived"]});}
-  moveRecordToBoard(id,boardId){const row=this.rows.find(r=>r.id===this.idOf(id));const target=this.workspaces.flatMap(w=>w.boards).find(b=>b.id===boardId);if(!row||!target||target===this.board)return false;const blocked=this.relationMoveReason(target);if(blocked)return blocked;this.snapshot("Record move undone");this.board.columns.forEach(c=>{if(!target.columns.some(t=>t.key===c.key))target.columns.push(JSON.parse(JSON.stringify(c)));});if(target.records.some(r=>r.id===row.id))row.id=this.nextRecordId();target.records.push(row);this.board.records=this.rows.filter(r=>r!==row);this.recordActivity(row,"Moved to "+target.name);this.log("Moved record to "+target.name);this.save({op:"moveRecord",boardId:this.board.id,targetBoardId:boardId,recordId:row.id});return true;}
+  moveRecordToBoard(id,boardId){const row=this.rows.find(r=>r.id===this.idOf(id));const target=this.workspaces.flatMap(w=>w.boards).find(b=>b.id===boardId);if(!row||!target||target===this.board)return false;const blocked=this.relationMoveReason(target,[row],{addsColumns:true});if(blocked)return blocked;this.snapshot("Record move undone");this.board.columns.forEach(c=>{if(!target.columns.some(t=>t.key===c.key))target.columns.push(JSON.parse(JSON.stringify(c)));});if(target.records.some(r=>r.id===row.id))row.id=this.nextRecordId();target.records.push(row);this.board.records=this.rows.filter(r=>r!==row);this.recordActivity(row,"Moved to "+target.name);this.log("Moved record to "+target.name);this.save({op:"moveRecord",boardId:this.board.id,targetBoardId:boardId,recordId:row.id});return true;}
   rememberRecord(row){this.recentRecords=[{id:row.id,boardId:this.board.id,workspaceId:this.workspace.id},...this.recentRecords.filter(r=>r.id!==row.id||r.boardId!==this.board.id)].slice(0,8);this.save({op:"updateUserState"});}
   rememberCommand(command){this.recentCommands=[command,...this.recentCommands.filter(c=>c!==command)].slice(0,5);this.save({op:"updateUserState"});}
   resizeColumn(key,width){if(this.activeView){if(this.board.columns.some((c)=>c.key===key))this.viewWidths={...(this.viewWidths||{}),[key]:Math.max(100,Math.min(600,width))};return;}const column=this.board.columns.find(c=>c.key===key);if(column){column.width=Math.max(100,Math.min(600,width));this.save({op:"updateColumns",boardId:this.board.id,columnKey:key});}}
@@ -1342,7 +1352,9 @@ class BoardModel {
       for(const id of ids)s.values.set(id,{at,values:r.values?.[id]||{},partial,cut:rowsCut&&!Object.hasOwn(r.values||{},id)});
     }catch{const at=Date.now();for(const id of ids)s.values.set(id,{at,values:{},error:true});}
     // Only the Connect/Mirror cells on screen are redrawn (AppController.patchRelationCells), not the whole board.
-    finally{ids.forEach((id)=>s.pending.delete(id));if(this.board===board)window.dispatchEvent(new CustomEvent("jarc-related",{detail:{boardId:board.id}}));}
+    // Matched by ID, not object: the board object is replaced when the server's copy replaces the saved one while this request is
+    // in flight; that redraw found these rows pending (no new request), so without the event their cells stayed "loading".
+    finally{ids.forEach((id)=>s.pending.delete(id));if(this.board&&String(this.board.id)===String(board.id))window.dispatchEvent(new CustomEvent("jarc-related",{detail:{boardId:board.id}}));}
   }
   // After a change here or a live change elsewhere: those rows (or everything) are asked for again.
   invalidateRelated(rowId=null){const s=this.relatedState();if(rowId===null)s.values.clear();else s.values.delete(this.serverId(rowId));}

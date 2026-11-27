@@ -55,6 +55,8 @@ describe("Connect UI (stream D) in the real app: picker, chips, drawer, deletes,
     await b.evaluate(`(() => { const d = document.documentElement, t = ${JSON.stringify(theme)}; d.dataset.theme = t; new MutationObserver(() => { if (d.dataset.theme !== t) d.dataset.theme = t; }).observe(d, { attributes: true, attributeFilter: ["data-theme"] }); })()`);
     await sleep(250);
   };
+  // On a failed wait: what the page asked for (/related, records) and what Alpha's cells hold — names and statuses only.
+  const diag = async () => JSON.stringify(await b.evaluate(`({ related: performance.getEntriesByType('resource').filter((e) => /\\/related|\\/records\\?|\\/features/.test(e.name)).map((e) => [e.name.replace(location.origin, '').slice(0, 90), Math.round(e.startTime), Math.round(e.duration), e.responseStatus]), marker: window.__related || null, events: window.__events || null, now: Math.round(performance.now()), alpha: (${row("Alpha")})?.querySelector('td[data-column-key=client]')?.outerHTML?.slice(0, 400) || 'no row', total: (${row("Alpha")})?.querySelector('td[data-column-key=total]')?.outerHTML?.slice(0, 300) || 'no row', toasts: [...document.querySelectorAll('.toast')].map((t) => t.textContent.trim()) })`));
   const toasts = () => b.evaluate("[...document.querySelectorAll('.toast')].map((t) => t.textContent.replace(/\\s+/g, ' ').trim()).join(' | ')");
   const waitToast = (re, ms = 8000) => b.waitFor(`[...document.querySelectorAll('.toast')].some((t) => ${re}.test(t.textContent))`, ms);
   const ok = (r, what) => assert.equal(r.ok, true, `${what}: ${JSON.stringify(summary(r))}`);
@@ -74,7 +76,8 @@ describe("Connect UI (stream D) in the real app: picker, chips, drawer, deletes,
       await b.tap(at.x, at.y);
       assert.ok(await b.waitFor("!!document.querySelector('.connect-picker')", 5000), `${name} ${key}: the tap opens the picker`);
     }
-    assert.ok(await b.waitFor("!!document.querySelector('.connect-picker .relation-count') && !/Searching/.test(document.querySelector('.connect-picker .relation-results').textContent)", 8000), "results arrive");
+    const arrived = await b.waitFor("!!document.querySelector('.connect-picker .relation-count') && !/Searching/.test(document.querySelector('.connect-picker .relation-results').textContent)", 8000);
+    assert.ok(arrived, arrived ? "" : `results arrive — picker: ${String(await b.evaluate("document.querySelector('.connect-picker')?.innerText || 'none'")).slice(0, 400)}`);
   };
 
   before(async () => {
@@ -217,22 +220,34 @@ describe("Connect UI (stream D) in the real app: picker, chips, drawer, deletes,
     await b.key("Escape");
   });
 
-  test("record drawer, Linked from: no panel when the server has no backlinks route; with the C3.1-5 answer, grouped names that open", async () => {
+  test("record drawer, Linked from (the real C3.1-5 route): no panel when nothing links here; grouped names that open; hidden boards left out", async () => {
     await openBoard("Projects");
-    // This branch's server has no backlinks route (404): the drawer shows no panel and no error.
+    // Alpha: nothing links to it. The real route answers { items: [] } and the drawer shows no panel and no error.
+    assert.deepEqual((await api("GET", `/records/${ids.Alpha}/backlinks`)).body, { items: [] }, "the real route: nothing links to Alpha");
     await b.evaluate(`${row("Alpha")}.querySelector('[data-action=edit]').click()`);
     assert.ok(await b.waitFor("!!document.querySelector('.record-drawer')", 8000), "drawer");
     await sleep(800);
-    assert.equal(await b.evaluate("!!document.querySelector('.record-drawer .drawer-backlinks')"), false, "no panel without the route");
+    assert.equal(await b.evaluate("!!document.querySelector('.record-drawer .drawer-backlinks')"), false, "no panel when nothing links here");
     await b.key("Escape");
-    // The C3.1-5 contract (stream C), answered in the page for this record only: the panel lists the visible source records by board.
-    await b.evaluate(`(() => { const real = window.fetch; window.fetch = (u, o) => String(u).endsWith("/records/${ids.Beta}/backlinks") ? Promise.resolve(new Response(JSON.stringify({ items: [{ boardId: ${JSON.stringify(boards.Sources.id)}, boardName: "Sources", columnKey: "proj", columnLabel: "Project", recordId: ${JSON.stringify(ids.Beta)}, name: "S1", archived: false }] }), { status: 200, headers: { "Content-Type": "application/json" } })) : real(u, o); })()`);
+    // Beta: S1 on Sources links it (made in before()). No stub: the server's own answer drives the panel.
+    const real = (await api("GET", `/records/${ids.Beta}/backlinks`)).body;
+    assert.deepEqual(real.items.map((i) => [i.boardId, i.boardName, i.columnKey, i.columnLabel, i.name, i.archived]), [[boards.Sources.id, "Sources", "proj", "Project", "S1", false]], `the real route: ${JSON.stringify(real)}`);
+    const seen = [];
+    await b.evaluate(`(() => { const real = window.fetch; window.__seen = []; window.fetch = (u, o) => { if (/\\/backlinks$/.test(String(u))) window.__seen.push(String(u)); return real(u, o); }; })()`);
     await b.evaluate(`${row("Beta")}.querySelector('[data-action=edit]').click()`);
     assert.ok(await b.waitFor("!!document.querySelector('.record-drawer .drawer-backlinks [data-action=open-linked-record]')", 8000), "Linked from panel");
+    seen.push(...await b.evaluate("window.__seen"));
+    assert.ok(seen.some((u) => u.endsWith(`/api/v1/records/${ids.Beta}/backlinks`)), `the page asked the real route: ${seen.join(", ")}`);
     ok(await checkInteractable(page(), ".record-drawer .drawer-backlinks [data-action=open-linked-record]"), "the backlink is usable");
     assert.match(await b.evaluate("document.querySelector('.drawer-backlinks').textContent.replace(/\\s+/g, ' ')"), /Linked from\s*Sources\s*S1/);
+    assert.equal(await b.evaluate("document.querySelector('.drawer-backlinks [data-action=open-linked-record]').dataset.link"), real.items[0].recordId, "the chip opens the source record (S1), not Beta");
     assert.doesNotMatch(await b.evaluate("document.querySelector('.drawer-backlinks').innerText"), HEX, "no IDs shown");
     await b.key("Escape");
+    // Mia can open Projects and Sources (Projects space) — she sees S1 too; nothing from a board she can't open is ever listed.
+    await freshBrowser("mia");
+    const mia = (await api("GET", `/records/${ids.Beta}/backlinks`)).body;
+    assert.deepEqual(mia.items.map((i) => i.name), ["S1"], `Mia: ${JSON.stringify(mia)}`);
+    await freshBrowser("admin", true);
   });
 
   test("record drawer: linked records are buttons that open the linked-record drawer (read-only, names only); Back returns", async () => {
@@ -325,12 +340,77 @@ describe("Connect UI (stream D) in the real app: picker, chips, drawer, deletes,
     assert.ok(sent.includes(`POST /api/v1/boards/${boards.PlainB.id}/records`), `the browser's own copy: ${sent.join(", ")}`);
     assert.equal((await api("POST", `/boards/${boards.Projects.id}/records/move`, { targetBoardId: boards.Archive.id, records: [] })).status, 404, "the route doesn't exist");
   });
+
+  test("SWITCH OFF on a board holding a Connect column: create and move send no [] for it and succeed; records with links are refused before anything is sent", async (t) => {
+    current = off;
+    t.after(() => { current = on; });
+    await freshBrowser("admin", true);
+    // Every write body the page sends to /records* is kept (read only) to prove no Connect key goes out.
+    await b.send("Page.addScriptToEvaluateOnNewDocument", { source: `(() => { const real = window.fetch; window.__bodies = []; window.fetch = (u, o) => { if (o && o.method && o.method !== "GET" && /\\/records/.test(String(u))) window.__bodies.push({ url: String(u).replace(location.origin, ""), method: o.method, body: typeof o.body === "string" ? o.body : null }); return real(u, o); }; })()` });
+    await openBoard("Projects");
+    assert.equal(await b.evaluate("(async () => (await (await fetch('/api/v1/features')).json()).features.connectBoards)()"), false, "/features says off");
+    const bodies = () => b.evaluate("window.__bodies || []");
+    // Create (quick create: name, Enter) on Projects, which has the Connect columns client + lead (and the Mirror total).
+    assert.ok(await b.evaluate(`(() => { const btn = document.querySelector('.board-tools [data-action="open-form"], [data-action="open-form"]'); if (!btn) return false; btn.click(); return true; })()`), "New record button");
+    assert.ok(await b.waitFor("!!document.querySelector('form.quick-create-modal [name=serial]')", 5000), "quick create opens");
+    await b.evaluate("document.querySelector('form.quick-create-modal [name=serial]').focus()");
+    await b.send("Input.insertText", { text: "Omega" });
+    await b.key("Enter");
+    const omegaOn = (boardId) => `(async () => (await (await fetch("/api/v1/boards/${boardId}/records?limit=200")).json()).items.find((r) => r.values.serial === "Omega") || null)()`;
+    assert.ok(await b.waitFor(`${omegaOn(boards.Projects.id)}.then((r) => !!r)`, 10000), `Omega created with the switch off: ${await toasts()} ${JSON.stringify(await bodies())}`);
+    let sent = await bodies();
+    const createBodies = sent.filter((s) => s.method === "POST" && s.url.startsWith(`/api/v1/boards/${boards.Projects.id}/records`));
+    assert.ok(createBodies.length >= 1, `the create was sent: ${JSON.stringify(sent)}`);
+    for (const s of sent) assert.doesNotMatch(s.body || "", /"(client|lead|total)"/, `no Connect / Mirror key sent: ${s.method} ${s.url} ${s.body}`);
+    assert.doesNotMatch(await toasts(), /switched off|couldn't|could not|refused/i, "no refusal");
+    const omega = await b.evaluate(omegaOn(boards.Projects.id));
+    // The server reads a Connect cell it never received as empty, as it always has.
+    assert.deepEqual([omega.values.client ?? [], omega.values.lead ?? []], [[], []], `no links: ${JSON.stringify(omega.values)}`);
+    // Move Omega (empty Connect cells) to "Projects archive" (the same columns): the browser's copy + delete, no [] sent.
+    await b.evaluate("window.__bodies.length = 0");
+    await b.evaluate(`(() => { const btn = document.createElement('button'); btn.dataset.action = 'confirm-move-record'; btn.dataset.id = ${row("Omega")}.dataset.recordContext; btn.dataset.board = ${JSON.stringify(boards.Archive.id)}; btn.hidden = true; document.querySelector('.board-view-region').append(btn); btn.click(); btn.remove(); })()`);
+    assert.ok(await b.waitFor(`${omegaOn(boards.Archive.id)}.then((r) => !!r)`, 10000), `Omega moved with the switch off: ${await toasts()} ${JSON.stringify(await bodies())}`);
+    assert.ok(await b.waitFor(`${omegaOn(boards.Projects.id)}.then((r) => !r)`, 10000), "and gone from Projects");
+    sent = await bodies();
+    assert.ok(!sent.some((s) => s.url.endsWith("/records/move")), "no server move route (switch off)");
+    assert.ok(sent.some((s) => s.method === "POST" && s.url.startsWith(`/api/v1/boards/${boards.Archive.id}/records`)), `the browser's copy: ${JSON.stringify(sent)}`);
+    for (const s of sent) assert.doesNotMatch(s.body || "", /"(client|lead|total)"/, `no Connect / Mirror key sent on the move: ${s.method} ${s.url} ${s.body}`);
+    assert.match(await toasts(), /Record moved/);
+    // Alpha holds links: refused in the browser with the reason; nothing is sent, nothing moves.
+    await b.evaluate("window.__bodies.length = 0");
+    await b.evaluate(`(() => { const btn = document.createElement('button'); btn.dataset.action = 'confirm-move-record'; btn.dataset.id = ${row("Alpha")}.dataset.recordContext; btn.dataset.board = ${JSON.stringify(boards.Archive.id)}; btn.hidden = true; document.querySelector('.board-view-region').append(btn); btn.click(); btn.remove(); })()`);
+    assert.ok(await waitToast("/Record not moved: Connect columns are switched off: records with links/"), `refusal: ${await toasts()}`);
+    await sleep(500);
+    assert.deepEqual(await bodies(), [], "nothing sent");
+    assert.ok(await record(ids.Alpha), "Alpha still on Projects");
+    // A single move to a board without the Connect columns (it would have to add them): refused before anything is sent.
+    await b.open(`${base}/boards/${boards.Archive.id}`, DESKTOP);
+    assert.ok(await b.waitFor(`!!${row("Omega")}`, 20000), "Omega on the archive board");
+    await b.evaluate("window.__bodies.length = 0");
+    await b.evaluate(`(() => { const btn = document.createElement('button'); btn.dataset.action = 'confirm-move-record'; btn.dataset.id = ${row("Omega")}.dataset.recordContext; btn.dataset.board = ${JSON.stringify(boards.PlainB.id)}; btn.hidden = true; document.querySelector('.board-view-region').append(btn); btn.click(); btn.remove(); })()`);
+    assert.ok(await waitToast("/Record not moved: Connect columns are switched off: \"Clients\" can't be added/"), `refusal: ${await toasts()}`);
+    await sleep(500);
+    assert.deepEqual(await bodies(), [], "nothing sent");
+    assert.ok(await b.evaluate(`${omegaOn(boards.Archive.id)}.then((r) => !!r)`), "Omega stays");
+  });
   test("archived linked board: existing links still show; the picker says so and offers no new picks", async () => {
     const clients = (await api("GET", `/boards/${boards.Clients.id}`)).body.board;
     assert.equal((await api("PATCH", `/boards/${clients.id}`, { expectedVersion: clients.version, archived: true })).status, 200);
     try {
+      // The real C3.0-b marker from /related (no stub): both Connect columns of Projects link the archived board.
+      const rel = (await api("GET", `/boards/${boards.Projects.id}/related?ids=${ids.Alpha}`)).body;
+      assert.deepEqual([...(rel.archived || [])].sort(), ["client", "lead"], `/related archived marker: ${JSON.stringify(rel.archived)}`);
+      // A new link to it is refused by the server (after authorization), with the fixed reason.
+      const cur = (await api("GET", `/records/${ids.Alpha}`)).body.record;
+      const refused = await api("PATCH", `/records/${ids.Alpha}`, { expectedVersion: cur.version, values: { lead: [ids["Client 02"]] } });
+      assert.equal(refused.status, 400, JSON.stringify(refused.body));
+      assert.equal(refused.body.error?.details?.reason ?? refused.body.error?.reason ?? refused.body.details?.reason, "connect-archived", JSON.stringify(refused.body));
+      // The page's own /related answers are recorded (read only, not changed) to prove the marker reaches the browser.
+      await b.send("Page.addScriptToEvaluateOnNewDocument", { source: `(() => { const real = window.fetch; window.__related = []; window.fetch = async (u, o) => { const r = await real(u, o); if (/\\/related\\?/.test(String(u))) r.clone().json().then((j) => window.__related.push(j.archived || null)).catch(() => {}); return r; }; window.__events = []; window.addEventListener("jarc-related", () => window.__events.push([Math.round(performance.now()), document.querySelectorAll("tr[data-record-context]").length])); })()` });
       await openBoard("Projects");
-      assert.ok(await b.waitFor(`/Acme/.test(${row("Alpha")}?.querySelector('td[data-column-key=client]')?.textContent || '')`, 10000), "links still read");
+      const linksRead = await b.waitFor(`/Acme/.test(${row("Alpha")}?.querySelector('td[data-column-key=client]')?.textContent || '')`, 10000);
+      assert.ok(linksRead, linksRead ? "" : `links still read — ${await diag()}`);
+      assert.ok(await b.waitFor("(window.__related || []).some((a) => Array.isArray(a) && a.includes('client'))", 8000), `the page received the server's archived marker: ${JSON.stringify(await b.evaluate("window.__related"))}`);
       await openCellPicker("Alpha");
       ok(await checkInteractable(page(), ".connect-picker .relation-archived", { focus: false }), "the archived notice");
       assert.equal(await b.evaluate("[...document.querySelectorAll('.connect-picker .relation-results [data-action=connect-toggle]')].every((i) => i.disabled)"), true, "no new picks");
@@ -350,7 +430,8 @@ describe("Connect UI (stream D) in the real app: picker, chips, drawer, deletes,
     assert.equal(await b.evaluate("document.querySelectorAll('td[data-column-key=client] .link-chip').length"), 0, "no chips");
     ok(await checkInteractable(page(), `${rowSel("Alpha")} td[data-column-key=client] .relation-broken`, { focus: false }), "the broken mark is visible");
     assert.equal(await b.evaluate(`${row("Alpha")}.querySelector('td[data-column-key=client] .relation-broken').getAttribute('aria-label')`), "Linked board was deleted");
-    assert.ok(await b.waitFor(`!!${row("Alpha")}?.querySelector('td[data-column-key=total] .relation-broken')`, 5000), "its Mirror: connect-broken");
+    const mirrorBroken = await b.waitFor(`!!${row("Alpha")}?.querySelector('td[data-column-key=total] .relation-broken')`, 10000);
+    assert.ok(mirrorBroken, mirrorBroken ? "" : `its Mirror: connect-broken — ${await diag()} — /related now: ${JSON.stringify((await api("GET", `/boards/${boards.Projects.id}/related?ids=${ids.Alpha}`)).body)}; cell: ${await b.evaluate(`${row("Alpha")}?.querySelector('td[data-column-key=total]')?.outerHTML`)}; stored: ${JSON.stringify((await record(ids.Alpha))?.values)}`);
     await realClick(page(), ...Object.values((await checkInteractable(page(), `${rowSel("Alpha")} td[data-column-key=client] .cell-display`, { focus: false })).center));
     assert.ok(await waitToast("/linked board was deleted/i"), `toast: ${await toasts()}`);
     assert.equal(await b.evaluate("!!document.querySelector('.connect-picker')"), false, "no picker on a broken column");
