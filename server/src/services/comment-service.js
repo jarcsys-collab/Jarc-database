@@ -42,7 +42,7 @@ class CommentService {
 
   // People who may be mentioned in this workspace: the same rule as People columns.
   async mentionable(actor, workspaceId) {
-    const everyone = this.access.shared || actor.kind === "development";
+    const everyone = (typeof this.access.sharedIn === "function" ? this.access.sharedIn(workspaceId) : this.access.shared) || actor.kind === "development";
     const users = everyone ? await this.repos.users.listActive() : await this.repos.users.findByIds((await this.repos.memberships.listByWorkspace(workspaceId)).filter((m) => m.status === "active").map((m) => m.userId));
     return users.filter((u) => u.status === "active");
   }

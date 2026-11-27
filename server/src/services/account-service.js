@@ -25,6 +25,7 @@ const { ApiError } = require("../middleware/errors");
 const { requireBody, allowOnly, parseId, fail } = require("../validation/common");
 const { ROLES: WORKSPACE_ROLES } = require("../repositories/mongo/membership-repository");
 const { ACCOUNT_ROLES, WORKSPACE_CAP, WORKSPACE_RANK, accountOf, isActiveSuperAdmin, capWorkspaceRole, superAdminEligibility, usableWorkspaceAdmin, jarcAdminStatus, jarcAdminRefusal, jarcAdminMessage, CONFIRM } = require("../auth/accounts");
+const { adminFlags, listedIdentity } = require("../auth/admin-policy");
 
 const forbidden = (message) => new ApiError(403, "FORBIDDEN", message);
 const notFound = () => new ApiError(404, "NOT_FOUND", "This account doesn't exist.");
@@ -39,7 +40,8 @@ function version(value) { if (!Number.isInteger(value) || value < 0) fail("expec
 class AccountService {
   constructor({ repos, connection, logger }) { Object.assign(this, { repos, connection, logger, mode: "off", superAdmin: null, entra: null, environment: "development" }); }
   // Settings from the server configuration (app.js), set when the routes are mounted.
-  configure({ mode, superAdmin = null, entra = null, environment = "development" }) { Object.assign(this, { mode, superAdmin, entra, environment }); return this; }
+  // adminPolicy: JARC_ADMIN_POLICY (null = claim). The bootstrap reads the session's claim as the policy does (adminFlags).
+  configure({ mode, superAdmin = null, entra = null, environment = "development", adminPolicy = null }) { Object.assign(this, { mode, superAdmin, entra, environment, adminPolicy }); return this; }
   get tracking() { return this.mode !== "off"; }
 
   requireSuperAdmin(actor) {
@@ -177,7 +179,7 @@ class AccountService {
       // P4-0 (D-H2 d): blocking someone whose JARC access works today: never a recognised JARC administrator, never an unknown status.
       if (fields.status === "blocked" && before.status !== "blocked" && doc.status === "active") {
         const live = doc.tenantId && doc.entraObjectId ? await this.repos.sessions.listLiveForUser(doc._id, { tenantId: doc.tenantId, objectId: doc.entraObjectId }, now, { session }) : [];
-        const kind = jarcAdminStatus({ user: doc, superAdmin: this.superAdmin, liveSessions: live });
+        const kind = jarcAdminStatus({ user: doc, superAdmin: this.superAdmin, liveSessions: live, listed: listedIdentity(this.adminPolicy || null, { tenantId: doc.tenantId, objectId: doc.entraObjectId }) });
         const code = jarcAdminRefusal(kind);
         if (code) throw new ApiError(409, code, jarcAdminMessage(kind), { basis: kind });
       }
@@ -263,7 +265,8 @@ class AccountService {
       this.superAdmin?.email && user ? this.repos.users.countOthersWithEmail(this.superAdmin.email, user._id) : 0,
       this.repos.users.countSuperAdmins()
     ]);
-    return superAdminEligibility({ superAdmin: this.superAdmin, entra: this.entra, session, user, sameIdentityCount, sameEmailOthers, superAdmins });
+    const effective = { ...session, isSystemAdmin: adminFlags(this.adminPolicy || null, { session }).hasAdminAppRole };
+    return superAdminEligibility({ superAdmin: this.superAdmin, entra: this.entra, session: effective, user, sameIdentityCount, sameEmailOthers, superAdmins });
   }
 
   async bootstrap(actor, session, raw) {

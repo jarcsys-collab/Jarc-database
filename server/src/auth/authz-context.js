@@ -27,6 +27,11 @@
 //   - ctx.boards: inclusion projections only (F3); at most MAX_BOARD_IDS distinct IDs per call (F4) and MAX_CONTEXT_BOARDS
 //     cached entries per context; concurrent calls share one in-flight read (R2-5).
 //
+// Members-only workspaces (JARC_MEMBERS_ONLY_WORKSPACE_IDS, Access.membersOnlyWorkspace): in a listed workspace shared access
+// never applies, exactly as Access.roleIn: session mode -> the real (capped) membership or SYSTEM_ADMIN; token mode -> the
+// owner's real membership only (never the shared VIEWER). visibleWorkspaceIds() is then an explicit Set (every unlisted
+// workspace + real memberships in listed ones), as Access.visibleRoles.
+//
 // P4-0: NOT AUTHORITATIVE. No route calls this yet; the existing Access helpers decide every request.
 const { ObjectId } = require("mongodb");
 const { ApiError } = require("../middleware/errors");
@@ -86,7 +91,7 @@ function seal(doc) {
 class AuthzContext {
   #access; #repos; #mode; #actor; #tokenBoards; #tokenWorkspaces;
   #visibility = null; // Promise of the private visibility record
-  #vis = null; // { global, roles: Map | null, real: Map | null, systemAdmin } once loaded; never handed out
+  #vis = null; // { global, roles: Map | null, real: Map | null, systemAdmin } once loaded; never handed out (roles is a Map with a members-only list under shared access)
   #boards = new Map(); // `${projectionKey}|${boardHex}` → Promise<sealed board | null> (in flight or settled)
   #facts = new WeakMap(); // sealed board → frozen { id, ws, readOnly }: the only inputs of a decision (R2-3)
   #caps = new Map(); // `${id}|${ws}|${readOnly}` → read-only capability view
@@ -127,6 +132,13 @@ class AuthzContext {
     const real = new Map(memberships.map((m) => [hex(m.workspaceId), access.effective(actor, m.role)]).filter(([ws, role]) => ws && role));
     if (this.#mode === "token") return { global: access.shared ? "VIEWER" : null, roles: real, real, systemAdmin: false };
     const global = access.shared ? "WORKSPACE_ADMIN" : null; // Access.globalRole for a non-SYSTEM_ADMIN
+    if (global && access.restrictsShared?.(actor)) {
+      // Access.visibleRoles with a members-only list: every unlisted workspace + real memberships in listed ones.
+      const workspaces = await this.#repos.workspaces.list();
+      const roles = new Map(workspaces.map((w) => hex(w._id)).filter((ws) => ws && !access.membersOnlyWorkspace(ws)).map((ws) => [ws, global]));
+      for (const [ws, role] of real) if (access.membersOnlyWorkspace(ws)) roles.set(ws, role);
+      return { global, roles, real, systemAdmin: false };
+    }
     return { global, roles: global ? null : real, real, systemAdmin: false };
   }
 
@@ -140,8 +152,9 @@ class AuthzContext {
   workspaceRole(workspaceId) {
     const v = this.#loaded(), ws = hex(workspaceId);
     if (!ws) return null;
-    if (this.#mode === "token") return v.real.get(ws) || v.global;
-    if (v.global) return v.global;
+    const listed = Boolean(this.#access.membersOnlyWorkspace?.(ws));
+    if (this.#mode === "token") return v.real.get(ws) || (listed ? null : v.global);
+    if (v.global) return listed && !v.systemAdmin ? v.real.get(ws) ?? null : v.global;
     return v.roles.get(ws) ?? null;
   }
   // The role through a real membership (Access.roleIn with membershipOnly), or null.
@@ -155,6 +168,7 @@ class AuthzContext {
   visibleWorkspaceIds() {
     const v = this.#loaded();
     if (this.#mode === "token") return new Set([...this.#tokenWorkspaces].filter((ws) => this.workspaceRole(ws)));
+    if (v.global && v.roles) return new Set(v.roles.keys()); // members-only list under shared access
     return v.global ? null : new Set(v.roles.keys());
   }
 
@@ -275,7 +289,7 @@ class AuthzContext {
     // Under shared access every workspace is visible, so a missing real membership is "not allowed", not "not found"
     // (Access.check with membershipOnly). Its members-only message is for NO real row; a real row that is too low gets the
     // ordinary message, as Access.check (R2-8).
-    if (reason === "real_row") throw new ApiError(403, "FORBIDDEN", this.#access.shared && cap === CAP.WORKSPACE_MEMBERS && inputs.realRole === null ? MEMBERS_ONLY : FORBIDDEN);
+    if (reason === "real_row") throw new ApiError(403, "FORBIDDEN", (this.#access.sharedIn ? this.#access.sharedIn(f.ws) : this.#access.shared) && cap === CAP.WORKSPACE_MEMBERS && inputs.realRole === null ? MEMBERS_ONLY : FORBIDDEN);
     if (reason) throw new ApiError(403, "FORBIDDEN", FORBIDDEN);
     return { board, role: this.workspaceRole(f.ws), boardRole: inputs.boardRole, caps: this.capabilities(board) };
   }

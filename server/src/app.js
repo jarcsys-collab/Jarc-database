@@ -17,6 +17,7 @@ const { stateRoutes } = require("./routes/state");
 const { resourceRoutes } = require("./routes/resources");
 const { memberRoutes } = require("./routes/members");
 const { authConfigRoutes, signInRoutes, sessionRoutes, meRoutes } = require("./routes/auth");
+const { AdminPolicyObserver } = require("./auth/admin-policy");
 const { devActorMiddleware } = require("./context/dev-actor");
 const { sessionAuthentication, stillAllowed } = require("./auth/session");
 const { canManageDrive, actorCanManageDrive } = require("./integrations/google-drive/access");
@@ -142,7 +143,7 @@ const resolveFeatures = (features = {}, environment = "development") => { const 
 // apiTokens: { key, perMinute? } turns on API tokens for other systems (config/index.js); Entra sign-in only. Without it their paths don't exist.
 // fabricData: { config, service, limiter? } (config.fabricData with the switch on, and a FabricService from src/fabric) turns on Fabric Data;
 // Entra sign-in only. Without it (or with the switch off) its paths don't exist and /features doesn't mention it.
-function createApp({ securityHeadersOptions = {}, employees: employeesOption = null, fabricData = null, apiTokens = null, features = {}, repository, environment = "development", enableDevStateApi = true, dataLayer = null, devActor = null, auth = null, enableDevResourceApi = Boolean(dataLayer) && !auth, accessPolicy = "role_based", betaOpenEditing = false, accounts = null, live = {}, searchLimiter = null, employeeWriteLimiter = null, systemHealth = null, siteDir = DEFAULT_SITE_DIR, logger = console, slowRequestMs = 0, monitor = defaultMonitor, relations = null } = {}) {
+function createApp({ securityHeadersOptions = {}, employees: employeesOption = null, fabricData = null, apiTokens = null, features = {}, repository, environment = "development", enableDevStateApi = true, dataLayer = null, devActor = null, auth = null, enableDevResourceApi = Boolean(dataLayer) && !auth, accessPolicy = "role_based", betaOpenEditing = false, accounts = null, adminPolicy = null, membersOnly = null, live = {}, searchLimiter = null, employeeWriteLimiter = null, systemHealth = null, siteDir = DEFAULT_SITE_DIR, logger = console, slowRequestMs = 0, monitor = defaultMonitor, relations = null } = {}) {
   if (environment === "production" && (enableDevStateApi || enableDevResourceApi)) {
     throw new Error("Development (pre-auth) APIs can't be enabled in production.");
   }
@@ -201,10 +202,15 @@ function createApp({ securityHeadersOptions = {}, employees: employeesOption = n
   if (enableDevResourceApi || auth) {
     if (!dataLayer) throw new Error("createApp needs a data layer for the resource API.");
     if (enableDevResourceApi && !devActor) throw new Error("createApp needs the development actor for the development resource API.");
-    const access = new Access(dataLayer.repos, { policy: accessPolicy, betaOpenEditing, accountMode, logger });
+    const access = new Access(dataLayer.repos, { policy: accessPolicy, betaOpenEditing, accountMode, membersOnly: membersOnly?.workspaceIds || [], membersOnlyTokenIssuance: membersOnly?.tokenIssuance || "off", logger });
+    // JARC_ADMIN_POLICY (auth/admin-policy.js): null = claim (today). observe: counters only, read by System Health.
+    if (adminPolicy && !["claim", "observe", "list"].includes(adminPolicy.mode)) throw new Error("createApp adminPolicy must come from parseAdminPolicy.");
+    if (adminPolicy && adminPolicy.mode !== "claim" && !auth) throw new Error("JARC_ADMIN_POLICY observe / list needs Microsoft Entra ID sign-in.");
+    const policy = adminPolicy && adminPolicy.mode !== "claim" ? adminPolicy : null;
+    const adminObserver = policy?.mode === "observe" ? new AdminPolicyObserver(policy) : null;
     // P4-0: the usable-workspace-admin rule follows ACCOUNT_MANAGEMENT (blocked / pending / capped admins don't count).
     dataLayer.services?.members?.configure?.({ accountMode });
-    const accountService = accountMode !== "off" ? dataLayer.services.accounts.configure({ mode: accountMode, superAdmin: accounts.superAdmin || null, entra: auth.entra, environment }) : null;
+    const accountService = accountMode !== "off" ? dataLayer.services.accounts.configure({ mode: accountMode, superAdmin: accounts.superAdmin || null, entra: auth.entra, environment, adminPolicy: policy }) : null;
     // monday.com OAuth return and webhooks: no JARC session (each has its own protection).
     if (dataLayer.services?.integration) api.use(integrationPublicRoutes({ integration: dataLayer.services.integration }));
     // Google Drive's OAuth return, only with Microsoft sign-in and only while the feature is on. Managing Drive is decided by
@@ -212,8 +218,8 @@ function createApp({ securityHeadersOptions = {}, employees: employeesOption = n
     const googleDrive = auth ? dataLayer.services?.googleDrive : null;
     const driveAdmin = (identity) => canManageDrive(identity, googleDrive.config, auth.entra.tenantId);
     if (googleDrive) api.use(googleDrivePublicRoutes({ drive: googleDrive, logger, stillAdmin: stillAllowed({ sessions: dataLayer.repos.sessions, users: dataLayer.repos.users, accountMode, allow: driveAdmin }) }));
-    if (auth) api.use(signInRoutes({ entra: auth.entra, verify: auth.verify, repos: dataLayer.repos, access, accounts: accountService, logger }));
-    const authenticate = auth ? sessionAuthentication({ sessions: dataLayer.repos.sessions, users: dataLayer.repos.users, entra: auth.entra, accountMode }) : devActorMiddleware(devActor, { environment });
+    if (auth) api.use(signInRoutes({ entra: auth.entra, verify: auth.verify, repos: dataLayer.repos, access, accounts: accountService, logger, adminPolicy: policy, adminObserver }));
+    const authenticate = auth ? sessionAuthentication({ sessions: dataLayer.repos.sessions, users: dataLayer.repos.users, entra: auth.entra, accountMode, adminPolicy: policy }) : devActorMiddleware(devActor, { environment });
     // Each router below is mounted with `identify`, and a request passes through every mount until one answers: the
     // full check runs once per request and later mounts reuse its verified result (req.actor).
     const identify = (req, res, next) => (req.actor ? next() : authenticate(req, res, next));
@@ -283,14 +289,14 @@ function createApp({ securityHeadersOptions = {}, employees: employeesOption = n
     // account mode), tenant and API administrators. Lazy: nothing is read until an admin asks.
     // features: which of the actions it describes exist on this server at all (spreadsheet imports and the monday.com integration
     // are mounted only when on, lines below).
-    const jarcAccess = employees && auth ? new JarcAccessIndex({ repos: dataLayer.repos, access, tenantId: auth.entra.tenantId, apiAdminObjectIds: tokenService ? apiTokens.adminObjectIds || [] : null, employeesConfig: employees.config, features: { spreadsheetImports: Boolean(enabled.spreadsheetImports && dataLayer.services?.importJobs), mondayIntegration: Boolean(dataLayer.services?.integration) }, logger }) : null;
+    const jarcAccess = employees && auth ? new JarcAccessIndex({ repos: dataLayer.repos, access, adminPolicy: policy, tenantId: auth.entra.tenantId, apiAdminObjectIds: tokenService ? apiTokens.adminObjectIds || [] : null, employeesConfig: employees.config, features: { spreadsheetImports: Boolean(enabled.spreadsheetImports && dataLayer.services?.importJobs), mondayIntegration: Boolean(dataLayer.services?.integration) }, logger }) : null;
     // P3 (Access Administration, JARC_FEATURE_EMPLOYEE_ACCESS_ADMIN=true): account and membership changes for EMPLOYEE_ADMIN_OIDS,
     // through JARC's own users, memberships (MembershipService), sessions, API tokens and accountAudit. Off: its paths answer 404.
     // O5 End sessions: after the commit, that person's open live streams on this instance are re-checked at once (the events
     // router is mounted below; the signal is a no-op until then).
     let liveEvents = null;
     const onSessionsEnded = (userId) => liveEvents?.recheckUser?.(userId);
-    const accessAdmin = jarcAccess && employees.config.accessAdmin === true && dataLayer.services?.members ? new AccessAdminService({ employees, jarcAccess, repos: dataLayer.repos, connection: dataLayer.connection, members: dataLayer.services.members, access, tenantId: auth.entra.tenantId, superAdmin: accounts?.superAdmin || null, logger, onSessionsEnded }) : null;
+    const accessAdmin = jarcAccess && employees.config.accessAdmin === true && dataLayer.services?.members ? new AccessAdminService({ employees, jarcAccess, repos: dataLayer.repos, connection: dataLayer.connection, members: dataLayer.services.members, access, adminPolicy: policy, tenantId: auth.entra.tenantId, superAdmin: accounts?.superAdmin || null, logger, onSessionsEnded }) : null;
     if (employees) api.use("/admin/employees", identify, employeeRoutes({ employees, savedFilterRepo: dataLayer.repos.employeeSavedFilters || null, jarcAccess, accessAdmin, logger, ...(employeeWriteLimiter ? { writeLimiter: employeeWriteLimiter } : {}) }));
     // employees.jarcAccess only when true (an admin, with the index wired): viewers and outsiders never see the key.
     // employees.accessAdmin (P3) only for that admin with the switch on.
@@ -319,14 +325,14 @@ function createApp({ securityHeadersOptions = {}, employees: employeesOption = n
     // administrators are readers too); everyone else who may see System Health gets the overall status only.
     const fabricHealth = fabric?.health || null;
     const canSeeFabricDetail = fabric ? (actor) => canReadFabric(actor, fabric.config, auth.entra.tenantId) || canManageFabricApi(actor, fabric.config, auth.entra.tenantId) : () => false;
-    api.use(identify, systemHealthRoutes({ dataLayer, access, environment, version, monitor, enabled, canManageDrive: googleDrive ? (actor) => actorCanManageDrive(actor, googleDrive.config, auth.entra.tenantId) : () => false, viewerObjectIds: healthViewers, tenantId: auth?.entra?.tenantId || null, fabricHealth, canSeeFabricDetail }));
+    api.use(identify, systemHealthRoutes({ dataLayer, access, environment, version, monitor, enabled, canManageDrive: googleDrive ? (actor) => actorCanManageDrive(actor, googleDrive.config, auth.entra.tenantId) : () => false, viewerObjectIds: healthViewers, tenantId: auth?.entra?.tenantId || null, fabricHealth, canSeeFabricDetail, adminPolicy: policy, adminObserver, superAdmin: accounts?.superAdmin || null }));
     const stream = new ActivityStream({ activities: dataLayer.repos.activities, logger, ...(live.pollMs ? { pollMs: live.pollMs } : {}), ...(live.overlapMs ? { overlapMs: live.overlapMs } : {}) });
     app.locals.realtime = stream;
     // Changes made through other server instances: their activity entries drop this instance's cached Quick counts of those boards
     // (the change stamp checked on every read stays the guarantee; this just frees the entries sooner).
     const facetCache = dataLayer.services?.records?.facetCache;
     if (facetCache) stream.observe((events) => { for (const e of events) if (e.boardId && /^record/.test(e.action || "")) facetCache.invalidate(e.boardId); });
-    liveEvents = eventRoutes({ stream, access, repos: dataLayer.repos, sessionCheck: auth ? entraSessionCheck({ sessions: dataLayer.repos.sessions, users: dataLayer.repos.users }) : null, timings: live.timings, logger });
+    liveEvents = eventRoutes({ stream, access, repos: dataLayer.repos, sessionCheck: auth ? entraSessionCheck({ sessions: dataLayer.repos.sessions, users: dataLayer.repos.users, adminPolicy: policy }) : null, timings: live.timings, logger });
     api.use(identify, liveEvents);
   }
   api.use(apiNotFound);

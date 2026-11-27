@@ -47,7 +47,8 @@ function resourceRoutes({ services, access, features = { personalViews: true, co
   const purgeFiles = (filter) => services.files?.purge(filter);
   // A deleted record, board or workspace takes its discussion with it (column changes never touch comments).
   const purgeComments = (filter) => services.comments?.repos.comments.purge(filter);
-  const peopleRule = (req) => ({ everyone: access.shared || req.actor.kind === "development" });
+  // Members-only workspaces: never everyone (access.sharedIn), only the workspace's members.
+  const peopleRule = (req, workspaceId) => ({ everyone: access.sharedIn(workspaceId) || req.actor.kind === "development" });
   // Who is reading, for "@me" filter conditions: only the authenticated actor set by the session middleware (never anything
   // in the request). No valid user → null, and such conditions match no record.
   // A board as the signed-in person receives it: shared views plus their own personal views (stored apart; serialize.js).
@@ -188,7 +189,7 @@ function resourceRoutes({ services, access, features = { personalViews: true, co
     writable(board);
     noQuery(req);
     const { dropped } = await related.checkLinks(ctxOf(req), board, createWrites(req.body), { allowWrite: features.connectBoards, mode: "create" });
-    const [record] = await out(req, board, [await services.records.create(board._id, req.body, req.actor, peopleRule(req))]);
+    const [record] = await out(req, board, [await services.records.create(board._id, req.body, req.actor, peopleRule(req, board.workspaceId))]);
     send(res, 201, withDropped({ record }, dropped));
   });
   router.post("/boards/:boardId/records/batch", async (req, res) => {
@@ -196,14 +197,14 @@ function resourceRoutes({ services, access, features = { personalViews: true, co
     writable(board);
     noQuery(req);
     const { dropped } = await related.checkLinks(ctxOf(req), board, createWrites(req.body), { allowWrite: features.connectBoards, mode: "create" });
-    send(res, 201, withDropped({ items: await out(req, board, await services.records.createMany(board._id, req.body, req.actor, peopleRule(req))) }, dropped));
+    send(res, 201, withDropped({ items: await out(req, board, await services.records.createMany(board._id, req.body, req.actor, peopleRule(req, board.workspaceId))) }, dropped));
   });
   router.patch("/boards/:boardId/records", async (req, res) => {
     const { board } = await access.board(req.actor, boardId(req), "MEMBER");
     writable(board);
     noQuery(req);
     const { dropped } = await related.checkLinks(ctxOf(req), board, await bulkWrites(board, req.body), { allowWrite: features.connectBoards, mode: "update" });
-    send(res, 200, withDropped({ items: await out(req, board, await services.records.updateMany(board._id, req.body, req.actor, peopleRule(req))) }, dropped));
+    send(res, 200, withDropped({ items: await out(req, board, await services.records.updateMany(board._id, req.body, req.actor, peopleRule(req, board.workspaceId))) }, dropped));
   });
   router.post("/boards/:boardId/records/delete", async (req, res) => {
     const { board } = await access.board(req.actor, boardId(req), "MEMBER");
@@ -286,7 +287,7 @@ function resourceRoutes({ services, access, features = { personalViews: true, co
     writable(recordBoard);
     const { dropped } = await related.checkLinks(ctxOf(req), recordBoard, valuesIn(req.body).map((values) => ({ values, current: record.values || {} })), { allowWrite: features.connectBoards, mode: "update" });
     noQuery(req);
-    const [updated] = await out(req, recordBoard, [await services.records.update(record._id, req.body, req.actor, peopleRule(req))]);
+    const [updated] = await out(req, recordBoard, [await services.records.update(record._id, req.body, req.actor, peopleRule(req, recordBoard.workspaceId))]);
     send(res, 200, withDropped({ record: updated }, dropped));
   });
   // Connect / Mirror: for up to 200 records of this board (those on screen), the names of their linked records and their
@@ -328,7 +329,12 @@ function resourceRoutes({ services, access, features = { personalViews: true, co
     const roles = await access.visibleRoles(req.actor);
     const workspaceIds = roles ? [...roles.keys()].map((id) => new ObjectId(id)) : null;
     const items = workspaceIds && !workspaceIds.length ? [] : await services.activity.recent({ workspaceIds, limit: limitText === undefined ? 50 : Number(limitText), before });
-    send(res, 200, { items: await activityOut(ctxOf(req), items) });
+    // Members-only workspaces: a board moved between a listed workspace and a visible one is listed under the visible one; the
+    // other side's ID is left out of its changes for anyone who can't see that workspace (no-op while nothing is listed).
+    const hidden = (value) => typeof value === "string" && access.membersOnlyWorkspace(value) && !access.seesWorkspace(roles, value);
+    const redact = (a) => (a.changes.some((c) => c.field === "workspaceId" && (hidden(c.from) || hidden(c.to))) ? { ...a, changes: a.changes.map((c) => (c.field === "workspaceId" ? { ...c, from: hidden(c.from) ? null : c.from, to: hidden(c.to) ? null : c.to } : c)) } : a);
+    // R6 (S0-B) first: activityOut redacts restricted Connect changes; then the board-moved workspaceId redaction above.
+    send(res, 200, { items: (await activityOut(ctxOf(req), items)).map(redact) });
   });
 
   // ---- People who can be assigned in a workspace (People columns). development_shared, and the local developer:
@@ -337,7 +343,7 @@ function resourceRoutes({ services, access, features = { personalViews: true, co
     const { workspace } = await access.workspace(req.actor, workspaceId(req), "VIEWER");
     allowOnly(req.query, ["q"], "the query");
     const q = (queryString(req.query.q, "q") ?? "").trim().toLowerCase().slice(0, 100);
-    const everyone = access.shared || req.actor.kind === "development";
+    const everyone = access.sharedIn(workspace._id) || req.actor.kind === "development";
     const users = everyone ? await services.people.active() : await services.people.members(workspace._id);
     const items = users
       .filter((u) => u.status === "active" && (!q || `${u.displayName || ""} ${u.email || ""}`.toLowerCase().includes(q)))

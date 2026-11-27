@@ -27,6 +27,15 @@
 //   activity          API administrators: the audit entries (created, rotated, revoked, refused use)
 //   use               read access to the token's workspace, right now (a read-only token is never more than a VIEWER can do). It
 //                     doesn't depend on the owner still being an API administrator: existing tokens keep working until revoked.
+// MEMBERS-ONLY WORKSPACES (JARC_MEMBERS_ONLY_WORKSPACE_IDS, auth/access.js; owner decision, EM plan 53): shared organizational
+// access never applies to a listed workspace, so only the owner's REAL membership there gives a token read access (use, list,
+// describe, the external API). Issuing (create or rotate) for a listed workspace additionally follows
+// JARC_MEMBERS_ONLY_TOKEN_ISSUANCE: off (default, G4) = nobody; workspace_admins = only an API administrator whose own active
+// membership there is WORKSPACE_ADMIN (account-capped). Viewer / Member memberships, shared access and JARC.Admin never issue.
+// A non-member gets the same 404 as for a workspace that doesn't exist; listed workspaces they can't issue for are absent from
+// the options. A token's reach is always the intersection of its scope ("read"), its boards and workspaces, the owner's CURRENT
+// access (membership, account) and these restrictions, evaluated on every request: removing the membership or the account stops
+// it on its next use. Expiry, revocation, audit and rate limits are unchanged; Fabric tokens (below) are unaffected.
 // The boards are always chosen explicitly and checked against the workspace: a token never grows to cover a board created after
 // it, and seeing a board in the app doesn't add it to an existing token.
 const { ObjectId } = require("mongodb");
@@ -124,8 +133,15 @@ class ApiTokenService {
     return { user, account };
   }
   // A real membership role, or VIEWER through shared organizational access (open access in effect), or null.
-  async roleOf(actor, workspaceId) { return (await this.access.roleIn(actor, workspaceId, { membershipOnly: true })) || this.sharedRole(); }
+  async roleOf(actor, workspaceId) { return (await this.access.roleIn(actor, workspaceId, { membershipOnly: true })) || (this.access.membersOnlyWorkspace(workspaceId) ? null : this.sharedRole()); }
   sharedRole() { return this.access.shared ? ISSUER_ROLE : null; }
+  // Members-only workspaces: null when issuing here is allowed (unlisted workspace, or the issuance rule says yes for this real
+  // membership role), else "hidden" (no membership: answer as if it didn't exist) or "forbidden".
+  issuanceRefusal(workspaceId, realRole) {
+    if (!this.access.membersOnlyWorkspace(workspaceId)) return null;
+    if (this.access.membersOnlyTokenIssuance === "workspace_admins" && realRole === "WORKSPACE_ADMIN") return null;
+    return realRole ? "forbidden" : "hidden";
+  }
 
   // The right to create or rotate a token here. Someone who can't see the workspace at all can't tell whether it exists,
   // unless it's named by a token of their own (ownToken).
@@ -133,9 +149,11 @@ class ApiTokenService {
     this.requireAdmin(sessionActor);
     const actor = await this.ownerActor(sessionActor.userId);
     if (!actor) throw new ApiError(403, "FORBIDDEN", "Your JARC account can't manage API tokens.");
-    const role = await this.roleOf(actor, workspaceId);
+    const real = await this.access.roleIn(actor, workspaceId, { membershipOnly: true });
+    const role = real || (this.access.membersOnlyWorkspace(workspaceId) ? null : this.sharedRole());
     if (!role && !ownToken && !await this.access.roleIn(sessionActor, workspaceId)) throw new ApiError(404, "NOT_FOUND", "This workspace doesn't exist or you don't have access to it.");
     if (!Access.atLeast(role, ISSUER_ROLE)) throw new ApiError(403, "FORBIDDEN", "Only someone with access to this workspace can create or rotate its API tokens: you need your own workspace membership.");
+    if (this.issuanceRefusal(workspaceId, real)) throw new ApiError(403, "MEMBERS_ONLY_TOKENS", this.access.membersOnlyTokenIssuance === "workspace_admins" ? "Only this workspace's own Workspace admins can create or rotate its API tokens." : "API tokens can't be created or rotated for this workspace.");
     return actor;
   }
 
@@ -147,7 +165,11 @@ class ApiTokenService {
     const actor = await this.ownerActor(sessionActor.userId);
     if (!actor) return { workspaces: [] };
     const roles = new Map((await this.repos.memberships.listForUser(actor.userId)).map((m) => [m.workspaceId.toHexString(), this.access.effective(actor, m.role)]));
-    const all = (await this.repos.workspaces.list()).filter((w) => Access.atLeast(roles.get(w._id.toHexString()) || this.sharedRole(), ISSUER_ROLE));
+    const all = (await this.repos.workspaces.list()).filter((w) => {
+      const id = w._id.toHexString(), real = roles.get(id) || null;
+      if (this.access.membersOnlyWorkspace(id)) return Access.atLeast(real, ISSUER_ROLE) && !this.issuanceRefusal(id, real);
+      return Access.atLeast(real || this.sharedRole(), ISSUER_ROLE);
+    });
     // Only each board's ID, name and archived flag: the columns and views of every board aren't read for a list to choose from.
     const workspaces = await Promise.all(all.map(async (w) => ({ id: hex(w._id), name: w.name, archived: Boolean(w.archived), boards: (await this.repos.boards.listSummariesByWorkspace(w._id)).map((b) => ({ id: hex(b._id), name: b.name, archived: Boolean(b.archived) })) })));
     return { workspaces, limits: { boardsPerToken: LIMITS.boardsPerToken, maxLifetimeYears: LIMITS.maxLifetimeYears } };
@@ -214,8 +236,8 @@ class ApiTokenService {
     const unreachable = () => fail("A selected board doesn't exist or you can't create tokens for it. Refresh the list and choose again.");
     if (boards.length !== boardIds.length) unreachable();
     const workspaceIds = workspacesIn(boardIds, boards);
-    const found = await Promise.all(workspaceIds.map(async (id) => [await this.repos.workspaces.findById(id), await this.roleOf(actor, id)]));
-    if (found.some(([workspace, role]) => !workspace || !Access.atLeast(role, ISSUER_ROLE))) unreachable();
+    const found = await Promise.all(workspaceIds.map(async (id) => [await this.repos.workspaces.findById(id), await this.roleOf(actor, id), this.access.membersOnlyWorkspace(id) ? await this.access.roleIn(actor, id, { membershipOnly: true }) : null, id]));
+    if (found.some(([workspace, role, real, id]) => !workspace || !Access.atLeast(role, ISSUER_ROLE) || this.issuanceRefusal(id, real))) unreachable();
     return { actor, workspaceIds, boards: boardIds };
   }
 
@@ -270,7 +292,7 @@ class ApiTokenService {
     const now = new Date();
     const status = doc.revokedAt ? "revoked" : doc.expiresAt <= now ? "expired" : readable.length ? (doc.rotatedToId ? "rotating" : "active") : "no_access";
     const mine = Boolean(viewerUserId && doc.ownerUserId?.equals?.(viewerUserId));
-    const canRotate = mine && readable.length === spaces.length && spaces.every((w) => Access.atLeast(roles.get(hex(w)), ISSUER_ROLE));
+    const canRotate = mine && readable.length === spaces.length && spaces.every((w) => Access.atLeast(roles.get(hex(w)), ISSUER_ROLE) && !this.issuanceRefusal(w, roles.get(hex(w))));
     const inScope = new Set(spaces.map(hex)), canRead = new Set(readable.map(hex));
     const boardOf = (id) => { const b = ctx.boards.get(hex(id)); return b && inScope.has(hex(b.workspaceId)) && canRead.has(hex(b.workspaceId)) ? b : null; };
     const workspaceName = (id) => (canRead.has(hex(id)) ? ctx.workspaces.get(hex(id))?.name ?? null : null);

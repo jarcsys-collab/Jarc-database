@@ -28,6 +28,7 @@
 const crypto = require("crypto");
 const { sendError } = require("../middleware/errors");
 const { accountOf, isActiveSuperAdmin } = require("./accounts");
+const { adminFlags } = require("./admin-policy");
 
 const SESSION_COOKIE = "__Host-jarc_session";
 const SIGN_IN_COOKIE = "__Host-jarc_signin";
@@ -123,7 +124,8 @@ function originAllowed(req, appOrigin) {
   return true; // non-browser clients still need the CSRF token
 }
 
-function sessionAuthentication({ sessions, users, entra, accountMode = "off" }) {
+// adminPolicy (JARC_ADMIN_POLICY, auth/admin-policy.js; null = claim): applied here, at read time, to the stored raw claim.
+function sessionAuthentication({ sessions, users, entra, accountMode = "off", adminPolicy = null }) {
   const idleMs = entra.sessionIdleMinutes * 60 * 1000;
   const reauthMs = adminReauthMs(entra);
   return async (req, res, next) => {
@@ -165,8 +167,9 @@ function sessionAuthentication({ sessions, users, entra, accountMode = "off" }) 
     if (accountMode === "enforced" && account && !account.legacy && account.status === "pending" && !PENDING_ALLOWED.has(`${req.method} ${req.path}`)) {
       return sendError(res, 403, "ACCOUNT_PENDING", "Your JARC account is waiting for approval by a JARC administrator.");
     }
-    const isSystemAdmin = accountMode === "enforced" ? isActiveSuperAdmin(account) : Boolean(session.isSystemAdmin);
+    const { isSystemAdmin, hasAdminAppRole } = adminFlags(adminPolicy, { session, accountMode, account });
     // P4-0 (F2): a sensitive administrator write on an old admin claim → sign in again (the session stays valid for the rest).
+    // The RAW claim on purpose, in every admin policy: it can only add REAUTH_REQUIRED (spec 52 §2).
     const freshUntil = adminFreshUntil(session, reauthMs);
     if (freshUntil && freshUntil <= now && sensitiveAdminRequest(req, accountMode)) {
       return sendError(res, 403, "REAUTH_REQUIRED", "For this administrator action, sign in to JARC again. Your administrator sign-in is too old.");
@@ -176,9 +179,10 @@ function sessionAuthentication({ sessions, users, entra, accountMode = "off" }) 
       return sendError(res, 403, "REAUTH_REQUIRED", "For this administrator action, sign in to JARC again. Your sign-in is too old.");
     }
     req.adminFreshUntil = freshUntil;
-    // account: null while ACCOUNT_MANAGEMENT=off. hasAdminAppRole: the JARC.Admin app role was in the sign-in token.
+    // account: null while ACCOUNT_MANAGEMENT=off. hasAdminAppRole: the JARC.Admin app role was in the sign-in token, as the admin
+    // policy reads it (list: and the identity is listed).
     // tenantId / entraObjectId: the identity verified at sign-in, checked against the stored user just above.
-    req.actor = Object.freeze({ userId: user._id, kind: "entra", isSystemAdmin, hasAdminAppRole: Boolean(session.isSystemAdmin), account, sessionId: session._id, tenantId: session.tenantId, entraObjectId: session.objectId, displayName: user.displayName || user.email || null });
+    req.actor = Object.freeze({ userId: user._id, kind: "entra", isSystemAdmin, hasAdminAppRole, account, sessionId: session._id, tenantId: session.tenantId, entraObjectId: session.objectId, displayName: user.displayName || user.email || null });
     req.sessionSecret = secret;
     return next();
   };
@@ -199,11 +203,11 @@ async function liveSession({ sessions, users, accountMode, now }, { sessionId, u
 }
 
 // … and that person is still a JARC administrator.
-function stillSystemAdmin({ sessions, users, accountMode = "off", now = () => new Date() }) {
+function stillSystemAdmin({ sessions, users, accountMode = "off", now = () => new Date(), adminPolicy = null }) {
   return async (saved) => {
     const live = await liveSession({ sessions, users, accountMode, now }, saved);
     if (!live) return false;
-    return accountMode === "enforced" ? isActiveSuperAdmin(live.account) : Boolean(live.session.isSystemAdmin);
+    return adminFlags(adminPolicy, { session: live.session, accountMode, account: live.account }).isSystemAdmin;
   };
 }
 

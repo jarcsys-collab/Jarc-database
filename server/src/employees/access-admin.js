@@ -55,7 +55,8 @@
 const crypto = require("crypto");
 const { ObjectId } = require("mongodb");
 const { ApiError } = require("../middleware/errors");
-const { accountOf, usableWorkspaceAdmin, jarcAdminStatus, jarcAdminMessage, jarcAdminRefusal, JARC_ADMIN_MESSAGES, RECOGNISED_ADMIN, WORKSPACE_CAP, WORKSPACE_RANK } = require("../auth/accounts");
+const { accountOf, usableWorkspaceAdmin, jarcAdminStatus, jarcAdminMessage, jarcAdminRefusal, JARC_ADMIN_MESSAGES, RECOGNISED_ADMIN, WORKSPACE_CAP, WORKSPACE_RANK, adminRoleHeld } = require("../auth/accounts");
+const { listedIdentity } = require("../auth/admin-policy");
 const ADMIN_STATUS_UNKNOWN_MESSAGE = JARC_ADMIN_MESSAGES.unknown;
 const { ROLES } = require("../repositories/mongo/membership-repository");
 const { FABRIC_PRODUCT } = require("../repositories/mongo/api-token-repository");
@@ -112,6 +113,7 @@ const JARC_ADMIN_LABEL = Object.freeze({
   super_admin: "JARC administrator: active Super Admin account",
   configured: "JARC administrator: the configured Super Admin",
   role: "JARC administrator role seen at their last sign-in",
+  listed: "JARC emergency administrator (JARC_ADMIN_OIDS)",
   not_seen: "JARC administrator role not seen at their last sign-in",
   unknown: "JARC administrator role unknown: no sign-in recorded since this check was introduced"
 });
@@ -150,7 +152,7 @@ class AccessAdminService {
   // Access; tenantId: ENTRA_TENANT_ID; superAdmin (P4-0, optional): the configured JARC_SUPER_ADMIN_* identity { tenantId,
   // objectId } (config accounts.superAdmin), protected by TARGET_JARC_ADMIN.
   // onSessionsEnded (O5, optional): (userId) → void, called after End sessions commits (app.js: re-check that person's live streams).
-  constructor({ employees, jarcAccess, repos, connection, members, access, tenantId, superAdmin = null, idKey = employees?.snapshot?.idKey, logger = console, now = () => new Date(), onSessionsEnded = null }) {
+  constructor({ employees, jarcAccess, repos, connection, members, access, tenantId, superAdmin = null, adminPolicy = null, idKey = employees?.snapshot?.idKey, logger = console, now = () => new Date(), onSessionsEnded = null }) {
     if (!employees?.service || !employees?.snapshot) throw new Error("AccessAdminService needs createEmployees(...).");
     if (!jarcAccess || typeof jarcAccess.invalidate !== "function") throw new Error("AccessAdminService needs the JARC access index.");
     for (const r of ["users", "memberships", "workspaces", "sessions", "accountAudit", "apiTokens"]) if (!repos?.[r]) throw new Error("AccessAdminService needs the JARC repositories.");
@@ -161,6 +163,9 @@ class AccessAdminService {
     if (!Buffer.isBuffer(idKey) || idKey.length < 16) throw new Error("AccessAdminService needs the profile ID key.");
     Object.assign(this, { employees, jarcAccess, repos, connection, members, access, logger, now, onSessionsEnded: typeof onSessionsEnded === "function" ? onSessionsEnded : null });
     this.tenantId = lower(tenantId);
+    // JARC_ADMIN_POLICY (auth/admin-policy.js; null = claim): listed people are protected (kind "listed"); in list mode only
+    // EFFECTIVE administrators (claim seen or live AND listed) count as the other usable JARC administrator.
+    this.adminPolicy = adminPolicy && adminPolicy.mode !== "claim" ? adminPolicy : null;
     this.superAdmin = superAdmin && superAdmin.objectId ? Object.freeze({ tenantId: lower(superAdmin.tenantId), objectId: lower(superAdmin.objectId) }) : null;
     Object.defineProperty(this, "keys", { enumerable: false, value: Object.freeze({
       workspace: crypto.createHmac("sha256", idKey).update("jarc-employee-workspace-ref:v1").digest(),
@@ -213,7 +218,7 @@ class AccessAdminService {
   async jarcAdminKind(user, entry, session) {
     if (!user) return "unknown";
     const live = user.tenantId && user.entraObjectId ? await this.repos.sessions.listLiveForUser(user._id, { tenantId: user.tenantId, objectId: user.entraObjectId }, this.now(), session ? { session } : {}) : [];
-    return jarcAdminStatus({ user, superAdmin: this.superAdmin, liveSessions: entry?.jarcAdmin === "yes" ? [...live, { isSystemAdmin: true }] : live });
+    return jarcAdminStatus({ user, superAdmin: this.superAdmin, liveSessions: entry?.jarcAdmin === "yes" ? [...live, { isSystemAdmin: true }] : live, listed: listedIdentity(this.adminPolicy, { tenantId: user.tenantId, objectId: user.entraObjectId }) });
   }
   // P4-0: the workspaces (IDs) where this person is a usable admin and no other usable admin would remain. Reads in the
   // transaction when given; touch: also increment each of the person's admin workspaces' membersVersion (writes only).
@@ -251,7 +256,10 @@ class AccessAdminService {
       if (mode !== "off" && !account.legacy && account.status === "blocked") continue;
       const own = live.filter((s) => hex(s.userId) === hex(c._id) && s.tenantId === c.tenantId && s.objectId === c.entraObjectId).map(() => ({ isSystemAdmin: true }));
       const kind = jarcAdminStatus({ user: c, superAdmin: this.superAdmin, liveSessions: own });
-      if (mode === "enforced" ? kind === "super_admin" : RECOGNISED_ADMIN.includes(kind)) return c._id;
+      if (mode === "enforced") { if (kind === "super_admin") return c._id; continue; }
+      // list: an effective administrator only (the claim, recorded or live, AND listed), never someone the list alone names.
+      if (this.adminPolicy?.mode === "list") { if ((adminRoleHeld(c) || own.length > 0) && listedIdentity(this.adminPolicy, { tenantId: c.tenantId, objectId: c.entraObjectId })) return c._id; continue; }
+      if (RECOGNISED_ADMIN.includes(kind)) return c._id;
     }
     return null;
   }
@@ -302,8 +310,9 @@ class AccessAdminService {
       rows.push({
         workspaceRef: w.ref, name: w.name, archived: w.archived,
         membership: m ? { role: m.role, status: m.status === "active" ? "active" : "invited" } : null,
-        sharedRole: usable && shared ? "WORKSPACE_ADMIN" : null,
-        effectiveRole: usable ? (effective.get(hex(w._id)) ?? (shared ? "WORKSPACE_ADMIN" : m?.role ?? null)) : null,
+        // Members-only workspaces: shared access doesn't reach them (access.js roleIn); only the membership counts.
+        sharedRole: usable && shared && !this.access.membersOnlyWorkspace?.(w._id) ? "WORKSPACE_ADMIN" : null,
+        effectiveRole: usable ? (effective.get(hex(w._id)) ?? (shared && !this.access.membersOnlyWorkspace?.(w._id) ? "WORKSPACE_ADMIN" : m?.role ?? null)) : null,
         canManage: Boolean(actor.isSystemAdmin) || myRole.get(hex(w._id)) === "WORKSPACE_ADMIN",
         lastAdmin
       });

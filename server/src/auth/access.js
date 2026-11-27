@@ -26,6 +26,15 @@
 // membership role is capped by the person's global account role (VIEWER accounts are read-only everywhere). Pending
 // and blocked accounts see nothing. Legacy users (no account yet) keep exactly their membership roles (role_based).
 // staged and off: unchanged from the rules above.
+//
+// JARC_MEMBERS_ONLY_WORKSPACE_IDS (membersOnly; EM plan 53, Column plan 21 §1.2): in a LISTED workspace shared access does not
+// apply. roleIn takes the role_based branch there (SYSTEM_ADMIN first, else the real active membership, account-capped), so a
+// non-member gets 404 on every route (members routes included: 404, not the shared-access 403), the workspace is absent from
+// visibleRoles (a Map then, even under shared access) and therefore from every list, search, activity feed and live update that
+// derives from it. Deleting a listed workspace needs SYSTEM_ADMIN (role_based rule). Creating workspaces is unchanged (a new
+// workspace is unlisted). Empty list (default) = byte-for-byte the rules above. AuthzContext (authz-context.js) applies the same
+// set through membersOnlyWorkspace(); tests/authz-parity.test.js and tests/members-only-workspaces.test.js keep the two equal.
+// membersOnlyTokenIssuance: "off" | "workspace_admins" (services/api-token-service.js).
 const { ApiError } = require("../middleware/errors");
 const { notFound } = require("../services/shared");
 const { capWorkspaceRole } = require("./accounts");
@@ -33,13 +42,20 @@ const { AuthzContext } = require("./authz-context");
 
 const RANK = Object.freeze({ VIEWER: 1, MEMBER: 2, WORKSPACE_ADMIN: 3, SYSTEM_ADMIN: 4 });
 const ACCESS_POLICIES = Object.freeze(["role_based", "development_shared"]);
+const lowerHex = (id) => {
+  if (id === null || id === undefined) return null;
+  if (typeof id === "string") return id.toLowerCase();
+  try { return typeof id.toHexString === "function" ? String(id.toHexString()).toLowerCase() : null; } catch { return null; }
+};
 const sameId = (a, b) => Boolean(a && b) && (typeof a.equals === "function" ? a.equals(b) : String(a) === String(b));
 const forbidden = (message = "You don't have permission to do this in this workspace.") => new ApiError(403, "FORBIDDEN", message);
 
 class Access {
-  constructor(repos, { policy = "role_based", betaOpenEditing = false, accountMode = "off", logger = null } = {}) {
+  constructor(repos, { policy = "role_based", betaOpenEditing = false, accountMode = "off", membersOnly = [], membersOnlyTokenIssuance = "off", logger = null } = {}) {
     if (!ACCESS_POLICIES.includes(policy)) throw new Error(`Unknown access policy: ${policy}`);
     if (!["off", "staged", "enforced"].includes(accountMode)) throw new Error(`Unknown account management mode: ${accountMode}`);
+    if (!membersOnly || typeof membersOnly[Symbol.iterator] !== "function" || [...membersOnly].some((id) => typeof id !== "string" || !/^[0-9a-f]{24}$/.test(id))) throw new Error("membersOnly must list workspace IDs (24 lower-case hex).");
+    if (!["off", "workspace_admins"].includes(membersOnlyTokenIssuance)) throw new Error(`Unknown members-only token issuance: ${membersOnlyTokenIssuance}`);
     this.repos = repos;
     this.logger = logger;
     // Records seen with a workspace copy that differs from their board's (see record()).
@@ -52,7 +68,18 @@ class Access {
     this.betaOpenEditing = !this.enforced && betaOpenEditing === true;
     // Open access: development_shared, or beta open editing.
     this.shared = this.policy === "development_shared" || this.betaOpenEditing;
+    // Private: read only through membersOnlyWorkspace() (a frozen Set would still accept add()).
+    const listed = new Set(membersOnly);
+    Object.defineProperty(this, "membersOnlyIds", { value: Object.freeze({ has: (id) => listed.has(id), get size() { return listed.size; }, values: () => [...listed] }), enumerable: false });
+    this.membersOnlyTokenIssuance = membersOnlyTokenIssuance;
   }
+
+  // Whether this workspace is on JARC_MEMBERS_ONLY_WORKSPACE_IDS (configured; applies whatever the policy).
+  membersOnlyWorkspace(workspaceId) { const id = lowerHex(workspaceId); return Boolean(id) && this.membersOnlyIds.has(id); }
+  // Whether the list changes anything for this caller: shared access in effect, something listed, not a system admin.
+  restrictsShared(actor) { return this.shared && this.membersOnlyIds.size > 0 && !actor?.isSystemAdmin; }
+  // Shared access for this workspace: open access in effect and the workspace not listed.
+  sharedIn(workspaceId) { return this.shared && !this.membersOnlyWorkspace(workspaceId); }
 
   // Open-access settings that are configured but not in effect because accounts are enforced.
   get overridden() {
@@ -73,15 +100,16 @@ class Access {
   // development_shared (used for membership changes).
   async roleIn(actor, workspaceId, { membershipOnly = false } = {}) {
     if (actor.isSystemAdmin) return "SYSTEM_ADMIN";
-    if (this.shared && !membershipOnly) return "WORKSPACE_ADMIN";
+    if (this.shared && !membershipOnly && !this.membersOnlyWorkspace(workspaceId)) return "WORKSPACE_ADMIN";
     const membership = await this.repos.memberships.findActive(workspaceId, actor.userId);
     return membership ? this.effective(actor, membership.role) : null;
   }
 
   async check(actor, workspaceId, minimum, what, options = {}) {
     const role = await this.roleIn(actor, workspaceId, options);
-    // Under development_shared every workspace is visible, so a missing membership is "not allowed", not "not found".
-    if (!role && options.membershipOnly && this.shared) throw forbidden("Only this workspace's admins can manage its members.");
+    // Under development_shared every workspace is visible, so a missing membership is "not allowed", not "not found" — except in
+    // a members-only workspace, which a non-member must not be able to discover (404).
+    if (!role && options.membershipOnly && this.sharedIn(workspaceId)) throw forbidden("Only this workspace's admins can manage its members.");
     if (!role) throw notFound(what);
     if (RANK[role] < RANK[minimum]) throw forbidden();
     return role;
@@ -98,7 +126,7 @@ class Access {
   requireWorkspaceManager(actor) {
     if (!this.canManageWorkspaces(actor)) throw forbidden("Only JARC administrators can do this.");
   }
-  deletableWorkspace(actor, workspaceId) { return this.workspace(actor, workspaceId, this.shared ? "WORKSPACE_ADMIN" : "SYSTEM_ADMIN"); }
+  deletableWorkspace(actor, workspaceId) { return this.workspace(actor, workspaceId, this.sharedIn(workspaceId) ? "WORKSPACE_ADMIN" : "SYSTEM_ADMIN"); }
 
   async board(actor, boardId, minimum) {
     const board = await this.repos.boards.findById(boardId);
@@ -141,11 +169,31 @@ class Access {
     if (!actor.isSystemAdmin) throw forbidden("Only JARC administrators can do this.");
   }
 
-  // Workspace IDs the caller can see with their role (null: every workspace, with globalRole).
+  // Workspace IDs the caller can see with their role (null: every workspace, with globalRole). With members-only workspaces under
+  // shared access (restrictsShared): a Map of every UNLISTED workspace -> WORKSPACE_ADMIN plus the caller's real memberships in
+  // listed ones (one workspaces read + one memberships read). A workspace created after the Map was built is unlisted and
+  // visible: seesWorkspace() covers it for long-lived holders of the Map (live updates).
   async visibleRoles(actor) {
+    if (this.restrictsShared(actor)) {
+      const [workspaces, memberships] = await Promise.all([this.repos.workspaces.list(), this.repos.memberships.listForUser(actor.userId)]);
+      const roles = new Map(workspaces.map((w) => lowerHex(w._id)).filter((id) => id && !this.membersOnlyIds.has(id)).map((id) => [id, "WORKSPACE_ADMIN"]));
+      for (const m of memberships) {
+        const id = lowerHex(m.workspaceId), role = this.effective(actor, m.role);
+        if (id && role && this.membersOnlyIds.has(id)) roles.set(id, role);
+      }
+      return roles;
+    }
     if (this.globalRole(actor)) return null;
     const memberships = await this.repos.memberships.listForUser(actor.userId);
     return new Map(memberships.map((m) => [m.workspaceId.toHexString(), this.effective(actor, m.role)]).filter(([, role]) => role));
+  }
+
+  // Whether a visibleRoles() result lets the caller see this workspace (null: every workspace). An id missing from the Map is
+  // still visible under shared access when it isn't listed (a workspace created since the Map was read).
+  seesWorkspace(roles, workspaceId) {
+    if (roles === null) return true;
+    const id = lowerHex(workspaceId);
+    return Boolean(id) && (roles.has(id) || this.sharedIn(id));
   }
 
   static atLeast(role, minimum) { return Boolean(role) && RANK[role] >= RANK[minimum]; }

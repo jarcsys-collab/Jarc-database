@@ -51,6 +51,7 @@
 //   employeeDirectory  EMPLOYEE_VIEWER_OIDS / EMPLOYEE_ADMIN_OIDS in this tenant (employees/access.js)
 const { RANK } = require("../auth/access");
 const { accountOf, isActiveSuperAdmin, capWorkspaceRole } = require("../auth/accounts");
+const { adminFlags } = require("../auth/admin-policy");
 const { employeeAccessFor } = require("./access");
 const { GUID } = require("./fields");
 const { employeeError, describe } = require("./errors");
@@ -82,11 +83,13 @@ const byName = (a, b) => a.name.localeCompare(b.name, "en", { sensitivity: "base
 // features: { spreadsheetImports, mondayIntegration }: false when that action doesn't exist on this server (app.js mounts
 // importRoutes / integrationRoutes only when on); absent = available.
 class JarcAccessIndex {
-  constructor({ repos, access, tenantId, apiAdminObjectIds = null, employeesConfig = null, features = {}, now = Date.now, logger = console, ttlMs = TTL_MS }) {
+  constructor({ repos, access, adminPolicy = null, tenantId, apiAdminObjectIds = null, employeesConfig = null, features = {}, now = Date.now, logger = console, ttlMs = TTL_MS }) {
     for (const r of ["users", "memberships", "workspaces", "boards", "sessions"]) if (!repos?.[r]) throw new Error("JarcAccessIndex needs the JARC repositories.");
     if (!access || typeof access.shared !== "boolean") throw new Error("JarcAccessIndex needs the app's Access instance.");
     if (!tenantId) throw new Error("JarcAccessIndex needs the tenant ID.");
     this.repos = repos; this.access = access; this.tenantId = lower(tenantId);
+    // JARC_ADMIN_POLICY (null = claim): a live session counts as JARC.Admin as the policy reads it (adminFlags).
+    this.adminPolicy = adminPolicy && adminPolicy.mode !== "claim" ? adminPolicy : null;
     this.apiAdmins = Array.isArray(apiAdminObjectIds) ? new Set(apiAdminObjectIds.map(lower)) : null;
     this.employeesConfig = employeesConfig;
     this.features = Object.freeze({ spreadsheetImports: features.spreadsheetImports !== false, mondayIntegration: features.mondayIntegration !== false });
@@ -188,7 +191,7 @@ class JarcAccessIndex {
     const live = usable ? (sessionsByUser.get(hex(u._id)) || []).filter((s) => dateOf(s.expiresAt) && s.expiresAt.getTime() > now && dateOf(s.idleExpiresAt) && s.idleExpiresAt.getTime() > now
       && s.tenantId === u.tenantId && lower(s.tenantId) === this.tenantId && s.objectId === u.entraObjectId) : [];
     // An unusable account (JARC-disabled, blocked, or pending when enforced) can't act as an administrator at all: "no".
-    const jarcAdmin = !usable ? "no" : enforced ? (isActiveSuperAdmin(account) ? "yes" : "no") : !live.length ? "unknown" : live.some((s) => s.isSystemAdmin === true) ? "yes" : "no";
+    const jarcAdmin = !usable ? "no" : enforced ? (isActiveSuperAdmin(account) ? "yes" : "no") : !live.length ? "unknown" : live.some((s) => s.isSystemAdmin === true && adminFlags(this.adminPolicy, { session: s }).hasAdminAppRole) ? "yes" : "no";
     const sys = usable && jarcAdmin === "yes";
     const shared = usable && a.shared;
     const lastSeen = live.map((s) => dateOf(s.lastSeenAt)).filter(Boolean).sort((x, y) => y - x)[0] || null;
@@ -208,8 +211,10 @@ class JarcAccessIndex {
       const memberRole = active ? capped(active.role) : null;
       if (active) { memberOf.push(w.name); membershipRole = higher(membershipRole, memberRole); }
       const explicit = usable ? memberRole : null;
-      const effectiveRole = sys ? "SYSTEM_ADMIN" : higher(shared ? "WORKSPACE_ADMIN" : null, explicit);
-      const source = sys ? "system_admin" : explicit && shared ? "membership_and_shared" : explicit ? "membership" : shared ? "shared" : null;
+      // Members-only workspaces (JARC_MEMBERS_ONLY_WORKSPACE_IDS): shared access doesn't reach them (access.js roleIn).
+      const wsShared = shared && !this.access.membersOnlyWorkspace?.(w.key);
+      const effectiveRole = sys ? "SYSTEM_ADMIN" : higher(wsShared ? "WORKSPACE_ADMIN" : null, explicit);
+      const source = sys ? "system_admin" : explicit && wsShared ? "membership_and_shared" : explicit ? "membership" : wsShared ? "shared" : null;
       const membershipOnly = sys ? "SYSTEM_ADMIN" : explicit; // access.js:69-73 with membershipOnly
       if (explicit) anyExplicit = true;
       if (effectiveRole) anyAccess = true;
@@ -217,7 +222,7 @@ class JarcAccessIndex {
       workspaces.push(Object.freeze({
         key: w.key, name: w.name, archived: w.archived,
         membership: m ? Object.freeze({ role: ROLE_LABEL[m.role] ? m.role : null, status: m.status === "active" ? "active" : "invited", since: isoOf(m.createdAt) }) : null,
-        sharedRole: shared ? "WORKSPACE_ADMIN" : null, effectiveRole, source,
+        sharedRole: wsShared ? "WORKSPACE_ADMIN" : null, effectiveRole, source, ...(this.access.membersOnlyWorkspace?.(w.key) ? { membersOnly: true } : {}),
         permissions: Object.freeze({
           view: atLeast(effectiveRole, "VIEWER"), editContent: atLeast(effectiveRole, "MEMBER"), importSpreadsheets: this.features.spreadsheetImports && atLeast(effectiveRole, "MEMBER"),
           manageBoards: atLeast(effectiveRole, "WORKSPACE_ADMIN"), manageMembers: atLeast(membershipOnly, "WORKSPACE_ADMIN"),

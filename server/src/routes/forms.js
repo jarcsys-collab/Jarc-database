@@ -27,7 +27,8 @@ function formRoutes({ services, access, limiter = submitLimiter() }) {
   const send = (res, status, body) => res.status(status).set("Cache-Control", "no-store").json(body);
   const boardId = (req) => parseId(req.params.boardId, "boardId");
   const formId = (req) => parseId(req.params.formId, "formId");
-  const peopleRule = (req) => ({ everyone: access.shared || req.actor.kind === "development" });
+  // Members-only workspaces: never everyone (access.sharedIn), only the workspace's members.
+  const peopleRule = (req, workspaceId) => ({ everyone: access.sharedIn(workspaceId) || req.actor.kind === "development" });
   // The stored form's board decides access, never anything sent with the request.
   const formFor = async (req, minimum) => {
     const form = await services.forms.find(formId(req));
@@ -65,7 +66,7 @@ function formRoutes({ services, access, limiter = submitLimiter() }) {
     const { form, board } = await formFor(req, "MEMBER");
     allowOnly(req.query, [], "the query");
     if (!limiter(req.actor.userId.toHexString())) return sendError(res, 429, "RATE_LIMITED", "Too many submissions. Wait a moment and try again.");
-    const { record, confirmation, repeated, submission } = await services.forms.submit(form, board, req.body, req.actor, peopleRule(req));
+    const { record, confirmation, repeated, submission } = await services.forms.submit(form, board, req.body, req.actor, peopleRule(req, board.workspaceId));
     // S0-B row 4: a repeated submission returns the existing record, which may have been linked since: restricted cells left out.
     const [out] = await recordsOut(authzFor(req, access), board, [record]);
     return send(res, repeated ? 200 : 201, { record: out, confirmation, repeated, submission });

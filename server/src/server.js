@@ -51,7 +51,7 @@ async function main() {
   fabricData?.health?.start();
   // Employee Management: created only while its switch is on; connects lazily on the first directory request.
   const employees = config.employees.enabled ? require("./employees").createEmployees({ config: config.employees }) : null;
-  const app = createApp({ features: config.features, relations, employees, fabricData, apiTokens: config.apiTokens.enabled ? { key: config.apiTokens.key, perMinute: config.apiTokens.perMinute, adminObjectIds: config.apiTokens.adminObjectIds } : null, slowRequestMs: config.slowRequestMs, repository, environment: config.nodeEnv, enableDevStateApi: config.enableDevStateApi, dataLayer, devActor, auth, enableDevResourceApi: config.enableDevResourceApi, accessPolicy: config.accessPolicy, betaOpenEditing: config.betaOpenEditing, accounts: config.accounts, systemHealth: config.systemHealth });
+  const app = createApp({ features: config.features, relations, employees, fabricData, apiTokens: config.apiTokens.enabled ? { key: config.apiTokens.key, perMinute: config.apiTokens.perMinute, adminObjectIds: config.apiTokens.adminObjectIds } : null, slowRequestMs: config.slowRequestMs, repository, environment: config.nodeEnv, enableDevStateApi: config.enableDevStateApi, dataLayer, devActor, auth, enableDevResourceApi: config.enableDevResourceApi, accessPolicy: config.accessPolicy, betaOpenEditing: config.betaOpenEditing, accounts: config.accounts, adminPolicy: config.adminPolicy, membersOnly: config.membersOnly, systemHealth: config.systemHealth });
   const server = app.listen(config.port, config.host, () => {
     const { port } = server.address();
     console.log(`JARC Database server (${config.nodeEnv}) on http://${config.host === "0.0.0.0" ? "localhost" : config.host}:${port}/`);
@@ -68,6 +68,9 @@ async function main() {
     if (auth) console.log(`Microsoft Entra ID sign-in enabled: sessions last up to ${config.entra.sessionMaxHours} h (${config.entra.sessionIdleMinutes} min idle).`);
     // The effective access configuration (names of modes only, nothing secret). An unknown value never gets here: loadConfig refuses it.
     console.log(`Access configuration: ACCESS_POLICY=${config.accessPolicy}, JARC_BETA_OPEN_EDITING=${config.betaOpenEditing}, ACCOUNT_MANAGEMENT=${config.accounts.mode}.`);
+    // Modes and counts only: never an object ID or a workspace ID.
+    console.log(`Administrator policy: ${require("./auth/admin-policy").describeAdminPolicy(config.adminPolicy)}.`);
+    if (config.membersOnly.workspaceIds.length) console.log(`Members-only workspaces: ${config.membersOnly.workspaceIds.length} (shared access doesn't apply there); API tokens for them: ${config.membersOnly.tokenIssuance}.`);
     if (config.betaOpenEditing) console.warn("JARC_BETA_OPEN_EDITING=true: BETA collaboration — every signed-in employee can create, edit and delete content in every workspace. Administration, integrations, membership changes, comment moderation and read-only synced boards stay restricted.");
     if (config.accounts.mode === "staged") console.warn("ACCOUNT_MANAGEMENT=staged (observation mode): accounts are recorded and the Super Admin can review them, but roles are NOT enforced yet (ACCESS_POLICY and JARC_BETA_OPEN_EDITING still decide access). Blocking takes effect.");
     if (config.accounts.mode === "enforced") console.warn(`ACCOUNT_MANAGEMENT=enforced: account roles and workspace memberships decide access.${config.accessPolicy === "development_shared" || config.betaOpenEditing ? " ACCESS_POLICY=development_shared / JARC_BETA_OPEN_EDITING are IGNORED." : ""}`);

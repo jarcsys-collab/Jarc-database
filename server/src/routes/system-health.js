@@ -11,6 +11,7 @@
 // audit trail's own change list, or another person's Entra identifiers. The Machine Installation Database import is listed
 // only for Google Drive administrators (GOOGLE_DRIVE_ADMIN_OIDS), exactly as on the Integrations page.
 const express = require("express");
+const { emergencyReadiness } = require("../auth/admin-policy");
 const { ObjectId } = require("mongodb");
 const { allowOnly, queryString, fail, OBJECT_ID } = require("../validation/common");
 const { monitor: defaultMonitor } = require("../monitoring/monitor");
@@ -154,7 +155,9 @@ function viewerView(full) {
 // plus scope: "admin"); a listed viewer gets viewerView (scope: "viewer"); Activity History stays JARC administrators only.
 // fabricHealth: FabricIndexHealth (src/fabric/health.js) while Fabric Data is on, else null (no "fabric" part).
 // canSeeFabricDetail(actor): a Fabric reader (detailedView); anyone else gets generalView (healthy | degraded | unavailable).
-function systemHealthRoutes({ dataLayer, access, environment, version, monitor = defaultMonitor, canManageDrive = () => false, enabled = {}, viewerObjectIds = [], tenantId = null, fabricHealth = null, canSeeFabricDetail = () => false }) {
+// adminPolicy / adminObserver / superAdmin: JARC_ADMIN_POLICY (auth/admin-policy.js); counts only, administrators only.
+// Members-only workspaces: counts only (listed, not found), administrators only. Never an ID.
+function systemHealthRoutes({ dataLayer, access, environment, version, monitor = defaultMonitor, canManageDrive = () => false, enabled = {}, viewerObjectIds = [], tenantId = null, fabricHealth = null, canSeeFabricDetail = () => false, adminPolicy = null, adminObserver = null, superAdmin = null }) {
   const router = express.Router();
   const send = (res, body) => res.status(200).set("Cache-Control", "no-store").json(body);
   const admin = (req) => access.requireSystemAdmin(req.actor);
@@ -166,14 +169,25 @@ function systemHealthRoutes({ dataLayer, access, environment, version, monitor =
     allowOnly(req.query, [], "the query");
     const db = connection.db;
     const memory = process.memoryUsage();
-    const [pingMs, monday, drive, mid, imports, integrationJobs, fabricRaw] = await Promise.all([
+    const [pingMs, monday, drive, mid, imports, integrationJobs, fabricRaw, membersOnly, adminReadiness] = await Promise.all([
       connection.pingMs(),
       part(async () => (services.integration ? summariseMonday(await services.integration.status(req.actor)) : null)),
       part(async () => (services.googleDrive ? summariseDrive(await services.googleDrive.status({ canManage: viewer ? false : canManageDrive(req.actor) })) : null)),
       part(async () => (!viewer && services.midAttachments && canManageDrive(req.actor) ? midRuns(db) : null)),
       part(async () => (enabled.spreadsheetImports ? importSummary(db) : null)),
       part(async () => jobSummary(repos.integrations)),
-      part(async () => (fabricHealth ? fabricHealth.snapshot() : null))
+      part(async () => (fabricHealth ? fabricHealth.snapshot() : null)),
+      part(async () => {
+        const ids = access.membersOnlyIds?.values?.() || [];
+        if (!ids.length || viewer) return { listed: ids.length, notFound: null, tokenIssuance: access.membersOnlyTokenIssuance || "off" };
+        const existing = new Set((await repos.workspaces.list()).map((w) => hex(w._id)));
+        return { listed: ids.length, notFound: ids.filter((id) => !existing.has(id)).length, tokenIssuance: access.membersOnlyTokenIssuance || "off" };
+      }),
+      part(async () => {
+        if (!adminPolicy || viewer || !repos.users?.collection) return null;
+        const people = await repos.users.collection.find({ entraObjectId: { $in: [...adminPolicy.objectIds] } }, { projection: { _id: 0, tenantId: 1, entraObjectId: 1, status: 1, account: 1, adminRoleSeenAt: 1, adminRoleClearedAt: 1 }, limit: 100 }).toArray();
+        return emergencyReadiness(adminPolicy, people, { superAdmin, accountMode: access.accountMode });
+      })
     ]);
     let fabric = null;
     if (fabricHealth) { let detail = false; try { detail = canSeeFabricDetail(req.actor) === true; } catch { detail = false; } fabric = detail ? detailedView(fabricRaw, { admin: !viewer }) : generalView(fabricRaw); }
@@ -185,7 +199,10 @@ function systemHealthRoutes({ dataLayer, access, environment, version, monitor =
       server: { status: pingMs === null ? "degraded" : "ok", environment, version, uptimeSeconds: Math.round(process.uptime()), node: process.version, memoryMb: { rss: Math.round(memory.rss / 1048576), heapUsed: Math.round(memory.heapUsed / 1048576) }, monitoringSince: snap.since },
       // The effective access configuration (mode names only). Administrators only: viewerView is an allow-list and leaves it out.
       // Under ACCOUNT_MANAGEMENT=enforced the policy reads role_based and beta off, because that is what access checks apply.
-      access: { policy: access.policy, betaOpenEditing: Boolean(access.betaOpenEditing), accountMode: access.accountMode || "off", shared: Boolean(access.shared) },
+      // Only while configured (unset: exactly the earlier block): members-only counts; the admin policy's counts and readiness.
+      access: { policy: access.policy, betaOpenEditing: Boolean(access.betaOpenEditing), accountMode: access.accountMode || "off", shared: Boolean(access.shared),
+        ...(membersOnly?.listed ? { membersOnly } : {}),
+        ...(adminPolicy ? { adminPolicy: { mode: adminPolicy.mode, listed: adminPolicy.objectIds.size, readiness: adminReadiness, observed: adminObserver ? adminObserver.peek() : null } } : {}) },
       database: { status: pingMs === null ? "unavailable" : "connected", pingMs, ...snap.database },
       api: snap.api, slowestEndpoints: snap.slowestEndpoints, failingEndpoints: snap.failingEndpoints, endpoints: snap.endpoints.slice(0, 60), trend: snap.trend, recentErrors: snap.recentErrors,
       integrations: {

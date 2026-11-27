@@ -6,6 +6,7 @@
 //
 // The MongoDB connection string is a secret. It is never logged, never returned by the API, and is kept out of
 // JSON.stringify and console output of the config object (non-enumerable property).
+const { parseAdminPolicy } = require("../auth/admin-policy");
 const ENVIRONMENTS = ["development", "test", "production"];
 const DATA_STORES = ["memory", "mongodb"];
 
@@ -48,6 +49,8 @@ function loadConfig(env = process.env) {
   const accessPolicy = loadAccessPolicy(env);
   const betaOpenEditing = loadBetaOpenEditing(env);
   const accounts = loadAccountConfig(env, nodeEnv, authMode, entra);
+  const adminPolicy = parseAdminPolicy(env, { tenantId: entra?.tenantId || null, superAdminObjectId: accounts.superAdmin?.objectId || null, ErrorClass: ConfigError });
+  const membersOnly = loadMembersOnlyConfig(env);
   return Object.freeze({
     nodeEnv,
     port,
@@ -60,6 +63,11 @@ function loadConfig(env = process.env) {
     accessPolicy,
     // Account Management (Phase M4.3, see auth/accounts.js): { mode, superAdmin }.
     accounts,
+    // JARC_ADMIN_POLICY + JARC_ADMIN_OIDS (auth/admin-policy.js): { mode: claim | observe | list, ... }. Unset: claim (today).
+    adminPolicy,
+    // JARC_MEMBERS_ONLY_WORKSPACE_IDS + JARC_MEMBERS_ONLY_TOKEN_ISSUANCE (auth/access.js): { workspaceIds, tokenIssuance }.
+    // Unset: no workspace listed (today), issuance "off".
+    membersOnly,
     maxFileStorageBytes: maxFileStorageMb * 1024 * 1024,
     attachments: loadAttachmentConfig(env, nodeEnv),
     monday: loadMondayConfig(env),
@@ -552,6 +560,33 @@ function loadAccountConfig(env, nodeEnv, authMode, entra) {
   return Object.freeze({ mode, superAdmin });
 }
 
+// Members-only workspaces (EM plan 53, Column plan 21 §1.2 "I1"; auth/access.js):
+//   JARC_MEMBERS_ONLY_WORKSPACE_IDS   workspace _ids (24 lower-case hex characters) separated by commas, optional spaces around each.
+//                                     In a listed workspace shared access (development_shared / beta open editing) does NOT
+//                                     apply: only real active memberships and SYSTEM_ADMIN see it (non-members get 404).
+//                                     At most MAX_MEMBERS_ONLY ids. An empty item, a duplicate, upper case, another separator or
+//                                     anything not 24-hex stops startup (ConfigError, the value is never echoed). A well-formed
+//                                     id with no workspace is NOT fatal (System Health counts it), so deleting it can't block a boot.
+//   JARC_MEMBERS_ONLY_TOKEN_ISSUANCE  off (default; unset or empty) | workspace_admins. Who may create or rotate an API token that
+//                                     covers a listed workspace: off = nobody (G4 validation); workspace_admins = a JARC API
+//                                     administrator whose OWN active membership there is WORKSPACE_ADMIN (after the account cap).
+//                                     Viewer / Member / Editor / Contributor memberships, shared access and JARC.Admin never.
+const MAX_MEMBERS_ONLY = 50;
+const MEMBERS_ONLY_ISSUANCE = ["off", "workspace_admins"];
+function loadMembersOnlyConfig(env) {
+  const raw = env.JARC_MEMBERS_ONLY_WORKSPACE_IDS;
+  const issuanceRaw = env.JARC_MEMBERS_ONLY_TOKEN_ISSUANCE;
+  const tokenIssuance = issuanceRaw === undefined || issuanceRaw === "" ? "off" : issuanceRaw;
+  if (!MEMBERS_ONLY_ISSUANCE.includes(tokenIssuance)) throw new ConfigError("JARC_MEMBERS_ONLY_TOKEN_ISSUANCE must be off or workspace_admins (exactly, lower case), or unset for off.");
+  if (raw === undefined || raw === "") return Object.freeze({ workspaceIds: Object.freeze([]), tokenIssuance });
+  if (typeof raw !== "string") throw new ConfigError("JARC_MEMBERS_ONLY_WORKSPACE_IDS must list workspace IDs separated by commas.");
+  const items = raw.split(",").map((item) => item.trim());
+  if (items.some((id) => !/^[0-9a-f]{24}$/.test(id))) throw new ConfigError("JARC_MEMBERS_ONLY_WORKSPACE_IDS must list workspace IDs (24 lower-case hexadecimal characters) separated by commas, with no empty items.");
+  if (new Set(items).size !== items.length) throw new ConfigError("JARC_MEMBERS_ONLY_WORKSPACE_IDS lists the same workspace more than once.");
+  if (items.length > MAX_MEMBERS_ONLY) throw new ConfigError(`JARC_MEMBERS_ONLY_WORKSPACE_IDS can list at most ${MAX_MEMBERS_ONLY} workspaces.`);
+  return Object.freeze({ workspaceIds: Object.freeze(items), tokenIssuance });
+}
+
 // Unset or empty: role_based (the documented default). Any other value must be exactly one of ACCESS_POLICIES; anything else
 // (another spelling, case or surrounding spaces) stops startup in every environment, because guessing would silently switch
 // shared access on or off. The message names the variable and the allowed values only, never the value that was set.
@@ -587,4 +622,4 @@ function assertMongoUri(uri) {
   if (pathDb && pathDb !== JARC_DB_NAME) throw new ConfigError(`MONGODB_URI names a different database in its path. Remove it (or use "${JARC_DB_NAME}"); the database always comes from MONGODB_DB_NAME.`);
 }
 
-module.exports = { FEATURE_SWITCHES, loadConfig, loadAccountConfig, loadMondayConfig, loadGoogleDriveConfig, loadMidAttachmentsConfig, loadAttachmentConfig, loadApiAdminObjectIds, loadFabricDataConfig, loadEmployeeConfig, assertJarcDatabaseName, ConfigError, JARC_DB_NAME, ACCESS_POLICIES };
+module.exports = { MAX_MEMBERS_ONLY, FEATURE_SWITCHES, loadConfig, loadAccountConfig, loadMondayConfig, loadGoogleDriveConfig, loadMidAttachmentsConfig, loadAttachmentConfig, loadApiAdminObjectIds, loadFabricDataConfig, loadEmployeeConfig, assertJarcDatabaseName, ConfigError, JARC_DB_NAME, ACCESS_POLICIES };

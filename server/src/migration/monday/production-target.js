@@ -19,6 +19,7 @@
 // Administrators: approval authority belongs ONLY to Entra identities listed in the migration administrator policy
 // (tenant + object ID; an email is never an identity). With a single administrator, approver and operator may be the
 // same person; set requireSeparateApprover to require two different people once a second administrator exists.
+const { parseAdminPolicy, effectiveAdminClaim } = require("../../auth/admin-policy");
 const LOOPBACK = /^(127\.0\.0\.1|localhost|\[?::1\]?)$/i;
 
 // Reviewed, in code. Empty until a separate reviewed change names the production cluster and administrators.
@@ -91,9 +92,18 @@ async function verifyProductionTarget({ client, uri, dbName, policy = PRODUCTION
 const sameIdentity = (a, b) => Boolean(a && b && a.tenantId && a.objectId && String(a.tenantId).toLowerCase() === String(b.tenantId).toLowerCase() && String(a.objectId).toLowerCase() === String(b.objectId).toLowerCase());
 const isAdministrator = (who, policy) => policy.administrators.some((a) => sameIdentity(a, who));
 
+// The JARC_ADMIN_POLICY of this process (auth/admin-policy.js), read from the same variables as the server. A bad value is a
+// refusal (problem), never a fallback to claim.
+function processAdminPolicy(env = process.env) {
+  const superAdminObjectId = env.JARC_SUPER_ADMIN_OBJECT_ID || null;
+  return parseAdminPolicy(env, { tenantId: env.ENTRA_TENANT_ID || null, superAdminObjectId });
+}
+
 // operatorAuth: the result of JARC's Entra ID-token verification for the operator's fresh sign-in
 // ({ tid, oid, roles, auth_time | iat }). Returns problems (empty = authorized for a production run).
-function checkProductionApproval(approval, { planDigest, target, operatorAuth, expectedCounts, workspace, now = new Date(), policy = PRODUCTION_POLICY }) {
+// adminPolicy: JARC_ADMIN_POLICY as parsed (default: this process's variables). list: the operator must ALSO be listed in
+// JARC_ADMIN_OIDS (tenant-qualified), exactly as a server session (EM spec 52 R11 / W9); claim and observe: unchanged.
+function checkProductionApproval(approval, { planDigest, target, operatorAuth, expectedCounts, workspace, now = new Date(), policy = PRODUCTION_POLICY, adminPolicy = undefined }) {
   const p = [];
   if (!approval || approval.kind !== "monday-migration-approval" || approval.version !== 3 || approval.scope !== "production") return ["not a version 3 production approval"];
   if (!target || target.scope !== "production") p.push("the target is not a verified production target");
@@ -121,10 +131,13 @@ function checkProductionApproval(approval, { planDigest, target, operatorAuth, e
   const auth = operatorAuth || {};
   if (!sameIdentity({ tenantId: auth.tid, objectId: auth.oid }, approval.operator)) p.push("the operator's sign-in is not the operator named in the approval");
   if (!Array.isArray(auth.roles) || !auth.roles.includes("JARC.Admin")) p.push("the operator's sign-in does not carry the JARC.Admin role");
+  let admins = adminPolicy;
+  if (admins === undefined) { try { admins = processAdminPolicy(); } catch { admins = null; p.push("JARC_ADMIN_POLICY / JARC_ADMIN_OIDS of this process are invalid"); } }
+  if (admins && Array.isArray(auth.roles) && auth.roles.includes("JARC.Admin") && !effectiveAdminClaim(admins, { claim: true, tenantId: auth.tid, objectId: auth.oid })) p.push("the operator is not a JARC administrator under JARC_ADMIN_POLICY (not in JARC_ADMIN_OIDS)");
   const signedIn = Number(auth.auth_time ?? auth.iat) * 1000;
   if (!Number.isFinite(signedIn) || t - signedIn > policy.freshSignInSeconds * 1000 || signedIn > t + 60000) p.push("the operator must have signed in within the last 15 minutes");
   if (JSON.stringify(approval.expectedCounts || {}) !== JSON.stringify(expectedCounts || {})) p.push("the approval's expected counts differ from the plan");
   return p;
 }
 
-module.exports = { PRODUCTION_POLICY, verifyProductionTarget, isVerifiedProductionTarget, checkProductionStatic, checkPrivileges, checkProductionApproval, sameIdentity, ProductionTargetRefused };
+module.exports = { processAdminPolicy, PRODUCTION_POLICY, verifyProductionTarget, isVerifiedProductionTarget, checkProductionStatic, checkPrivileges, checkProductionApproval, sameIdentity, ProductionTargetRefused };

@@ -77,17 +77,21 @@ const lower = (v) => (typeof v === "string" ? v.toLowerCase() : null);
 //   "super_admin"  an active Super Admin account (Account Management)                                    RECOGNISED
 //   "configured"   the configured JARC_SUPER_ADMIN_* identity                                            RECOGNISED
 //   "role"         JARC.Admin seen at their last recorded sign-in, or carried by a live session          RECOGNISED
+//   "listed"       an emergency administrator on JARC_ADMIN_OIDS (JARC_ADMIN_POLICY observe / list; the     PROTECTED
+//                  caller passes listed = true). Protection only (TARGET_JARC_ADMIN): being listed never grants
+//                  anything and never counts as a usable administrator (it is not in RECOGNISED_ADMIN).
 //   "not_seen"     a sign-in since this change (or a live session) did NOT carry JARC.Admin              known non-administrator
 //   "unknown"      no observation since this change and no live session: JARC can't tell                 (fail closed)
 // What this can't establish: whether the person can still sign in to Microsoft, and whether Entra still assigns JARC.Admin today
 // (both need fresh Entra information: a new sign-in, or a directory read this deliberately does not make).
 const RECOGNISED_ADMIN = Object.freeze(["super_admin", "configured", "role"]);
-function jarcAdminStatus({ user, superAdmin = null, liveSessions = [] }) {
+function jarcAdminStatus({ user, superAdmin = null, liveSessions = [], listed = false }) {
   if (!user) return "unknown";
   if (isActiveSuperAdmin(accountOf(user))) return "super_admin";
   if (superAdmin?.objectId && lower(superAdmin.tenantId) === lower(user.tenantId) && lower(superAdmin.objectId) === lower(user.entraObjectId)) return "configured";
   const live = Array.isArray(liveSessions) ? liveSessions : [];
   if (adminRoleHeld(user) || live.some((s) => s?.isSystemAdmin === true)) return "role";
+  if (listed === true) return "listed";
   if (adminRoleObserved(user) || live.length > 0) return "not_seen";
   return "unknown";
 }
@@ -97,11 +101,12 @@ const JARC_ADMIN_MESSAGES = Object.freeze({
   super_admin: "This person has an active JARC Super Admin account, so their JARC access can't be suspended, revoked or blocked here.",
   configured: "This person is the configured JARC Super Admin, so their JARC access can't be suspended, revoked or blocked here.",
   role: "JARC saw the JARC administrator role (JARC.Admin) at this person's last sign-in, or in a JARC session that is still open, so their JARC access can't be suspended, revoked or blocked here. This is what JARC saw at that sign-in, not a live check: if the role has since been removed in Microsoft Entra ID, JARC sees that at their next sign-in. Disabling the person in Microsoft Entra ID blocks new sign-ins; their existing JARC and Fabric API keys must be revoked separately by an API administrator in Developer → API Keys.",
+  listed: "This person is one of JARC's configured emergency administrators (JARC_ADMIN_OIDS), so their JARC access can't be suspended, revoked or blocked here. The server's configuration has to be changed first.",
   unknown: "JARC doesn't know whether this person is a JARC administrator: it hasn't recorded a sign-in from them since this check was introduced, so their JARC access can't be suspended, revoked or blocked here yet. If they can still sign in, one JARC sign-in lets JARC see their role. Disabling them in Microsoft Entra ID blocks new sign-ins (if it isn't already disabled); their existing JARC and Fabric API keys must be revoked separately by an API administrator in Developer → API Keys."
 });
 const jarcAdminMessage = (kind) => JARC_ADMIN_MESSAGES[kind] || JARC_ADMIN_MESSAGES.unknown;
 // The refusal code for a person about to lose access (null: allowed).
-const jarcAdminRefusal = (kind) => (RECOGNISED_ADMIN.includes(kind) ? "TARGET_JARC_ADMIN" : kind === "unknown" ? "ADMIN_STATUS_UNKNOWN" : null);
+const jarcAdminRefusal = (kind) => (RECOGNISED_ADMIN.includes(kind) || kind === "listed" ? "TARGET_JARC_ADMIN" : kind === "unknown" ? "ADMIN_STATUS_UNKNOWN" : null);
 
 // Whether this signed-in person may become the first Super Admin. Pure, so every rule is tested on its own.
 //   superAdmin  the configured identity { tenantId, objectId, email? } (JARC_SUPER_ADMIN_*)

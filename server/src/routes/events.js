@@ -18,6 +18,14 @@
 //              may send ?since=<ISO time its data load began> (at most 10 minutes ago) to get changes saved meanwhile.
 //              "ready" carries the newest event ID, so even a browser that has received nothing can resume.
 //
+// members-only (JARC_MEMBERS_ONLY_WORKSPACE_IDS, auth/access.js) access is a Map then; access.seesWorkspace() also admits an
+//              unlisted workspace created since the last re-read (workspace.created reaches everyone, as today). EVENTS WITHOUT A
+//              workspaceId: no code path writes one (every activityEntry names its workspace; see EM doc 53 §8), so the only ones
+//              are old or hand-made activity documents. They are delivered unchanged while nothing is listed (today). With a
+//              members-only list, one that names a board or record is withheld from everyone but system admins (it can't be
+//              attributed to a workspace, so it might belong to a listed one); one that names neither (a genuinely global
+//              notice) is still delivered. An access re-read caused by an event never sends anything by itself.
+//
 // Messages: "ready" (connected), "change" (one activity: IDs only), "resync", "session-ended"; ": ping" comments keep
 // proxies from closing an idle connection.
 const express = require("express");
@@ -25,6 +33,7 @@ const { ObjectId } = require("mongodb");
 const { allowOnly, queryString, fail } = require("../validation/common");
 const { sendError } = require("../middleware/errors");
 const { accountOf } = require("../auth/accounts");
+const { adminFlags } = require("../auth/admin-policy");
 
 const HEARTBEAT_MS = 20000;
 const ACCESS_REFRESH_MS = 15000;
@@ -58,7 +67,10 @@ function eventRoutes({ stream, access, repos, sessionCheck = null, timings = {},
     const lost = new Map(); // workspace ID → when this person stopped seeing it
     // Grace only for notices of changes made no later than when access was lost (the one that ended it), never later.
     const graced = (event) => { const at = lost.get(event.workspaceId); return at !== undefined && ENDING_ACTIONS.test(event.action) && Date.now() - at < LOST_ACCESS_GRACE_MS && Date.parse(event.at) <= at + 5000; };
-    const visible = (event) => !event.workspaceId || roles === null || roles.has(event.workspaceId) || graced(event);
+    const restricted = access.membersOnlyIds?.size > 0 && !req.actor.isSystemAdmin;
+    const unattributed = (event) => !restricted || (!event.boardId && !event.recordId);
+    const sees = (id) => (typeof access.seesWorkspace === "function" ? access.seesWorkspace(roles, id) : roles === null || roles.has(id));
+    const visible = (event) => (!event.workspaceId ? unattributed(event) : sees(event.workspaceId) || graced(event));
     res.status(200).set({ "Content-Type": "text/event-stream; charset=utf-8", "Cache-Control": "no-store, no-transform", Connection: "keep-alive", "X-Accel-Buffering": "no" });
     res.flushHeaders?.();
     openByUser.set(userKey, (openByUser.get(userKey) || 0) + 1);
@@ -154,14 +166,16 @@ function eventRoutes({ stream, access, repos, sessionCheck = null, timings = {},
 // The stored session behind this request is still valid (not expired, idle or signed out; the user is active; the
 // account isn't blocked). "refresh" when the session's JARC.Admin claim differs from the one the stream opened with (P4-0, F2/F9)
 // or the account changed since the stream opened (Account Management: version, status, role or legacy).
-function entraSessionCheck({ sessions, users }) {
+// adminPolicy (JARC_ADMIN_POLICY): the claim is compared as the policy reads it (auth/admin-policy.js adminFlags), effective with
+// effective, so an unlisted claim-holder under list mode is not refreshed in a loop.
+function entraSessionCheck({ sessions, users, adminPolicy = null }) {
   return async (req) => {
     const session = await sessions.findBySecret(req.sessionSecret);
     const now = new Date();
     if (!session || session.expiresAt <= now || session.idleExpiresAt <= now) return false;
     const user = await users.findById(session.userId);
     if (!user || user.status !== "active") return false;
-    if (req.actor && typeof req.actor.hasAdminAppRole === "boolean" && Boolean(session.isSystemAdmin) !== req.actor.hasAdminAppRole) return "refresh";
+    if (req.actor && typeof req.actor.hasAdminAppRole === "boolean" && adminFlags(adminPolicy, { session }).hasAdminAppRole !== req.actor.hasAdminAppRole) return "refresh";
     if (!req.actor?.account) return true;
     const account = accountOf(user);
     if (!account.legacy && account.status === "blocked") return false;

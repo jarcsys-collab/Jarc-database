@@ -22,6 +22,7 @@ const { InvalidTokenError, AuthUnavailableError } = require("../auth/entra-token
 const { readCookie, cookieHeader, clearCookie, csrfTokenFor, originAllowed, randomSecret, adminFreshUntil, adminReauthMs, SESSION_COOKIE, SIGN_IN_COOKIE } = require("../auth/session");
 const { sendError } = require("../middleware/errors");
 const { accountOf, isActiveSuperAdmin } = require("../auth/accounts");
+const { adminFlags } = require("../auth/admin-policy");
 
 const SIGN_IN_ATTEMPT_MS = 10 * 60 * 1000;
 const SCOPES = Object.freeze(["openid", "profile", "email"]);
@@ -54,7 +55,7 @@ function authConfigRoutes({ mode, entra }) {
 }
 
 // Sign-in: nonce, then ID token → session. Mounted before session authentication (no session exists yet).
-function signInRoutes({ entra, verify, repos, access, accounts = null, logger = console }) {
+function signInRoutes({ entra, verify, repos, access, accounts = null, logger = console, adminPolicy = null, adminObserver = null }) {
   const router = express.Router();
   const sessionLifetimeMs = entra.sessionMaxHours * 60 * 60 * 1000;
   const idleMs = entra.sessionIdleMinutes * 60 * 1000;
@@ -103,7 +104,10 @@ function signInRoutes({ entra, verify, repos, access, accounts = null, logger = 
     catch (error) { logger?.error?.(`[auth] couldn't record the JARC.Admin role seen at sign-in: ${error?.name || "Error"}`); }
     res.append("Set-Cookie", cookieHeader(SESSION_COOKIE, sessionSecret, sessionLifetimeMs / 1000));
     // The same rules the session check applies to every later request (auth/session.js).
-    const actor = { userId: user._id, kind: "entra", account, hasAdminAppRole: identity.isSystemAdmin, isSystemAdmin: access.enforced ? isActiveSuperAdmin(account) : identity.isSystemAdmin };
+    // JARC_ADMIN_POLICY observe: two counters, after the decision, never fatal and never changing it.
+    try { adminObserver?.observe({ claim: identity.isSystemAdmin === true, tenantId: identity.tenantId, objectId: identity.objectId }); } catch { /* counters only */ }
+    const flags = adminFlags(adminPolicy, { session, accountMode: access.enforced ? "enforced" : "off", account });
+    const actor = { userId: user._id, kind: "entra", account, hasAdminAppRole: flags.hasAdminAppRole, isSystemAdmin: flags.isSystemAdmin };
     res.status(201).set("Cache-Control", "no-store").json({ user: userToApi(user), isSystemAdmin: actor.isSystemAdmin, ...permissionsOf(access, actor, { canClaimSuperAdmin: await claimable(accounts, actor, session) }), csrfToken: csrfTokenFor(sessionSecret), expiresAt: session.expiresAt.toISOString(), ...freshness(adminFreshUntil(session, adminReauthMs(entra))) });
   });
   return router;
