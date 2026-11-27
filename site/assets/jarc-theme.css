@@ -556,13 +556,13 @@ td.cell-rejected .cell-display { animation: jarc-cell-reject 700ms var(--ease-ou
 .quick-filter-panel .quick-values { display: flex; flex-direction: column; gap: 2px; overflow-y: auto; min-height: 0; flex: 1 1 auto; overscroll-behavior: contain; }
 .toolbar-menu-popover.quick-filter-panel .quick-value { display: flex; align-items: center; justify-content: space-between; gap: 8px; width: 100%; min-height: 30px; padding: 4px 8px; border-radius: 6px; border: 1px solid transparent; }
 .toolbar-menu-popover.quick-filter-panel .quick-value.is-on { background: var(--selected, var(--accent-soft)); border-color: var(--accent, var(--line-strong)); font-weight: 600; }
-.toolbar-menu-popover.quick-filter-panel .quick-value.is-on::before { content: "¹3"; font-weight: 700; color: var(--accent-text, var(--text)); }
+.toolbar-menu-popover.quick-filter-panel .quick-value.is-on::before { content: "\2713"; font-weight: 700; color: var(--accent-text, var(--text)); } /* T3: was a mis-encoded "¹3" */
 .toolbar-menu-popover.quick-filter-panel .quick-value.is-zero .quick-value-label { opacity: .6; }
 .quick-filter-panel .quick-value-label { display: inline-flex; align-items: center; gap: 6px; min-width: 0; flex: 1 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .quick-filter-panel .quick-count { flex: 0 0 auto; font-variant-numeric: tabular-nums; font-size: var(--fs-sm, 12px); color: var(--muted); font-weight: 400; }
 .quick-filter-panel .quick-blank { color: var(--muted); font-style: italic; }
 .quick-filter-panel .quick-box { display: inline-flex; align-items: center; justify-content: center; width: 14px; height: 14px; border: 1.5px solid var(--line-strong, var(--muted)); border-radius: 3px; font-size: 10px; line-height: 1; }
-.quick-filter-panel .quick-box.is-checked { background: var(--accent, #2563eb); border-color: var(--accent, #2563eb); color: #fff; }
+.quick-filter-panel .quick-box.is-checked { background: var(--accent-fill, var(--accent, #2563eb)); border-color: var(--accent-fill, var(--accent, #2563eb)); color: var(--on-accent, #fff); }
 .quick-filter-panel .quick-more { margin: 4px 4px 0; }
 .toolbar-menu-popover.quick-filter-panel .quick-range { width: auto; margin-top: 6px; align-self: flex-start; }
 .quick-filter-panel .quick-chips { padding: 6px 12px 0; }
@@ -588,4 +588,55 @@ td.cell-rejected .cell-display { animation: jarc-cell-reject 700ms var(--ease-ou
 }
 @media (max-width: 620px) {
   .board-tools .person-filter-button > span:last-child { display: none; }
+}
+
+/* ---- T3 toolbar: responsive labels, the Sort panel, the phone toolbar with its sheets, dark-mode polish (theme variables only). */
+/* Labels collapse to icons (tooltip = title, name = aria-label) as the screen narrows: Group by first, then Hide, then Sort. */
+.board-tools .tool-label { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 200px; }
+.board-tools .tool-button .tool-count { margin-left: 1px; }
+/* Measured on the toolbar itself (a container query), so the open sidebar (≥ 1,025 px) and the icon rail (621–1,024 px) are both
+   right: every label fits from ~900 px of toolbar, which is a ~1,100 px screen with the rail or a collapsed sidebar. Browsers
+   without container queries keep the labels and wrap. Below 740 px of toolbar Person shows only its icon or avatars. */
+.board-surface .board-tools, .board-tools { container: board-tools / inline-size; }
+@container board-tools (max-width: 900px) { .tool-left .groupby-button .tool-label { display: none; } .tool-left .groupby-button { gap: 2px; } .tool-left .search-field { width: 200px; } }
+@container board-tools (max-width: 840px) { .tool-left .hide-button .tool-label { display: none; } }
+@container board-tools (max-width: 790px) { .tool-left .sort-button .tool-label { display: none; } }
+@container board-tools (max-width: 740px) { .tool-left .person-filter-button > span:last-child { display: none; } .tool-left .search-field { width: 180px; } }
+@container board-tools (max-width: 680px) { .tool-left .search-field { width: 140px; } }
+/* 621–760 px: ⋯ stays at the end of the row (styles.css put it on a row of its own). */
+@media (max-width: 760px) and (min-width: 621px) { .board-tools .tool-right { width: auto; } }
+/* Under 620 px: New, Search, Filter, Sort and ⋯. Person, Hide and Group by are the first items of ⋯ (AppView.overflowNarrowItems). */
+.view-overflow .overflow-narrow { display: none; }
+.view-overflow .overflow-narrow .tool-count { margin-left: auto; }
+@media (max-width: 620px) {
+  .board-tools .person-filter-button, .board-tools .hide-button, .board-tools .groupby-button { display: none; }
+  .view-overflow .overflow-narrow { display: flex; }
+  .view-overflow .overflow-divider { display: block; height: 1px; padding: 0; margin: 4px 2px; background: var(--line); }
+  /* Two rows: New record and Search; then Filter | ▾, Sort … ⋯ (one flow, ⋯ at the end of the second row). */
+  .board-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+  .board-tools .tool-left, .board-tools .tool-right { display: contents; }
+  .board-tools [data-action="view-overflow"] { order: 99; margin-left: auto; }
+  .board-tools .search-field { flex: 1 1 140px; width: auto; min-width: 0; margin: 0; }
+}
+/* The Sort panel: anchored under Sort like the advanced filters (AppView.placeFilterPanel), a bottom sheet under 640 px. */
+.modal.sort-panel { position: fixed; margin: 0; width: min(540px, calc(100vw - 16px)); max-width: calc(100vw - 16px); max-height: min(78vh, 560px); overflow: auto; background: var(--surface-raised, var(--surface)); color: var(--text); border: 1px solid var(--line); box-shadow: var(--shadow-popover, 0 12px 32px rgba(16, 24, 40, .18)); }
+.sort-panel .sort-levels { display: grid; gap: 6px; margin: 4px 0 2px; }
+.sort-panel .sort-level { display: grid; grid-template-columns: 58px minmax(0, 1fr) 128px 30px 30px; gap: 6px; align-items: center; padding: 4px 6px; border: 1px solid var(--line); border-radius: var(--radius-md, 8px); background: var(--surface); }
+.sort-panel .sort-level-label { color: var(--muted); font-size: var(--fs-sm, 12px); }
+.sort-panel .sort-level select { width: 100%; min-width: 0; height: 32px; padding: 0 8px; border: 1px solid var(--line-strong, var(--line)); border-radius: 7px; background: var(--surface); color: var(--text); font: inherit; font-size: var(--fs-sm, 13px); }
+.sort-panel .sort-level select:focus-visible { outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px var(--ring); }
+.sort-panel .sort-level .icon-button { width: 30px; height: 30px; min-height: 30px; color: var(--muted); }
+.sort-panel .sort-level .icon-button:hover { color: var(--text); background: var(--hover); }
+.sort-panel .sort-panel-row { display: flex; align-items: center; gap: 10px; margin: 8px 0 2px; }
+.sort-panel .sort-panel-footer { flex-wrap: wrap; gap: 6px; }
+.sort-panel .menu-note, .sort-panel .sort-level-count { color: var(--muted); }
+/* Dark mode: the new panels use the raised surface and the strong line so they stand off the board behind (same variables as menus). */
+.view-filter-form.view-filter-panel, .toolbar-menu-popover.quick-filter-panel { background: var(--surface-raised, var(--surface)); color: var(--text); border: 1px solid var(--line); }
+.view-filter-panel select, .view-filter-panel input, .view-filter-panel textarea { background: var(--surface); color: var(--text); border-color: var(--line-strong, var(--line)); }
+@media (max-width: 640px) {
+  .modal.sort-panel, .modal.sort-panel.is-sheet { left: 0 !important; right: 0; bottom: 0; top: auto !important; width: 100%; max-width: 100%; max-height: 85vh; border-radius: 14px 14px 0 0; }
+  .sort-panel .sort-level { grid-template-columns: minmax(0, 1fr) 118px 30px 30px; }
+  .sort-panel .sort-level-label { grid-column: 1 / -1; }
+  /* The toolbar's other menus and panels are bottom sheets too. */
+  #overlay-root > .toolbar-menu-popover:not(.quick-filter-panel), #overlay-root > .popover.view-overflow, #overlay-root > .popover.column-picker[aria-label="Display columns"] { position: fixed; left: 0 !important; right: 0 !important; top: auto !important; bottom: 0 !important; width: 100%; max-width: 100%; max-height: 82vh; overflow: auto; border-radius: 14px 14px 0 0; }
 }

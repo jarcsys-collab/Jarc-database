@@ -29,7 +29,7 @@
 //   group    a Group column with in / notIn and group names ("" = no group): the record's group (groupId), not a cell
 //   connect  a Connect boards column: empty / notEmpty only. mirror: never (its values live on other boards)
 //   key      a column; also updatedAt with onOrAfter (a date and time), and __record_id with in (exact record IDs)
-//   orderBy  [{ key, dir }], at most four: a column, or pinned / createdAt / updatedAt / position / __record_id (the record's
+//   orderBy  [{ key, dir }], at most four (a list may add pinned first, T3): a column, or pinned / createdAt / updatedAt / position / __record_id (the record's
 //            permanent ID). _id always breaks ties, so nothing after __record_id changes the order and it is dropped.
 //
 // Column keys must exist on the board and values are compared literally (regular expressions are escaped), so nothing from
@@ -97,8 +97,11 @@ function cleanFilter(raw) {
   return clean;
 }
 
-function cleanOrderBy(raw) {
-  if (!Array.isArray(raw) || !raw.length || raw.length > MAX.orderBy) fail(`orderBy must list 1 to ${MAX.orderBy} columns.`);
+// T3: a records list may put "pinned" first and then four sort levels (the browser always sends pinned first); a saved view's
+// orderBy (board-schema.js) stays at four.
+function cleanOrderBy(raw, { pinnedFirst = false } = {}) {
+  const max = MAX.orderBy + (pinnedFirst && Array.isArray(raw) && raw[0]?.key === "pinned" ? 1 : 0);
+  if (!Array.isArray(raw) || !raw.length || raw.length > max) fail(`orderBy must list 1 to ${MAX.orderBy} columns.`);
   return raw.map((s) => {
     if (!isPlain(s) || !isSafeKey(s.key) || !["asc", "desc"].includes(s.dir) || Object.keys(s).some((k) => k !== "key" && k !== "dir")) fail("orderBy entries need a column key and a direction.");
     return { key: s.key, dir: s.dir };
@@ -141,7 +144,7 @@ function checkRuleType(r, c) {
 // "@me" stands for the reader only on a People column compared with is / is not; anywhere else it is just text.
 const meApplies = (rule, column) => column?.type === "owner" && ME_CMPS.has(rule.cmp) && (rule.values || []).includes(ME);
 function orderByForBoard(raw, board) {
-  const orderBy = cleanOrderBy(raw), byKey = new Map(board.columns.map((c) => [c.key, c]));
+  const orderBy = cleanOrderBy(raw, { pinnedFirst: true }), byKey = new Map(board.columns.map((c) => [c.key, c]));
   const out = orderBy.map(({ key, dir }) => {
     if (META_SORTS[key] && !byKey.has(key)) return { key, dir, path: META_SORTS[key] };
     const c = byKey.get(key);

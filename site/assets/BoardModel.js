@@ -310,6 +310,30 @@ class BoardModel {
   }
   // The server refused a filter on this column for this reader (StorageError.filterDetails): remembered for the board.
   noteRefusedFilter(boardId,key){const id=String(boardId),m=(this.refusedFilterKeys||=new Map());m.set(id,new Set([...(m.get(id)||[]),key]));}
+  // ---- T3 multi-level sort: up to SORT_LEVELS levels. One level is kept as sortKey / sortDirection (every release reads it); two or
+  // more as the view's orderBy (read since before 678a543), with sortKey / sortDirection = the first level for older readers.
+  // On Main Table the sort lasts for this session only, and it NEVER writes the board's shared manualOrder setting.
+  static SORT_LEVELS = 4;
+  get sortableColumns(){return (this.board?.columns||[]).filter((c)=>c.type!=="group"&&c.type!=="mirror");}
+  get sortLevels(){
+    const live=this.liveOrderBy;if(live)return live.filter((s)=>s.key!=="position").map(({key,dir})=>({key,dir:dir==="asc"?"asc":"desc"}));
+    if(this.sortKey&&!this.manualSort&&(this.board?.columns||[]).some((c)=>c.key===this.sortKey))return [{key:this.sortKey,dir:this.sortDirection==="asc"?"asc":"desc"}];
+    return [];
+  }
+  // levels: [{ key, dir }] → { ok } or { error } (nothing changes then). Unknown columns are refused; a column may appear once.
+  setSortLevels(levels){
+    const keys=new Set(this.sortableColumns.map((c)=>c.key)),list=(levels||[]).map((s)=>({key:String(s?.key||""),dir:s?.dir==="asc"?"asc":"desc"}));
+    if(list.length>BoardModel.SORT_LEVELS)return {error:`A sort can have at most ${BoardModel.SORT_LEVELS} levels.`};
+    if(list.some((s)=>!keys.has(s.key)))return {error:"Choose a column for every sort level."};
+    if(new Set(list.map((s)=>s.key)).size!==list.length)return {error:"Each column can be used once in a sort."};
+    if(JSON.stringify(list)===JSON.stringify(this.sortLevels))return {ok:true,changed:false};
+    this.selected?.clear?.();
+    if(!list.length){this.viewOrderBy=null;this.sortKey="";this.sortDirection="desc";this.manualSort=this.activeView?false:Boolean(this.board?.manualOrder);return {ok:true,changed:true};}
+    const saved=this.activeView?.orderBy; // a view that already keeps an orderBy keeps that form, so one level isn't "changed" by its shape
+    this.viewOrderBy=list.length>1||Array.isArray(saved)?list:null;
+    this.sortKey=list[0].key;this.sortDirection=list[0].dir;this.manualSort=false;
+    return {ok:true,changed:true};
+  }
   get liveOrderBy(){const keys=new Set([...(this.board?.columns||[]).map((c)=>c.key),"createdAt","updatedAt","position"]);const list=(this.viewOrderBy||[]).filter((s)=>keys.has(s.key));return list.length?list:null;}
   static filterTokens(text){return String(text).split(", ").map((t)=>t.trim());}
   matchesFilterRule(row,rule){
@@ -405,7 +429,7 @@ class BoardModel {
     const text=this.query.trim(), byId=this.serverBacked&&BoardModel.isRecordId(text), sortKey=this.sortKey||this.sortColumn?.key;
     if(byId)rules.push({key:BoardModel.RECORD_ID,cmp:"in",values:[text.toLowerCase()]});
     const order=this.liveOrderBy||(!this.manualSort&&sortKey&&(this.board.columns.some((c)=>c.key===sortKey)||(sortKey===BoardModel.RECORD_ID&&this.serverBacked))?[{key:sortKey,dir:this.sortDirection==="asc"?"asc":"desc"}]:[{key:"position",dir:"asc"}]);
-    return {filter:this.liveViewFilter,also:rules.length?{op:"and",rules}:null,q:!byId&&text.length>=2&&this.boardSearchAvailable?text.slice(0,100):null,orderBy:[{key:"pinned",dir:"desc"},...order].slice(0,4),archived:Boolean(this.showArchived)};
+    return {filter:this.liveViewFilter,also:rules.length?{op:"and",rules}:null,q:!byId&&text.length>=2&&this.boardSearchAvailable?text.slice(0,100):null,orderBy:[{key:"pinned",dir:"desc"},...order].slice(0,1+BoardModel.SORT_LEVELS),archived:Boolean(this.showArchived)};
   }
   // After the current render, and once for several changes together.
   // group: only this group's rows changed (a page arrived). Anything else means the whole screen.

@@ -796,7 +796,9 @@ class AppController {
     if (action.startsWith("acct-") && this.accounts) { if (!["SELECT", "INPUT", "FORM"].includes(target.tagName)) this.accounts.onAction(action, target); return; }
     if ((action.startsWith("appearance-") || (["icon-picker", "icon-tab", "icon-choose"].includes(action))) && this.appearance) { if (target.tagName !== "INPUT") this.appearance.onAction(action, target); return; }
     if (action.startsWith("qf-") && this.quickFilters) { if (action !== "qf-search") this.quickFilters.onAction(action, target); return; } // T2 Quick filters panel (the Filter button stays its anchor)
-    if ((action.startsWith("group-") || action.startsWith("toolbar-")) && this.groupActions) { this.lastTrigger = target; this.groupActions.onAction(action, target); return; }
+    // T3: on phones Person, Hide and Group by are items of ⋯; what they open is placed (and focus returns) under ⋯.
+    const fromOverflow = Boolean(target.closest?.("#overlay-root .view-overflow")) && (this.root.querySelector(".board-tools [data-action=view-overflow]") || null);
+    if ((action.startsWith("group-") || action.startsWith("toolbar-")) && this.groupActions) { this.lastTrigger = fromOverflow || target; this.groupActions.onAction(action, target); return; }
     if (action.startsWith("xl-import-")) { if (target.tagName === "INPUT" && target.type !== "checkbox") return; if (this.imports?.enabled) this.imports.onAction(action, target); return; }
     if (action.startsWith("form-") && !["form-design-form", "form-fill-form"].includes(action)) { if (action === "form-menu") this.lastTrigger = target.closest(".view-overflow") ? (this.root.querySelector(".board-tools [data-action=view-overflow]") || target) : target; if (this.model.features?.nativeForms) { this.forms?.onAction(action, target); if (action === "form-menu") { const root = this.root.querySelector("#overlay-root"); if (root?.querySelector(".forms-menu")) root.dataset.open = "forms"; } } return; } // the menu is placed under its button (enhanceOverlay): T1 moved Forms into ⋯, so under ⋯
     if (action.startsWith("comment-") && this.comments && action !== "comment-input") { this.comments.onAction(action, target); return; }
@@ -806,7 +808,7 @@ class AppController {
     // Boards synchronized from monday.com are read-only (the server refuses changes too; this avoids starting them).
     if (this.model.screen === "board" && this.model.board?.source?.readOnly && AppController.READ_ONLY_BLOCKED.has(action)) { this.view.toast("This board is synced from monday.com and is read-only"); return; }
     if(action==="login-theme-choice"){this.model.updateSetting("theme",target.dataset.theme);this.view.applyDisplay(this.model);this.root.querySelectorAll('[data-action="login-theme-choice"]').forEach(button=>button.setAttribute('aria-pressed',String(button.dataset.theme===target.dataset.theme)));return;}
-    this.lastTrigger=target;
+    this.lastTrigger=fromOverflow||target;
     // On a desktop the menu button only shows while the sidebar is collapsed (there is no icon rail): it brings the sidebar back.
     if(action==="toggle-nav"&&!(this.drawerMedia?this.drawerMedia.matches:true)&&!this.inModule){if(document.body.classList.contains("nav-collapsed")){this.toggleSidebar();this.root.querySelector('#sidebar [data-action="collapse-nav"]')?.focus({preventScroll:true});}return;}
     if(action==="toggle-nav"){this.setNav(!this.navOpen);return;}
@@ -930,7 +932,8 @@ class AppController {
     if (action === "drawer-files") { this.view.closeOverlay(); this.lastTrigger=this.cellButton(target.dataset.id,target.dataset.field)||this.lastTrigger; this.openFiles(target.dataset.id,target.dataset.field); return; }
     if (action === "confirm-delete-records") this.deleteRecords(target.dataset.payload.split(",").map((id)=>this.model.idOf(id)),target);
     if (action === "clear-selection") { this.model.selected.clear(); this.update(); }
-    if(action==="sort")this.view.showSort(this.model);
+    if(action==="sort"){this.openSortPanel(target);return;}
+    if(["sort-add-level","sort-remove-level","sort-move-level","sort-clear","sort-save"].includes(action)){this.onSortPanel(action,target);return;}
     if (action === "group") { if(!this.model.groupColumn){this.togglePanel("group-help",()=>this.view.showGroupHelp());return;} this.model.grouped = !this.model.grouped; this.update(); }
     if (action === "clear-filters") { this.model.resetMainView(); this.update(); }
     if (action === "toggle-favorite") { this.model.toggleFavorite(this.model.currentBoardId); this.update(); this.view.toast(this.model.board.favorite?"Board added to favorites":"Board removed from favorites"); }
@@ -1343,7 +1346,9 @@ class AppController {
       const signedIn=this.auth.login(data.username,data.password,Boolean(data.rememberSession),Boolean(data.rememberUsername));
       if(signedIn)this.model.syncUsername(data.username);this.update();return;
     }
-    if(action==="sort-form"){this.model.sortKey=data.key;this.model.sortDirection=data.direction;this.model.manualSort=false;this.model.board.manualOrder=false;this.model.save({op:"updateBoard",boardId:this.model.board.id});this.update();return;}
+    // T3: the Sort panel's draft (up to four levels). Applying it changes only this screen's sort (and the open view's unsaved
+    // state); before T3 this also set the board's shared manualOrder to false and saved the board, for everyone.
+    if(action==="sort-form"){this.applySortDraft(event.target);return;}
     if(action==="confirm-import-form"){let result;this.runBusy(event.submitter,()=>{result=this.model.importRows(this.pendingImport,data);},()=>{this.pendingImport=null;this.view.closeOverlay();this.update();this.view.toast(result.valid.length+" records imported"+(result.issues.length?" · "+result.issues.length+" skipped":""),true);});return;}
     if (action === "record-form" && data.id && event.target.dataset.conflicts && !event.target.dataset.conflictsSeen) { event.target.dataset.conflictsSeen="1"; this.view.formNotice(event.target, event.target.querySelector(".form-live-notice")?.innerHTML.replace("Saving will replace", "Save again to replace")||"A colleague changed this record. Save again to keep your values.","warning"); return; }
     if (action === "record-form") { const edit=Boolean(data.id); const fd=new FormData(event.target); this.model.board.columns.filter((column)=>this.model.isMultiColumn(column)&&event.target.querySelector(`[name="${CSS.escape(column.key)}"]`)).forEach((column)=>{data[column.key]=fd.getAll(column.key);}); this.model.board.columns.filter((column)=>column.type==="checkbox").forEach((column)=>{data[column.key]=Boolean(data[column.key]);});
@@ -2110,6 +2115,7 @@ class AppController {
     const list=[...(m.liveOrderBy||[])];
     if(!list.length&&m.sortKey&&!m.manualSort&&m.sortKey!==key&&m.board.columns.some((c)=>c.key===m.sortKey))list.push({key:m.sortKey,dir:m.sortDirection==="desc"?"desc":"asc"});
     const i=list.findIndex((s)=>s.key===key);
+    if(i<0&&list.length>=BoardModel.SORT_LEVELS){this.view.toast(`A sort can have at most ${BoardModel.SORT_LEVELS} levels. Remove one in Sort first.`);return;} // T3: the server takes four
     if(i>=0)list[i]={key,dir:list[i].dir==="asc"?"desc":"asc"};else list.push({key,dir:"asc"});
     m.viewOrderBy=list; m.sortKey=""; m.manualSort=false;
     this.update();
@@ -2364,6 +2370,32 @@ class AppController {
   // Sorting from the column menu reuses model.sortKey/sortDirection. It leaves the board's saved manual order intact.
   // Copies an identifier (never a secret); if the browser refuses, shows it so it can be copied by hand.
   async copyText(text,label){try{await navigator.clipboard.writeText(text);this.view.toast(`${label} copied`);}catch{this.view.showMessage(label,text);}}
+  // ---- T3 Sort panel (AppView.showSort): a draft of up to four levels, anchored under Sort; the toolbar button toggles it.
+  openSortPanel(target){
+    const root=this.root.querySelector("#overlay-root"),button=this.root.querySelector(".board-tools [data-action=sort]");
+    if(root?.dataset.open==="sort"){this.view.closeOverlay();button?.setAttribute("aria-expanded","false");return;}
+    const m=this.model,levels=m.sortLevels,first=m.sortableColumns.find((c)=>c.key===(m.sortKey||m.sortColumn?.key))||m.sortableColumns[0];
+    this.sortDraft=levels.length?levels.map((s)=>({...s})):first?[{key:first.key,dir:m.sortKey&&m.sortDirection==="desc"?"desc":"asc"}]:[];
+    this.view.closeOverlay();this.view.showSort(m,this.sortDraft,{anchor:target?.isConnected&&!target.closest?.("#overlay-root")?target:button});
+    const open=this.root.querySelector("#overlay-root");if(open)open.dataset.open="sort";button?.setAttribute("aria-expanded","true");
+  }
+  onSortPanel(action,target){
+    const form=this.root.querySelector("#overlay-root .sort-panel"),m=this.model;
+    const draft=this.sortDraft=form?this.view.readSortForm(form):(this.sortDraft||[]),i=Number(target.dataset.index);
+    if(action==="sort-add-level"){const used=new Set(draft.map((s)=>s.key)),next=m.sortableColumns.find((c)=>!used.has(c.key));if(next&&draft.length<BoardModel.SORT_LEVELS)draft.push({key:next.key,dir:"asc"});}
+    if(action==="sort-remove-level"&&draft[i])draft.splice(i,1);
+    if(action==="sort-move-level"&&i>0&&draft[i])[draft[i-1],draft[i]]=[draft[i],draft[i-1]];
+    if(action==="sort-clear"){m.setSortLevels([]);this.view.closeOverlay();this.update();this.view.toast("Sort cleared");return;}
+    if(action==="sort-save"){const done=m.setSortLevels(draft);if(done.error){this.view.showSort(m,draft,{error:done.error});return;}this.view.closeOverlay();this.update();if(m.viewChanged&&m.saveActiveView())this.view.toast("View saved");return;}
+    this.view.showSort(m,draft);
+    const focus=action==="sort-add-level"?form?.querySelector(".sort-level:last-child select"):form?.querySelector('[data-action="sort-add-level"]');focus?.focus?.();
+  }
+  applySortDraft(form){
+    const m=this.model,draft=this.view.readSortForm(form),done=m.setSortLevels(draft);
+    if(done.error){this.view.showSort(m,draft,{error:done.error});return;}
+    this.view.closeOverlay();this.root.querySelector(".board-tools [data-action=sort]")?.setAttribute("aria-expanded","false");this.update();
+    if(done.changed){const label=(s)=>`${m.board.columns.find((c)=>c.key===s.key)?.label||s.key} ${s.dir==="asc"?"↑":"↓"}`;this.view.toast(draft.length?`Sorted by ${draft.map(label).join(", then ")}`:"Sort cleared");}
+  }
   applySort(key,direction){
     this.model.sortKey=key; this.model.sortDirection=direction||"desc";
     this.model.manualSort=key?false:Boolean(this.model.board.manualOrder);

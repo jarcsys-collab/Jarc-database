@@ -157,7 +157,9 @@ function resourceRoutes({ services, access, features = { personalViews: true, co
     send(res, 200, { items: await out(req, board, page.items), nextCursor: page.nextCursor, limit: page.limit, ...(restricted.size ? { restrictedColumns: [...restricted] } : {}) });
   });
   const readerKey = (req) => { const id = req.actor?.userId; return typeof id?.toHexString === "function" ? id.toHexString() : String(id || req.actor?.kind || "anonymous"); };
-  const tooMany = (res) => sendError(res, 429, "RATE_LIMITED", "Too many requests for this board's counts. Wait a few seconds and try again.");
+  // T3: Retry-After (seconds) tells API clients when to ask again; the browser keeps to half of each limit per tab and asks once more
+  // after 3 s on a 429 (ResourceApiAdapter.budgeted).
+  const tooMany = (res) => { res.set("Retry-After", "3"); return sendError(res, 429, "RATE_LIMITED", "Too many requests for this board's counts. Wait a few seconds and try again."); };
   router.get("/boards/:boardId/records/count", async (req, res) => {
     const { board } = await access.board(req.actor, boardId(req), "VIEWER");
     if (!countLimiter(readerKey(req))) return tooMany(res);

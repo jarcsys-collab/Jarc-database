@@ -403,7 +403,7 @@ class ResourceApiAdapter {
     if (also) query.set("also", JSON.stringify(also));
     if (q) query.set("q", q);
     if (archived) query.set("archived", "true");
-    const { total, groups } = await this.background(`/boards/${board.id}/records/count?${query}`);
+    const { total, groups } = await this.budgeted("count", () => this.background(`/boards/${board.id}/records/count?${query}`));
     const nameOf = new Map(board.groups.map((g) => [g.id, g.name]));
     return { total, groups: Object.fromEntries(Object.entries(groups).map(([id, n]) => [nameOf.get(id) ?? id, n])) };
   }
@@ -419,8 +419,28 @@ class ResourceApiAdapter {
     if (archived) query.set("archived", "true");
     if (search) query.set("search", search);
     if (limit) query.set("limit", String(limit));
-    const r = await this.background(`/boards/${board.id}/records/facets?${query}`);
+    const r = await this.budgeted("facets", () => this.background(`/boards/${board.id}/records/facets?${query}`));
     return { total: r.total, facets: r.facets || {}, today: r.today || null };
+  }
+  // T3 (T2 risk): the server limits counts to 120 and Quick filter counts to 40 per person per 10 s (routes/resources.js). This tab
+  // keeps to half of each (BUDGETS), so even two busy tabs stay under the limit: a request past its budget WAITS for a free slot
+  // instead of being sent. If the server still answers 429 (several tabs at once), it is asked once more after RETRY_MS, so the
+  // board's totals or the panel's counts arrive a little later instead of showing an error.
+  static BUDGETS = Object.freeze({ count: Object.freeze({ per: 60, windowMs: 10000 }), facets: Object.freeze({ per: 20, windowMs: 10000 }) });
+  static RETRY_MS = 3000;
+  async budgeted(kind, send, { now = () => Date.now(), wait = (ms) => new Promise((r) => setTimeout(r, ms)) } = {}) {
+    const budget = ResourceApiAdapter.BUDGETS[kind], times = ((this.budgetTimes ||= {})[kind] ||= []);
+    for (;;) {
+      const t = now(); while (times.length && t - times[0] >= budget.windowMs) times.shift();
+      if (times.length < budget.per) { times.push(t); break; }
+      await wait(Math.max(5, budget.windowMs - (t - times[0]) + 5));
+    }
+    try { return await send(); }
+    catch (error) {
+      if (error?.code !== StorageError.CODES.RATE_LIMITED) throw error;
+      await wait(ResourceApiAdapter.RETRY_MS);
+      return send();
+    }
   }
   // Connect picker: up to 20 records of a linked board by name (contains), as { id, name }. Read straight from the server:
   // nothing is cached here or added to any board on screen.
