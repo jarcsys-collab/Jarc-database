@@ -102,7 +102,7 @@ describe("T0 toolbar fixes (real app, headless browser)", { skip: BROWSER ? fals
     assert.ok(await b.waitFor(`!document.querySelector('${sortSel} .tool-count')`, 3000), "cleared: no badge");
     assert.equal(await b.evaluate(`document.querySelector('${sortSel}').hasAttribute('aria-label')`), false);
     assert.equal(await b.evaluate(`document.querySelector('${sortSel}').classList.contains('active')`), false);
-    assert.equal(await b.evaluate("document.querySelector('[data-action=view-filter]').hasAttribute('role')"), false, "Filter conditions… is a plain button");
+    assert.equal(await b.evaluate("document.querySelector('[data-action=view-filter]').hasAttribute('role')"), false, "the Filter ▾ (advanced filters) is a plain button");
   });
 
   test("a column-header filter marks the view changed, is saved to the view, and comes back after a reload", async () => {
@@ -122,9 +122,11 @@ describe("T0 toolbar fixes (real app, headless browser)", { skip: BROWSER ? fals
     assert.ok(await b.waitFor("!!document.querySelector('[data-action=save-active-view]')", 3000), "the view shows as changed");
     await click("[data-action=save-active-view]");
     let saved = null;
-    for (let i = 0; i < 60 && !saved; i += 1) { const v = (await api("GET", `/boards/${board.id}`)).body.board.savedViews.find((x) => x.name === "Yard work"); if (v?.state.columnFilter) saved = v.state; else await sleep(100); }
+    for (let i = 0; i < 60 && !saved; i += 1) { const v = (await api("GET", `/boards/${board.id}`)).body.board.savedViews.find((x) => x.name === "Yard work"); if (v?.state.filter) saved = v.state; else await sleep(100); }
     assert.ok(saved, "stored on the server");
-    assert.deepEqual(JSON.parse(saved.columnFilter), { key: "notes", op: "contains", value: "north" });
+    // T1: stored as a condition of the view's one filter (no separate columnFilter setting).
+    assert.deepEqual(saved.filter, { op: "and", rules: [{ key: "notes", cmp: "contains", values: ["north"] }] });
+    assert.equal("columnFilter" in saved, false);
     assert.ok(await b.waitFor("!document.querySelector('[data-action=save-active-view]')", 3000), "no longer changed");
     // A reload: the board comes from the server again.
     await openBoard(1440);

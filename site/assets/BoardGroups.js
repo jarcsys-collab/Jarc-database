@@ -8,7 +8,7 @@ Object.assign(AppView.prototype, {
   // One table, one header: each group is a <tbody> (its header row, then its records and an Add record row), so
   // column resizing, reordering and visibility work across the whole board.
   boardGroupsView(rows, model) {
-    const filtering = Boolean(model.query || model.status !== "All" || model.quickFilter !== "all" || model.columnFilter || model.personFilter);
+    const filtering = model.filtersActive ?? Boolean(model.query || model.status !== "All" || model.quickFilter !== "all" || model.columnFilter || model.personFilter);
     const known = new Set(model.board.groups), archived = new Set(model.archivedGroupNames), editable = !model.board.source?.readOnly;
     // One pass over the rows (not one per group): each row goes to its group's list, keeping the rows' order.
     const byGroup = new Map(model.board.groups.map((name) => [name, []])), loose = [];
@@ -135,11 +135,32 @@ Object.assign(AppView.prototype, {
   toolbarMenuSection(model, kind, radio) {
     radio.kind = kind;
     let html = "";
-    if (kind === "quick") html = [["all", "All records"], ["mine", "My records"], ["due", "Due soon"], ["recent", "Recently updated"]].map(([v, t]) => radio(v, t, model.quickFilter === v)).join("");
-    if (kind === "status") { const statuses = model.statusColumn?.options?.length ? model.statusColumn.options : [...new Set(model.rows.map((r) => r[model.statusColumn?.key]).filter(Boolean))]; html = radio("All", "All statuses", model.status === "All") + statuses.map((s) => radio(s, this.pill(s, model.optionColor?.(model.statusColumn, s)), model.status === s)).join(""); }
-    if (kind === "person") { const people = [...new Set(model.rows.flatMap((r) => model.valueList(r[model.ownerColumn?.key])))]; html = radio("", "Everyone", !model.personFilter) + people.map((p) => radio(p, `<span class="person-avatar" aria-hidden="true">${this.escape(this.initials(model.personLabel(p)))}</span> ${this.escape(model.personLabel(p))}`, model.personFilter === p)).join(""); }
+    // T1: each choice reads and writes the board's one filter (BoardModel.quickShow / quickStatus / quickPeople).
+    const show = model.quickShow ?? model.quickFilter, status = model.quickStatus ?? model.status, people = model.quickPeople ?? (model.personFilter ? [model.personFilter] : []);
+    if (kind === "quick") html = [["all", "All records"], ["mine", "My records"], ["due", "Due soon"], ["recent", "Recently updated"]].map(([v, t]) => radio(v, t, show === v)).join("");
+    if (kind === "status") { const statuses = model.statusColumn?.options?.length ? model.statusColumn.options : [...new Set(model.rows.map((r) => r[model.statusColumn?.key]).filter(Boolean))]; html = radio("All", "All statuses", status === "All") + statuses.map((s) => radio(s, this.pill(s, model.optionColor?.(model.statusColumn, s)), status === s)).join(""); }
+    if (kind === "person") { html = radio("", "Everyone", !people.length) + this.peopleChoices(model).map((p) => radio(p, this.personChoiceLabel(model, p), people.length === 1 && people[0] === p)).join(""); }
     radio.kind = null;
     return html;
+  },
+  // Who the Person filter offers: "Me" (whoever is viewing) first, then everyone assigned on this board, then anyone chosen.
+  peopleChoices(model) {
+    const key = model.ownerColumn?.key, chosen = model.quickPeople || [];
+    return [...new Set(["@me", ...model.rows.flatMap((r) => model.valueList(r[key])), ...chosen])];
+  },
+  personChoiceLabel(model, p) {
+    const name = p === "@me" ? "Me" : model.personLabel(p);
+    return `<span class="person-avatar" aria-hidden="true">${this.escape(p === "@me" ? "Me" : this.initials(name))}</span> ${this.escape(name)}${p === "@me" ? ' <small class="menu-hint">whoever is viewing</small>' : ""}`;
+  },
+  // The quick panel's header: how many records show, and the conditions as chips (T2 replaces this with value lists).
+  quickFilterHead(model) {
+    const q = model.quickProjection || { rules: [], advanced: 0, readOnly: false }, server = model.serverView, shown = model.visibleRows?.length ?? 0;
+    const total = server ? null : model.rows.filter((r) => (model.showArchived ? r.archived : !r.archived)).length;
+    const count = server ? (Number.isFinite(server.total) ? `${server.total.toLocaleString()} record${server.total === 1 ? "" : "s"} match` : "Counting records…") : `Showing ${shown.toLocaleString()} of ${total.toLocaleString()} records`;
+    const chips = q.rules.map((r, i) => `<button role="menuitem" class="quick-chip" data-action="remove-filter" data-key="rule" data-index="${i}" title="Remove this condition">${this.filterRuleText(model, r)} ${icon("close")}</button>`).join("");
+    const more = q.advanced ? `<button role="menuitem" class="quick-chip quick-chip-advanced" data-action="view-filter">${q.readOnly ? `${q.advanced} condition${q.advanced === 1 ? "" : "s"} joined by “any of these”` : `+ ${q.advanced} advanced condition${q.advanced === 1 ? "" : "s"}`} · Edit in advanced</button>` : "";
+    const note = q.readOnly ? `<p class="menu-note" role="note">These conditions match any of them, so they can only be changed in Advanced filters.</p>` : "";
+    return `<div class="quick-filter-head" role="presentation"><strong>Quick filters</strong><small class="quick-filter-count" role="status">${count}</small></div>${chips || more ? `<div class="quick-chips" role="presentation">${chips}${more}</div>` : ""}${note}`;
   },
   showToolbarMenu(model, kind) {
     let kindNow = kind;
@@ -153,9 +174,23 @@ Object.assign(AppView.prototype, {
       // Sections keep their own data-menu (person / status / quick), so each choice applies like its own menu.
       const sub = (k, t) => { const saved = kind; kind = k; const html = this.toolbarMenuSection(model, k, radio); kind = saved; return html ? `<div class="menu-section-label" role="presentation">${t}</div>${html}` : ""; };
       title = "Filter";
-      const any = model.personFilter || model.status !== "All" || model.quickFilter !== "all";
-      body = sub("quick", "Show") + (model.statusColumn ? sub("status", this.escape(model.statusColumn.label)) : "") + (model.ownerColumn ? sub("person", "Person") : "") + (any ? `<div class="menu-divider" role="separator"></div><button role="menuitem" data-action="toolbar-clear-filters">${icon("close")} Clear filters</button>` : "");
-      document.querySelector("#overlay-root").innerHTML = `<div class="popover toolbar-menu-popover" role="menu" aria-label="Filter">${body}</div>`;
+      const any = (model.filterConditionCount ?? 0) > 0 || model.personFilter || model.status !== "All" || model.quickFilter !== "all";
+      const editable = model.quickEditable !== false;
+      let sections = sub("quick", "Show") + (model.statusColumn ? sub("status", this.escape(model.statusColumn.label)) : "") + (model.ownerColumn ? sub("person", "Person") : "");
+      if (!editable) sections = sections.replace(/data-action="toolbar-choose"/g, 'data-action="toolbar-choose" disabled aria-disabled="true"');
+      const canSave = Boolean(model.activeView && model.viewChanged && model.canManageView?.(model.activeView));
+      body = this.quickFilterHead(model) + sections + `<div class="menu-divider" role="separator"></div>${any ? `<button role="menuitem" data-action="toolbar-clear-filters">${icon("close")} Clear filters</button>` : ""}${canSave ? `<button role="menuitem" data-action="save-active-view">Save to this view</button>` : ""}<button role="menuitem" data-action="view-filter">${icon("filter")} Advanced filters…</button>`;
+      document.querySelector("#overlay-root").innerHTML = `<div class="popover toolbar-menu-popover quick-filter-panel" role="menu" aria-label="Filter">${body}</div>`;
+      return;
+    }
+    if (kind === "people") {
+      // Several people at once (any of them); the menu stays open so more can be ticked.
+      const chosen = model.quickPeople || [], editable = model.quickEditable !== false;
+      const items = this.peopleChoices(model).map((p) => { const on = chosen.includes(p); return `<button role="menuitemcheckbox" aria-checked="${on}" class="${on ? "is-selected" : ""}" data-action="toolbar-person" data-value="${this.attr(p)}"${editable ? "" : ' disabled aria-disabled="true"'}>${this.personChoiceLabel(model, p)}</button>`; }).join("");
+      body = items + (editable ? "" : `<p class="menu-note" role="note">The conditions match any of them, so people can only be changed in Advanced filters.</p>`) + (chosen.length && editable ? `<div class="menu-divider" role="separator"></div><button role="menuitem" data-action="toolbar-person-clear">${icon("close")} Clear person filter</button>` : "");
+      const open = document.querySelector("#overlay-root .person-filter-menu");
+      if (open) { const focus = document.activeElement?.dataset?.value; open.innerHTML = `<div class="menu-section-label" role="presentation">Person</div>${body}`; if (focus !== undefined) open.querySelector(`[data-value="${CSS.escape(focus)}"]`)?.focus(); return; }
+      document.querySelector("#overlay-root").innerHTML = `<div class="popover toolbar-menu-popover person-filter-menu" role="menu" aria-label="Person"><div class="menu-section-label" role="presentation">Person</div>${body}</div>`;
       return;
     }
     if (kind === "groupby") { title = "Group by"; body = radio("", "Board groups", !model.groupBy) + model.groupByColumns.map((c) => radio(c.key, this.escape(c.label), model.groupBy === c.key)).join("") + `<p class="menu-note">Group by changes only how this view is shown.</p>`; }
@@ -174,7 +209,7 @@ class BoardGroupActions {
   onAction(action, target) {
     const model = this.model, name = target.dataset.group ?? "";
     const readOnly = Boolean(model.board?.source?.readOnly);
-    if (readOnly && !["group-menu", "group-toggle", "group-collapse-all", "group-expand-all", "group-archived", "toolbar-menu", "toolbar-choose"].includes(action)) { this.view.toast("This board is synced from monday.com and is read-only"); return; }
+    if (readOnly && !["group-menu", "group-toggle", "group-collapse-all", "group-expand-all", "group-archived", "toolbar-menu", "toolbar-choose", "toolbar-clear-filters", "toolbar-person", "toolbar-person-clear"].includes(action)) { this.view.toast("This board is synced from monday.com and is read-only"); return; }
     switch (action) {
       case "group-menu": return this.c.togglePanel(`group-menu-${name}`, () => this.view.showGroupMenu(model, name));
       case "group-toggle": { const collapsed = model.toggleGroupCollapsed(name); this.done(); if (!collapsed) this.revealGroup(name); return; }
@@ -196,16 +231,19 @@ class BoardGroupActions {
       case "group-pick": { const ids = target.dataset.id ? [target.dataset.id] : target.dataset.ids ? target.dataset.ids.split(",").filter(Boolean) : [...model.selected].map(String); if (ids.length) this.c.togglePanel("group-pick", () => this.view.showGroupPicker(model, ids)); return; }
       case "group-move-records": { const ids = String(target.dataset.ids || "").split(",").filter(Boolean); const n = model.moveToGroup(ids, name); if (n) model.selected.clear(); return this.done(n ? `Moved ${n} record${n === 1 ? "" : "s"} to ${name}` : ""); }
       case "toolbar-menu": return this.c.togglePanel(`toolbar-${target.dataset.menu}`, () => this.view.showToolbarMenu(model, target.dataset.menu));
-      case "toolbar-clear-filters": model.quickFilter = "all"; model.status = "All"; model.personFilter = ""; model.selected.clear(); return this.done();
+      // T1: every filter choice writes the one filter (BoardModel); Clear filters clears every condition.
+      case "toolbar-clear-filters": model.clearAllFilters(); model.selected.clear(); return this.done();
       case "toolbar-choose": {
         const value = target.dataset.value ?? "", kind = target.dataset.menu;
-        if (kind === "quick") model.quickFilter = value || "all";
-        if (kind === "status") model.status = value || "All";
-        if (kind === "person") model.personFilter = value;
+        if (kind === "quick") model.setQuickShow(value || "all");
+        if (kind === "status") model.setQuickStatus(value || "All");
+        if (kind === "person") { if (value) { model.clearPeople(); model.togglePerson(value); } else model.clearPeople(); }
         if (kind === "groupby") model.groupBy = value;
         model.selected.clear();
         return this.done();
       }
+      case "toolbar-person": { model.togglePerson(target.dataset.value ?? ""); model.selected.clear(); this.c.update(); this.view.showToolbarMenu(model, "people"); return; }
+      case "toolbar-person-clear": model.clearPeople(); model.selected.clear(); return this.done();
     }
   }
   onSubmit(action, data, form) {

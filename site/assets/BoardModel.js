@@ -302,7 +302,11 @@ class BoardModel {
     const id=String(board.id),known=this.storage?.restrictedColumns?.(board.id)??null,related=this.relatedState().access.get(id)?.restricted,refused=this.refusedFilterKeys?.get(id);
     const restricted=new Set([...(known||[]),...(related||[]),...(refused||[])]);
     const hit=(keys,scope)=>{const key=keys.find((k)=>restricted.has(k));return key?{state:"refused",scope,key,label:String(rel.get(key).label||key)}:null;};
-    return hit(viewKeys,"view")||hit(filterKeys,"filter")||(known===null&&!related?{state:"checking"}:null);
+    // T1: the toolbar's and column header's filters are conditions too. One the open view has saved is the view's ("This view
+    // filters on…"); one added on this screen (or on Main Table) is a filter ("You can't filter by…", with Clear filters).
+    const own=new Set(),mark=(n)=>{for(const r of n?.rules||[])own.add(r.key);(n?.groups||[]).forEach(mark);};
+    if(this.activeView)mark(this.liftLegacy(this.activeView).filter);
+    return hit(viewKeys.filter((k)=>own.has(k)),"view")||hit(viewKeys.filter((k)=>!own.has(k)),"filter")||hit(filterKeys,"filter")||(known===null&&!related?{state:"checking"}:null);
   }
   // The server refused a filter on this column for this reader (StorageError.filterDetails): remembered for the board.
   noteRefusedFilter(boardId,key){const id=String(boardId),m=(this.refusedFilterKeys||=new Map());m.set(id,new Set([...(m.get(id)||[]),key]));}
@@ -915,7 +919,7 @@ class BoardModel {
   // Opens a view: its type, filters, sorting, grouping and (if it has its own) visible columns. The board's columns —
   // order, widths, visibility in Main Table — are never changed by opening a view (older views that stored a column
   // order or widths simply use the board's).
-  applyView(id) { const view = this.board.savedViews.find((item) => String(item.id) === String(this.idOf(id))); if (!view) return; Object.assign(this, { status: view.status||"All", query: view.query||"", grouped: Boolean(view.grouped), groupBy: typeof view.groupBy==="string"?view.groupBy:"", personFilter: typeof view.personFilter==="string"?view.personFilter:"", sortDirection: view.sortDirection||"desc" }); this.currentView=["table","list","kanban","calendar"].includes(view.view)?view.view:"table"; this.viewHidden=this.hiddenFrom(view); this.viewOrder=Array.isArray(view.columnOrder)?[...view.columnOrder]:null; this.viewWidths=view.columnWidths&&typeof view.columnWidths==="object"?Object.fromEntries(Object.entries(view.columnWidths).filter(([,w])=>Number.isFinite(w)&&w>0)):null; this.sortKey=view.sortKey||"";this.quickFilter=view.quickFilter||"all";this.showArchived=false;this.columnFilter=BoardModel.columnFilterFrom(view.columnFilter);this.manualSort=false; this.activeSavedViewId=view.id; this.viewFilter=view.filter||null; this.viewOrderBy=view.orderBy||null; this.selected?.clear?.(); this.save({op:"updateUserState",boardId:this.board.id}); }
+  applyView(id) { const view = this.board.savedViews.find((item) => String(item.id) === String(this.idOf(id))); if (!view) return; Object.assign(this, { status: view.status||"All", query: view.query||"", grouped: Boolean(view.grouped), groupBy: typeof view.groupBy==="string"?view.groupBy:"", personFilter: typeof view.personFilter==="string"?view.personFilter:"", sortDirection: view.sortDirection||"desc" }); this.currentView=["table","list","kanban","calendar"].includes(view.view)?view.view:"table"; this.viewHidden=this.hiddenFrom(view); this.viewOrder=Array.isArray(view.columnOrder)?[...view.columnOrder]:null; this.viewWidths=view.columnWidths&&typeof view.columnWidths==="object"?Object.fromEntries(Object.entries(view.columnWidths).filter(([,w])=>Number.isFinite(w)&&w>0)):null; this.sortKey=view.sortKey||"";this.quickFilter=view.quickFilter||"all";this.showArchived=false;this.columnFilter=BoardModel.columnFilterFrom(view.columnFilter);this.manualSort=false; this.activeSavedViewId=view.id; this.viewFilter=view.filter||null; this.viewOrderBy=view.orderBy||null; const lifted=this.liftLegacy(view); Object.assign(this,{status:lifted.status,personFilter:lifted.personFilter,quickFilter:lifted.quickFilter,columnFilter:lifted.columnFilter,viewFilter:lifted.filter}); this.selected?.clear?.(); this.save({op:"updateUserState",boardId:this.board.id}); }
   resetMainView() { this.viewFilter=null; this.viewOrderBy=null; this.serverView=null; this.viewHidden=null; this.viewOrder=null; this.viewWidths=null; this.sortKey="";this.quickFilter="all";this.columnFilter=null;this.query=""; this.status="All"; this.grouped=false; this.groupBy=""; this.personFilter=""; this.sortDirection="desc"; this.activeSavedViewId=null; this.showArchived=false; this.manualSort=Boolean(this.board?.manualOrder); }
   // Deleting a view removes only the view (its settings); records are never touched.
   deleteView(id) { if(!this.canManageView(this.board.savedViews.find((view)=>view.id===this.idOf(id))))return false; this.board.savedViews =this.board.savedViews.filter((view) => view.id !== this.idOf(id)); if(this.activeSavedViewId===this.idOf(id))this.resetMainView(); this.save({op:"updateViews",boardId:this.board.id}); }
@@ -954,7 +958,9 @@ class BoardModel {
   }
   savedSnapshot(v){
     const keys=new Set(this.board.columns.map((c)=>c.key)), widths=v.columnWidths&&typeof v.columnWidths==="object"?Object.entries(v.columnWidths).filter(([k,w])=>keys.has(k)&&Number.isFinite(w)):[];
-    return {status:v.status||"All",query:v.query||"",grouped:Boolean(v.grouped),groupBy:typeof v.groupBy==="string"?v.groupBy:"",personFilter:typeof v.personFilter==="string"?v.personFilter:"",sortDirection:v.sortDirection||"desc",sortKey:v.sortKey||"",quickFilter:v.quickFilter||"all",view:v.view||"table",...(v.filter?{filter:v.filter}:{}),...this.columnFilterSetting(BoardModel.columnFilterFrom(v.columnFilter)),...(v.orderBy?{orderBy:v.orderBy}:{}),
+    // T1: read the way the view opens (older settings as rules), so a view nobody changed never shows as changed.
+    const l=this.liftLegacy(v);
+    return {status:l.status,query:v.query||"",grouped:Boolean(v.grouped),groupBy:typeof v.groupBy==="string"?v.groupBy:"",personFilter:l.personFilter,sortDirection:v.sortDirection||"desc",sortKey:v.sortKey||"",quickFilter:l.quickFilter,view:v.view||"table",...(l.filter?{filter:l.filter}:{}),...this.columnFilterSetting(l.columnFilter),...(v.orderBy?{orderBy:v.orderBy}:{}),
       hiddenColumns:[...new Set(this.hiddenFrom(v))].filter((k)=>keys.has(k)).sort(),
       ...(Array.isArray(v.columnOrder)?{columnOrder:v.columnOrder.filter((k)=>keys.has(k))}:{}),
       ...(widths.length?{columnWidths:Object.fromEntries(widths.sort(([a],[b])=>a.localeCompare(b)))}:{})};
@@ -990,7 +996,7 @@ class BoardModel {
   renameView(id,name){const v=this.board?.savedViews.find((x)=>String(x.id)===String(this.idOf(id)));const clean=String(name||"").trim().slice(0,60);if(!v||!clean||!this.canManageView(v))return false;if(v.name===clean)return true;v.name=clean;this.save({op:"updateViews",boardId:this.board.id});return true;}
   // Saves the open view's configuration into it (shared with the board: a versioned board update, so a colleague's
   // simultaneous change is never silently overwritten).
-  saveActiveView(){const v=this.activeView;if(!v||!this.canManageView(v))return false;const snap=this.viewSnapshot();for(const k of ["visibleColumns","columnOrder","columnWidths","density","showArchived","columnFilter"])delete v[k];Object.assign(v,snap);this.save({op:"updateViews",boardId:this.board.id});return true;}
+  saveActiveView(){const v=this.activeView;if(!v||!this.canManageView(v))return false;const snap=this.viewSnapshot();for(const k of ["visibleColumns","columnOrder","columnWidths","density","showArchived","columnFilter","filter"])delete v[k];Object.assign(v,snap);this.save({op:"updateViews",boardId:this.board.id});return true;}
   // Show or hide every column (Item always stays) — in the open view, or in Main Table for everyone.
   setAllColumnsVisible(visible){
     if(this.activeView){this.viewHidden=visible?[]:this.board.columns.filter((c)=>c.key!=="serial").map((c)=>c.key);return true;}
@@ -1480,6 +1486,134 @@ class BoardModel {
       default: return true;
     }
   }
+  // ---- T1: one filter model. The view's conditions (viewFilter, the server's { op, rules, groups } shape) are the single
+  // state that the toolbar's Filter (quick) and ▾ (advanced) panels, the Person button, the chips and the column header's
+  // Filter… shortcut all read and write. Older settings (status, personFilter, quickFilter mine / due, columnFilter) are read
+  // as rules when a view opens (liftLegacy); a view that is never re-saved keeps them stored exactly as they were. New saves
+  // write `filter`, which every older release already reads, so going back to an older release keeps the same records.
+  static FILTER_LIMITS=Object.freeze({rules:25,groups:10,depth:3,values:100,value:500}); // the server's (domain/record-filter.js)
+  static filterRules(f){return f?[...(f.rules||[]),...(f.groups||[]).flatMap((g)=>BoardModel.filterRules(g))]:[];}
+  static filterLeafCount(f){return BoardModel.filterRules(f).length;}
+  // The first limit the server would refuse, in words a person can act on; "" when the conditions fit.
+  static filterLimitError(f){
+    if(!f)return "";
+    const L=BoardModel.FILTER_LIMITS;let groups=0,deep=false;
+    const walk=(n,depth)=>{const kids=n.groups||[];if(kids.length&&depth>=L.depth)deep=true;groups+=kids.length;kids.forEach((g)=>walk(g,depth+1));};
+    walk(f,0);
+    const rules=BoardModel.filterRules(f);
+    if(rules.length>L.rules)return `A filter can have at most ${L.rules} conditions (this one has ${rules.length}).`;
+    if(groups>L.groups)return `A filter can have at most ${L.groups} groups (this one has ${groups}).`;
+    if(deep)return `Groups can be nested at most ${L.depth} levels deep.`;
+    if(rules.some((r)=>(r.values||[]).length>L.values))return `A condition can list at most ${L.values} values.`;
+    if(rules.some((r)=>(r.values||[]).some((v)=>String(v).length>L.value)))return `A value can be at most ${L.value} characters long.`;
+    return "";
+  }
+  // A node, or null when it has nothing left (an empty filter is no filter).
+  static filterNode(op,rules,groups){const g=(groups||[]).filter(Boolean);return (rules||[]).length||g.length?{op:op==="or"?"or":"and",rules:[...(rules||[])],...(g.length?{groups:g}:{})}:null;}
+  // The column header's Filter… choice as a rule (the same mapping a large board has always sent to the server, with the
+  // checkbox and number comparisons the condition editor uses).
+  static ruleFromColumnFilter(cf){
+    if(!cf||typeof cf.key!=="string"||!cf.key)return null;
+    const v=cf.value, one=[String(Array.isArray(v)?v[0]??"":v??"")];
+    const map={in:["in",(Array.isArray(v)?v:[v]).map(String)],checked:["checked"],unchecked:["unchecked"],contains:["contains",one],equals:["equalsText",one],eq:["eq",one],gt:["gt",one],lt:["lt",one],on:["in",one],before:["before",one],after:["after",one],empty:["empty"],"not-empty":["notEmpty"]}[cf.op];
+    if(!map||(map[1]&&!map[1].length))return null;
+    return {key:cf.key,cmp:map[0],...(map[1]?{values:map[1]}:{})};
+  }
+  // Back the other way, for the column header's dialog (null when the rule is one only the advanced panel can show).
+  static columnFilterFromRule(rule,column){
+    if(!rule||!column)return null;
+    const v=rule.values||[],choice=["status","priority","dropdown","owner","group"].includes(column.type);
+    if(rule.cmp==="in"&&choice)return {key:rule.key,op:"in",value:[...v]};
+    if(rule.cmp==="in"&&column.type==="date"&&v.length===1)return {key:rule.key,op:"on",value:v[0]};
+    const map={checked:"checked",unchecked:"unchecked",contains:"contains",equalsText:"equals",eq:"eq",gt:"gt",lt:"lt",before:"before",after:"after",empty:"empty",notEmpty:"not-empty"};
+    const op=map[rule.cmp];if(!op||v.length>1)return null;
+    return {key:rule.key,op,value:["empty","not-empty","checked","unchecked"].includes(op)?"":String(v[0]??"")};
+  }
+  static isDueRule(r,key){return Boolean(r)&&r.key===key&&r.cmp==="datePreset"&&r.values?.[0]==="nextDays"&&String(r.values?.[1])==="7";}
+  // A view's stored settings read as one filter. Returns { filter, status, personFilter, quickFilter, columnFilter }: what
+  // became rules is reset to its default; what can't be a rule stays as it was (quickFilter "recent": the server filters
+  // updatedAt only from a fixed date). If the lifted filter wouldn't fit the server's limits nothing is lifted.
+  liftLegacy(v){
+    const board=this.board, cols=board?.columns||[], has=(k)=>cols.some((c)=>c.key===k);
+    const status=v?.status||"All", person=typeof v?.personFilter==="string"?v.personFilter:"", quick=v?.quickFilter||"all";
+    const cf=v&&typeof v.columnFilter==="object"&&v.columnFilter?v.columnFilter:BoardModel.columnFilterFrom(v?.columnFilter);
+    const base=v?.filter&&typeof v.filter==="object"?v.filter:null;
+    const asIs={filter:base,status,personFilter:person,quickFilter:quick,columnFilter:cf&&has(cf.key)?cf:null};
+    if(!board)return asIs;
+    const st=cols.find((c)=>c.type==="status"), ow=cols.find((c)=>c.type==="owner"), due=this.dueColumn(board);
+    const extra=[], keep={status:"All",personFilter:"",quickFilter:"all",columnFilter:null};
+    if(status!=="All"){if(st)extra.push({key:st.key,cmp:"in",values:[String(status)]});else keep.status=status;}
+    if(person){if(ow)extra.push({key:ow.key,cmp:"in",values:[person]});else keep.personFilter=person;}
+    if(quick==="mine"&&ow)extra.push({key:ow.key,cmp:"in",values:["@me"]});
+    else if(quick==="due"&&due)extra.push({key:due.key,cmp:"datePreset",values:["nextDays","7"]});
+    else if(quick!=="all")keep.quickFilter=quick;
+    if(cf&&has(cf.key)){const r=BoardModel.ruleFromColumnFilter(cf);if(r)extra.push(r);else keep.columnFilter=cf;} // a deleted column's filter drops out, as before
+    if(!extra.length)return {...keep,filter:base};
+    const filter=!base?{op:"and",rules:extra}:base.op!=="or"?BoardModel.filterNode("and",[...(base.rules||[]),...extra],base.groups):{op:"and",rules:extra,groups:[base]};
+    return BoardModel.filterLimitError(filter)?asIs:{...keep,filter};
+  }
+  // How many conditions are on (the Filter badge): every rule, plus older settings that are still separate. Never a record count.
+  get filterConditionCount(){return BoardModel.filterLeafCount(this.liveViewFilter)+(this.quickFilter!=="all"?1:0)+(this.status!=="All"&&this.statusColumn?1:0)+(this.personFilter&&this.ownerColumn?1:0)+(this.columnFilter?1:0);}
+  get filtersActive(){return Boolean(this.query||this.liveViewFilter||this.status!=="All"||this.quickFilter!=="all"||this.columnFilter||this.personFilter);}
+  // Quick controls edit the top level of an AND list (or a single condition). A top-level OR is shown, never edited, there.
+  get quickEditable(){const f=this.viewFilter;return !f||f.op!=="or"||((f.rules||[]).length+(f.groups||[]).length)<=1;}
+  // The top-level rules (chips) and how many conditions only the advanced panel shows.
+  get quickProjection(){const f=this.liveViewFilter;if(!f)return {rules:[],advanced:0,readOnly:false};if(!this.quickEditable)return {rules:[],advanced:BoardModel.filterLeafCount(f),readOnly:true};const rules=f.rules||[];return {rules,advanced:BoardModel.filterLeafCount(f)-rules.length,readOnly:false};}
+  quickRule(key){const f=this.viewFilter;if(!f||!this.quickEditable||!key)return null;return (f.rules||[]).find((r)=>r.key===key&&r.cmp==="in")||null;}
+  // Sets (or with no values removes) the first top-level `in` rule of a column. Never touches any other condition.
+  setQuickRule(key,values){
+    if(!key||!this.quickEditable)return false;
+    const f=this.viewFilter, rules=[...(f?.rules||[])], i=rules.findIndex((r)=>r.key===key&&r.cmp==="in"), list=[...new Set((values||[]).map(String))];
+    if(list.length){const r={key,cmp:"in",values:list};if(i>=0)rules[i]=r;else rules.push(r);}else if(i>=0)rules.splice(i,1);else return false;
+    const next=BoardModel.filterNode("and",rules,f?.groups);if(BoardModel.filterLimitError(next))return false;
+    this.setViewFilter(next);return true;
+  }
+  // Removes one top-level condition (a chip). Only where the quick controls may edit.
+  removeTopRule(index){
+    const f=this.viewFilter;if(!f||!this.quickEditable)return false;const rules=[...(f.rules||[])];if(!(index>=0&&index<rules.length))return false;
+    rules.splice(index,1);this.setViewFilter(BoardModel.filterNode(f.op,rules,f.groups));return true;
+  }
+  // The status menu's choice: one label, or "All" when there is none (several labels chosen elsewhere: listed, none ticked).
+  get quickStatus(){const st=this.statusColumn;if(this.status!=="All")return this.status;const r=st?this.quickRule(st.key):null;return !r?"All":r.values.join(", ");}
+  setQuickStatus(value){const st=this.statusColumn;if(!st)return false;this.status="All";this.setQuickRule(st.key,value&&value!=="All"?[value]:[]);return true;}
+  // The Person button: the people chosen ("@me" = whoever is viewing), several at once (any of them).
+  get quickPeople(){const ow=this.ownerColumn,r=ow?this.quickRule(ow.key):null,list=[...(r?.values||[])];if(this.personFilter&&ow&&!list.includes(this.personFilter))list.push(this.personFilter);return list;}
+  togglePerson(id){const ow=this.ownerColumn;if(!ow||!id)return false;const now=this.quickPeople,on=now.includes(id);this.personFilter="";return this.setQuickRule(ow.key,on?now.filter((p)=>p!==id):[...now,id]);}
+  clearPeople(){const ow=this.ownerColumn;this.personFilter="";return ow?this.setQuickRule(ow.key,[]):false;}
+  // Show: All records / My records / Due soon / Recently updated (as before), now kept as rules.
+  get quickShow(){
+    if(this.quickFilter!=="all")return this.quickFilter;
+    const f=this.viewFilter, top=this.quickEditable?(f?.rules||[]):[], ow=this.ownerColumn, due=this.dueColumn();
+    if(ow&&top.some((r)=>r.key===ow.key&&r.cmp==="in"&&r.values?.length===1&&r.values[0]==="@me"))return "mine";
+    if(due&&top.some((r)=>BoardModel.isDueRule(r,due.key)))return "due";
+    return "all";
+  }
+  setQuickShow(value){
+    if(!this.quickEditable)return false;
+    const ow=this.ownerColumn, due=this.dueColumn(), f=this.viewFilter;
+    let rules=(f?.rules||[]).filter((r)=>!(ow&&r.key===ow.key&&r.cmp==="in"&&r.values?.length===1&&r.values[0]==="@me")&&!(due&&BoardModel.isDueRule(r,due.key)));
+    this.quickFilter="all";
+    if(value==="mine"&&ow){const i=rules.findIndex((r)=>r.key===ow.key&&r.cmp==="in"),r={key:ow.key,cmp:"in",values:["@me"]};rules=[...rules];if(i>=0)rules[i]=r;else rules.push(r);}
+    else if(value==="due"&&due)rules=[...rules,{key:due.key,cmp:"datePreset",values:["nextDays","7"]}];
+    else if(value==="recent")this.quickFilter="recent";
+    this.setViewFilter(BoardModel.filterNode(f?.op,rules,f?.groups));return true;
+  }
+  // Clear all: every condition (a saved view's own too: Revert brings them back); the search text stays.
+  clearAllFilters(){this.setViewFilter(null);this.quickFilter="all";this.status="All";this.personFilter="";this.columnFilter=null;}
+  // The column header's Filter…: that column's condition in the same filter. It replaces the column's first top-level
+  // condition; under a top-level OR the whole OR becomes a group beside it, so nothing is lost. Returns "" or why it can't.
+  columnRule(key){const f=this.viewFilter;if(!f||!this.quickEditable)return null;return (f.rules||[]).find((r)=>r.key===key)||null;}
+  setColumnRule(key,rule){
+    const f=this.viewFilter;let next;
+    if(!f)next=rule?{op:"and",rules:[rule]}:null;
+    else if(this.quickEditable){const rules=[...(f.rules||[])],i=rules.findIndex((r)=>r.key===key);if(rule){if(i>=0)rules[i]=rule;else rules.push(rule);}else if(i>=0)rules.splice(i,1);next=BoardModel.filterNode("and",rules,f.groups);}
+    else next=rule?{op:"and",rules:[rule],groups:[f]}:f;
+    const error=BoardModel.filterLimitError(next);if(error)return error;
+    if(this.columnFilter?.key===key)this.columnFilter=null;
+    this.setViewFilter(next);return "";
+  }
+  // A column is filtered when any condition names it (the header's filter mark and the column menu's "Active").
+  isColumnFiltered(key){return this.columnFilter?.key===key||BoardModel.filterRules(this.liveViewFilter).some((r)=>r.key===key);}
   // Drag-to-reorder: only columns[] order changes; the primary column always stays first.
   moveColumnTo(key,targetKey,position="before"){
     if(this.activeView){const order=this.orderedColumns.map((c)=>c.key),from=order.indexOf(key),target=order.indexOf(targetKey);if(key==="serial"||from<0||target<0||key===targetKey)return false;let to=target+(position==="after"?1:0);if(from<to)to-=1;to=Math.max(1,to);if(to===from)return false;order.splice(to,0,...order.splice(from,1));this.viewOrder=order;return true;}

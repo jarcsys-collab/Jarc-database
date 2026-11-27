@@ -445,7 +445,7 @@ class AppController {
     // edited. Record changes keep the in-place cell updates below.
     if (summary.boardConfig?.has(board.id) || summary.boardConfig?.has(String(board.id))) { this.refreshWhenIdle(); return; }
     const here = (r) => String(r.boardId) === String(board.id);
-    const filtered = Boolean(this.model.query || this.model.status !== "All" || this.model.columnFilter || this.model.sortKey || this.model.grouped || this.model.quickFilter !== "all" || this.model.showArchived || this.model.currentView !== "table");
+    const filtered = Boolean(this.model.filtersActive || this.model.query || this.model.status !== "All" || this.model.columnFilter || this.model.sortKey || this.model.grouped || this.model.quickFilter !== "all" || this.model.showArchived || this.model.currentView !== "table");
     let region = summary.boards.has(board.id) || summary.boards.has(String(board.id)) || summary.removed.some(here) || summary.records.some((r) => here(r) && (r.isNew || r.order));
     for (const r of summary.records.filter(here)) {
       if (r.isNew || r.order) continue;
@@ -793,7 +793,7 @@ class AppController {
     if ((action.startsWith("appearance-") || (["icon-picker", "icon-tab", "icon-choose"].includes(action))) && this.appearance) { if (target.tagName !== "INPUT") this.appearance.onAction(action, target); return; }
     if ((action.startsWith("group-") || action.startsWith("toolbar-")) && this.groupActions) { this.lastTrigger = target; this.groupActions.onAction(action, target); return; }
     if (action.startsWith("xl-import-")) { if (target.tagName === "INPUT" && target.type !== "checkbox") return; if (this.imports?.enabled) this.imports.onAction(action, target); return; }
-    if (action.startsWith("form-") && !["form-design-form", "form-fill-form"].includes(action)) { if (action === "form-menu") this.lastTrigger = target; if (this.model.features?.nativeForms) this.forms?.onAction(action, target); return; } // the menu is placed under its button (enhanceOverlay)
+    if (action.startsWith("form-") && !["form-design-form", "form-fill-form"].includes(action)) { if (action === "form-menu") this.lastTrigger = target.closest(".view-overflow") ? (this.root.querySelector(".board-tools [data-action=view-overflow]") || target) : target; if (this.model.features?.nativeForms) this.forms?.onAction(action, target); return; } // the menu is placed under its button (enhanceOverlay)
     if (action.startsWith("comment-") && this.comments && action !== "comment-input") { this.comments.onAction(action, target); return; }
     if (action.startsWith("cc-") && this.command) { if (target.tagName !== "SELECT" && target.tagName !== "INPUT") this.command.onAction(action, target); return; }
     if (action === "drawer-tab") { this.view.selectDrawerTab(target.dataset.tab); if (target.dataset.tab === "updates") document.querySelector('#overlay-root textarea[data-role="new"]')?.focus(); return; }
@@ -813,7 +813,24 @@ class AppController {
     if(action==="load-more-records"){this.model.ensureBoardRecords(this.model.board?.id,{more:true});return;}
     if(action==="view-load-more"){this.model.loadServerPage(null);return;}
     if(action==="view-retry"){this.model.serverView=null;this.update();return;}
-    if(action==="view-filter"){this.view.closeOverlay();this.filterDraft=JSON.parse(JSON.stringify(this.model.viewFilter||{op:"and",rules:[]}));this.view.showViewFilter(this.model,this.filterDraft);return;}
+    // T1: the advanced conditions open as a panel anchored to the toolbar's Filter ▾ (or the button that asked for them: the
+    // view note's Edit conditions). From inside another panel (quick filters, a chip) it anchors to the ▾.
+    if(action==="view-filter"){
+      const toggle=this.root.querySelector(".board-tools [data-action=view-filter]"),anchor=target.closest?.("#overlay-root")||!target.isConnected?toggle:target;
+      this.view.closeOverlay();this.filterDraft=JSON.parse(JSON.stringify(this.model.viewFilter||{op:"and",rules:[]}));this.view.showViewFilter(this.model,this.filterDraft,{anchor});
+      const root=this.root.querySelector("#overlay-root");if(root)root.dataset.open="view-filter";toggle?.setAttribute("aria-expanded","true");return;
+    }
+    if(action==="view-filter-clear"){this.readFilterDraft();this.filterDraft={op:this.filterDraft?.op==="or"?"or":"and",rules:[]};this.view.showViewFilter(this.model,this.filterDraft);return;}
+    // Apply (and then save, or switch to the quick filters): the same checks as the Apply button.
+    if(action==="view-filter-save"||action==="view-filter-quick"){
+      this.readFilterDraft();const done=this.finishFilterDraft();
+      if(done.error){this.view.showViewFilter(this.model,this.filterDraft,{error:done.error});return;}
+      this.model.setViewFilter(done.filter);this.view.closeOverlay();this.update();
+      if(action==="view-filter-save"){if(this.model.viewChanged&&this.model.saveActiveView())this.view.toast("View saved");return;}
+      const button=this.root.querySelector('.board-tools [data-action="toolbar-menu"][data-menu="filter"]');
+      if(button){this.lastTrigger=button;this.togglePanel("toolbar-filter",()=>this.view.showToolbarMenu(this.model,"filter"));}
+      return;
+    }
     if(["view-filter-add","view-filter-remove","view-filter-add-group","view-filter-remove-group"].includes(action)){
       this.readFilterDraft();
       const path=(target.dataset.path||"r").split(".").slice(1).map(Number),at=(p)=>p.reduce((n,i)=>n?.groups?.[i],this.filterDraft),node=at(path);
@@ -830,7 +847,17 @@ class AppController {
     if(action==="home-create-record"||action==="home-import"){this.chooseBoardAction(action==="home-import"?"import":"record");return;}
     if(action==="choose-board-action"){this.model.openBoard(target.dataset.id,target.dataset.workspace);this.update();target.dataset.mode==="import"?this.view.showImport(this.model):this.view.showRecordForm(this.model);return;}
     if(action==="favorite-board"){this.view.closeOverlay();this.model.toggleFavorite(target.dataset.id);this.update();return;}
-    if(action==="remove-filter"){this.model[target.dataset.key]=target.dataset.key==="status"?"All":target.dataset.key==="quickFilter"?"all":"";this.update();return;}
+    // A chip: one condition of the filter (T1), or an older separate setting. Inside the quick panel the panel stays open.
+    if(action==="remove-filter"){
+      const key=target.dataset.key,inPanel=Boolean(target.closest?.("#overlay-root .quick-filter-panel"));
+      if(key==="rule")this.model.removeTopRule(Number(target.dataset.index));
+      else if(key==="columnFilter")this.model.columnFilter=null;
+      else this.model[key]=key==="status"?"All":key==="quickFilter"?"all":"";
+      this.model.selected?.clear?.();this.update();
+      if(inPanel){this.lastTrigger=this.root.querySelector('.board-tools [data-action="toolbar-menu"][data-menu="filter"]')||this.lastTrigger;this.view.showToolbarMenu(this.model,"filter");}
+      return;
+    }
+    if(action==="clear-all-filters"){this.model.clearAllFilters();this.model.query="";this.model.selected?.clear?.();this.update();return;}
     if(action==="archive-workspace"){this.model.archiveWorkspace(target.dataset.id,target.dataset.archived==="1");this.update();this.view.showSettings(this.model,"workspace");return;}
     if(action==="restore-backup"){const backup=this.pendingBackup;this.runBusy(target,()=>{this.model.restoreBackup(backup);},()=>{this.pendingBackup=null;this.update();this.view.toast("Backup restored",true);});return;}
     if(action==="move-record-board"){this.view.overlay(`<div class="modal small-modal"><div class="modal-head"><h2>Move record to…</h2>${this.view.closeButton()}</div><p>Existing field values and missing columns will be preserved.</p><div class="choice-list">${this.model.workspaces.filter(w=>!w.archived).flatMap(w=>w.boards.filter(b=>!b.archived&&b.id!==this.model.board.id).map(b=>`<button data-action="confirm-move-record" data-id="${this.view.attr(target.dataset.id)}" data-board="${this.view.attr(b.id)}">${this.view.escape(w.name)} / ${this.view.escape(b.name)}</button>`)).join("")||"<p>Create another board first.</p>"}</div></div>`);return;}
@@ -972,7 +999,7 @@ class AppController {
     if (action === "sort-column") { this.applySort(target.dataset.key,target.dataset.direction); return; }
     if (action === "clear-sort") { this.applySort("","desc"); return; }
     if (action === "filter-column") { this.view.showColumnFilter(this.model,target.dataset.key); return; }
-    if (action === "clear-column-filter") { this.model.columnFilter=null; this.view.closeOverlay(); this.update(); return; }
+    if (action === "clear-column-filter") { const key=target.dataset.key||this.model.columnFilter?.key; if(this.model.columnFilter?.key===key)this.model.columnFilter=null; else if(key)this.model.setColumnRule(key,null); this.view.closeOverlay(); this.update(); return; }
     if (action === "move-column-menu") { const moved=this.model.moveColumn(target.dataset.key,target.dataset.direction); this.view.closeOverlay(); this.update(); if(moved){this.view.toast("Column moved",true);this.root.querySelector(`[data-action="column-menu"][data-key="${CSS.escape(target.dataset.key)}"]`)?.focus();} return; }
     if (action === "show-column" || action === "show-all-columns") { const keys=action==="show-column"?[target.dataset.key]:this.model.board.columns.filter((c)=>!this.model.columnShown(c)).map((c)=>c.key); if(this.model.activeView)keys.forEach((key)=>this.model.setColumnVisible(key,true)); else this.model.updateColumnConfig(Object.fromEntries(keys.map((key)=>[key,{visible:true}]))); this.update(); this.view.showColumnManager(this.model); this.markPanel("columns"); this.view.toast(keys.length===1?"Column shown":`${keys.length} columns shown`,true); return; }
     if (action === "column-menu") this.togglePanel(`column-menu-${target.dataset.key}`,()=>this.view.showColumnMenu(this.model,target.dataset.key));
@@ -1234,6 +1261,8 @@ class AppController {
     };
     const clean=(n)=>{const rules=(n.rules||[]).map(check).filter(Boolean),groups=(n.groups||[]).map(clean).filter(Boolean);return rules.length||groups.length?{op:n.op,rules,...(groups.length?{groups}:{})}:null;};
     const filter=clean(this.filterDraft);
+    // T1: the server's limits (25 conditions, 10 groups, 3 levels, 100 values), checked here first.
+    error||=BoardModel.filterLimitError(filter);
     return error?{error}:{filter};
   }
   onChange(event) {
@@ -1272,9 +1301,9 @@ class AppController {
     const action=event.target.dataset.action;
     if(action==="login-theme"){this.model.updateSetting("theme",event.target.value);this.view.applyDisplay(this.model);return;}
     if(action==="home-sort"){this.model.updateSetting("homeSort",event.target.value);this.update();return;}
-    if(action==="quick-view"){this.model.quickFilter=event.target.value;this.model.showArchived=false;this.update();return;}
+    if(action==="quick-view"){this.model.setQuickShow(event.target.value);this.model.showArchived=false;this.update();return;}
     if(action==="import-mapping"){const data=Object.fromEntries(new FormData(event.target.form));this.view.showImportPreview(this.model,this.pendingImport,data);return;}
-    if (action === "filter") { this.model.status=event.target.value; this.update(); }
+    if (action === "filter") { this.model.setQuickStatus(event.target.value); this.update(); }
     if (action === "select") return; // handled on click (Shift-click selects a range)
     if (action === "select-all") { const on=event.target.checked; const apply=()=>{this.model.visibleRows.forEach((row)=>on?this.model.selected.add(row.id):this.model.selected.delete(row.id)); this.update();}; if(on)this.withWholeView(apply); else apply(); }
     if (action === "density") { this.model.updateSetting("density",event.target.checked?"compact":"comfortable"); document.documentElement.dataset.density=this.model.settings.density; }
@@ -1327,12 +1356,13 @@ class AppController {
     if (action === "column-filter-form") {
       const form=event.target, key=data.key, op=data.op, noValue=["empty","not-empty","checked","unchecked"].includes(op);
       const value=op==="in"?new FormData(form).getAll("value"):String(data.value??"").trim();
-      if(op==="in"&&!value.length)this.model.columnFilter=null;
+      // T1: the column's condition in the board's one filter (saved with a view as part of `filter`).
+      let error="";
+      if(op==="in"&&!value.length)error=this.model.setColumnRule(key,null);
       else if(!noValue&&value===""){form.querySelector('[name="value"]')?.focus();this.view.toast("Enter a value to filter by");return;}
-      // Kept with a saved view as one setting, which the server limits in length.
-      else if(BoardModel.columnFilterText({key,op,value}).length>BoardModel.COLUMN_FILTER_MAX){this.view.toast("Too many values to keep with a view: choose fewer");return;}
-      else this.model.columnFilter={key,op,value:noValue?"":value};
-      this.view.closeOverlay(); this.update(); return;
+      else{const rule=BoardModel.ruleFromColumnFilter({key,op,value:noValue?"":value});if(!rule){this.view.toast("This filter can't be used");return;}error=this.model.setColumnRule(key,rule);}
+      if(error){this.view.toast(error);return;}
+      this.model.selected?.clear?.();this.view.closeOverlay(); this.update(); return;
     }
     if (action === "create-column-form") { let column; this.runBusy(event.submitter,()=>{const [via,source]=String(data.mirrorPair||"").split("|");column=this.model.addColumn({label:data.label,type:data.type,options:data.options||"",multiple:data.multiple==="on",link:data.linkBoard?{boardId:data.linkBoard}:null,mirror:via&&source?{via,column:source,show:data.mirrorShow||"list"}:null});if(column&&data.insertAfter)this.placeNewColumn(column,data.insertAfter);return column?undefined:false;},()=>{this.view.closeOverlay();this.update();this.view.columnPicker?.remember(this.model,data.type);this.root.querySelector(`th[data-column-key="${CSS.escape(column.key)}"]`)?.scrollIntoView({block:"nearest",inline:"nearest"});this.view.toast(`${column.label} column added`,true);}); }
     // The settings panel's details (ColumnSettings.js): only what changed is sent (name and description in one save, the

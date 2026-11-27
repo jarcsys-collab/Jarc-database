@@ -55,7 +55,7 @@ class ColumnMenu {
     const perm = ColumnMenu.permissions(model), scope = ColumnMenu.viewScope(model), inView = Boolean(model.activeView);
     const primary = c.key === "serial", optionable = ["status", "dropdown", "priority"].includes(c.type);
     const order = model.orderedColumns || model.board.columns, index = order.indexOf(c), firstMovable = index <= 1, lastColumn = index === order.length - 1;
-    const sortedHere = model.sortKey === c.key && !model.manualSort, filteredHere = model.columnFilter?.key === c.key, groupedHere = model.groupBy === c.key;
+    const sortedHere = model.sortKey === c.key && !model.manualSort, filteredHere = model.isColumnFiltered ? model.isColumnFiltered(c.key) : model.columnFilter?.key === c.key, groupedHere = model.groupBy === c.key;
     const groupable = (model.groupByColumns || []).some((g) => g.key === c.key) && this.can(c, "group");
     const reason = (text) => `<small class="menu-reason">${text}</small>`;
     const item = (action, ic, label, extra = "") => `<button role="menuitem" data-action="${action}" data-key="${v.attr(c.key)}" ${extra}>${v.iconHtml(ic)} <span class="menu-label">${label}</span></button>`;

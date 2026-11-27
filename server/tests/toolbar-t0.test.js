@@ -41,62 +41,74 @@ const stateOf = (window, view) => plain(window.ResourceApiAdapter.viewState(view
 const stored = (window, view) => viewState(stateOf(window, view), 0);
 const reloaded = (state, view) => ({ ...plain(state), id: view.id, name: view.name });
 
-describe("T0: column-header filters are saved with views", () => {
-  test("setting one marks the view changed; Save keeps it; reopening the view (or a reload) restores it", async () => {
+// T1 (one filter model): the column header's Filter… now writes a condition into the board's one filter (`filter`), so
+// "Save to this view" stores it with the view's other conditions. A view saved by T0 (the flat `columnFilter` text setting)
+// still opens with the same records: the setting is read as a rule, and is kept, unchanged, until the view is saved again.
+const colFilter = (m, f) => m.setColumnRule(f.key, m.constructor.ruleFromColumnFilter(f));
+describe("T0 → T1: column-header filters are saved with views", () => {
+  test("setting one marks the view changed; Save keeps it (in filter); reopening the view (or a reload) restores it", async () => {
     const { window } = loadBrowser();
     const m = await boardModel(window);
     const view = m.createView("Done work");
-    assert.equal(m.columnFilter, null);
     assert.equal(m.viewChanged, false);
-    m.columnFilter = { key: "status", op: "in", value: ["Done"] };
+    assert.equal(colFilter(m, { key: "status", op: "in", value: ["Done"] }), "");
     assert.equal(m.viewChanged, true, "Save to this view is offered");
+    assert.equal(m.isColumnFiltered("status"), true, "the header shows the column as filtered");
     assert.equal(m.visibleRows.length, 2);
     assert.equal(m.saveActiveView(), true);
     assert.equal(m.viewChanged, false);
-    assert.equal(typeof view.columnFilter, "string", "kept as one flat text setting");
+    assert.equal("columnFilter" in view, false, "no separate setting any more");
     const state = stored(window, view);
-    assert.deepEqual(JSON.parse(state.columnFilter), { key: "status", op: "in", value: ["Done"] }, "the server accepts and keeps it");
+    assert.deepEqual(state.filter, { op: "and", rules: [{ key: "status", cmp: "in", values: ["Done"] }] }, "the server accepts and keeps it");
     m.openMainTable();
-    assert.equal(m.columnFilter, null, "Main Table has no column filter");
+    assert.equal(m.viewFilter, null, "Main Table has no column filter");
     assert.equal(m.visibleRows.length, 5);
     m.applyView(view.id);
-    assert.deepEqual(plain(m.columnFilter), { key: "status", op: "in", value: ["Done"] });
     assert.equal(m.visibleRows.length, 2);
     assert.equal(m.viewChanged, false);
     // A reload: the board comes back from the server as { ...state, id, name }.
     const fresh = await boardModel(loadBrowser().window);
     fresh.board.savedViews = [reloaded(state, view)];
     fresh.applyView(view.id);
-    assert.deepEqual(plain(fresh.columnFilter), { key: "status", op: "in", value: ["Done"] });
     assert.equal(fresh.visibleRows.length, 2);
     assert.equal(fresh.viewChanged, false);
-    // Changing it or clearing it marks the view changed again; saving a cleared filter removes the setting.
-    fresh.columnFilter = { key: "notes", op: "contains", value: "north" };
+    // Changing it or clearing it marks the view changed again; saving a cleared filter removes the conditions.
+    colFilter(fresh, { key: "notes", op: "contains", value: "north" });
     assert.equal(fresh.viewChanged, true);
-    fresh.columnFilter = null;
+    fresh.setColumnRule("status", null); fresh.setColumnRule("notes", null);
+    assert.equal(fresh.viewFilter, null);
     assert.equal(fresh.viewChanged, true);
     fresh.saveActiveView();
-    assert.equal("columnFilter" in fresh.activeView, false);
-    assert.equal("columnFilter" in stored(window, fresh.activeView), false);
+    assert.equal("filter" in fresh.activeView, false);
+    assert.equal("filter" in stored(window, fresh.activeView), false);
     assert.equal(fresh.viewChanged, false);
   });
 
-  test("every column-filter operator round-trips; duplicates keep it; a deleted column's filter drops out", async () => {
+  test("every T0 column-filter operator opens with the same records as T0 showed; saved again it round-trips; duplicates keep it; a deleted column's condition drops out", async () => {
     const { window } = loadBrowser();
     const m = await boardModel(window);
+    m.board.records[0].received = "2026-11-01"; m.board.records[2].received = "2026-11-02"; m.board.records[3].received = "2026-11-05";
     const view = m.createView("Ops");
-    for (const f of [{ key: "status", op: "in", value: ["Done", "Stuck"] }, { key: "notes", op: "contains", value: "north" }, { key: "notes", op: "equals", value: "south site" }, { key: "received", op: "on", value: "2026-11-02" }, { key: "received", op: "before", value: "2026-11-02" }, { key: "notes", op: "empty", value: "" }, { key: "notes", op: "not-empty", value: "" }]) {
-      m.applyView(view.id); m.columnFilter = f; const before = plain(m.visibleRows.map((r) => r.id));
+    for (const f of [{ key: "status", op: "in", value: ["Done", "Stuck"] }, { key: "notes", op: "contains", value: "north" }, { key: "notes", op: "equals", value: "south site" }, { key: "received", op: "on", value: "2026-11-02" }, { key: "received", op: "before", value: "2026-11-02" }, { key: "received", op: "after", value: "2026-11-02" }, { key: "notes", op: "empty", value: "" }, { key: "notes", op: "not-empty", value: "" }]) {
+      // What T0 showed: its own column filter (still supported as a live setting).
+      m.openMainTable(); m.columnFilter = f; const t0 = plain(m.visibleRows.map((r) => r.id)); m.columnFilter = null;
+      // A view T0 saved: the flat text setting.
+      view.columnFilter = window.BoardModel.columnFilterText(f); delete view.filter;
+      m.applyView(view.id);
+      assert.equal(m.columnFilter, null, `${f.op}: read as a rule`);
+      assert.deepEqual(plain(m.visibleRows.map((r) => r.id)), t0, `${f.op}: the same records as T0`);
+      assert.equal(m.viewChanged, false, `${f.op}: not shown as changed`);
+      assert.equal(view.columnFilter, window.BoardModel.columnFilterText(f), `${f.op}: kept as stored until saved`);
       m.saveActiveView(); m.applyView(view.id);
-      assert.deepEqual(plain(m.columnFilter), f, f.op);
-      assert.deepEqual(plain(m.visibleRows.map((r) => r.id)), before, `${f.op}: the same records`);
-      assert.deepEqual(JSON.parse(stored(window, view).columnFilter), f);
+      assert.equal("columnFilter" in view, false);
+      assert.deepEqual(plain(stored(window, view).filter.rules), [plain(window.BoardModel.ruleFromColumnFilter(f))]);
+      assert.deepEqual(plain(m.visibleRows.map((r) => r.id)), t0, `${f.op}: the same records after saving`);
     }
     const copy = m.duplicateView(view.id);
-    assert.deepEqual(plain(m.columnFilter), { key: "notes", op: "not-empty", value: "" }, "a duplicate opens with it");
+    assert.deepEqual(plain(m.viewFilter), { op: "and", rules: [{ key: "notes", cmp: "notEmpty" }] }, "a duplicate opens with it");
     assert.equal(m.activeView, copy);
     m.board.columns = m.board.columns.filter((c) => c.key !== "notes");
-    assert.equal(m.viewChanged, false, "a filter on a deleted column is neither saved nor a change");
+    assert.equal(m.viewChanged, false, "a condition on a deleted column is neither applied nor a change");
     assert.equal(m.visibleRows.length, 5);
   });
 
@@ -110,29 +122,35 @@ describe("T0: column-header filters are saved with views", () => {
     assert.equal(m.viewChanged, false);
     assert.deepEqual(plain(m.visibleRows.map((r) => r.serial)), ["JOB-100", "JOB-101"]);
     assert.equal("columnFilter" in m.viewSnapshot(), false);
+    assert.deepEqual(plain(m.viewFilter), { op: "and", rules: [{ key: "status", cmp: "in", values: ["Done"] }] }, "the status setting is read as a rule");
+    assert.equal(m.board.savedViews[0].status, "Done", "and kept, unchanged, in the stored view");
     for (const bad of ["{", "null", '"text"', JSON.stringify({ key: "status", op: "regex", value: "x" }), JSON.stringify({ key: "status", op: "in", value: [{ $gt: "" }] }), JSON.stringify({ key: "", op: "empty", value: "" }), 42]) {
       m.board.savedViews = [{ id: 2, name: "Bad", view: "table", columnFilter: bad }];
       m.applyView(2);
       assert.equal(m.columnFilter, null, String(bad));
+      assert.equal(m.viewFilter, null, String(bad));
       assert.equal(m.visibleRows.length, 5);
     }
   });
 
-  test("a filter too long for one view setting is refused before it is applied", async () => {
+  test("a column filter beyond the server's limits (100 values) is refused before it is applied", async () => {
     const { window } = loadBrowser();
-    const many = Array.from({ length: 80 }, (_, i) => `A long status label ${i}`);
-    assert.ok(window.BoardModel.columnFilterText({ key: "status", op: "in", value: many }).length > window.BoardModel.COLUMN_FILTER_MAX);
-    assert.throws(() => viewState({ columnFilter: window.BoardModel.columnFilterText({ key: "status", op: "in", value: many }) }, 0), /too long/, "the server's limit the browser mirrors");
+    const m = await boardModel(window);
+    const many = Array.from({ length: 101 }, (_, i) => `Label ${i}`);
+    assert.match(colFilter(m, { key: "status", op: "in", value: many }), /at most 100 values/);
+    assert.ok(!m.viewFilter, "nothing applied");
+    assert.equal(colFilter(m, { key: "status", op: "in", value: many.slice(0, 100) }), "");
     const src = fs.readFileSync(path.join(ASSETS, "AppController.js"), "utf8");
-    assert.match(src, /columnFilterText\(\{key,op,value\}\)\.length>BoardModel\.COLUMN_FILTER_MAX/);
+    assert.match(src, /error=this\.model\.setColumnRule\(key,rule\)/, "the column-filter dialog writes the one filter");
   });
 
   const sources = rollbackSources();
-  test(`rollback: ${ROLLBACK_REF} opens a T0 view as it did before, and keeps the setting when it saves it`, { skip: sources ? false : `git can't read ${ROLLBACK_REF}` }, async () => {
+  test(`rollback: ${ROLLBACK_REF} opens a view saved by T1 with the same records, and keeps its conditions when it saves it`, { skip: sources ? false : `git can't read ${ROLLBACK_REF}` }, async () => {
     const now = loadBrowser().window;
     const m = await boardModel(now);
     const view = m.createView("Done work");
-    m.status = "Done"; m.columnFilter = { key: "notes", op: "contains", value: "south" };
+    m.setQuickStatus("Done"); colFilter(m, { key: "notes", op: "contains", value: "south" });
+    assert.deepEqual(plain(m.visibleRows.map((r) => r.serial)), ["JOB-100"]);
     m.saveActiveView();
     const state = stored(now, view);
     const oldWindow = loadModelFrom(sources);
@@ -140,21 +158,19 @@ describe("T0: column-header filters are saved with views", () => {
     const old = await boardModel(oldWindow);
     old.board.savedViews = [reloaded(state, view)];
     old.applyView(view.id);
-    assert.equal(old.columnFilter, null, "the older release ignores the setting");
-    assert.deepEqual(plain(old.visibleRows.map((r) => r.serial)), ["JOB-100", "JOB-101"], "and shows the view's other filters as before");
+    assert.deepEqual(plain(old.visibleRows.map((r) => r.serial)), ["JOB-100"], "the older release shows the same records (it reads `filter`)");
     assert.equal(old.viewChanged, false, "the view isn't shown as changed");
-    // Saving there (a sort change) keeps the setting, and the server still accepts the state.
+    // Saving there (a sort change) keeps the conditions, and the server still accepts the state.
     old.sortKey = "serial"; old.sortDirection = "asc";
     assert.equal(old.viewChanged, true);
     old.saveActiveView();
     const again = stored(oldWindow, old.activeView);
-    assert.equal(again.columnFilter, state.columnFilter);
+    assert.deepEqual(again.filter, state.filter);
     assert.equal(again.sortKey, "serial");
-    // Back on this release: the filter is there again.
+    // Back on this release: the same.
     const back = await boardModel(loadBrowser().window);
     back.board.savedViews = [reloaded(again, view)];
     back.applyView(view.id);
-    assert.deepEqual(plain(back.columnFilter), { key: "notes", op: "contains", value: "south" });
     assert.deepEqual(plain(back.visibleRows.map((r) => r.serial)), ["JOB-100"]);
     assert.equal(back.viewChanged, false);
   });

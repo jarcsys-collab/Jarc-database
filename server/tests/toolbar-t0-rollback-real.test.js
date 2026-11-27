@@ -107,7 +107,7 @@ describe("T0 rollback on the real older releases (headless browser)", { skip: BR
       let issuer, viewId, boardId, oldDir;
       before(async () => { issuer = await createTokenIssuer(); oldDir = path.join(sourceFor(ref, i), "server"); });
 
-      test(`1. T0 saves a view with a column-header filter (real UI)`, async () => {
+      test(`1. a view saved by T0 (columnFilter setting) opens filtered on this release`, async () => {
         const s = await serve(THIS, { fake, issuer, port });
         try {
           await signIn();
@@ -117,19 +117,16 @@ describe("T0 rollback on the real older releases (headless browser)", { skip: BR
           const records = Array.from({ length: 6 }, (_, n) => ({ values: { serial: `Job ${n + 1}`, state: n % 2 ? "Open" : "Done", notes: n < 2 ? "north yard" : "south yard" } }));
           assert.equal((await api("POST", `/boards/${board.id}/records/batch`, { records })).status, 201);
           board = (await api("GET", `/boards/${board.id}`)).body.board;
-          const patched = await api("PATCH", `/boards/${board.id}`, { expectedVersion: board.version, savedViews: [{ name: "Yard work", state: { view: "table", filter: DONE_ONLY } }] });
+          // T1: this release saves column-header filters in `filter` (toolbar-t1-rollback-real.test.js covers that path). Here
+          // the view is stored exactly as T0 saved it (its flat columnFilter setting), and this release opens it filtered.
+          const patched = await api("PATCH", `/boards/${board.id}`, { expectedVersion: board.version, savedViews: [{ name: "Yard work", state: { view: "table", filter: DONE_ONLY, columnFilter: JSON.stringify(COLUMN_FILTER) } }] });
           assert.equal(patched.status, 200, JSON.stringify(patched.body).slice(0, 300));
           viewId = patched.body.board.savedViews[0].id;
           await openBoard(6);
-          await openView("Yard work", 3);
-          await b.evaluate("document.querySelector('th[data-column-key=notes] [data-action=column-menu]').click()"); await sleep(150);
-          assert.equal(await click("[data-action=filter-column][data-key=notes]"), true, "Filter… in the column menu");
-          assert.ok(await b.waitFor("!!document.querySelector('form[data-action=column-filter-form]')", 3000));
-          await b.evaluate("(() => { const f = document.querySelector('form[data-action=column-filter-form]'); f.querySelector('[name=op]').value = 'contains'; f.querySelector('[name=value]').value = 'north'; f.requestSubmit(); })()");
-          assert.ok(await b.waitFor("document.querySelectorAll('tr[data-record-context]').length === 1", 5000), "Done AND north: Job 1");
-          assert.ok(await b.waitFor("!!document.querySelector('[data-action=save-active-view]')", 3000));
-          await click("[data-action=save-active-view]");
-          const v = await waitStored(s.db, viewId, (x) => x.state?.columnFilter, "T0 stored the column filter");
+          await openView("Yard work", 1);
+          assert.deepEqual(await rowNames(), ["Job 1"], "Done AND north: Job 1");
+          assert.equal(await b.evaluate("!!document.querySelector('[data-action=save-active-view]')"), false, "opens unchanged");
+          const v = await storedView(s.db, viewId);
           assert.deepEqual(JSON.parse(v.state.columnFilter), COLUMN_FILTER);
         } finally { await s.close(); }
       });
