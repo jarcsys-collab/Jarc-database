@@ -70,13 +70,22 @@ async function serverStatus() {
     return out;
   } catch { return null; }
 }
-let mongodPid = null;
+// mongod's CPU time (Windows): one long-lived PowerShell answering on stdin (a fresh powershell per sample costs seconds).
+let ps = null, psBuf = "";
+const psWaits = [];
 function mongodCpuMs() {
-  if (process.platform !== "win32") return null;
-  try {
-    if (!mongodPid) mongodPid = Number(execFileSync("powershell", ["-NoProfile", "-Command", "(Get-Process mongod | Select-Object -First 1).Id"], { encoding: "utf8" }).trim());
-    return Number(execFileSync("powershell", ["-NoProfile", "-Command", `(Get-Process -Id ${mongodPid}).TotalProcessorTime.TotalMilliseconds`], { encoding: "utf8" }).trim());
-  } catch { return null; }
+  if (process.platform !== "win32") return Promise.resolve(null);
+  if (!ps) {
+    ps = spawn("powershell", ["-NoProfile", "-NoLogo", "-Command", "-"], { stdio: ["pipe", "pipe", "ignore"] });
+    ps.stdout.on("data", (d) => { psBuf += d; let i; while ((i = psBuf.indexOf("\n")) >= 0) { const line = psBuf.slice(0, i).trim(); psBuf = psBuf.slice(i + 1); if (line && psWaits.length) psWaits.shift()(line); } });
+    ps.on("error", () => { ps = null; });
+  }
+  return new Promise((resolve) => {
+    const done = (line) => resolve(Number.isFinite(Number(line)) ? Number(line) : null);
+    psWaits.push(done);
+    ps.stdin.write("[Console]::Out.WriteLine((Get-Process mongod | Select-Object -First 1).TotalProcessorTime.TotalMilliseconds)\n");
+    setTimeout(() => { const i = psWaits.indexOf(done); if (i >= 0) { psWaits.splice(i, 1); resolve(null); } }, 5000);
+  });
 }
 
 // ---- HTTP
@@ -140,7 +149,7 @@ async function seed(s) {
 }
 // Record versions move during a run: re-read them at the start of every server process (cheap, outside the timings).
 async function refreshVersions(s, data) {
-  const load = async (boardId) => { const map = new Map(); let after = null; for (;;) { const r = await must(await s.call("GET", `/api/v1/boards/${boardId}/records?limit=500${after ? `&after=${after}` : ""}`), "list"); for (const x of r.items) map.set(x.id, x.version); if (!r.nextCursor && !r.next && !r.after) break; after = r.nextCursor || r.next || r.after; if (!r.items.length) break; } return map; };
+  const load = async (boardId) => { const map = new Map(); let after = null; for (;;) { const r = await must(await s.call("GET", `/api/v1/boards/${boardId}/records?limit=500${after ? `&cursor=${encodeURIComponent(after)}` : ""}`), "list"); for (const x of r.items) map.set(x.id, x.version); if (!r.nextCursor) break; after = r.nextCursor; if (!r.items.length) break; } return map; };
   const apply = (recs, map) => recs.forEach((r) => { if (map.has(r.id)) r.version = map.get(r.id); });
   apply(data.A.recs, await load(data.A.id)); apply(data.D.recs, await load(data.D.id));
   for (const c of data.C) apply(c.recs, await load(c.id));
@@ -179,7 +188,7 @@ function patchStep(s, recsOf, keyOf) {
 
 async function cell(s, scenario, writers, data) {
   await perfReset(s);
-  const before = { stats: await perfStats(s), ss: await serverStatus(), mongod: mongodCpuMs(), wall: performance.now() };
+  const before = { stats: await perfStats(s), ss: await serverStatus(), mongod: await mongodCpuMs(), wall: performance.now() };
   let rssMax = before.stats.memory.rss;
   const sampler = setInterval(async () => { try { rssMax = Math.max(rssMax, (await perfStats(s)).memory.rss); } catch {} }, 1000);
   let result, extra = {};
@@ -276,7 +285,7 @@ async function cell(s, scenario, writers, data) {
     }
   } finally { clearInterval(sampler); }
   if (!result) return null;
-  const after = { stats: await perfStats(s), ss: await serverStatus(), mongod: mongodCpuMs(), wall: performance.now() };
+  const after = { stats: await perfStats(s), ss: await serverStatus(), mongod: await mongodCpuMs(), wall: performance.now() };
   const wallMs = after.wall - before.wall;
   const cpuMs = (after.stats.cpu.user + after.stats.cpu.system - before.stats.cpu.user - before.stats.cpu.system) / 1000;
   const ssDelta = before.ss && after.ss ? Object.fromEntries(Object.keys(after.ss).filter((k) => !k.startsWith("_")).map((k) => [k, after.ss[k] - (before.ss[k] ?? 0)])) : null;
@@ -324,10 +333,12 @@ async function main() {
     if (!flag("keep-db")) {
       const uri = (/JARC_MIGRATION_TEST_MONGODB_URI\s*=\s*(\S+)/.exec(fs.readFileSync(path.resolve(__dirname, "..", "..", "..", ".env.migration-test"), "utf8")) || [])[1];
       const c = new MongoClient(uri); await c.connect();
-      for (const name of Object.values(dbs)) await c.db(name).dropDatabase().catch(() => {});
+      // The test user (readWriteAnyDatabase) may not dropDatabase: drop every collection (an empty database disappears).
+      for (const name of Object.values(dbs)) { const d = c.db(name); for (const x of await d.listCollections({}, { nameOnly: true }).toArray()) await d.collection(x.name).drop().catch(() => {}); }
       await c.close();
     }
     await adminClient?.close();
+    ps?.kill();
   }
   process.stdout.write(`results: ${OUT}\n`);
 }

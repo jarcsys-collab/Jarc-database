@@ -160,6 +160,22 @@ describe("write guard (R4) on every record write path", () => {
     assert.deepEqual(guard.countedKeys({ columns: [{ key: "serial", type: "text" }, { key: "g", type: "group" }, { key: "f", type: "files" }, { key: "c", type: "connect" }, { key: "m", type: "mirror" }, { key: "t", type: "text" }] }, ["serial", "g", "f", "c", "m", "t", "unknown"]), ["t", "unknown"]);
   });
 
+  test("per-board write queue (performance only): one board's counted transactions run one at a time, other boards in parallel, a slow one never blocks past maxWait, errors release it", async () => {
+    const pause = (ms) => new Promise((r) => setTimeout(r, ms));
+    const log = [];
+    const job = (board, name, ms, fail = false) => guard.onBoardQueue(board, async () => { log.push(`+${name}`); await pause(ms); log.push(`-${name}`); if (fail) throw new Error(name); return name; });
+    const results = await Promise.allSettled([job("A", "a1", 30, true), job("A", "a2", 10), job("B", "b1", 5), job("A", "a3", 1)]);
+    assert.deepEqual(results.map((r) => r.status), ["rejected", "fulfilled", "fulfilled", "fulfilled"]);
+    const a = log.filter((x) => x.includes("a"));
+    assert.deepEqual(a, ["+a1", "-a1", "+a2", "-a2", "+a3", "-a3"], "same board: one after another, also after an error");
+    assert.ok(log.indexOf("+b1") < log.indexOf("-a1"), "another board doesn't wait");
+    const slow = guard.onBoardQueue("C", () => pause(300));
+    const t0 = Date.now();
+    await guard.onBoardQueue("C", async () => {}, { maxWaitMs: 50 });
+    assert.ok(Date.now() - t0 < 250, "waits at most maxWaitMs, then runs anyway (MongoDB still decides)");
+    await slow;
+  });
+
   test("schema and board operations: frozen type fields, duplicate, delete column, options, delete / move board", async () => {
     const b = await newBoard(2);
     await lock(b, "kind", "dropdown_multiple");

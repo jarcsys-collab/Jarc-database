@@ -122,6 +122,33 @@ function prepareNewRecords(board, rawValueSets) {
   return { valueSets, skipDefaults: new Set(locked), deferred };
 }
 
+// Per-board write queue (performance only; 19-G4-GUARD-PERFORMANCE.md). Counted writes to ONE board all update that board's
+// document, so concurrent transactions on it abort each other (WriteConflict) and the driver re-runs them — under load most
+// of the work is retries. Running this process's counted transactions for a board one after another removes those
+// conflicts; MongoDB still decides atomicity and ordering (the queue is never relied on for correctness: other instances,
+// the engine and imports aren't in it). A write waits at most maxWaitMs (well inside the 5 s write fence) and then runs
+// anyway, so a slow transaction can't hold others back. Different boards never wait for each other.
+const boardQueues = new Map();
+const QUEUE_MAX_WAIT_MS = 1000;
+async function onBoardQueue(boardId, fn, { maxWaitMs = QUEUE_MAX_WAIT_MS } = {}) {
+  const key = String(boardId);
+  const before = boardQueues.get(key) || Promise.resolve();
+  let release;
+  const mine = new Promise((resolve) => { release = resolve; });
+  const tail = before.then(() => mine);
+  boardQueues.set(key, tail);
+  let timer = null;
+  try {
+    await Promise.race([before, new Promise((resolve) => { timer = setTimeout(resolve, maxWaitMs); timer.unref?.(); })]);
+    clearTimeout(timer);
+    return await fn();
+  } finally {
+    clearTimeout(timer);
+    release();
+    if (boardQueues.get(key) === tail) boardQueues.delete(key);
+  }
+}
+
 // The counter bump (O9), inside the caller's transaction: one update of the board for every key the write changes,
 // conditional on none of them being locked. Refused → 409 COLUMN_CONVERTING (or 404 when the board is gone). Collections
 // are taken from `db` (repositories in unit tests may be stubs without a database: then nothing is counted).
@@ -230,7 +257,7 @@ class GuardedRecordWriter {
 
 module.exports = {
   FENCE_MS, MAX_CLOCK_SKEW_MS, COMMIT_SLACK_MS, MIN_GRACE_MS, FROZEN_FIELDS, CONVERSION_JOBS, MAX_PENDING_DEFAULTS,
-  lockOf, lockedKeys, columnWrites, keysOf, createdKeys, countedKeys, changedKeys, sameCell, NEVER_CONVERTED_TYPES, defaultFor, typeName, convertingMessage, frozenDefinition,
+  onBoardQueue, QUEUE_MAX_WAIT_MS, lockOf, lockedKeys, columnWrites, keysOf, createdKeys, countedKeys, changedKeys, sameCell, NEVER_CONVERTED_TYPES, defaultFor, typeName, convertingMessage, frozenDefinition,
   assertColumnsWritable, assertValuesWritable, prepareNewRecords, countColumnWrites, notePendingDefaults, assertBoardUnlocked, assertSchemaWritable,
   fenceDeadline, fenced, beforeDeadline, GuardedRecordWriter
 };

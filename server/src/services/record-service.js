@@ -18,7 +18,7 @@ const recordFilter = require("../domain/record-filter");
 // Only columns a conversion could ever lock are counted (countedKeys), only cells a write really changes (changedKeys, with
 // the record as read inside the transaction), and the board update comes LAST in each transaction so the board document is
 // held for the shortest time (19-G4-GUARD-PERFORMANCE.md).
-const { assertValuesWritable, prepareNewRecords, countColumnWrites, notePendingDefaults, createdKeys, countedKeys, changedKeys, fenceDeadline, fenced, beforeDeadline } = require("../conversion/write-guard");
+const { assertValuesWritable, prepareNewRecords, countColumnWrites, notePendingDefaults, createdKeys, countedKeys, changedKeys, onBoardQueue, fenceDeadline, fenced, beforeDeadline } = require("../conversion/write-guard");
 const fenceMissed = () => new ApiError(409, "CONFLICT", "The board changed while saving. Reload and try again.");
 // The raw create body with the converting columns taken care of (prepareNewRecords), and the validation option that goes with it.
 function guardedCreate(board, raw, { many = false } = {}) {
@@ -166,6 +166,8 @@ class RecordService {
       await countColumnWrites(db, boardId, board ? countedKeys(board, keys) : keys, { session });
     };
     if (outer) return run(outer);
+    // Creates that count a column queue per board in this process (write-guard onBoardQueue: fewer WriteConflict retries).
+    if ((board ? countedKeys(board, keys) : keys).length) return onBoardQueue(boardId, () => this.connection.withTransaction(run));
     return this.connection.withTransaction(run);
   }
 
@@ -186,11 +188,11 @@ class RecordService {
     // moves, reorders, archive, pin and values of never-convertible columns (the Item name, Group, Files, Connect, Mirror):
     // one fenced conditional update as before.
     const before = keys.length
-      ? await this.connection.withTransaction(async (session) => {
+      ? await onBoardQueue(record.boardId, () => this.connection.withTransaction(async (session) => {
         const prior = await this.repos.records.updateVersioned(id, expectedVersion, set, { deadline, session });
         if (prior) await countColumnWrites(this.connection.db, record.boardId, changedKeys(board, prior, change.values), { session });
         return prior;
-      })
+      }))
       : await this.repos.records.updateVersioned(id, expectedVersion, set, { deadline });
     if (!before) throw await missingOrStale(this.repos.records, id, "record");
     const after = { ...applyVersionedUpdate(before, set), workspaceId: board.workspaceId };
@@ -228,9 +230,11 @@ RecordService.prototype.createMany = async function createMany(boardId, raw, act
     position: input.position ?? (next += 1000), archived: input.archived, pinned: input.pinned,
     createdBy: actor.userId, updatedBy: actor.userId, createdAt: now, updatedAt: now, version: 1
   }));
-  await this.connection.withTransaction(async (session) => {
+  const counted = countedKeys(board, createdKeys(docs.map((d) => d.values))).length > 0;
+  const insert = () => this.connection.withTransaction(async (session) => {
     await this.insertFenced(docs, fenceDeadline(startedAt), { session, boardId, board, deferred: guard.deferred, also: (s) => this.repos.activities.append(activityEntry({ workspaceId: board.workspaceId, boardId, actorUserId: actor.userId, actorName: actor.displayName, action: "records.created", entityType: "board", entityId: boardId, summary: `Added ${docs.length} records`, now }), { session: s }) });
   });
+  await (counted ? onBoardQueue(boardId, insert) : insert());
   // Read the board again: gone → remove its records; moved meanwhile → these records follow it.
   const current = await settleRecords(this.repos, boardId, board.workspaceId, docs.map((d) => d._id));
   if (!current) { await this.repos.records.deleteByBoard(boardId); throw notFound("board"); }
@@ -257,7 +261,8 @@ RecordService.prototype.updateMany = async function updateMany(boardId, raw, act
   assertValuesWritable(board, items.map((i) => i.change.values));
   await this.checkPeople(board, items.map((i) => i.change.values), people);
   const now = new Date(), deadline = fenceDeadline(startedAt);
-  const updated = await this.connection.withTransaction(async (session) => {
+  const counted = items.some((i) => countedKeys(board, Object.keys(i.change.values || {})).length);
+  const updated = await (counted ? (fn) => onBoardQueue(boardId, fn) : (fn) => fn())(() => this.connection.withTransaction(async (session) => {
     const found = await checkVersions(this.repos, boardId, items, { session });
     const entries = [];
     const updates = items.map(({ id, expectedVersion, change }) => {
@@ -280,7 +285,7 @@ RecordService.prototype.updateMany = async function updateMany(boardId, raw, act
     await countColumnWrites(this.connection.db, boardId, items.flatMap((i) => changedKeys(board, found.get(i.id.toHexString()), i.change.values)), { session });
     const after = new Map((await this.repos.records.findManyInBoard(boardId, items.map((i) => i.id), { session })).map((r) => [r._id.toHexString(), r]));
     return items.map((i) => after.get(i.id.toHexString()));
-  });
+  }));
   this.searchIndex?.refresh(boardId, items.map((i) => i.id));
   return updated;
 };
