@@ -138,6 +138,11 @@ describe("Conversion batches under heavy edits of the same records (real MongoDB
     assert.ok(summary.maxAttempts <= 24, `attempts per committed batch bounded (max ${summary.maxAttempts})`);
     assert.ok(summary.p95Attempts <= 8, `p95 attempts per batch (${summary.p95Attempts})`);
     assert.equal((j.attempts || 0), 0, "contention never counts as a failure attempt");
+    // queue.waitBy: the engine's retried batches / publish waited in the board queue as "engine", employee saves as "record";
+    // the split adds up to the queue.wait total.
+    const qb = snap.timings["queue.waitBy"] || {};
+    assert.ok(qb.engine?.count >= 1 && qb.record?.count >= 1, JSON.stringify(qb));
+    assert.equal(Object.values(qb).reduce((n, x) => n + x.count, 0), snap.timings["queue.wait"].all.count);
     for (const r of await db.collection("records").find({ boardId: new ObjectId(b.id) }).toArray()) {
       const rid = String(r._id), i = Number(r.values.serial.split(" ")[1]);
       assert.deepEqual(r.values.kind, [LETTERS[i % 3]], "every cell converted");

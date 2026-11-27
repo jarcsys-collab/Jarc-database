@@ -170,7 +170,7 @@ class ConversionEngine {
   tx(fn) { return this.connection.withTransaction(fn, { metric: "conversion" }); }
   // Publish / release update the board document, which every counted employee write also updates (O9 counter): they take
   // their turn in this process's board queue so local writes don't abort them over and over (performance only).
-  boardTx(job, fn) { return onBoardQueue(job.boardId, () => this.tx(fn)); }
+  boardTx(job, fn) { return onBoardQueue(job.boardId, () => this.tx(fn), { source: "engine" }); }
 
   // One batch transaction (apply / cancel-restore) under contention. Employees saving records of the batch (other columns,
   // O10) abort the engine's transaction with WriteConflict: its snapshot spans up to batchSize records, theirs one. Left to
@@ -189,7 +189,7 @@ class ConversionEngine {
       const queued = attempt > 1 || state.requeues > 0;
       const run = () => this.connection.withTransaction((session) => body(session, size), { metric: "conversion", maxAttempts: 1 });
       try {
-        const out = queued ? await onBoardQueue(job.boardId, run) : await run();
+        const out = queued ? await onBoardQueue(job.boardId, run, { source: "engine" }) : await run();
         writeMetrics.count("conversion.batchAttempts", attemptBucket(state.attempts + attempt));
         this.contention.delete(key);
         this.batchSize = size;
