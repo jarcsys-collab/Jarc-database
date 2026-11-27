@@ -42,7 +42,8 @@ for (const [k, rs] of [...groups].sort((x, y) => { const [sa, wa] = x[0].split("
       queueTimeouts: hasWrites ? metric(x, (r) => r.writes?.queueTimeouts) : null, nodeCpu: metric(x, (r) => r.node.cpuPercentOfCore), rssMaxMB: metric(x, (r) => r.node.rssMaxMB),
       mongodCpu: metric(x, (r) => r.mongodCpuPercentOfCore), deltaRps: v === baseName || !base ? null : pct(rps, metric(base, (r) => r.rps)), deltaP95: v === baseName || !base ? null : pct(p95, metric(base, (r) => r.p95)), errors,
       ...(x[0].tokenReads ? { tokenReadsP95: metric(x, (r) => r.tokenReads.p95), tokenReadsRps: metric(x, (r) => r.tokenReads.rps) } : {}),
-      ...(x[0].conversion ? { conversionDoneSeconds: metric(x, (r) => r.conversion.doneSeconds), overlapSeconds: metric(x, (r) => r.conversion.overlapSeconds) } : {})
+      ...(x[0].conversion ? { conversionDoneSeconds: metric(x, (r) => r.conversion.doneSeconds), overlapSeconds: metric(x, (r) => r.conversion.overlapSeconds) } : {}),
+      ...(x[0].edits ? { unrelatedOk: metric(x, (r) => r.edits.unrelatedOk), conversionConflicts: metric(x, (r) => r.edits.conversionConflicts), retries: metric(x, (r) => r.edits.retries), genuineConflicts: metric(x, (r) => r.edits.pairs?.genuineConflicts ?? null), pairRounds: metric(x, (r) => r.edits.pairs?.rounds ?? null), pairBothSaved: metric(x, (r) => r.edits.pairs?.bothSaved ?? null) } : {})
     };
     summary.push(row);
     out.push(`| ${scen} | ${w} | ${v} | ${x.length} | ${rps} | ${row.p50} | ${p95} | ${row.p99} | ${fix((row.errorRate ?? 0) * 100, 2)} | ${row.timeouts ?? 0} | ${fix(row.txRetriesPer100)} | ${fix(row.writeConflictsPer100)} | ${q} | ${row.queueTimeouts ?? "n/a"} | ${row.nodeCpu} | ${row.rssMaxMB} | ${row.mongodCpu ?? "n/a"} | ${row.deltaRps ?? ""} | ${row.deltaP95 ?? ""} | ${Object.entries(errors).map(([c, n]) => `${c}×${n}`).join(", ")} |`);
@@ -50,8 +51,8 @@ for (const [k, rs] of [...groups].sort((x, y) => { const [sa, wa] = x[0].split("
 }
 const extras = summary.filter((r) => r.tokenReadsP95 != null || r.conversionDoneSeconds != null);
 if (extras.length) {
-  out.push("", "| scen | w | variant | token reads req/s | token reads p95 ms | conversion done s | writes overlapping the conversion s |", "|---|---|---|---|---|---|---|");
-  for (const r of extras) out.push(`| ${r.scenario} | ${r.writers} | ${r.variant} | ${r.tokenReadsRps ?? ""} | ${r.tokenReadsP95 ?? ""} | ${r.conversionDoneSeconds ?? ""} | ${r.overlapSeconds ?? ""} |`);
+  out.push("", "| scen | w | variant | token reads req/s | token reads p95 ms | conversion done s | writes overlapping the conversion s | unrelated edits saved | conversion-induced 409 | retries | genuine 409 / pair rounds (both saved) |", "|---|---|---|---|---|---|---|---|---|---|---|");
+  for (const r of extras) out.push(`| ${r.scenario} | ${r.writers} | ${r.variant} | ${r.tokenReadsRps ?? ""} | ${r.tokenReadsP95 ?? ""} | ${r.conversionDoneSeconds ?? ""} | ${r.overlapSeconds ?? ""} | ${r.unrelatedOk ?? ""} | ${r.conversionConflicts ?? ""} | ${r.retries ?? ""} | ${r.genuineConflicts == null ? "" : `${r.genuineConflicts} / ${r.pairRounds} (${r.pairBothSaved})`} |`);
 }
 process.stdout.write(`${out.join("\n")}\n`);
 const jsonOut = optOf("json");

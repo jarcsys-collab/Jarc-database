@@ -31,7 +31,9 @@
 //   g  concurrent conversion starts (engine only)          (writers distinct boards: preview, then all start at once; plus
 //                                                           writers columns of ONE board: one start wins, the rest BOARD_BUSY)
 //   h  writes DURING a running conversion (engine only)    (a fresh board of --h-records records; its dropdown column is being
-//                                                           converted while writers patch another column of the same board)
+//                                                           converted while writers patch another column of the same board;
+//                                                           also reported: unrelated edits saved, conversion-induced 409s,
+//                                                           retries, and a two-writer probe of genuine conflicts)
 // Measured per cell: requests/s (2xx), median/p95/p99 latency, errors by status/code, timeouts, server process CPU and RSS,
 // transaction calls/retries, driver-observed command failures (WriteConflict, TransientTransactionError label), the D7
 // write-path registry of the server (board-queue wait p50/p95/max, queue timeouts, transaction retries by route class, guard
@@ -254,14 +256,32 @@ const pct = (arr, p) => { if (!arr.length) return null; const s = [...arr].sort(
 const summarize = (r) => ({ rps: +(r.ok / r.seconds).toFixed(1), ok: r.ok, total: r.total, p50: +(pct(r.lat, 50) ?? NaN).toFixed(1), p95: +(pct(r.lat, 95) ?? NaN).toFixed(1), p99: +(pct(r.lat, 99) ?? NaN).toFixed(1), errorRate: r.total ? +((r.total - r.ok) / r.total).toFixed(4) : 0, timeouts: r.timeouts, errors: r.errors });
 
 // Versioned PATCH of one owned record; a 409 CONFLICT on the version re-reads it (should not happen: writers own their records).
-function patchStep(s, recsOf, keyOf) {
+// tally (optional): counts the re-reads after a CONFLICT (the client's retry path).
+function patchStep(s, recsOf, keyOf, tally = null) {
   return async (w, i) => {
     const recs = recsOf(w), rec = recs[i % recs.length];
     const r = await s.call("PATCH", `/api/v1/records/${rec.id}`, { expectedVersion: rec.version, values: { [keyOf(w)]: `v${w}-${i}-${RUN}` } });
     if (r.status === 200) rec.version = r.body.record.version;
-    else if (r.status === 409 && r.body?.error?.code === "CONFLICT") { const g = await s.call("GET", `/api/v1/records/${rec.id}`); if (g.status === 200) rec.version = g.body.record.version; }
+    else if (r.status === 409 && r.body?.error?.code === "CONFLICT") { if (tally) tally.retries += 1; const g = await s.call("GET", `/api/v1/records/${rec.id}`); if (g.status === 200) rec.version = g.body.record.version; }
     return r;
   };
+}
+// Scenario h's genuine-conflict probe: every 250 ms two writers save the SAME record from the same read version (as two people
+// would); exactly one must be refused with 409 CONFLICT. Runs beside the measured writers on a record none of them owns.
+async function contestedPairs(s, rec, until) {
+  const out = { rounds: 0, bothSaved: 0, genuineConflicts: 0, other: 0 };
+  while (performance.now() < until) {
+    const g = await s.call("GET", `/api/v1/records/${rec.id}`);
+    if (g.status === 200) {
+      const v = g.body.record.version, n = out.rounds;
+      const rs = await Promise.all([0, 1].map((k) => s.call("PATCH", `/api/v1/records/${rec.id}`, { expectedVersion: v, values: { qty: `pair-${n}-${k}` } })));
+      out.rounds += 1;
+      const ok = rs.filter((r) => r.status === 200).length, conflicts = rs.filter((r) => r.status === 409 && r.body?.error?.code === "CONFLICT").length;
+      if (ok === 2) out.bothSaved += 1; out.genuineConflicts += conflicts; out.other += 2 - ok - conflicts;
+    }
+    await sleep(250);
+  }
+  return out;
 }
 
 // The D7 registry since the last reset (null for a checkout without it): board-queue wait, queue timeouts, transaction
@@ -307,10 +327,15 @@ async function cell(s, scenario, writers, data) {
       const conv = started.body.conversion, t0 = performance.now();
       let doneAt = null, state = null;
       const watch = (async () => { for (let k = 0; k < 4800 && doneAt === null; k += 1) { const g = await s.call("GET", `/api/v1/boards/${hBoard.id}/conversions/${conv.id}`); state = g.body?.conversion?.state || state; if (["done", "blocked", "cancelled", "failed"].includes(state)) { doneAt = performance.now() - t0; break; } await sleep(500); } })();
-      result = summarize(await loop(writers, patchStep(s, (w) => hBoard.recs.slice(w * PER_WRITER, (w + 1) * PER_WRITER), () => "note")));
+      // Writers own disjoint records, so every 409 CONFLICT they get is caused by the conversion alone; the pair probe (a record
+      // outside their slices) measures genuine conflicts, which must still be refused.
+      const tally = { retries: 0 }, spare = hBoard.recs.length > writers * PER_WRITER ? hBoard.recs.at(-1) : null;
+      const pairs = spare ? contestedPairs(s, spare, performance.now() + WARMUP + DURATION) : Promise.resolve(null);
+      result = summarize(await loop(writers, patchStep(s, (w) => hBoard.recs.slice(w * PER_WRITER, (w + 1) * PER_WRITER), () => "note", tally)));
       const measuredEndS = (WARMUP + DURATION) / 1000;
       await watch;
       result.conversion = { records: hBoard.recs.length, finalState: state, doneSeconds: doneAt === null ? null : +(doneAt / 1000).toFixed(1), overlapSeconds: +Math.max(0, Math.min(measuredEndS, doneAt === null ? measuredEndS : doneAt / 1000) - WARMUP / 1000).toFixed(1) };
+      result.edits = { unrelatedOk: result.ok, conversionConflicts: result.errors["409 CONFLICT"] || 0, conversionConflictRate: result.total ? +((result.errors["409 CONFLICT"] || 0) / result.total).toFixed(4) : 0, retries: tally.retries, pairs: await pairs };
     } else if (scenario === "a") result = summarize(await loop(writers, patchStep(s, own(data.A.recs), () => "note")));
     else if (scenario === "a0") result = summarize(await loop(writers, patchStep(s, own(data.A.recs), () => "serial"))); // the Item (name) column
     else if (scenario === "b") result = summarize(await loop(writers, patchStep(s, own(data.A.recs), (w) => `c${w}`)));
