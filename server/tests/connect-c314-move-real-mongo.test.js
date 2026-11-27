@@ -207,6 +207,24 @@ describe("C3.1-4 server-side record move (local test MongoDB)", { concurrency: f
     t.diagnostic(`outcomes ${JSON.stringify(outcomes)}`);
   });
 
+  test(`review 32 M-3 concurrency (${ITER}×): move ∥ an update (comment) posted on the moved record — never a committed update left on the deleted old ID`, async (t) => {
+    const outcomes = { moveFirst: 0, commentFirst: 0 };
+    for (let i = 0; i < ITER; i += 1) {
+      const w = await setup();
+      const [m, c] = await Promise.allSettled([
+        w.move([w.s1]),
+        (async () => { await new Promise((res) => setTimeout(res, Math.random() * SPREAD)); return w.dl.services.comments.create(ACTOR, { record: w.s1, board: w.S }, { body: "posted during the move" }); })()
+      ]);
+      const onOld = await w.db.collection("comments").countDocuments({ recordId: w.s1._id });
+      const oldExists = await w.db.collection("records").countDocuments({ _id: w.s1._id });
+      assert.equal([m, c].filter((x) => x.status === "fulfilled").length, 1, `exactly one wins: ${m.status} ${m.reason || ""} / ${c.status} ${c.reason || ""}`);
+      if (m.status === "fulfilled") { outcomes.moveFirst += 1; assert.equal(c.reason?.status, 404, String(c.reason)); assert.equal(onOld, 0, "no update on the deleted old ID"); assert.equal(oldExists, 0); }
+      else { outcomes.commentFirst += 1; assert.equal(m.reason?.details?.reason, "move-comments", String(m.reason)); assert.equal(onOld, 1); assert.equal(oldExists, 1); assert.equal(await w.db.collection("records").countDocuments({ boardId: w.D._id }), 0); }
+      await w.clean();
+    }
+    t.diagnostic(`outcomes ${JSON.stringify(outcomes)}`);
+  });
+
   test(`concurrency (${ITER}×): move ∥ an employee edit of the moved record — exactly one wins; a moved copy never loses a committed edit`, async (t) => {
     let moved = 0, edited = 0;
     for (let i = 0; i < ITER; i += 1) {

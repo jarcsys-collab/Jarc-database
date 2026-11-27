@@ -80,6 +80,7 @@ function createDataLayer({ connection, logger = console, fileStore = new GridFsF
   const { mondayFetch, ...runOptions } = midAttachmentsOptions;
   const midRun = midAttachments?.enabled && drive ? new MidAttachmentRun({ connection, repos, drive, files, config: midAttachments, maxFileBytes: attachments?.migrationMaxFileBytes ?? 20 * 1024 * 1024, logger, fetch: mondayFetch || fetch, environment, ...runOptions }) : null;
   const importJobs = new ImportJobService({ boards, repos, connection, logger, searchIndex });
+  const comments = new CommentService({ repos, connection, logger });
   return {
     connection,
     repos,
@@ -87,7 +88,8 @@ function createDataLayer({ connection, logger = console, fileStore = new GridFsF
     // Connect deletion cleanup (doc 25 §19, C3.1-4): createApp attaches the one RecordLinkService ONLY while JARC_FEATURE_CONNECT_BOARDS
     // is on; every deletion path (records, bulk, board, workspace, Connect column, import removal) then cleans links through it.
     // Never attached while the switch is off: nothing of it runs and its collections are never touched.
-    attachRecordLinks(links) { for (const s of [records, boards, workspaces, schema, importJobs]) s.recordLinks = links || null; },
+    // comments: an update posted while Connect is on guards its record (review 32 M-3: it conflicts with a server move of it).
+    attachRecordLinks(links) { for (const s of [records, boards, workspaces, schema, importJobs, comments]) s.recordLinks = links || null; },
     services: { workspaces, boards, records, imports: new ImportService(deps), schema, members: new MembershipService(deps),
       // Account Management (Phase M4.3); unused while ACCOUNT_MANAGEMENT=off.
       accounts: new AccountService(deps),
@@ -95,7 +97,7 @@ function createDataLayer({ connection, logger = console, fileStore = new GridFsF
       apiTokens: new ApiTokenService(deps),
       search: new SearchService({ repos, index: searchIndex, engine: createRecordSearchEngine({ repos, logger, config: recordSearchEngine }) }),
       // access is attached when the routes are mounted (it depends on the access policy).
-      comments: new CommentService({ repos, connection, logger }),
+      comments,
       forms: new FormService({ repos, connection, logger, records }),
       importJobs,
       integration: new MondayIntegration({ repos, connection, config: monday, fetch, logger, searchIndex }),

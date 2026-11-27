@@ -108,6 +108,9 @@ async function moveRecords({ records: recordService, links, related, ctx, source
     const guard = await repos.boards.collection.updateOne({ _id: target._id, archived: { $ne: true } }, { $inc: { linkGuard: 1 } }, { session });
     if (guard.matchedCount !== 1) throw new ApiError(404, "NOT_FOUND", "The board to move to no longer exists or was archived.");
     const ws = (await repos.boards.workspaceOf(target._id, { session }))?.workspaceId ?? target.workspaceId;
+    // Review 32 M-3: the updates check again, in the session. An update posted meanwhile guards its record (comment-service, Connect
+    // on), so it either committed before this snapshot (seen here → refused) or conflicts with the delete below (retry → seen).
+    if (repos.comments && await repos.comments.collection.countDocuments({ recordId: { $in: ids }, deletedAt: null }, { session, limit: 1 })) throw bad("Records with updates can't move between boards yet.", "move-comments");
     if (repos.workspaces?.collection && await repos.workspaces.collection.countDocuments({ _id: ws, archived: true }, { session, limit: 1 })) throw archivedWorkspace("workspace");
     for (const c of copies) c.workspaceId = ws;
     const del = await links.deleteRecords(source._id, ids, { session, actor, versions, summary: "Linked record moved" });
