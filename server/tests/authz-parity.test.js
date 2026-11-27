@@ -322,7 +322,9 @@ describe("batched evaluation (no N+1)", () => {
 describe("route-minimum inventory (a new access.board/record call needs a row here and a capability)", () => {
   // file → "kind minimum" → count. Kinds: board / record / workspace (Access), formFor / forComment (route helpers).
   const INVENTORY = {
-    "routes/resources.js": { "workspace VIEWER": 3, "workspace WORKSPACE_ADMIN": 2, "workspace MEMBER": 1, "board VIEWER": 5, "board VIEWER|MEMBER": 1, "board MEMBER": 7, "board WORKSPACE_ADMIN": 4, "record VIEWER": 1, "record MEMBER": 2 },
+    // board MEMBER 9: + 2 for POST /boards/:id/records/move (C3.1-4, Connect on only): MEMBER on the source AND on the destination —
+    // the same minimums as the create-there + delete-here pair it replaces (record.create on the destination, record.delete here).
+    "routes/resources.js": { "workspace VIEWER": 3, "workspace WORKSPACE_ADMIN": 2, "workspace MEMBER": 1, "board VIEWER": 5, "board VIEWER|MEMBER": 1, "board MEMBER": 9, "board WORKSPACE_ADMIN": 4, "record VIEWER": 1, "record MEMBER": 2 },
     "routes/comments.js": { "record <var>": 1, "record VIEWER": 2, "record MEMBER": 2, "forComment MEMBER": 1, "forComment VIEWER": 1, "board VIEWER": 1 },
     "routes/files.js": { "board VIEWER": 1, "record VIEWER": 2, "record MEMBER": 2 },
     "routes/forms.js": { "board <var>": 1, "board VIEWER": 1, "board WORKSPACE_ADMIN": 1, "formFor VIEWER": 1, "formFor WORKSPACE_ADMIN": 2, "formFor MEMBER": 2 },
