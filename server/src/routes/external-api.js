@@ -83,7 +83,16 @@ function cellValue(doc, column, board) {
 // workspaces that the owner can read now. Otherwise the cell is null and named in `restricted`, with no IDs and no count.
 // Link / Email / Phone values are returned exactly as stored (the contract): this API derives no URL or href from them, and new
 // writes are checked (validation/record-values.js).
-const cellToExternal = (doc, column, board, restricted = null) => ({ boardId: hex(board._id), columnId: column.key, columnName: column.label, columnType: column.type, recordId: hex(doc._id), value: restricted?.has(column.key) ? null : cellValue(doc, column, board), ...(restricted?.has(column.key) ? { restricted: true } : {}), updatedAt: iso(doc.updatedAt) });
+// One cell of a converting column (additive): columnState "converting"; and pendingDefault when this record was created during
+// the conversion of a column with a default and has no value yet (it gets the default when the conversion ends) — so a null here
+// isn't mistaken for a blank.
+const cellConversionOf = (doc, column, board) => {
+  const lock = board.columnMeta?.[column.key]?.lock;
+  if (!lock) return {};
+  const pending = pendingDefaultOf(board, column.key) && doc.values?.[column.key] === undefined && doc.createdAt instanceof Date && lock.since instanceof Date && doc.createdAt >= lock.since;
+  return { columnState: "converting", ...(pending ? { pendingDefault: true } : {}) };
+};
+const cellToExternal = (doc, column, board, restricted = null) => ({ boardId: hex(board._id), columnId: column.key, columnName: column.label, columnType: column.type, recordId: hex(doc._id), value: restricted?.has(column.key) ? null : cellValue(doc, column, board), ...(restricted?.has(column.key) ? { restricted: true } : {}), ...cellConversionOf(doc, column, board), updatedAt: iso(doc.updatedAt) });
 // Every requested column is present, so each row of a table has the same shape.
 function recordToExternal(doc, board, columns, restricted = null) {
   const values = {}, hidden = [];
