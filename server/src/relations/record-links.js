@@ -11,6 +11,7 @@
 // what is missing, never changes what differs).
 //
 // Security (plan 17 §4.6): no route returns a link document; a row is never evidence of access.
+const { AsyncLocalStorage } = require("async_hooks");
 const { ObjectId } = require("mongodb");
 const { activityEntry } = require("../services/shared");
 const { ApiError } = require("../middleware/errors");
@@ -55,7 +56,21 @@ const BOUNDS = Object.freeze({ cascade: 2000, batch: 500, reconcileBatch: 200, w
 // merges, the gate becomes R4's per-board queue (onBoardQueue) and its fenced update helper, so Connect writes line up with the
 // counted writes on that board and respect the conversion fence. Until then it is a pass-through (no behaviour of its own).
 // Connect is never convertible (board-schema-service.js) and not a counted column, so the fence can never refuse a Connect key.
+//
+// SEAM CONTRACT (review 30 I-3; doc 25 §20.5 / §22.3). The gate may be a NON-REENTRANT per-board queue, so this service never asks it
+// for a board the current operation already holds, and never makes a wait cycle:
+//   (1) Re-entrancy: the boards an operation holds are its context token (AsyncLocalStorage HELD, set only by this service around
+//       the gate's callback). onBoard(b) inside an operation that already holds b runs fn directly (no second gate call).
+//   (2) Lock order: an operation that needs several boards takes them ALL UP FRONT, in ascending board _id (onBoards). Inside a held
+//       scope, asking for a board not in it throws GateScopeError instead of waiting (that would be an out-of-order acquisition);
+//       the deletion entry point (onDeletion) catches it, adds the board to its plan and retries the whole operation from the start
+//       (the transaction aborted: nothing was written). Single-board writes and the cleanup worker hold at most one board at a time.
+// With every multi-board holder acquiring in one global order and nobody waiting while holding out of order, no cycle can form.
 const DIRECT_GATE = Object.freeze({ kind: "direct", onBoard: (_boardId, fn) => fn() });
+const HELD = new AsyncLocalStorage();
+class GateScopeError extends Error { constructor(boardId) { super("Board not in the operation's gate scope"); this.name = "GateScopeError"; this.boardId = boardId; } }
+const REPLANS = 5;
+const ANY_BOARD = Object.freeze({ has: () => true }); // the held scope under DIRECT_GATE (a pass-through holds nothing)
 
 // Canonical JSON (sorted keys) so a validator read back from the server compares equal regardless of key order.
 const canon = (v) => (Array.isArray(v) ? v.map(canon) : v && typeof v === "object" && !(v instanceof Date) ? Object.fromEntries(Object.keys(v).sort().map((k) => [k, canon(v[k])])) : v);
@@ -179,8 +194,45 @@ class RecordLinkService {
   jobsReady() { return !this.status || typeof this.status.jobsReady !== "function" || this.status.jobsReady() === true; }
   // Test seam: an awaited hook between the steps of a write (concurrency tests widen the race window with it).
   async step(name) { if (this.pause) await this.pause(name); }
-  // Runs a relationship write for one host board through the G4 gate (the R4 per-board queue + fence once merged).
-  onBoard(boardId, fn) { return this.gate.onBoard(hexOf(oid(boardId)), fn); }
+  // Runs a relationship write for one host board through the G4 gate (the R4 per-board queue + fence once merged). See the SEAM
+  // CONTRACT above: re-entrant within one operation; inside a held scope, a board outside it → GateScopeError (never a wait).
+  onBoard(boardId, fn) {
+    const b = hexOf(oid(boardId)), held = HELD.getStore();
+    if (held?.has(b)) return fn();
+    if (held) return Promise.reject(new GateScopeError(b));
+    return this.gate.onBoard(b, () => HELD.run(new Set([b]), fn));
+  }
+  // Several boards, all taken up front in ascending _id (one global order), then fn with all of them held.
+  onBoards(boardIds, fn) {
+    const ids = [...new Set(boardIds.map((x) => hexOf(oid(x))))].sort();
+    const held = HELD.getStore();
+    if (held) { const out = ids.find((b) => !held.has(b)); return out ? Promise.reject(new GateScopeError(out)) : fn(); }
+    const enter = (i) => (i === ids.length ? HELD.run(new Set(ids), fn) : this.gate.onBoard(ids[i], () => enter(i + 1)));
+    return enter(0);
+  }
+  // The boards a deletion of these records may write (the deleting board + the source boards of links TO them, bounded read).
+  async deletionScope(boardId, ids) {
+    const oids = (ids || []).map(oid);
+    const rows = oids.length ? await this.links.find({ toRecordId: { $in: oids } }, { limit: this.limits.immediate + 1, projection: { _id: 0, fromBoardId: 1 } }).toArray().catch(() => []) : [];
+    return [...new Set([hexOf(oid(boardId)), ...rows.map((r) => hexOf(r.fromBoardId))])];
+  }
+  // A deletion (with its in-transaction cleanup) as ONE gated operation: plan the boards, take them in order, run fn; a link saved
+  // from another board between the plan and the transaction → GateScopeError (nothing written) → re-plan with it and run again.
+  // DIRECT_GATE (until R4): no queue, nothing to order → no plan read; every board counts as held (same commands as before).
+  async onDeletion(boardId, ids, fn) {
+    if (this.gate?.kind === "direct") return HELD.getStore() ? fn() : HELD.run(ANY_BOARD, fn);
+    const scope = new Set(await this.deletionScope(boardId, ids));
+    for (let attempt = 1; ; attempt += 1) {
+      await this.step("after-plan");
+      try { return await this.onBoards([...scope], fn); }
+      catch (error) {
+        if (!(error instanceof GateScopeError)) throw error;
+        if (attempt >= REPLANS) throw failure(409, "CONFLICT", "Links to these records changed meanwhile. Try again.");
+        scope.add(error.boardId);
+        for (const b of await this.deletionScope(boardId, ids)) scope.add(b);
+      }
+    }
+  }
 
   // Whether a record write needs this writer: on update paths, any values object carrying a Connect key of the board (whatever
   // the value: clearing removes rows); on create paths (create: true) only a non-empty Connect value — a new record's defaults
@@ -631,7 +683,7 @@ class RecordLinkService {
       Object.defineProperty(out, "pulledByBoard", { value: r.pulledByBoard, enumerable: false }); // for the route count (never serialized)
       return out;
     };
-    return session ? run(session) : this.onBoard(boardId, () => this.write(run));
+    return session ? run(session) : this.onDeletion(boardId, [recordId], () => this.write(run));
   }
 
   // Many records of ONE board deleted with their cleanup in one transaction (bulk delete, group delete with records, the originals
@@ -655,7 +707,7 @@ class RecordLinkService {
       const r = await this.cleanupDeleted(boardId, deletedIds, s, { actor });
       return { deleted: res.deletedCount, deletedIds, pulled: r.pulled, job: r.job, pulledByBoard: r.pulledByBoard };
     };
-    return session ? run(session) : this.onBoard(boardId, () => this.write(run));
+    return session ? run(session) : this.onDeletion(boardId, ids || [], () => this.write(run));
   }
 
   // Inside the caller's transaction (legacy shape of the prototype, used by onRecordDeleted): cleanupDeleted for one record.

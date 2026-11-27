@@ -193,7 +193,8 @@ class RecordService {
       const links = this.recordLinks;
       let result;
       try {
-        result = await links.onBoard(record.boardId, () => this.connection.withTransaction(async (session) => {
+        // onDeletion: the deleting board and the source boards of its links, taken up front in ascending _id (G4 seam, review I-3).
+        result = await links.onDeletion(record.boardId, [id], () => this.connection.withTransaction(async (session) => {
           const r = await this.recordLinks.deleteRecord(record.boardId, id, { expectedVersion, actor, session });
           const board = await this.repos.boards.workspaceOf(record.boardId, { session });
           await this.repos.activities.append(entryFor(board, new Date()), { session });
@@ -313,7 +314,7 @@ RecordService.prototype.deleteMany = async function deleteMany(boardId, raw, act
     await this.repos.activities.appendMany(present.map((i) => activityEntry({ workspaceId: board.workspaceId, boardId, recordId: i.id, actorUserId: actor.userId, actorName: actor.displayName, action: "record.deleted", entityType: "record", entityId: i.id, summary: String(found.get(i.id.toHexString()).values?.serial ?? "").slice(0, 200), now })), { session });
     return { deleted, alreadyDeleted: items.length - present.length };
   });
-  const result = await (links ? links.onBoard(boardId, write) : write());
+  const result = await (links ? links.onDeletion(boardId, items.map((i) => i.id), write) : write());
   this.searchIndex?.refresh(boardId, items.map((i) => i.id));
   if (links && pulledByBoard) Object.defineProperty(result, "pulledByBoard", { value: pulledByBoard, enumerable: false });
   return result;

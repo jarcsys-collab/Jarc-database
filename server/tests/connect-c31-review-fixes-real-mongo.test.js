@@ -5,11 +5,31 @@
 const { test, describe, before, after } = require("node:test");
 const assert = require("node:assert/strict");
 const W = require("./support/connect-cleanup-world");
+const { AsyncLocalStorage } = require("async_hooks");
+const { ObjectId } = require("mongodb");
 const { RecordLinkService } = require("../src/relations/record-links");
 
 const { boards, rec, cellOf, rowsTo, hex, sleep, ACTOR } = W;
 const ITERATIONS = Number(process.env.JARC_CLEANUP_RACE_ITERATIONS || 25);
 const jitter = () => sleep(Math.floor(Math.random() * 12));
+
+// I-3: a NON-REENTRANT per-board FIFO queue (the shape R4's onBoardQueue has, without its 3 s timeout, so a cycle would hang).
+// The queue itself watches its callers (its own AsyncLocalStorage, independent of the service's): a call for a board the caller
+// already holds (re-entry) or for a board below the highest one it holds (out of order) is recorded as a violation.
+function queueGate() {
+  const tails = new Map(), calls = [], violations = [], mine = new AsyncLocalStorage();
+  return { calls, violations, kind: "queue", onBoard(boardId, fn) {
+    const held = mine.getStore() || [];
+    calls.push(boardId);
+    if (held.includes(boardId)) violations.push(`re-entry ${boardId}`);
+    else if (held.some((b) => b > boardId)) violations.push(`out of order ${boardId} after ${held.join(",")}`);
+    const prev = tails.get(boardId) || Promise.resolve();
+    const run = prev.then(() => mine.run([...held, boardId], fn));
+    tails.set(boardId, run.catch(() => {}));
+    return run;
+  } };
+}
+const withTimeout = (p, ms = 8000) => Promise.race([p, new Promise((_, reject) => setTimeout(() => reject(new Error(`hung > ${ms} ms`)), ms).unref())]);
 
 // The Connect column delete exactly as board-schema-service.deleteColumn does it (the reviewer's replica): board update matched on
 // version, $unset only on the records whose values[key] !== undefined in ITS snapshot, then onColumnDeleted(session).
@@ -167,5 +187,70 @@ describe("C3.1 review fixes (local test MongoDB)", { concurrency: false }, async
     assert.equal(job.phase, "inbound");
     assert.equal(job.attempts, 5, "held after 5 consecutive failures");
     assert.equal(job.counts.rows, 4, "the two committed batches are kept");
+  });
+
+  // ---- I-3 (G4 seam) ----------------------------------------------------------------------------------------------------------
+  const linkedBoard = (name, to = null) => {
+    const id = new ObjectId();
+    return { _id: id, workspaceId: new ObjectId(), name, version: 1, columns: [{ key: "serial", type: "text", label: "Item" }, { key: "link", type: "connect", label: "Link", multiple: true, link: { boardId: hex(to || id) } }] };
+  };
+
+  test("I-3 (probe P3): deleting a record linked from its OWN board through a non-reentrant per-board queue finishes; the queue is entered once, never re-entered", async () => {
+    const { db, connection } = await world.fresh({ cleanups: true });
+    const board = linkedBoard("Self");
+    await db.collection("boards").insertOne(board);
+    const a = rec(board), b = rec(board, { link: [] });
+    await db.collection("records").insertMany([a, b]);
+    await new RecordLinkService({ db, connection }).setLinks(board, b._id, "link", [hex(a._id)], 1);
+    const gate = queueGate();
+    const links = new RecordLinkService({ db, connection, gate });
+    await withTimeout(links.deleteRecord(board._id, a._id, { expectedVersion: 1, actor: ACTOR }));
+    assert.deepEqual(gate.calls, [hex(board._id)]);
+    assert.deepEqual(gate.violations, []);
+    assert.deepEqual(await cellOf(db, b._id, "link"), []);
+  });
+
+  test(`I-3 cross-board (${ITERATIONS}×): deletes on A (linked from B) ∥ on B (linked from A) through the queue gate — no hang, boards always taken up front in ascending _id, every link pulled`, async () => {
+    const { db, connection } = await world.fresh({ cleanups: true });
+    const plain = new RecordLinkService({ db, connection });
+    for (let i = 0; i < ITERATIONS; i += 1) {
+      const A = linkedBoard("A"), B = linkedBoard("B");
+      A.columns[1].link.boardId = hex(B._id); B.columns[1].link.boardId = hex(A._id);
+      await db.collection("boards").insertMany([A, B]);
+      const a1 = rec(A), a2 = rec(A, { link: [] }), b1 = rec(B), b2 = rec(B, { link: [] });
+      await db.collection("records").insertMany([a1, a2, b1, b2]);
+      await plain.setLinks(A, a2._id, "link", [hex(b1._id)], 1);
+      await plain.setLinks(B, b2._id, "link", [hex(a1._id)], 1);
+      const gate = queueGate();
+      const links = new RecordLinkService({ db, connection, gate });
+      await withTimeout(Promise.all([
+        (async () => { await jitter(); return links.deleteRecord(A._id, a1._id, { expectedVersion: 1, actor: ACTOR }); })(),
+        (async () => { await jitter(); return links.deleteRecords(B._id, [b1._id], { actor: ACTOR }); })()
+      ]));
+      assert.deepEqual(gate.violations, [], `iteration ${i}`);
+      assert.deepEqual(gate.calls.slice().sort(), [hex(A._id), hex(A._id), hex(B._id), hex(B._id)].sort(), "each deletion took both boards once");
+      assert.deepEqual(await cellOf(db, b2._id, "link"), [], `iteration ${i}`);
+      assert.deepEqual(await cellOf(db, a2._id, "link"), [], `iteration ${i}`);
+    }
+  });
+
+  test("I-3 re-plan: a link saved from a third board between the plan and the transaction → the deletion aborts (nothing written), re-plans with that board and pulls it too", async () => {
+    const { db, connection } = await world.fresh({ cleanups: true });
+    const T = linkedBoard("T"), H = linkedBoard("H", T._id), C = linkedBoard("C", T._id);
+    await db.collection("boards").insertMany([T, H, C]);
+    const t = rec(T), h = rec(H, { link: [] }), c = rec(C, { link: [] });
+    await db.collection("records").insertMany([t, h, c]);
+    const plain = new RecordLinkService({ db, connection });
+    await plain.setLinks(H, h._id, "link", [hex(t._id)], 1);
+    const gate = queueGate();
+    let plans = 0;
+    const links = new RecordLinkService({ db, connection, gate, pause: async (s) => { if (s === "after-plan" && ++plans === 1) await plain.setLinks(C, c._id, "link", [hex(t._id)], 1); } });
+    await withTimeout(links.deleteRecord(T._id, t._id, { expectedVersion: 1, actor: ACTOR }));
+    assert.equal(plans, 2, "planned twice");
+    assert.deepEqual(gate.violations, []);
+    assert.deepEqual(await cellOf(db, h._id, "link"), []);
+    assert.deepEqual(await cellOf(db, c._id, "link"), [], "the late link from C is pulled");
+    assert.equal(await rowsTo(db, t._id), 0);
+    assert.equal(await db.collection("records").countDocuments({ _id: t._id }), 0);
   });
 });
