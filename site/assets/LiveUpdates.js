@@ -50,12 +50,14 @@ class LiveUpdates {
     const url = `${this.baseUrl}/events${query}`;
     const source = new this.EventSourceImpl(url);
     this.source = source;
+    // Reconnected after the stream dropped (a deployment restarts the server): one application version check (BuildCheck.js).
+    source.addEventListener("ready", () => { if (this.dropped) { this.dropped = false; try { window.JarcBuildCheck?.check?.(); } catch { /* optional */ } } });
     source.addEventListener("ready", (event) => { try { const ready = JSON.parse(event.data); if (!this.lastEventId && ready.lastEventId) this.lastEventId = ready.lastEventId; } catch { /* keep going */ } this.since = null; this.attempt = 0; this.everOpened = true; this.timers.clearInterval(this.pollTimer); this.pollTimer = null; this.setState("live"); });
     source.addEventListener("change", (event) => this.receive(event.lastEventId, event.data));
     source.addEventListener("resync", () => { this.flush(); this.onResync?.(); });
     source.addEventListener("session-ended", () => { this.stop(); this.onSessionEnded?.(); });
     // Our own backoff instead of EventSource's fixed retry: close, wait, reopen with the last event ID.
-    source.onerror = () => { this.closeSource(); this.retry(); };
+    source.onerror = () => { if (this.everOpened) this.dropped = true; this.closeSource(); this.retry(); };
   }
   async retry() {
     if (this.stopped) return;

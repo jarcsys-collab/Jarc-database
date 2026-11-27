@@ -47,7 +47,9 @@ class EntraAuth {
     if (window.msal) return Promise.resolve(window.msal);
     return new Promise((resolve, reject) => {
       const script = doc.createElement("script");
-      script.src = EntraAuth.LIBRARY_URL;
+      // The server names the library with its content version (<meta name="jarc-msal-src">, server/src/app.js appShell).
+      const versioned = doc.querySelector?.('meta[name="jarc-msal-src"]')?.getAttribute("content") || "";
+      script.src = /^\/vendor\/msal-browser\.min\.js\?v=[0-9a-f]{10}$/.test(versioned) ? versioned : EntraAuth.LIBRARY_URL;
       script.onload = () => (window.msal ? resolve(window.msal) : reject(new Error("Microsoft sign-in library didn't load.")));
       script.onerror = () => reject(new StorageError(StorageError.CODES.SERVICE_UNAVAILABLE, "Microsoft sign-in couldn't be loaded. Check your connection, then try again."));
       doc.head.appendChild(script);

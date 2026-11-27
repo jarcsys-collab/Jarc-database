@@ -1,62 +1,143 @@
-// Tells a page that is still running an older JARC that a newer one has been deployed, with a Reload button.
-// The app is a single page: a tab opened before a deploy (or brought back from the browser's back/forward cache or a restored
-// session) keeps running the scripts and stylesheets it loaded, however long it stays open. After the Add Column fix such a
-// tab still showed the old layout (no "+" after Record ID) although production had the fix.
-// How: with Microsoft sign-in the server names every script and stylesheet with its content version (assets/X.js?v=<hash>,
-// server/src/app.js versionAssets). This page's own list is compared with the list in a fresh copy of "/" (never cached)
-// when the tab becomes visible again, when it is restored from the back/forward cache, and every 10 minutes while visible
-// (at most once a minute). Nothing is reloaded automatically (unsaved typing must never be lost): the person chooses.
-// Local (browser storage) mode has no versions, so nothing happens there.
+// Tells a page that is running a different JARC than the server's that it should be reloaded, with a Reload button.
+// The app is a single page: a tab opened before a deploy (or brought back from the browser's back/forward cache, a restored
+// session or sleep) keeps running the scripts and stylesheets it loaded, however long it stays open. After the Add Column fix
+// such a tab still showed the old layout (no "+" after Record ID) although production had the fix.
+//
+// Version: with Microsoft sign-in the server computes one opaque application version at start-up from the content hashes of
+// every script and stylesheet it serves (server/src/app.js appShell) and names each file with its own hash (assets/X.js?v=…).
+// The page carries the version in <meta name="jarc-version">; every API response repeats it (X-JARC-Version, read by
+// StorageService.js after each request) and GET /api/v1/version returns it (no sign-in, no database).
+// Checks (lightweight and bounded; no polling loop): every API response the app makes anyway; one small request when the tab
+// becomes visible again (at most once a minute, at once after a long absence such as sleep), when it is restored from the
+// back/forward cache, when the browser comes back online and when live updates reconnect (a deploy restarts the server).
+// A failed check never shows anything: it is retried a few times with growing gaps (30 s, 1, 2, 4, 8, 15 min), then waits for
+// the next event. Any differing version counts (a rollback too), never "newer"; a server without versions (a release
+// before this one, e.g. after a rollback) answers /api/v1/version with JSON 404 and counts as different.
+// Nothing is ever reloaded automatically. Reload first asks whether unsaved work would be lost (the app tells which:
+// AppController.unsavedWork) and can be cancelled; "Later" hides the notice for that version in this tab (sessionStorage).
+// Reloading keeps saved views and filters (they are stored on the server / in the person's state, not in the page).
+// Local (browser storage) mode has no version, so nothing happens there.
 (function () {
   "use strict";
-  const VERSIONED = /(?:href|src)="\/?(assets\/[^"?#]+\?v=[0-9a-f]+)"/g;
-  const list = (urls) => [...new Set(urls)].sort().join("|");
-  // This page's versioned files, read once the whole page has been parsed (scripts after this one included).
-  let own = null;
-  const ownList = () => (own ??= list([...document.querySelectorAll("script[src], link[rel=stylesheet][href]")]
-    .map((el) => (el.getAttribute("src") || el.getAttribute("href") || "").replace(/^\//, ""))
-    .filter((url) => /^assets\/[^?#]+\?v=[0-9a-f]+$/.test(url))));
-  const versioned = [...document.querySelectorAll("script[src]")].some((el) => /\?v=[0-9a-f]+$/.test(el.getAttribute("src") || ""));
-  if (!versioned) return;
-  const MIN_GAP = 60 * 1000, EVERY = 10 * 60 * 1000;
-  let last = 0, shown = false, busy = false;
+  const HEX = /^[0-9a-f]{6,64}$/;
+  const mine = document.querySelector('meta[name="jarc-version"]')?.getAttribute("content") || "";
+  const own = HEX.test(mine) ? mine : null;
+  const MIN_GAP = 60 * 1000, SLEEP_GAP = 5 * 60 * 1000, RETRY_BASE = 30 * 1000, RETRY_MAX = 15 * 60 * 1000, RETRY_LIMIT = 6;
+  const KEY = "jarc-update-dismissed", UNVERSIONED = "unversioned";
+  let latest = null, bar = null, busy = false, lastCheck = 0, lastSeen = Date.now(), failures = 0, retryTimer = null, retryAt = 0, checks = 0;
+  let unsavedCheck = null;
 
-  function show() {
-    if (shown || !document.body) return;
-    shown = true;
-    const bar = document.createElement("div");
+  const remembered = (v) => { try { return window.sessionStorage.getItem(KEY) === v; } catch { return false; } };
+  const remember = (v) => { try { window.sessionStorage.setItem(KEY, v); } catch { /* private mode: hide for now only */ } };
+
+  const BAR = "position:fixed;left:50%;bottom:max(20px,env(safe-area-inset-bottom));transform:translateX(-50%);z-index:2147483000;display:flex;flex-wrap:wrap;align-items:center;gap:8px 12px;padding:10px 14px;border-radius:10px;background:#0f2a2b;color:#fff;font-family:inherit;font-size:13px;font-weight:500;line-height:1.35;box-shadow:0 8px 24px #0004;width:max-content;max-width:calc(100vw - 32px);box-sizing:border-box";
+  const MAIN = "border:0;border-radius:8px;padding:6px 12px;background:#fff;color:#0f2a2b;font-family:inherit;font-size:13px;font-weight:600;cursor:pointer;min-height:32px";
+  const QUIET = "border:0;border-radius:8px;padding:6px 8px;background:transparent;color:#fff;font-family:inherit;font-size:13px;cursor:pointer;opacity:.9;min-height:32px";
+  function button(label, action, style) {
+    const b = document.createElement("button");
+    b.type = "button"; b.textContent = label; b.dataset.action = action; b.style.cssText = style;
+    return b;
+  }
+  // The notice: "JARC has been updated" + Reload + Later; after Reload with unsaved work: what would be lost + Reload anyway + Cancel.
+  function render(mode, reasons = []) {
+    if (!bar) return;
+    bar.dataset.mode = mode;
+    const text = document.createElement("span");
+    text.className = "build-update-text";
+    if (mode === "confirm") {
+      text.textContent = `Reload now? ${reasons.join(". ")}. These would be lost.`;
+      const go = button("Reload anyway", "build-reload-confirm", MAIN), cancel = button("Cancel", "build-reload-cancel", QUIET);
+      go.addEventListener("click", () => window.location.reload());
+      cancel.addEventListener("click", () => { render("notice"); bar.querySelector('[data-action="build-reload"]')?.focus(); });
+      bar.replaceChildren(text, go, cancel);
+      cancel.focus();
+      return;
+    }
+    text.textContent = "JARC has been updated. Reload to use the current version.";
+    const reload = button("Reload", "build-reload", MAIN), later = button("Later", "build-later", QUIET);
+    later.setAttribute("aria-label", "Dismiss: reload later");
+    reload.addEventListener("click", () => {
+      let reasons = [];
+      try { reasons = (unsavedCheck?.() || []).filter((r) => typeof r === "string" && r); } catch { reasons = []; }
+      if (reasons.length) render("confirm", reasons); else window.location.reload();
+    });
+    later.addEventListener("click", () => { remember(bar.dataset.version); hide(); });
+    bar.replaceChildren(text, reload, later);
+  }
+  function show(version) {
+    if (!document.body) return;
+    if (bar) { bar.dataset.version = version; return; } // already shown: one notice, whatever the version
+    bar = document.createElement("div");
     bar.className = "build-update-notice";
     bar.setAttribute("role", "status");
-    bar.style.cssText = "position:fixed;left:50%;bottom:20px;transform:translateX(-50%);z-index:2147483000;display:flex;align-items:center;gap:12px;padding:10px 14px;border-radius:10px;background:#0f2a2b;color:#fff;font-family:inherit;font-size:13px;font-weight:500;line-height:1.3;box-shadow:0 8px 24px #0004;max-width:calc(100vw - 32px)";
-    const text = document.createElement("span");
-    text.textContent = "JARC has been updated. Reload to use the latest version.";
-    const reload = document.createElement("button");
-    reload.type = "button"; reload.textContent = "Reload"; reload.dataset.action = "build-reload";
-    reload.style.cssText = "border:0;border-radius:8px;padding:6px 12px;background:#fff;color:#0f2a2b;font-family:inherit;font-size:13px;font-weight:600;cursor:pointer";
-    reload.addEventListener("click", () => location.reload());
-    const later = document.createElement("button");
-    later.type = "button"; later.textContent = "Later"; later.setAttribute("aria-label", "Dismiss: reload later");
-    later.style.cssText = "border:0;background:transparent;color:#fff;font-family:inherit;font-size:13px;cursor:pointer;opacity:.85";
-    later.addEventListener("click", () => bar.remove());
-    bar.append(text, reload, later);
+    bar.setAttribute("aria-live", "polite");
+    bar.dataset.version = version;
+    bar.style.cssText = BAR;
+    render("notice");
     document.body.appendChild(bar);
   }
-
-  async function check(force = false) {
-    if (shown || busy || document.visibilityState !== "visible") return;
-    const now = Date.now();
-    if (!force && now - last < MIN_GAP) return;
-    last = now; busy = true;
-    try {
-      const res = await fetch("/", { cache: "no-store", credentials: "same-origin", headers: { Accept: "text/html" } });
-      if (!res.ok) return;
-      const latest = list([...(await res.text()).matchAll(VERSIONED)].map((m) => m[1]));
-      if (latest && latest !== ownList()) show();
-    } catch { /* offline or deploying: try again later */ } finally { busy = false; }
+  function hide() { bar?.remove(); bar = null; }
+  // The server's version: the same as this page's → nothing. A notice already shown stays (during a deployment old and new
+  // servers can answer in turn; it must not flicker), and reloading is harmless either way.
+  function seen(version) {
+    latest = version;
+    if (version === own) return;
+    if (!remembered(version)) show(version);
   }
 
-  document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") check(); });
-  window.addEventListener("pageshow", (event) => { if (event.persisted) check(true); });
-  setInterval(() => check(), EVERY);
-  window.JarcBuildCheck = { check: () => check(true), own: () => ownList() };
+  function retryLater() {
+    if (retryTimer || failures > RETRY_LIMIT) return;
+    const delay = Math.min(RETRY_BASE * 2 ** (failures - 1), RETRY_MAX);
+    retryAt = Date.now() + delay;
+    retryTimer = setTimeout(() => { retryTimer = null; retryAt = 0; check(true); }, delay);
+  }
+  async function check(force = false) {
+    if (!own || busy || document.visibilityState === "hidden") return;
+    const now = Date.now();
+    if (!force && now - lastCheck < MIN_GAP) return;
+    lastCheck = now; busy = true; checks += 1;
+    try {
+      const res = await fetch("/api/v1/version", { cache: "no-store", credentials: "same-origin", headers: { Accept: "application/json" } });
+      if (res.status === 404 && /json/.test(res.headers.get("Content-Type") || "")) {
+        // JARC's own JSON 404: a server without versions (a release before this one).
+        const code = (await res.json().catch(() => null))?.error?.code;
+        if (code !== "NOT_FOUND") throw new Error("unexpected answer");
+        failures = 0; seen(UNVERSIONED); return;
+      }
+      if (!res.ok) throw new Error("not available");
+      const version = (await res.json().catch(() => null))?.version;
+      if (typeof version !== "string" || !HEX.test(version)) throw new Error("no version");
+      failures = 0; clearTimeout(retryTimer); retryTimer = null; retryAt = 0;
+      seen(version);
+    } catch {
+      failures += 1; retryLater(); // offline, deploying or a proxy page: no notice; try again later
+    } finally { busy = false; }
+  }
+  // After every API response (StorageService.js): the version header, read only. A successful answer WITHOUT it from a
+  // server that should have one means a release without versions: one check (rate-limited) confirms it.
+  function observe(version, ok) {
+    if (!own) return;
+    if (typeof version === "string" && HEX.test(version)) { failures = 0; clearTimeout(retryTimer); retryTimer = null; retryAt = 0; seen(version); return; } // reachable again
+    if (ok && (version === null || version === undefined || version === "")) check();
+  }
+
+  if (own) {
+    const back = () => { const away = Date.now() - lastSeen; lastSeen = Date.now(); return away; };
+    let wasHidden = false;
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState !== "visible") { wasHidden = true; lastSeen = Date.now(); return; }
+      if (!wasHidden) return; // shown for the first time (e.g. a tab opened in the background): its API responses tell
+      check(back() > SLEEP_GAP); // a long absence (sleep, a weekend): at once; otherwise at most once a minute
+    });
+    window.addEventListener("pageshow", (event) => { if (event.persisted) { back(); check(true); } });
+    window.addEventListener("online", () => { back(); check(true); });
+  }
+  window.JarcBuildCheck = Object.freeze({
+    version: own,
+    observe,
+    check: () => check(true),
+    setUnsavedCheck: (fn) => { unsavedCheck = typeof fn === "function" ? fn : null; },
+    // For tests and support: flags and counts only.
+    state: () => ({ own, latest, shown: Boolean(bar), mode: bar?.dataset.mode || null, failures, retryInMs: retryAt ? Math.max(0, retryAt - Date.now()) : 0, checks }),
+  });
 })();

@@ -2,6 +2,7 @@ class AppController {
   constructor(root) {
     this.root = root; this.auth = new AuthModel(); this.model = new BoardModel(); this.view = new AppView(root);this.view.onUndo=()=>{if(this.busy)return;const label=this.model.undo();this.update();this.view.toast(label);};
     this.view.boardLinks = this.boardLinksEnabled; window.addEventListener("popstate", (event) => this.onBoardHistory(event));
+    window.JarcBuildCheck?.setUnsavedCheck?.(() => this.unsavedWork()); // "Reload" on the update notice asks first (BuildCheck.js)
     this.integrations = typeof IntegrationsPanel === "function" ? new IntegrationsPanel(this) : null; this.view.integrations = this.integrations;
     this.health = typeof SystemHealthPanel === "function" ? new SystemHealthPanel(this) : null; this.view.healthPanel = this.health;
     this.fabric = typeof FabricDataPanel === "function" ? new FabricDataPanel(this) : null; this.view.fabricPanel = this.fabric; // Fabric Data (FabricDataPanel.js)
@@ -317,6 +318,19 @@ class AppController {
     this.remoteQueue.push(...events); this.processRemote(); this.scheduleFeed();
   }
   scheduleFeed() { clearTimeout(this.feedTimerSoon); this.feedTimerSoon = setTimeout(() => this.loadFeed(), Math.max(0, 1500 - (Date.now() - (this.feedAt || 0)))); }
+  // What a reload would lose (the update notice's Reload asks first; BuildCheck.js): saves still running or failed, edits in
+  // the open record form, unsaved changes to the open saved view (filters, sort, columns), text being typed. Labels only.
+  unsavedWork() {
+    const m = this.model, out = [];
+    if (m.pendingSaves > 0 || this.busy) out.push("Changes are still being saved");
+    if (m.failure || m.saveState === "error") out.push("A change couldn't be saved yet");
+    const form = document.querySelector('form.record-drawer[data-action="record-form"]');
+    if (form?.dataset.initial) { try { if (JSON.stringify(this.view.formValues(form)) !== JSON.stringify(JSON.parse(form.dataset.initial))) out.push("The open record has unsaved edits"); } catch { /* can't tell */ } }
+    try { if (m.viewChanged) out.push(`The view “${m.activeView?.name || "this view"}” has unsaved changes`); } catch { /* can't tell */ }
+    const typing = document.activeElement;
+    if (!form?.contains(typing) && typing?.matches?.("#app input:not([type=search]):not([type=checkbox]):not([type=radio]), #app textarea") && typing.value !== typing.defaultValue) out.push("Text you're typing hasn't been saved");
+    return out;
+  }
   // Applies queued changes when nothing of this tab's own is being saved: fetch first (network only), then — if a save
   // started meanwhile — fetch again later; otherwise update the cached server copy and the model in one step.
   async processRemote() {

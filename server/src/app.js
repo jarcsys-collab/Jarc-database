@@ -89,6 +89,24 @@ function versionAssets(html, siteDir) {
     return v ? `${attr}="${url}?v=${v}"` : match;
   });
 }
+// The application version (Microsoft sign-in mode): computed ONCE at start-up from the served page itself, i.e. from every
+// script's and stylesheet's content hash (above) and the Microsoft sign-in library's, so the page a browser loads and the
+// version the server reports can't disagree. It is opaque (the first 12 hex of a SHA-256): no commit, branch, deployment ID
+// or environment is in it. The page carries it in <meta name="jarc-version">; every /api/v1 response repeats it in
+// X-JARC-Version and GET /api/v1/version returns it (no sign-in, no database), so an open tab can tell it is outdated
+// (site/assets/BuildCheck.js). Any difference counts (a rollback too), never "newer".
+const fileHash = (file, length) => { try { return crypto.createHash("sha256").update(fs.readFileSync(file)).digest("hex").slice(0, length); } catch { return null; } };
+const MSAL_URL = "/vendor/msal-browser.min.js";
+const VERSION_META = '<meta name="jarc-storage-default" content="resource">';
+function appShell(siteDir) {
+  const msal = fileHash(MSAL_BUNDLE, 10);
+  const msalSrc = msal ? `${MSAL_URL}?v=${msal}` : MSAL_URL;
+  let html = versionAssets(resourceModeIndex(siteDir), siteDir);
+  html = html.replace(VERSION_META, `${VERSION_META}\n  <meta name="jarc-msal-src" content="${msalSrc}">`);
+  const version = crypto.createHash("sha256").update(html).digest("hex").slice(0, 12);
+  html = html.replace(VERSION_META, `${VERSION_META}\n  <meta name="jarc-version" content="${version}">`);
+  return { html, version };
+}
 
 // An optional feature not stated is off in production and on elsewhere.
 const resolveFeatures = (features = {}, environment = "development") => { const on = (name) => (typeof features[name] === "boolean" ? features[name] : environment !== "production"); return Object.freeze({ nativeForms: on("nativeForms"), spreadsheetImports: on("spreadsheetImports"), personalViews: on("personalViews"), connectBoards: on("connectBoards") }); };
@@ -132,6 +150,12 @@ function createApp({ securityHeadersOptions = {}, employees: employeesOption = n
   api.use(slowRequestLog({ logger, thresholdMs: slowRequestMs }));
   // First, so every API response (errors included) carries X-Request-Id and is timed for System Health.
   api.use(requestContext({ monitor }));
+  // The application version on every API response (401s and errors included) and at GET /version: Microsoft sign-in only.
+  const shell = auth ? appShell(siteDir) : null;
+  if (shell) {
+    api.use((req, res, next) => { res.set("X-JARC-Version", shell.version); next(); });
+    api.get("/version", (req, res) => res.status(200).set("Cache-Control", "no-store").json({ version: shell.version }));
+  }
   // The token API takes no request bodies, so it comes before the body parser. Filled in below when API tokens are on.
   const external = express.Router();
   api.use("/external", external);
@@ -287,25 +311,27 @@ function createApp({ securityHeadersOptions = {}, employees: employeesOption = n
 
   let boardLinkHtml = null;
   if (auth) {
-    const indexHtml = versionAssets(resourceModeIndex(siteDir), siteDir);
+    const indexHtml = shell.html;
     boardLinkHtml = rootRelative(indexHtml);
-    app.get(["/", "/index.html"], (req, res) => res.set("Cache-Control", "no-cache").type("html").send(indexHtml));
+    app.get(["/", "/index.html"], (req, res) => res.set({ "Cache-Control": "no-cache", "X-JARC-Version": shell.version }).type("html").send(indexHtml));
   }
+  // The versioned pages (boards, Fabric, People links) carry the version header too.
+  const pageHeaders = shell ? { "Cache-Control": "no-cache", "X-JARC-Version": shell.version } : { "Cache-Control": "no-cache" };
   // GET (and HEAD) only, one path segment only; the page itself checks the ID and whether this person may see the board.
   app.get(BOARD_LINK_PATH, (req, res, next) => {
     try { boardLinkHtml ??= rootRelative(fs.readFileSync(path.join(siteDir, "index.html"), "utf8")); } catch { return next(); }
-    res.set("Cache-Control", "no-cache").type("html").send(boardLinkHtml);
+    res.set(pageHeaders).type("html").send(boardLinkHtml);
   });
   // Fabric Data links (/fabric/inventory, /fabric/sales, /fabric/api, …/records/{id}; the invoice pages only with the invoice
   // views): only while it's on. The page itself checks whether this person may read Fabric Data.
   if (fabric) app.get(fabric.config.invoiceViews === true ? [FABRIC_LINK_PATH, FABRIC_INVOICE_LINK_PATH] : FABRIC_LINK_PATH, (req, res, next) => {
     try { boardLinkHtml ??= rootRelative(fs.readFileSync(path.join(siteDir, "index.html"), "utf8")); } catch { return next(); }
-    res.set("Cache-Control", "no-cache").type("html").send(boardLinkHtml);
+    res.set(pageHeaders).type("html").send(boardLinkHtml);
   });
   // People directory links: the page HTML only (no data); every directory request is authorised by the employee lists.
   if (employees) app.get(EMPLOYEES_LINK_PATH, (req, res, next) => {
     try { boardLinkHtml ??= rootRelative(fs.readFileSync(path.join(siteDir, "index.html"), "utf8")); } catch { return next(); }
-    res.set("Cache-Control", "no-cache").type("html").send(boardLinkHtml);
+    res.set(pageHeaders).type("html").send(boardLinkHtml);
   });
   app.get("/vendor/msal-browser.min.js", (req, res) => res.set("Cache-Control", "public, max-age=3600").type("text/javascript").sendFile(MSAL_BUNDLE));
   app.use(express.static(siteDir, { index: "index.html", dotfiles: "ignore" }));
@@ -314,4 +340,4 @@ function createApp({ securityHeadersOptions = {}, employees: employeesOption = n
   return app;
 }
 
-module.exports = { createApp, resolveFeatures, JSON_BODY_LIMIT };
+module.exports = { createApp, resolveFeatures, JSON_BODY_LIMIT, appShell };

@@ -224,6 +224,8 @@ class ApiAdapter {
         if (controller.signal.aborted) throw fail(StorageError.CODES.SERVICE_UNAVAILABLE, "The JARC server took too long to respond. Try again in a moment.", error);
         throw fail(StorageError.CODES.OFFLINE, "Can't reach the JARC server. Check your connection, then try again.", error);
       }
+      // The server's application version (X-JARC-Version): an outdated tab offers a reload (BuildCheck.js). Read only.
+      try { window.JarcBuildCheck?.observe?.(response.headers?.get?.("X-JARC-Version") ?? null, response.ok); } catch { /* never affects the request */ }
       if (!response.ok) {
         // Only the error code is read from the body (never its text): it tells a disabled account from other 403s.
         // CONVERSION_REFUSED also keeps its counts (sanitised by StorageError.conversionDetails; no server text).

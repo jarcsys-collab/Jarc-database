@@ -172,15 +172,17 @@ describe("Add Column + on the JARCET board shape (real app, real wheel scrolling
     assert.match(await b.evaluate(`document.querySelector('script[src*="AppView.js"]').getAttribute("src")`), /^\/assets\/AppView\.js\?v=[0-9a-f]{10}$/, "content-versioned script URL");
     await b.evaluate("JarcBuildCheck.check()"); await sleep(600);
     assert.equal(await b.evaluate(`!!document.querySelector(".build-update-notice")`), false, "same build: no notice");
-    // The page as it was before a deploy: one of its files has another version than the server's current page names.
+    // The page as it was before a deploy: a response from the server names another application version (X-JARC-Version).
+    // (The real old -> new server swap is app-versioning-browser.test.js.)
     await b.open(`${base}/boards/${board.publicId ?? board.id}`, { width: 1440, height: 900 });
-    await b.evaluate(`(() => { const s = document.querySelector('script[src*="AppView.js"]'); s.setAttribute("src", s.getAttribute("src").replace(/v=[0-9a-f]+/, "v=0000000000")); })()`);
-    await b.evaluate("JarcBuildCheck.check()");
+    const ownVersion = await b.evaluate("JarcBuildCheck.version");
+    assert.match(ownVersion, /^[0-9a-f]{12}$/, "the page knows its application version");
+    await b.evaluate(`JarcBuildCheck.observe("000000000000", true)`);
     assert.ok(await b.waitFor(`!!document.querySelector(".build-update-notice [data-action=build-reload]")`, 4000), "older page: the update notice with Reload");
     const r = await checkInteractable(b, ".build-update-notice [data-action=build-reload]", { scroll: false });
     assert.equal(r.ok, true, `Reload is visible and usable ${JSON.stringify(summary(r))}`);
     for (const type of ["mousePressed", "mouseReleased"]) await b.send("Input.dispatchMouseEvent", { type, x: r.center.x, y: r.center.y, button: "left", clickCount: 1 });
-    assert.ok(await b.waitFor(`document.readyState === "complete" && !document.querySelector(".build-update-notice") && /v=[0-9a-f]{10}$/.test(document.querySelector('script[src*="AppView.js"]')?.getAttribute("src") || "") && !/v=0000000000/.test(document.querySelector('script[src*="AppView.js"]').getAttribute("src"))`, 15000), "Reload loads the current page");
+    assert.ok(await b.waitFor(`document.readyState === "complete" && !document.querySelector(".build-update-notice") && JarcBuildCheck?.version === ${JSON.stringify(ownVersion)} && JarcBuildCheck.state().checks === 0`, 15000), "Reload loads the current page (no notice)");
   });
 
   test("nothing was created by opening and closing the picker", async () => {
