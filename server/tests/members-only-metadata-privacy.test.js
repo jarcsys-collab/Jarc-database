@@ -91,6 +91,15 @@ describe("members-only workspace metadata privacy (Employee Management)", () => 
     const rows = (await as(unlisted, "emSys", "GET", `${BASE}/all/records/${idOf("tina")}/manage-access`)).body.workspaces;
     secretRef = rows.find((w) => w.name === SECRET).workspaceRef;
     assert.equal((await as(unlisted, "emSys", "POST", `${BASE}/all/records/${idOf("tina")}/memberships`, { workspaceRef: secretRef, role: "WORKSPACE_ADMIN" })).status, 201);
+    // A board with history in the listed workspace, then moved (before listing) to the open one.
+    const mb = (await as(unlisted, "emSys", "POST", `/api/v1/workspaces/${W.secret}/boards`, { name: "MOP Moved Board", columns: [{ key: "serial", label: "Item", type: "text", required: true }] })).body.board;
+    assert.equal((await as(unlisted, "emSys", "POST", `/api/v1/boards/${mb.id}/records`, { values: { serial: "Made while hidden" } })).status, 201);
+    const mv = await as(unlisted, "emSys", "POST", `/api/v1/boards/${mb.id}/move`, { expectedVersion: (await as(unlisted, "emSys", "GET", `/api/v1/boards/${mb.id}`)).body.board.version, workspaceId: W.open.toHexString() });
+    assert.equal(mv.status, 200, JSON.stringify(mv.body));
+    W.movedBoard = mb.id;
+    // zed's JARC API keys: one only in the listed workspace, one in the open one (stored directly; never used).
+    const zedId = await uid("zed"), later = new Date(Date.now() + 30 * 86400000);
+    for (const [name, ws] of [["MOP hidden key", W.secret], ["MOP open key", W.open]]) await unlisted.db.collection("apiTokens").insertOne({ _id: new ObjectId(), publicId: `mop${name.length}${ws.toHexString().slice(-6)}`, digest: "synthetic", name, ownerUserId: zedId, workspaceId: ws, boardIds: [], scopes: ["read"], createdAt: now, expiresAt: later, revokedAt: null, lastUsedAt: null, requestCount: 0, rotatedFromId: null, rotatedToId: null });
     listed = await boot({ workspaceIds: [W.secret.toHexString()], tokenIssuance: "off" });
     roleBased = await boot({ workspaceIds: [W.secret.toHexString()], tokenIssuance: "off" }, { policy: "role_based" });
   });
@@ -203,5 +212,47 @@ describe("members-only workspace metadata privacy (Employee Management)", () => 
     const loaded = (await as(roleBased, "emA", "GET", `${BASE}/all/records/${idOf("uma")}/manage-access`)).body;
     assert.equal((await as(roleBased, "emA", "POST", `${BASE}/all/records/${idOf("uma")}/access`, { action: "suspend", reason: "Synthetic offboarding", expectedState: loaded.account.state, expectedVersion: loaded.version })).status, 200);
     assert.equal(rowOf((await as(roleBased, "emA", "GET", F)).body, "uma").jarcDisabledWithAccess, false);
+  });
+
+  test("fix 3: the last-admin refusal names nothing for a restricted administrator, and names for an unrestricted one", async () => {
+    const restricted = (await as(listed, "emA", "GET", `${BASE}/all/records/${idOf("tina")}/manage-access`)).body;
+    const full = (await as(listed, "emSys", "GET", `${BASE}/all/records/${idOf("tina")}/manage-access`)).body;
+    assert.equal(restricted.actions.find((a) => a.action === "suspend").reason, "This person is the only usable Workspace admin of a workspace. Make someone else an admin of it first.");
+    assert.deepEqual(restricted.warnings.find((w) => w.code === "LAST_WORKSPACE_ADMIN_OF").workspaces, []);
+    assert.deepEqual(full.warnings.find((w) => w.code === "LAST_WORKSPACE_ADMIN_OF").workspaces, [SECRET]);
+  });
+
+  test("fix 4: moved-board history: entries made while hidden are left out; every move's origin is blank for a restricted viewer", async () => {
+    const board = (await as(listed, "emA", "GET", `/api/v1/boards/${W.movedBoard}/activity`)).body.items;
+    assert.ok(board.length > 0);
+    assert.ok(!board.some((a) => a.workspaceId === W.secret.toHexString()), "no entry recorded in the hidden workspace");
+    const move = board.find((a) => a.action === "board.moved");
+    assert.deepEqual(move.changes.find((c) => c.field === "workspaceId"), { field: "workspaceId", from: null, to: W.open.toHexString() });
+    assert.deepEqual(leaks(board), []);
+    const feed = (await as(listed, "emA", "GET", "/api/v1/activity")).body.items.find((a) => a.action === "board.moved" && a.boardId === W.movedBoard);
+    assert.equal(feed.changes.find((c) => c.field === "workspaceId").from, null);
+    // The JARC administrator (unrestricted) sees the whole history and the origin.
+    const full = (await as(listed, "emSys", "GET", `/api/v1/boards/${W.movedBoard}/activity`)).body.items;
+    assert.ok(full.some((a) => a.workspaceId === W.secret.toHexString()));
+    assert.equal(full.find((a) => a.action === "board.moved").changes.find((c) => c.field === "workspaceId").from, W.secret.toHexString());
+    // Nothing listed: unchanged.
+    assert.equal((await as(unlisted, "emA", "GET", `/api/v1/boards/${W.movedBoard}/activity`)).body.items.find((a) => a.action === "board.moved").changes.find((c) => c.field === "workspaceId").from, W.secret.toHexString());
+  });
+
+  test("fix 2/4: key counts leave hidden keys out; person-wide Revoke still revokes every key, hidden ones included, without counting them", async () => {
+    const zedKeys = () => listed.db.collection("apiTokens").find({ name: /^MOP .* key$/ }).toArray();
+    assert.equal((await as(listed, "emA", "GET", `${BASE}/all/records/${idOf("zed")}/manage-access`)).body.tokens.jarcActive, 1);
+    assert.equal((await as(listed, "emSys", "GET", `${BASE}/all/records/${idOf("zed")}/manage-access`)).body.tokens.jarcActive, 2);
+    const loaded = (await as(listed, "emA", "GET", `${BASE}/all/records/${idOf("zed")}/manage-access`)).body;
+    const res = await as(listed, "emA", "POST", `${BASE}/all/records/${idOf("zed")}/access`, { action: "revoke", reason: "Synthetic offboarding", confirm: "REVOKE", expectedState: loaded.account.state, expectedVersion: loaded.version });
+    assert.equal(res.status, 200, JSON.stringify(res.body));
+    assert.equal(res.body.result.tokensRevoked.jarc, 1, "the hidden key isn't counted for this administrator");
+    assert.deepEqual(leaks(res.body), []);
+    assert.ok((await zedKeys()).every((k) => k.revokedAt instanceof Date), "both keys, the hidden one included, are revoked");
+  });
+
+  test("workspace membership alone never grants API key management", async () => {
+    assert.equal((await as(listed, "emM", "GET", "/api/v1/me/api-tokens")).status, 403);
+    assert.equal((await as(listed, "emM", "GET", "/api/v1/me/api-tokens/activity")).status, 403);
   });
 });

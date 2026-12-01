@@ -74,6 +74,18 @@ function resourceRoutes({ services, access, features = { personalViews: true, co
   // Every values object a write carries: one record (values), a batch create (records[].values), a bulk update (items[].values).
   const valuesIn = (body) => (isObject(body) ? [body.values, ...(Array.isArray(body.records) ? body.records.map((r) => r?.values) : []), ...(Array.isArray(body.items) ? body.items.map((i) => i?.values) : [])].filter(isObject) : []);
   const columnsIn = (body) => (isObject(body) ? [...(Array.isArray(body.columns) ? body.columns : []), ...(isObject(body.column) ? [body.column] : []), ...(body.type === "connect" ? [body] : [])].filter(isObject) : []);
+  // Members-only workspaces in activity (roles: access.visibleRoles of the caller). A board moved between a listed workspace and a
+  // visible one is listed under the visible one; the other side's ID is left out of its changes for anyone who can't see that
+  // workspace. Owner MO1 fix 4 (no oracle): a null "from" ONLY for hidden origins would tell a viewer that a hidden workspace
+  // exists, so for a viewer who can't see EVERY listed workspace (restricted) the origin of EVERY board move is left out
+  // (from: null); the destination, the entry and its actor stay. JARC's screens never show these IDs (API only). Unrestricted
+  // viewers and an empty list: unchanged (no-op).
+  const movedRedaction = (roles) => {
+    const hidden = (value) => typeof value === "string" && access.membersOnlyWorkspace(value) && !access.seesWorkspace(roles, value);
+    const restricted = access.membersOnlyIds?.size > 0 && access.membersOnlyIds.values().some((id) => !access.seesWorkspace(roles, id));
+    const moved = (a, c) => restricted && a.action === "board.moved" && c.field === "workspaceId";
+    return (a) => (a.changes.some((c) => c.field === "workspaceId" && (hidden(c.from) || hidden(c.to) || moved(a, c))) ? { ...a, changes: a.changes.map((c) => (c.field === "workspaceId" ? { ...c, from: hidden(c.from) || moved(a, c) ? null : c.from, to: hidden(c.to) ? null : c.to } : c)) } : a);
+  };
   const reading = (req) => { const id = req.actor?.userId, hex = typeof id?.toHexString === "function" ? id.toHexString() : typeof id === "string" ? id : ""; return { me: /^[0-9a-f]{24}$/.test(hex) ? `user:${hex}` : null }; };
 
   // ---- Workspaces
@@ -280,7 +292,13 @@ function resourceRoutes({ services, access, features = { personalViews: true, co
   });
   router.get("/boards/:boardId/activity", async (req, res) => {
     const { board } = await access.board(req.actor, boardId(req), "VIEWER");
-    send(res, 200, { items: await activityOut(ctxOf(req), await services.boards.activity(board._id, req.query)) });
+    const items = await activityOut(ctxOf(req), await services.boards.activity(board._id, req.query));
+    // Members-only (owner MO1 fix 4): a board moved out of a listed workspace keeps its history; entries recorded while it was in a
+    // workspace this viewer can't see are left out (restricted history), and board moves are redacted as in GET /activity.
+    if (!(access.membersOnlyIds?.size > 0)) return send(res, 200, { items });
+    const roles = await access.visibleRoles(req.actor);
+    const hiddenEntry = (a) => typeof a.workspaceId === "string" && access.membersOnlyWorkspace(a.workspaceId) && !access.seesWorkspace(roles, a.workspaceId);
+    send(res, 200, { items: items.filter((a) => !hiddenEntry(a)).map(movedRedaction(roles)) });
   });
 
   router.get("/records/:recordId", async (req, res) => {
@@ -337,12 +355,8 @@ function resourceRoutes({ services, access, features = { personalViews: true, co
     const roles = await access.visibleRoles(req.actor);
     const workspaceIds = roles ? [...roles.keys()].map((id) => new ObjectId(id)) : null;
     const items = workspaceIds && !workspaceIds.length ? [] : await services.activity.recent({ workspaceIds, limit: limitText === undefined ? 50 : Number(limitText), before });
-    // Members-only workspaces: a board moved between a listed workspace and a visible one is listed under the visible one; the
-    // other side's ID is left out of its changes for anyone who can't see that workspace (no-op while nothing is listed).
-    const hidden = (value) => typeof value === "string" && access.membersOnlyWorkspace(value) && !access.seesWorkspace(roles, value);
-    const redact = (a) => (a.changes.some((c) => c.field === "workspaceId" && (hidden(c.from) || hidden(c.to))) ? { ...a, changes: a.changes.map((c) => (c.field === "workspaceId" ? { ...c, from: hidden(c.from) ? null : c.from, to: hidden(c.to) ? null : c.to } : c)) } : a);
-    // R6 (S0-B) first: activityOut redacts restricted Connect changes; then the board-moved workspaceId redaction above.
-    send(res, 200, { items: (await activityOut(ctxOf(req), items)).map(redact) });
+    // R6 (S0-B) first: activityOut redacts restricted Connect changes; then the members-only redaction (movedRedaction).
+    send(res, 200, { items: (await activityOut(ctxOf(req), items)).map(movedRedaction(roles)) });
   });
 
   // ---- People who can be assigned in a workspace (People columns). development_shared, and the local developer:
