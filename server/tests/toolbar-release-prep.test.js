@@ -264,3 +264,38 @@ describe("older long settings and long conditions in the browser", () => {
     assert.equal(m.status, "All"); assert.deepEqual(plain(m.viewFilter), { op: "and", rules: [{ key: "state", cmp: "in", values: ["Done"] }] });
   });
 });
+
+// Check 5 approval bounds (owner): at most 300 boards / 500 personal-view documents, 10 s per read, 60 s for the whole run.
+describe("check 5 (long-value-views.js): hard bounds", () => {
+  const { longValueViews, BOUNDS } = require("../scripts/long-value-views");
+  const { CheckAborted } = require("../scripts/lib/read-only-check");
+  const stub = (counts, { delay = 0 } = {}) => {
+    const calls = [];
+    return { calls, collection: (name) => ({ find: (q, o) => { calls.push({ name, ...o }); return { toArray: async () => { if (delay) await new Promise((r) => setTimeout(r, delay)); return Array.from({ length: Math.min(counts[name], o.limit) }, () => (name === "boards" ? { savedViews: [] } : { views: [] })); } }; } }) };
+  };
+  test("the bounds are exactly 300 / 500 documents, 10 s per read, 60 s in all", () => {
+    assert.deepEqual(plain(BOUNDS), { find: 10000, totalMs: 60000, maxDocs: { boards: 300, personalViews: 500 } });
+  });
+  test("within the limits: one more document is asked for than the limit (to know there are more); maxTimeMS 10 s", async () => {
+    const db = stub({ boards: 300, personalViews: 500 });
+    const r = await longValueViews(db);
+    assert.equal(r.views.shared, 0);
+    assert.deepEqual(db.calls.map((c) => [c.name, c.limit, c.maxTimeMS]), [["boards", 301, 10000], ["personalViews", 501, 10000]]);
+  });
+  test("more boards than 300, or personal views than 500: stops, reporting the step and the limit only", async () => {
+    await assert.rejects(longValueViews(stub({ boards: 301, personalViews: 0 })), (e) => e instanceof CheckAborted && e.step === "boards" && e.detail.reason === "over its document limit" && e.detail.limit === 300);
+    const db = stub({ boards: 10, personalViews: 501 });
+    await assert.rejects(longValueViews(db), (e) => e.step === "personal views" && e.detail.limit === 500);
+  });
+  test("the run's 60 s budget: a read gets only what is left; past it, the check stops before the next read", async () => {
+    let t = 0; const now = () => t;
+    const db = stub({ boards: 1, personalViews: 1 });
+    db.collection = ((orig) => (name) => { const c = orig(name); return { find: (q, o) => { const cur = c.find(q, o); if (name === "boards") t = 55000; return cur; } }; })(db.collection);
+    await longValueViews(db, { now });
+    assert.equal(db.calls[1].maxTimeMS, 5000, "the second read gets the 5 s left");
+    t = 0; const late = stub({ boards: 1, personalViews: 1 });
+    late.collection = ((orig) => (name) => { const c = orig(name); return { find: (q, o) => { const cur = c.find(q, o); if (name === "boards") t = 61000; return cur; } }; })(late.collection);
+    await assert.rejects(longValueViews(late, { now }), (e) => e.detail.reason === "over the run's time budget");
+    assert.equal(late.calls.length, 1, "nothing more is read");
+  });
+});
