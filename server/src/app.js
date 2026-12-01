@@ -90,8 +90,15 @@ const resolveFeatures = (features = {}, environment = "development") => { const 
 // fabricData: { config, service, limiter? } (config.fabricData with the switch on, and a FabricService from src/fabric) turns on Fabric Data;
 // Entra sign-in only. Without it (or with the switch off) its paths don't exist and /features doesn't mention it.
 function createApp({ testOnly = null, securityHeadersOptions = {}, employees: employeesOption = null, fabricData = null, apiTokens = null, features = {}, repository, environment = "development", enableDevStateApi = true, dataLayer = null, devActor = null, auth = null, enableDevResourceApi = Boolean(dataLayer) && !auth, accessPolicy = "role_based", betaOpenEditing = false, accounts = null, live = {}, searchLimiter = null, employeeWriteLimiter = null, systemHealth = null, siteDir = DEFAULT_SITE_DIR, logger = console, slowRequestMs = 0, monitor = defaultMonitor, relations = null } = {}) {
-  // testOnly: fixtures for tests only (never set by server.js or any environment variable); refused in production.
-  if (environment === "production" && testOnly) throw new Error("Test-only options can't be used in production.");
+  // testOnly: fixtures for tests only (never set by server.js, scripts or any environment variable). Accepted ONLY when createApp
+  // runs with environment exactly "test" (the test convention: tests/helpers.js and the test servers pass it; config.nodeEnv maps
+  // any unknown or mis-spelled NODE_ENV to "development") AND process NODE_ENV, trimmed and lower-cased, isn't "production". Its
+  // only key is mirrorConfig: true. Anything else → refused at start-up.
+  if (testOnly !== null && testOnly !== undefined) {
+    const nodeEnv = String(process.env.NODE_ENV ?? "").trim().toLowerCase();
+    const shapeOk = typeof testOnly === "object" && !Array.isArray(testOnly) && Object.keys(testOnly).every((k) => k === "mirrorConfig") && (testOnly.mirrorConfig === undefined || typeof testOnly.mirrorConfig === "boolean");
+    if (environment !== "test" || nodeEnv.startsWith("prod") || !shapeOk) throw new Error("Test-only options can only be used in tests (environment \"test\").");
+  }
   if (environment === "production" && (enableDevStateApi || enableDevResourceApi)) {
     throw new Error("Development (pre-auth) APIs can't be enabled in production.");
   }

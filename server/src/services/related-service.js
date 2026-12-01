@@ -354,29 +354,45 @@ class RelatedService {
     return this.fitBudget(out, ids.map((id) => id.toHexString()), records);
   }
 
-  // F4 (doc 35, D-35-7): at most byteBudget bytes of JSON. Over it, whole rows are kept in request order while they fit (each with
-  // its mirrored values and the names of ITS linked records); the rest are left out and `partial._rows` = "payload-limit", so the
-  // browser shows them as cut ("partial") and asks again as they come on screen. Only what this reader may see is ever measured
-  // (restricted columns add nothing), so the mark reveals nothing about restricted links. → the (possibly trimmed) response
+  // F4 + F6 (doc 35 §8, D-35-7): at most byteBudget bytes of JSON, while Connect is on (switch off: exactly as before, no budget).
+  // Over it, rows are taken in request order, each whole (its mirrored values and the names of ITS linked records):
+  //   - a row that fits is kept;
+  //   - a row that doesn't fit in what is LEFT is skipped (cut: left out, `partial._rows` = "payload-limit"; the browser shows it
+  //     as partial and asks again), and the following rows still go in while they fit;
+  //   - a row that couldn't fit even ALONE is listed in `rowsUnavailable` (no data for it; the browser shows it as partial and
+  //     doesn't ask again), so one oversized row never cuts the rows after it on every retry.
+  // Only what this reader may see is measured (restricted columns contribute nothing to `values` or `linked`), so neither mark
+  // reveals anything about restricted links. → the (possibly trimmed) response
   fitBudget(out, order, records) {
     const bytes = (x) => Buffer.byteLength(JSON.stringify(x), "utf8");
-    if (bytes(out) <= this.byteBudget) return out;
+    if (!this.brokenState || bytes(out) <= this.byteBudget) return out;
+    const budget = this.byteBudget;
     const byId = new Map(records.map((r) => [r._id.toHexString(), r]));
     const keys = Object.keys(out.linked);
-    const fit = { ...out, linked: Object.fromEntries(keys.map((k) => [k, {}])), values: {}, partial: { ...out.partial, _rows: "payload-limit" } };
-    let size = bytes(fit);
+    const fit = { ...out, linked: Object.fromEntries(keys.map((k) => [k, {}])), values: {}, partial: { ...out.partial, _rows: "payload-limit" }, rowsUnavailable: [] };
+    const base = bytes(fit);
+    let size = base, cut = false;
+    const kept = [];
+    const namesOf = (r) => { const list = []; for (const k of keys) for (const l of (Array.isArray(r.values?.[k]) ? r.values[k] : []).slice(0, LIMITS.perCell)) if (out.linked[k][l] && !list.some((n) => n[0] === k && n[1] === l)) list.push([k, l]); return list; };
+    const nameCost = ([k, l]) => bytes(out.linked[k][l]) + l.length + 4;
     for (const id of order) {
       const v = out.values[id], r = byId.get(id);
       if (!v || !r) continue;
-      const names = [];
-      for (const k of keys) for (const linkedId of (Array.isArray(r.values?.[k]) ? r.values[k] : []).slice(0, LIMITS.perCell)) if (out.linked[k][linkedId] && !fit.linked[k][linkedId] && !names.some((n) => n[0] === k && n[1] === linkedId)) names.push([k, linkedId]);
-      // JSON cost: "id":{…}, plus "linkedId":{…}, for each new name (+ separators); a little generous, checked again below.
-      const extra = bytes(v) + id.length + 4 + names.reduce((n, [k, l]) => n + bytes(out.linked[k][l]) + l.length + 4, 0);
-      if (size + extra > this.byteBudget) break;
+      const names = namesOf(r), rowCost = bytes(v) + id.length + 4;
+      const alone = rowCost + names.reduce((n, x) => n + nameCost(x), 0);
+      if (base + alone + id.length + 4 > budget) { fit.rowsUnavailable.push(id); size += id.length + 3; continue; }
+      const fresh = names.filter(([k, l]) => !fit.linked[k][l]);
+      const cost = rowCost + fresh.reduce((n, x) => n + nameCost(x), 0);
+      if (size + cost > budget) { cut = true; continue; }
       fit.values[id] = v;
-      for (const [k, l] of names) fit.linked[k][l] = out.linked[k][l];
-      size += extra;
+      for (const [k, l] of fresh) fit.linked[k][l] = out.linked[k][l];
+      kept.push([id, fresh]);
+      size += cost;
     }
+    // The estimate is generous; if it ever isn't, the last kept rows are cut until the response fits.
+    while (kept.length && bytes(fit) > budget) { const [id, fresh] = kept.pop(); delete fit.values[id]; for (const [k, l] of fresh) delete fit.linked[k][l]; cut = true; }
+    if (!cut) { delete fit.partial._rows; if (Object.prototype.hasOwnProperty.call(out.partial, "_rows")) fit.partial._rows = out.partial._rows; }
+    if (!fit.rowsUnavailable.length) delete fit.rowsUnavailable;
     return fit;
   }
 

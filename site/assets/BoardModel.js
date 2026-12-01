@@ -1319,6 +1319,7 @@ class BoardModel {
   relatedPartial(row,key){
     const hit=this.relatedState().values.get(this.serverId(row.id));if(!hit)return null;
     if(hit.cut)return "rows";
+    if(hit.tooLarge)return "payload-limit";
     const p=hit.partial||{};if(!Object.hasOwn(p,key))return null;
     const why=String(p[key]);if(why!=="cell-limit")return why;
     const column=(this.board?.columns||[]).find((c)=>c.key===key),via=column?.type==="mirror"?column.mirror?.via:key;
@@ -1333,7 +1334,7 @@ class BoardModel {
   linkedBoardArchived(key){const t=String((this.board?.columns||[]).find((c)=>c.key===key)?.link?.boardId||"");if(this.relatedState().access.get(String(this.board?.id))?.archived?.has(key))return true;return this.workspaces.some((w)=>w.boards.some((b)=>String(this.serverId(b.id))===t&&(b.archived||w.archived)));}
   // Did /related answer completely for this row's column (no error, row not cut, no partial reason for the column)? Only then is a
   // linked ID without a name a record that no longer exists; otherwise its name may simply not have been included.
-  relatedKnown(row,key){const hit=this.relatedState().values.get(this.serverId(row.id));return Boolean(hit&&!hit.error&&!hit.cut&&!Object.hasOwn(hit.partial||{},key)&&!Object.hasOwn(hit.partial||{},"_rows"));}
+  relatedKnown(row,key){const hit=this.relatedState().values.get(this.serverId(row.id));return Boolean(hit&&!hit.error&&!hit.cut&&!hit.tooLarge&&!Object.hasOwn(hit.partial||{},key)&&!Object.hasOwn(hit.partial||{},"_rows"));}
   async flushRelated(){
     const s=this.relatedState(),board=this.board;s.timer=null;
     // At most 200 per request; the overflow is re-queued (S0-B: never dropped until the next redraw).
@@ -1354,7 +1355,9 @@ class BoardModel {
       // S0-B: a bound the server hit (cell-limit, linked-limit, target-boards, time-budget, mirror-limit, rows) is kept with the
       // rows of that request, so their Connect / Mirror cells say "partial" instead of looking complete.
       const partial=r.partial&&typeof r.partial==="object"?r.partial:{},rowsCut=Object.hasOwn(partial,"_rows");
-      for(const id of ids)s.values.set(id,{at,values:r.values?.[id]||{},partial,cut:rowsCut&&!Object.hasOwn(r.values||{},id)});
+      // F6 (doc 35 §8): rowsUnavailable = rows too large for the response budget even alone: shown as partial, not asked again.
+      const tooLarge=new Set(Array.isArray(r.rowsUnavailable)?r.rowsUnavailable.map(String):[]);
+      for(const id of ids)s.values.set(id,{at,values:r.values?.[id]||{},partial,cut:rowsCut&&!Object.hasOwn(r.values||{},id)&&!tooLarge.has(String(id)),...(tooLarge.has(String(id))?{tooLarge:true}:{})});
     }catch{const at=Date.now();for(const id of ids)s.values.set(id,{at,values:{},error:true});}
     // Only the Connect/Mirror cells on screen are redrawn (AppController.patchRelationCells), not the whole board.
     // Matched by ID, not object: the board object is replaced when the server's copy replaces the saved one while this request is

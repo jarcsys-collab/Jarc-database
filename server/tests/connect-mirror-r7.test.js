@@ -46,7 +46,35 @@ describe("R7: Mirror configuration refused while Connect is on (D-35-1)", () => 
     assert.equal(MIRROR_CONFIG_ENABLED, false);
     assert.doesNotMatch(read(SRC, "config", "index.js"), /[A-Z_]*MIRROR[A-Z_]*/, "no Mirror environment variable in the configuration");
     assert.doesNotMatch(read(SRC, "server.js"), /testOnly/, "server.js never passes test-only options");
-    assert.throws(() => createApp({ environment: "production", testOnly: { mirrorConfig: true } }), /Test-only options/);
+  });
+
+  test("testOnly guard: accepted ONLY with environment exactly \"test\" and NODE_ENV not production; no production code path passes it", () => {
+    const opt = { mirrorConfig: true };
+    // Every non-"test" environment, including mis-spellings and coercions (config.nodeEnv maps unknown NODE_ENV to "development").
+    for (const environment of ["production", "development", undefined, null, "", "Test", "TEST", " test", "test ", "testing", "prod", "Production", 0, true, ["test"], { toString: () => "test" }]) {
+      assert.throws(() => createApp({ environment, testOnly: opt }), /Test-only options/, String(environment));
+    }
+    // Wrong shapes, even in tests.
+    for (const testOnly of [true, "yes", 1, [], { mirrorConfig: "true" }, { mirrorConfig: 1 }, { other: true }, { mirrorConfig: true, x: 1 }]) {
+      assert.throws(() => createApp({ environment: "test", testOnly }), /Test-only options/, JSON.stringify(testOnly));
+    }
+    // NODE_ENV production (any case / spaces) refuses it even when a caller says "test".
+    const saved = process.env.NODE_ENV;
+    try {
+      for (const v of ["production", "Production", " PRODUCTION ", "prod"]) { process.env.NODE_ENV = v; assert.throws(() => createApp({ environment: "test", testOnly: opt }), /Test-only options/, v); }
+    } finally { if (saved === undefined) delete process.env.NODE_ENV; else process.env.NODE_ENV = saved; }
+    // config: a mis-spelled NODE_ENV never becomes "test".
+    const { loadConfig } = (() => { try { return require("../src/config"); } catch { return {}; } })();
+    if (typeof loadConfig === "function") for (const v of ["Test", "test ", "testing"]) { try { assert.notEqual(loadConfig({ NODE_ENV: v }).nodeEnv, "test", v); } catch (e) { if (e.code === "ERR_ASSERTION") throw e; } }
+    // Scan: only app.js (the guard), routes/resources.js and services/related-service.js mention testOnly; no createApp call in
+    // server code or scripts passes it.
+    const files = [];
+    const walk = (dir) => { for (const e of fs.readdirSync(dir, { withFileTypes: true })) { const p = path.join(dir, e.name); if (e.isDirectory()) walk(p); else if (e.name.endsWith(".js")) files.push(p); } };
+    walk(SRC); walk(path.join(__dirname, "..", "scripts"));
+    const mentions = files.filter((f) => /testOnly/.test(fs.readFileSync(f, "utf8"))).map((f) => path.relative(SRC, f).split(path.sep).join("/")).sort();
+    assert.deepEqual(mentions, ["app.js", "routes/resources.js", "services/related-service.js"]);
+    for (const f of files) { const text = fs.readFileSync(f, "utf8"); for (const m of text.matchAll(/(?<!function )createApp\(\{([^)]*)/g)) assert.doesNotMatch(m[1], /testOnly/, f); }
+    assert.match(read(SRC, "app.js"), /resourceRoutes\(\{[^)]*testOnly \}\)/, "app.js forwards it only to the resource routes");
   });
 
   test("session API, switch ON: add column, board create, board PATCH (new / changed / converted to Mirror) and duplicate are refused 400 mirror-not-available", async () => {
@@ -144,6 +172,74 @@ describe("/related byte budget (doc 35 F4, D-35-7)", () => {
     assert.deepEqual(kept, ids.slice(0, kept.length), "a prefix of the requested rows");
     for (const id of kept) { assert.deepEqual(out.values[id], full.values[id]); const h = w.hosts.find((x) => hex(x._id) === id); for (const l of h.values.client) assert.deepEqual(out.linked.client[l], full.linked.client[l]); }
     assert.equal(Object.keys(out.linked.client).length, kept.length, "only the kept rows' names");
+  });
+
+  // F6 (doc 35 §8): one oversized row never cuts the rows after it.
+  function bigFirst({ normal = 20 } = {}) {
+    const target = { _id: new ObjectId(), workspaceId: new ObjectId(), name: "Clients", columns: [{ key: "serial", type: "text" }, { key: "note", type: "text" }], groups: [] };
+    const host = { _id: new ObjectId(), workspaceId: new ObjectId(), name: "Orders", columns: [{ key: "serial", type: "text" }, { key: "client", type: "connect", multiple: true, link: { boardId: hex(target._id) } }, { key: "notes", type: "mirror", mirror: { via: "client", column: "note", show: "list" } }] };
+    const huge = Array.from({ length: 100 }, (_, i) => ({ _id: new ObjectId(), boardId: target._id, values: { serial: `${i}`.padEnd(10000, "s"), note: `${i}`.padEnd(10000, "n") }, archived: false }));
+    const small = Array.from({ length: normal }, (_, i) => ({ _id: new ObjectId(), boardId: target._id, values: { serial: `Client ${i}`, note: `note ${i}` }, archived: false }));
+    const hosts = [{ _id: new ObjectId(), boardId: host._id, values: { serial: "BIG", client: huge.map((d) => hex(d._id)) } }, ...small.map((d, i) => ({ _id: new ObjectId(), boardId: host._id, values: { serial: `H${i}`, client: [hex(d._id)] } }))];
+    return { target, host, hosts, docs: [...huge, ...small, ...hosts] };
+  }
+
+  test("F6: a row over 1 MB (100 links × 10,000-character values) is unavailable alone; every following row is returned, no rows cut", async () => {
+    const w = bigFirst();
+    const ids = w.hosts.map((h) => hex(h._id));
+    const out = await svc(w.docs).resolve(W.fakeCtx([w.host, w.target]), w.host, ids);
+    assert.ok(bytes(out) <= LIMITS.bytes, `${bytes(out)} bytes`);
+    assert.deepEqual(out.rowsUnavailable, [ids[0]], "only the oversized row");
+    assert.equal(out.values[ids[0]], undefined, "no data for it");
+    assert.equal(out.partial._rows, undefined, "nothing else was cut");
+    assert.deepEqual(Object.keys(out.values), ids.slice(1), "all following rows");
+    for (const id of ids.slice(1)) assert.equal(out.values[id].notes.length, 1);
+    assert.doesNotMatch(JSON.stringify(out.linked), /s{10000}/, "none of the oversized row's names");
+    // A retry of the same rows answers the same (never permanently partial for the others).
+    assert.deepEqual(await svc(w.docs).resolve(W.fakeCtx([w.host, w.target]), w.host, ids), out);
+  });
+
+  test("F6: a row that fits alone but not in what is left is skipped (cut, asked again) and later rows still go in", async () => {
+    const w = world(20, 50);
+    const ids = w.hosts.map((h) => hex(h._id));
+    // Row 15 gets 30 more links (≈ 14 KB, far under the budget alone).
+    const extra = Array.from({ length: 30 }, () => ({ _id: new ObjectId(), boardId: w.target._id, values: { serial: "e".repeat(200), note: "f".repeat(200) }, archived: false }));
+    w.hosts[15].values.client.push(...extra.map((d) => hex(d._id)));
+    const docs = [...w.docs, ...extra];
+    const unbounded = await svc(docs, Infinity).resolve(W.fakeCtx([w.host, w.target]), w.host, ids);
+    // 2,000 B short of everything: rows 0–14 (≈ 3.4 KB) fit, row 15 no longer fits in what is left, rows 16–19 (< 1 KB) do.
+    const budget = Buffer.byteLength(JSON.stringify(unbounded)) - 2000;
+    const out = await svc(docs, budget).resolve(W.fakeCtx([w.host, w.target]), w.host, ids);
+    assert.ok(bytes(out) <= budget);
+    assert.equal(out.partial._rows, "payload-limit");
+    assert.equal(out.rowsUnavailable, undefined, "it fits alone: cut, not unavailable");
+    assert.equal(out.values[ids[15]], undefined, "row 15 skipped");
+    assert.deepEqual(Object.keys(out.values), ids.filter((_, i) => i !== 15), "rows after it are still returned");
+    for (const d of extra) assert.equal(out.linked.client[hex(d._id)], undefined, "none of the skipped row's names");
+  });
+
+  test("F6 switch off (broken: false): no budget at all — the response is exactly as before", async () => {
+    const w = bigFirst({ normal: 2 });
+    const s = new RelatedService({ repos: { records: W.fakeRecordsRepo(w.docs) }, access: null, relations: null, broken: false });
+    const out = await s.resolve(W.fakeCtx([w.host, w.target]), w.host, w.hosts.map((h) => hex(h._id)));
+    assert.ok(bytes(out) > LIMITS.bytes);
+    assert.equal(out.rowsUnavailable, undefined);
+    assert.equal(out.partial._rows, undefined);
+  });
+
+  test("F6: restricted data is never measured — an oversized hidden row gives the same answer as a small one (no rowsUnavailable, no cut)", async () => {
+    const big = bigFirst({ normal: 3 }), small = world(4, 1);
+    const hidden = async (w) => svc(w.docs).resolve(W.fakeCtx([w.host, w.target], { visible: (b) => b.name === "Orders" }), w.host, w.hosts.map((h) => hex(h._id)));
+    const [a, b] = [await hidden(big), await hidden(small)];
+    for (const o of [a, b]) { assert.equal(o.rowsUnavailable, undefined); assert.equal(o.partial._rows, undefined); assert.deepEqual(o.restricted.sort(), ["client", "notes"]); assert.deepEqual(o.linked, {}); }
+  });
+
+  test("F6 UI: rowsUnavailable rows show as partial ('payload-limit') and are not asked again as cut", () => {
+    const model = read(SITE, "BoardModel.js"), view = read(SITE, "AppView.js");
+    assert.match(model, /tooLarge\.has\(String\(id\)\)\?\{tooLarge:true\}/);
+    assert.match(model, /if\(hit\.tooLarge\)return "payload-limit";/);
+    assert.match(model, /!hit\.cut&&!hit\.tooLarge&&/);
+    assert.match(view, /"payload-limit":"Too much linked data in this row to show here"/);
   });
 
   test("no restricted count leaks: a reader who can't open the linked board gets no payload-limit mark and the same restricted answer, whatever the hidden data's size", async () => {

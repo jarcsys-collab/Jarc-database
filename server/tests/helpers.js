@@ -14,7 +14,7 @@ async function startApp(options = {}) {
   const repository = options.repository || new MemoryStateRepository();
   // D-35-1: R7 refuses Mirror configuration (RelatedService MIRROR_CONFIG_ENABLED). Suites written before it create Mirror columns as
   // FIXTURES through the API, so test apps allow it unless a test passes testOnly: null (the real R7 behaviour; connect-mirror-r7).
-  const testOnly = options.testOnly !== undefined ? options.testOnly : (options.environment === "production" ? null : { mirrorConfig: true });
+  const testOnly = options.testOnly !== undefined ? options.testOnly : ((options.environment ?? "test") === "test" ? { mirrorConfig: true } : null);
   const app = createApp({ repository, environment: "test", logger, ...options, testOnly });
   const server = await new Promise((resolve) => { const s = app.listen(0, "127.0.0.1", () => resolve(s)); });
   // Idle connections outlive the test client's keep-alive (about 4 s): otherwise, under load, a request can be sent on a
