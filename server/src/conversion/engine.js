@@ -37,7 +37,7 @@ const crypto = require("crypto");
 const { ObjectId } = require("mongodb");
 const { COLLECTIONS } = require("../db/bootstrap");
 const { CONVERSION_COLLECTIONS: CC } = require("./collections");
-const { MIN_GRACE_MS, columnWrites, frozenDefinition, defaultFor, onBoardQueue } = require("./write-guard");
+const { MIN_GRACE_MS, columnWrites, frozenDefinition, defaultFor, onBoardQueue, noteBoardSession } = require("./write-guard");
 const { RUN, conversionWrite } = require("./record-version");
 const { hasValue, checkValue, valueList, normalizeColumn, LIMITS, settingsForType, storedSettings, withColumnSettings } = require("../domain/board-schema");
 const { conversionPlanner, convertCell, emptyNext, describeType, maskValue } = require("../domain/column-conversion");
@@ -678,6 +678,7 @@ class ConversionEngine {
       // G3 display settings follow the new type (as S0-A's change does): entries the new type doesn't define are dropped.
       const settings = withColumnSettings(board, columns, key, settingsForType(next.type, storedSettings(board, column)));
       const settingsUpdate = JSON.stringify(settings) === JSON.stringify(board.columnSettings ?? null) ? {} : settings ? { set: { columnSettings: settings } } : { unset: { columnSettings: "" } };
+      noteBoardSession(board._id, session); // gate rule 4 (doc 25 §20.5): this raw board write claims the held board
       const res = await this.boards.updateOne({ _id: board._id, [`columnMeta.${key}.lock.jobId`]: job._id }, {
         $set: { columns, updatedAt: now, [`columnMeta.${key}.rev`]: rev, [`columnMeta.${key}.typeChangedAt`]: now, [`columnMeta.${key}.previousType`]: describeType(column.type, column.multiple), ...(settingsUpdate.set || {}) },
         $unset: { [`columnMeta.${key}.lock`]: "", ...(settingsUpdate.unset || {}) }, $inc: { version: 1, [`columnMeta.${key}.writes`]: 1 }
@@ -832,6 +833,7 @@ class ConversionEngine {
 
   async releaseIn(job, state, set, session) {
     const now = this.now();
+    noteBoardSession(job.boardId, session); // gate rule 4 (doc 25 §20.5): the raw board write below claims the held board
     await this.boards.updateOne({ _id: job.boardId, [`columnMeta.${job.columnKey}.lock.jobId`]: job._id }, { $unset: { [`columnMeta.${job.columnKey}.lock`]: "" }, $set: { updatedAt: now }, $inc: { version: 1, [`columnMeta.${job.columnKey}.writes`]: 1 } }, { session });
     // O10: records created meanwhile without the column get the column's (unchanged) default, as if created normally.
     await this.writePendingDefaults(job, null, defaultFor(job.from), session, now);
