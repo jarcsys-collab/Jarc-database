@@ -65,6 +65,76 @@ describe("gate rule 4: no second transaction on a held board (real MongoDB)", { 
     assert.equal((await meta(A)).y.writes, 1);
   });
 
+  test("PARALLEL transactions on one held board (Promise.all in one gate scope) are not nesting: both commit, no GateNestingError", async () => {
+    const A = await newBoard();
+    const t0 = Date.now();
+    await guard.onBoards([A], () => Promise.all(Array.from({ length: 4 }, (_, i) => connection.withTransaction((s) => guard.countColumnWrites(db, A, [`p${i}`, "shared"], { session: s })))));
+    const m = await meta(A);
+    assert.deepEqual([m.p0.writes, m.p1.writes, m.p2.writes, m.p3.writes, m.shared.writes], [1, 1, 1, 1, 4], "every parallel transaction committed (WriteConflict retried by the driver)");
+    assert.ok(Date.now() - t0 < 10000);
+    // And nesting is still refused in the same scope shape.
+    await assert.rejects(guard.onBoards([A], () => connection.withTransaction(async (outer) => {
+      await guard.countColumnWrites(db, A, ["x"], { session: outer });
+      await connection.withTransaction((inner) => guard.countColumnWrites(db, A, ["y"], { session: inner }));
+    })), guard.GateNestingError);
+  });
+
+  test("parallel work of ONE operation through the gate (Promise.all of re-entrant calls, each its own transaction) waits its turn and completes; repeated with concurrent operations: never a GateNestingError", async () => {
+    const [A, B] = [await newBoard(), await newBoard()];
+    const errors = [];
+    const t0 = Date.now();
+    for (let run = 0; run < 10; run += 1) {
+      const op = (boards, tag) => guard.onBoards(boards, () => Promise.all(Array.from({ length: 3 }, (_, i) => guard.onBoardQueue(A, () => connection.withTransaction(async (s) => {
+        await guard.countColumnWrites(db, A, [`${tag}${i}`, "all"], { session: s });
+        // a genuinely nested call that passes its session down (supported)
+        await guard.onBoardQueue(A, () => guard.countColumnWrites(db, A, ["nested"], { session: s }));
+      })))), { maxWaitMs: 60000 }).catch((e) => errors.push(e.code || e.message));
+      await Promise.all([op([A], "x"), op([A, B], "y"), op([B, A], "z")]);
+    }
+    assert.deepEqual(errors, [], "no false GateNestingError, no failure");
+    const m = await meta(A);
+    assert.equal(m.all.writes, 90, "every transaction committed once (10 runs × 3 operations × 3 children)");
+    assert.equal(m.nested.writes, 90);
+    assert.ok(Date.now() - t0 < 30000, `bounded (${Date.now() - t0} ms)`);
+  });
+
+  test("a child that throws inside its transaction: its session ends, nothing it wrote stays, the next child and the next operation proceed at once", async () => {
+    const A = await newBoard();
+    const sessions = [];
+    const results = await guard.onBoards([A], () => Promise.allSettled([
+      guard.onBoardQueue(A, () => connection.withTransaction(async (s) => { sessions.push(s); await guard.countColumnWrites(db, A, ["bad"], { session: s }); throw new Error("child fails"); })),
+      guard.onBoardQueue(A, () => connection.withTransaction(async (s) => { sessions.push(s); await guard.countColumnWrites(db, A, ["good"], { session: s }); }))
+    ]));
+    assert.deepEqual(results.map((r) => r.status), ["rejected", "fulfilled"]);
+    assert.ok(sessions.every((s) => s.hasEnded), "both sessions ended");
+    const m = await meta(A);
+    assert.equal(m.bad, undefined, "the failed child's write was rolled back");
+    assert.equal(m.good.writes, 1);
+    const t1 = Date.now();
+    await guard.onBoardQueue(A, () => connection.withTransaction((s) => guard.countColumnWrites(db, A, ["next"], { session: s })), { maxWaitMs: 60000 });
+    assert.ok(Date.now() - t1 < 2000);
+  });
+
+  test("a RAW board write (no helper) in the outer transaction, then a nested transaction on the same board: fails cleanly and bounded (NESTED_TRANSACTION_CONFLICT), nothing written, everything released", async () => {
+    const A = await newBoard();
+    const t0 = Date.now();
+    let inner = null;
+    await assert.rejects(guard.onBoards([A], () => connection.withTransaction(async (outer) => {
+      await boards.updateOne({ _id: A }, { $set: { "columnMeta.raw.writes": 1 } }, { session: outer }); // bypasses the helper
+      await connection.withTransaction(async (s) => { inner = s; await boards.updateOne({ _id: A }, { $set: { "columnMeta.raw2.writes": 1 } }, { session: s }); });
+    })), (e) => e.code === "NESTED_TRANSACTION_CONFLICT");
+    assert.ok(Date.now() - t0 < 5000, `bounded (${Date.now() - t0} ms), not the driver's 120 s`);
+    assert.deepEqual(await meta(A), {}, "nothing written");
+    assert.ok(inner?.hasEnded, "the nested session ended");
+    assert.deepEqual(guard.heldBoardIds(), []);
+    const t1 = Date.now();
+    await guard.onBoardQueue(A, () => connection.withTransaction((s) => guard.countColumnWrites(db, A, ["next"], { session: s })), { maxWaitMs: 60000 });
+    assert.ok(Date.now() - t1 < 2000, "the next operation proceeds");
+    // A top-level transaction that merely conflicts with another top-level one is unchanged (the driver retries, it commits).
+    await Promise.all([connection.withTransaction((s) => boards.updateOne({ _id: A }, { $inc: { "columnMeta.top.writes": 1 } }, { session: s })), connection.withTransaction((s) => boards.updateOne({ _id: A }, { $inc: { "columnMeta.top.writes": 1 } }, { session: s }))]);
+    assert.equal((await meta(A)).top.writes, 2);
+  });
+
   test("passing the outer session down is the supported way: one transaction, both writes counted", async () => {
     const A = await newBoard();
     await guard.onBoards([A], () => connection.withTransaction(async (outer) => {

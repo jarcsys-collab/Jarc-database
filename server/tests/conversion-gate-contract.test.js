@@ -109,23 +109,88 @@ describe("board gate contract (25 §20.5) on the real per-board queue", () => {
     assert.ok(Date.now() - t0 < 200, "both boards were released after the error");
     await assert.rejects(guard.onBoards([], async () => {}), TypeError);
   });
-  test("rule 4: a guarded board write from a second session while the first is still in its transaction on that held board throws GateNestingError at once", async () => {
+  test("rule 4: a guarded board write from a transaction NESTED inside the one that claimed the held board throws GateNestingError at once; a PARALLEL one proceeds", async () => {
+    const { runInTransaction } = require("../src/db/tx-context");
     const a = new ObjectId(), b = new ObjectId(), writes = [];
     const db = { collection: () => ({ updateOne: async (filter, update, { session }) => { writes.push(session.name); return { matchedCount: 1 }; } }) };
     const tx = (name) => { let open = true; return { name, inTransaction: () => open, end() { open = false; } }; };
-    const outer = tx("outer"), inner = tx("inner"), other = tx("other");
+    const outer = tx("outer"), inner = tx("inner"), sibling = tx("sibling"), other = tx("other");
     await guard.onBoards([a, b], async () => {
-      await guard.countColumnWrites(db, a, ["x"], { session: outer });
-      await guard.countColumnWrites(db, a, ["y"], { session: outer }); // the outer session passed down: fine
-      await assert.rejects(guard.countColumnWrites(db, a, ["y"], { session: inner }), (e) => e instanceof guard.GateNestingError && e.code === "GATE_NESTED_TRANSACTION");
-      await guard.countColumnWrites(db, b, ["y"], { session: inner }); // another board document: fine
+      await Promise.all([
+        runInTransaction(outer, async () => {
+          await guard.countColumnWrites(db, a, ["x"], { session: outer });
+          await guard.countColumnWrites(db, a, ["y"], { session: outer }); // the outer session passed down: fine
+          // NESTED: started from inside the outer transaction (it encloses this one) → refused at once.
+          await runInTransaction(inner, async () => {
+            await assert.rejects(guard.countColumnWrites(db, a, ["y"], { session: inner }), (e) => e instanceof guard.GateNestingError && e.code === "GATE_NESTED_TRANSACTION");
+            await guard.countColumnWrites(db, b, ["y"], { session: inner }); // another board document: fine
+          });
+        }),
+        // PARALLEL: a sibling transaction in the same gate scope, not enclosed by the claimer → proceeds (MongoDB serialises).
+        runInTransaction(sibling, () => guard.countColumnWrites(db, a, ["s"], { session: sibling }))
+      ]);
       outer.end();
-      await guard.countColumnWrites(db, a, ["z"], { session: other }); // the first transaction is over: a new one may write
+      await runInTransaction(other, () => guard.countColumnWrites(db, a, ["z"], { session: other })); // the first one is over
     });
-    assert.deepEqual(writes, ["outer", "outer", "inner", "other"]);
+    assert.deepEqual(writes.sort(), ["inner", "other", "outer", "outer", "sibling"]);
     // Outside the gate nothing is tracked (employee writes, the engine): no false refusals.
     const loose = tx("loose");
     await guard.countColumnWrites(db, a, ["x"], { session: tx("first") });
     await guard.countColumnWrites(db, a, ["x"], { session: loose });
+  });
+  test("per-operation ownership: work one operation starts IN PARALLEL on a board it holds waits its turn (one at a time), genuinely nested calls run at once, all complete in bounded time", async () => {
+    const a = new ObjectId();
+    let inFlight = 0, max = 0, nestedImmediate = 0;
+    const t0 = Date.now();
+    await guard.onBoardQueue(a, async () => {
+      await Promise.all(Array.from({ length: 6 }, (_, i) => guard.onBoardQueue(a, async () => {
+        inFlight += 1; max = Math.max(max, inFlight);
+        const before = Date.now();
+        await guard.onBoardQueue(a, async () => {}, LONG); // nested inside this sibling: its own turn is free
+        if (Date.now() - before < 50) nestedImmediate += 1;
+        await pause(20);
+        inFlight -= 1;
+      }, LONG)));
+    }, LONG);
+    assert.equal(max, 1, "the six parallel children ran one at a time");
+    assert.equal(nestedImmediate, 6, "a nested call inside each ran at once");
+    assert.ok(Date.now() - t0 < 2000, "bounded");
+  });
+
+  test("a child that throws releases its turn at once; the next one proceeds; a stalled child is passed after maxWaitMs (bounded); the operation's process-wide turn is released after an error", async () => {
+    const a = new ObjectId();
+    const order = [];
+    await assert.rejects(guard.onBoardQueue(a, async () => {
+      const results = await Promise.allSettled([
+        guard.onBoardQueue(a, async () => { order.push("boom"); throw new Error("boom"); }, LONG),
+        guard.onBoardQueue(a, async () => { order.push("next"); }, LONG)
+      ]);
+      assert.deepEqual(results.map((r) => r.status), ["rejected", "fulfilled"]);
+      // Stalled child: the next one waits at most maxWaitMs, then proceeds.
+      const t0 = Date.now();
+      const stalled = guard.onBoardQueue(a, () => pause(1500), { maxWaitMs: 200 });
+      await guard.onBoardQueue(a, async () => order.push("after-stall"), { maxWaitMs: 200 });
+      assert.ok(Date.now() - t0 < 1000, `bounded wait (${Date.now() - t0} ms)`);
+      await stalled;
+      throw new Error("operation fails");
+    }, LONG), /operation fails/);
+    assert.deepEqual(order, ["boom", "next", "after-stall"]);
+    const t1 = Date.now();
+    await guard.onBoardQueue(a, async () => {}, LONG);
+    assert.ok(Date.now() - t1 < 100, "the next operation gets the board at once");
+  });
+
+  test("independent operations (other requests) never share a turn: they wait in the process-wide queue; repeated runs, no GateNestingError", async () => {
+    const a = new ObjectId(), b = new ObjectId();
+    for (let run = 0; run < 10; run += 1) {
+      let inA = 0, maxA = 0;
+      const op = (boards) => guard.onBoards(boards, async () => {
+        inA += 1; maxA = Math.max(maxA, inA);
+        await Promise.all([guard.onBoardQueue(a, () => pause(2), LONG), guard.onBoardQueue(a, () => pause(2), LONG)]);
+        inA -= 1;
+      }, LONG);
+      await Promise.all([op([a]), op([a, b]), op([b, a]), op([a])]);
+      assert.equal(maxA, 1, `run ${run}: one operation on A at a time`);
+    }
   });
 });

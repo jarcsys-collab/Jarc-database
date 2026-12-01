@@ -36,6 +36,7 @@ const { COLLECTIONS } = require("../db/bootstrap");
 const { checkValue, hasValue, isMultiColumn, valueList } = require("../domain/board-schema");
 const { ApiError } = require("../middleware/errors");
 const { writeMetrics } = require("../monitoring/write-metrics");
+const { enclosingSessions } = require("../db/tx-context");
 
 const FENCE_MS = 5000;
 const MAX_CLOCK_SKEW_MS = 2000; // app (Railway) vs Atlas clocks, both NTP-synchronised; checked periodically (conversion service)
@@ -142,21 +143,26 @@ const boardQueues = new Map();
 const QUEUE_MAX_WAIT_MS = 3000, QUEUE_CONCURRENCY = 1;
 // source ("record" | "batch" | "engine"): who waits, for the split metrics queue.waitBy / queue.timeoutsBy (other → "other").
 // One turn of a board's queue (no scope handling; onBoardQueue / onBoards below are the public entries).
-async function queueTurn(key, fn, { maxWaitMs = QUEUE_MAX_WAIT_MS, concurrency = QUEUE_CONCURRENCY, source = null } = {}) {
+// queues: the process-wide board queues, or one operation's own queues for the work it runs inside its turn (see onBoards);
+// metrics: false for the latter (they are not employee writes waiting for a board).
+async function queueTurn(key, fn, { maxWaitMs = QUEUE_MAX_WAIT_MS, concurrency = QUEUE_CONCURRENCY, source = null, queues = boardQueues, metrics = true } = {}) {
+  const boardQueues = queues;
   let q = boardQueues.get(key);
   if (!q) { q = { active: 0, waiting: [] }; boardQueues.set(key, q); }
   const queuedAt = performance.now();
   if (q.active >= concurrency) {
     await new Promise((resolve) => {
       const waiter = { resolve, timer: null };
-      waiter.timer = setTimeout(() => { const i = q.waiting.indexOf(waiter); if (i >= 0) q.waiting.splice(i, 1); writeMetrics.count("queue.timeouts"); writeMetrics.count("queue.timeoutsBy", source); resolve(); }, maxWaitMs);
+      waiter.timer = setTimeout(() => { const i = q.waiting.indexOf(waiter); if (i >= 0) q.waiting.splice(i, 1); if (metrics) { writeMetrics.count("queue.timeouts"); writeMetrics.count("queue.timeoutsBy", source); } resolve(); }, maxWaitMs);
       waiter.timer.unref?.();
       q.waiting.push(waiter);
     });
   }
   const waited = performance.now() - queuedAt;
-  writeMetrics.time("queue.wait", waited); // 0 when the board was free: the distribution of every counted write
-  writeMetrics.time("queue.waitBy", waited, source);
+  if (metrics) {
+    writeMetrics.time("queue.wait", waited); // 0 when the board was free: the distribution of every counted write
+    writeMetrics.time("queue.waitBy", waited, source);
+  }
   q.active += 1;
   try { return await fn(); } finally {
     q.active -= 1;
@@ -167,9 +173,13 @@ async function queueTurn(key, fn, { maxWaitMs = QUEUE_MAX_WAIT_MS, concurrency =
 }
 
 // The gate contract (JARC-Column-System-Plan/25 §20.5; Connect's RecordLinkService({ gate }) plugs into it):
-//   (1) Re-entrant: the boards an operation holds are its context (AsyncLocalStorage, set only around the gate's callback and
-//       only while it runs). onBoardQueue(b) / onBoards([...]) for boards it already holds run fn directly: no second queue
-//       call, no wait, no metric.
+//   (1) Re-entrant, per operation: every turn of the gate is an explicit operation node (AsyncLocalStorage, set only around
+//       the callback and only while it runs: the ownership token). A call for boards the CURRENT node holds is the same
+//       operation re-entering: it never takes a second process-wide queue turn. It runs as a child node and takes its turn
+//       in the current node's own small queue, per board: a genuinely nested call (awaited, nothing else of this operation
+//       running on that board) runs at once; independent work the operation started in parallel on the same board (e.g.
+//       Promise.all) waits its turn there, one at a time, bounded by maxWaitMs (then it proceeds, as everywhere in the queue).
+//       Calls from OTHER operations are never re-entrant: they wait in the process-wide queue. Review 34 §5.
 //   (2) Lock order: an operation that needs several boards takes them all up front with onBoards, in ascending board _id
 //       (24-char lowercase hex strings compare like the ObjectIds). Asking for a board outside the held scope throws
 //       GateScopeError at once and never waits (that is what could deadlock two operations holding A→B and B→A).
@@ -182,16 +192,21 @@ const boardKeyOf = (id) => (id && typeof id.toHexString === "function" ? id.toHe
 // The boards the current operation holds (keys), or null outside the gate.
 function heldScope() { const s = heldBoards.getStore(); return s && s.active ? s : null; }
 const heldBoardIds = () => { const s = heldScope(); return s ? [...s.boards] : []; };
-async function withinScope(keys, fn) {
-  const scope = { boards: new Set(keys), active: true, sessions: new Map() };
+// One operation node: boards it may use (a child inherits its parent's), its own queues for its children, and the session
+// claims of the whole operation (shared from the root, rule 4).
+async function withinScope(keys, fn, parent = null) {
+  const scope = { boards: parent ? parent.boards : new Set(keys), active: true, parent, kids: new Map(), sessions: parent ? parent.sessions : new Map() };
   try { return await heldBoards.run(scope, fn); } finally { scope.active = false; }
 }
 // Rule 4 of the contract (review 34 I3): code inside the gate that opens a transaction on a board it already holds must pass
-// the OUTER session down. A second transaction on the same board document, awaited by the first, can never commit (the
-// first holds the document; the driver retries the WriteConflict for up to 120 s). Enforced for the board-document writes
-// of this module (the O9 counter, countColumnWrites): the first transaction that writes a held board claims it; a write to
-// that board from a DIFFERENT session while the claiming one is still in its transaction throws GateNestingError at once.
-// noteBoardSession(boardId, session) lets other board-document writers (Connect's RecordLinkService) take part.
+// the OUTER session down. A second transaction on the same board document, started from inside the first and awaited by it,
+// can never commit (the first holds the document; the driver retries the WriteConflict for up to 120 s). Enforced for the
+// board-document writes of this module (the O9 counter, countColumnWrites) and of every writer that calls noteBoardSession
+// first (the engine's publish / release; Connect's RecordLinkService must too): the first transaction that writes a held
+// board claims it; a write to that board from another session whose transaction is NESTED inside the claiming one (the
+// claimer is among its enclosing transactions, db/tx-context.js) while the claimer is still open throws GateNestingError at
+// once. PARALLEL transactions (siblings, e.g. Promise.all in one scope) are not nested: they proceed exactly as before
+// (MongoDB serialises them; the loser retries its WriteConflict and succeeds). Review 34 §5.
 class GateNestingError extends Error {
   constructor(board) { super("A second transaction on a board this operation already writes in a transaction: pass the outer session down."); this.name = "GateNestingError"; this.code = "GATE_NESTED_TRANSACTION"; this.board = board; }
 }
@@ -201,8 +216,12 @@ function assertNotNestedOnHeldBoard(boardId, session) {
   const key = boardKeyOf(boardId);
   if (!scope.boards.has(key)) return;
   const owner = scope.sessions.get(key);
-  if (owner && owner !== session && typeof owner.inTransaction === "function" && owner.inTransaction() && !owner.hasEnded) throw new GateNestingError(key);
-  if (!owner || owner === session || !(typeof owner.inTransaction === "function" && owner.inTransaction())) scope.sessions.set(key, session);
+  const open = (s) => typeof s?.inTransaction === "function" && s.inTransaction() && !s.hasEnded;
+  if (owner && owner !== session && open(owner)) {
+    if (enclosingSessions().includes(owner)) throw new GateNestingError(key); // nested inside the claimer: can never commit
+    return; // parallel: proceeds as before G4's check (the claim stays with the first)
+  }
+  scope.sessions.set(key, session);
 }
 const noteBoardSession = assertNotNestedOnHeldBoard;
 
@@ -214,7 +233,10 @@ async function onBoards(boardIds, fn, opts = {}) {
   if (held) {
     const outside = keys.filter((k) => !held.boards.has(k));
     if (outside.length) throw new GateScopeError(outside, [...held.boards]);
-    return fn();
+    // Re-entry by this operation: a child node, in this node's own queues (ascending, bounded), never the process-wide queue.
+    const local = { maxWaitMs: opts.maxWaitMs ?? QUEUE_MAX_WAIT_MS, queues: held.kids, metrics: false };
+    const turn = (i) => (i === keys.length ? withinScope(keys, fn, held) : queueTurn(keys[i], () => turn(i + 1), local));
+    return turn(0);
   }
   const take = (i) => (i === keys.length ? withinScope(keys, fn) : queueTurn(keys[i], () => take(i + 1), opts));
   return take(0);
