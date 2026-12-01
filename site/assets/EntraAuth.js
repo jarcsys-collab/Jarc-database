@@ -28,14 +28,42 @@ class EntraAuth {
   // True when this page is shown inside another page's frame (OneJarc). A cross-origin parent can make the check throw: framed.
   static isFramed(win = window) { try { return win.self !== win.top; } catch { return true; } }
 
-  constructor(config, adapter, { location = window.location, history = window.history, session = window.sessionStorage, framed = EntraAuth.isFramed() } = {}) {
+  // A prepared sign-in (prepareFrameSignIn) is used only while its nonce is clearly fresh: the server keeps it 10 minutes.
+  static PREPARED_MAX_AGE_MS = 8 * 60 * 1000;
+
+  constructor(config, adapter, { location = window.location, history = window.history, session = window.sessionStorage, framed = EntraAuth.isFramed(), now = () => Date.now() } = {}) {
     this.config = config;
     this.adapter = adapter;
     this.location = location;
     this.history = history;
     this.session = session;
     this.framed = framed;
+    this.now = now;
     this.loginHint = null; // from OneJarc (?login_hint=…): kept for the pop-up if the silent sign-in needs the person
+    this.prepared = null;  // { nonce, app, at }: the next in-frame sign-in, ready before the click (prepareFrameSignIn)
+    this.preparing = null; // the preparation still running, if any: a click waits for it (one nonce per browser at a time)
+  }
+
+  // Inside a frame a browser opens a pop-up only straight after a click, and MSAL opens it at once when loginPopup is called. So
+  // the nonce (a server request) and MSAL (a script) are fetched beforehand, while the sign-in screen shows, and the button's
+  // click calls loginPopup without waiting for anything. Outside a frame, or if it fails, the click just works as before.
+  // The server keeps one sign-in attempt per browser (its cookie), so there is never more than one preparation at a time.
+  prepareFrameSignIn() {
+    if (!this.framed) return Promise.resolve(false);
+    if (this.preparing) return this.preparing;
+    this.prepared = null;
+    this.preparing = Promise.all([this.adapter.http.request("POST", "/auth/sign-in/start"), this.msalApp()])
+      .then(([start, app]) => { this.prepared = { nonce: start.nonce, app, at: this.now() }; return true; })
+      .catch(() => false)
+      .finally(() => { this.preparing = null; });
+    return this.preparing;
+  }
+
+  // The prepared sign-in, taken once, if it's still fresh.
+  takePrepared() {
+    const ready = this.prepared;
+    this.prepared = null;
+    return ready && this.now() - ready.at < EntraAuth.PREPARED_MAX_AGE_MS ? ready : null;
   }
 
   // The storage mode for a page that is the landing point of a Microsoft redirect (sign-in response at the redirect
@@ -134,8 +162,26 @@ class EntraAuth {
 
   // Microsoft's sign-in page (organizational accounts of the configured tenant only), with a server-issued nonce.
   // "Sign in with Microsoft" lets the person pick an account; an automatic sign-in from OneJarc doesn't ask.
-  // Inside OneJarc's frame see signInInFrame: it returns { outcome } instead of leaving the page.
-  async signIn({ auto = false, loginHint } = {}) {
+  // Inside OneJarc's frame see signInInFrame: it returns { outcome } instead of leaving the page. A click there uses the prepared
+  // sign-in when there is a fresh one, so nothing is awaited before the pop-up opens (not async for that reason).
+  // A click while the preparation is still running waits for it rather than asking for a second nonce (the later server answer
+  // would replace the first attempt's cookie); only then may a strict browser block the pop-up, and the screen says so.
+  signIn({ auto = false, loginHint } = {}) {
+    if (this.framed && !auto) {
+      const ready = this.takePrepared();
+      if (ready) return this.signInInFrame({ auto, loginHint, nonce: ready.nonce, app: ready.app });
+      if (this.preparing) {
+        return this.preparing.then(() => {
+          const late = this.takePrepared();
+          return late ? this.signInInFrame({ auto, loginHint, nonce: late.nonce, app: late.app }) : this.startSignIn({ auto, loginHint });
+        });
+      }
+    }
+    this.prepared = null;
+    return this.startSignIn({ auto, loginHint });
+  }
+
+  async startSignIn({ auto, loginHint }) {
     const { nonce } = await this.adapter.http.request("POST", "/auth/sign-in/start");
     if (this.framed) return this.signInInFrame({ auto, loginHint, nonce });
     this.rememberReturnUrl();
@@ -167,9 +213,10 @@ class EntraAuth {
   //   the button: MSAL loginPopup, a pop-up window (a click lets the browser open it) that closes on its own when the person
   //               is already signed in to Microsoft. Cancelled → { outcome: "cancelled" }; a blocked pop-up throws.
   // Both return to FRAME_REDIRECT_PATH. With a session the page reloads in place (JARC's normal startup, signed in).
-  async signInInFrame({ auto, loginHint, nonce }) {
+  // app: MSAL already loaded (a prepared sign-in): then nothing before loginPopup waits.
+  async signInInFrame({ auto, loginHint, nonce, app: loaded = null }) {
     if (loginHint) this.loginHint = loginHint;
-    const app = await this.msalApp();
+    const app = loaded || await this.msalApp();
     const request = { scopes: [...EntraAuth.SCOPES], nonce, redirectUri: new URL(EntraAuth.FRAME_REDIRECT_PATH, this.config.redirectUri).href };
     if (this.loginHint) request.loginHint = this.loginHint;
     else if (!auto) request.prompt = "select_account";

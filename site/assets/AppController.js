@@ -108,7 +108,8 @@ class AppController {
         // person; whoever signs in next only ever reads their own, after the others are deleted (BoardCache.prepare).
         if (signIn.state === "denied" && typeof BoardCache === "function") BoardCache.clearAll();
         if (signIn.state !== "signed-in") {
-          this.showEntraGate(signIn.state, { claim: Boolean(signIn.me?.accountManagement?.canClaimSuperAdmin) });
+          // (No pop-up preparation while an automatic sign-in starts: both would ask the server for the nonce.)
+          this.showEntraGate(signIn.state, { claim: Boolean(signIn.me?.accountManagement?.canClaimSuperAdmin), ...(signIn.autoSignIn ? { prepare: false } : {}) });
           // Opened from OneJarc (?sso=1) without a JARC session: go straight to Microsoft, which already knows the person.
           if (signIn.autoSignIn) this.entraSignIn({ auto: true, ...signIn.autoSignIn });
           return;
@@ -652,7 +653,12 @@ class AppController {
   get signedIn() { return Boolean(this.auth.authenticated) && !this.entraGate; }
   // A gate means the person's session ended: search results, recents and filters of the Command Center are dropped
   // before the gate shows, so the next person at this computer can't open them.
-  showEntraGate(state, options = {}) { this.entraGate = state; this.command?.reset(); this.fabric?.forget(); this.employees?.forget(); this.clearModuleReturn?.(); this.navOpen = false; this.applyNav(); this.view.renderEntraGate(state, this.model, options); }
+  // Inside OneJarc's frame a screen that offers "Sign in with Microsoft" also gets that sign-in ready (EntraAuth.prepareFrameSignIn),
+  // so the click can open the pop-up at once; options.prepare === false skips it (an automatic sign-in is starting).
+  showEntraGate(state, options = {}) {
+    this.entraGate = state; this.command?.reset(); this.fabric?.forget(); this.employees?.forget(); this.clearModuleReturn?.(); this.navOpen = false; this.applyNav(); this.view.renderEntraGate(state, this.model, options);
+    if (options.prepare !== false && ["signed-out", "expired", "error"].includes(state)) this.entra?.prepareFrameSignIn?.();
+  }
   // Inside OneJarc's frame signIn resolves with an outcome instead of leaving the page (EntraAuth.signInInFrame): Microsoft needs
   // the person, or they closed the pop-up → back to where they were (the sign-in screen, or the app for an administrator's
   // "Sign in again"). A signed-in outcome reloads the page.
@@ -660,7 +666,7 @@ class AppController {
     this.view.renderEntraGate(this.entraGate || "signed-out", this.model, { busy: true });
     this.entra.signIn(options).then((result) => {
       if (result?.outcome !== "needs-click" && result?.outcome !== "cancelled") return;
-      if (this.signedIn) this.update(); else this.showEntraGate(this.entraGate || "signed-out");
+      if (this.signedIn) { this.update(); this.entra.prepareFrameSignIn?.(); } else this.showEntraGate(this.entraGate || "signed-out");
     }).catch(() => this.showEntraGate("error", { message: this.entra.framed
       ? "Microsoft sign-in didn't finish. If your browser blocked a pop-up, allow pop-ups for this site, then try again."
       : "Microsoft sign-in couldn't start. Check your connection, then try again." }));
@@ -671,6 +677,7 @@ class AppController {
   offerReauth() {
     if (!this.entra || this.entraGate || this.reauthToast?.isConnected) return;
     this.reauthToast = this.view.toast(StorageError.describe(StorageError.CODES.REAUTH_REQUIRED).message, { label: "Sign in again", onClick: () => { this.reauthToast = null; this.entraSignIn(); } });
+    this.entra.prepareFrameSignIn?.(); // inside OneJarc's frame: the toast's click opens the pop-up at once
   }
   // Resource mode: re-render after records load or server IDs replace temporary ones, but never under an open
   // dialog (it re-renders when the dialog closes) or while a field is being edited (the next update shows it; old

@@ -328,6 +328,54 @@ describe("Inside OneJarc's frame", () => {
   const BLANK = `${ORIGIN}/auth/blank.html`;
   const calls = (p, name) => p.msal.calls().filter((c) => c.call === name);
   const framedPage = (b, url = "/?storage=resource") => page(b, url, { framed: true });
+  const starts = (p) => p.requests.filter((r) => r.method === "POST" && r.path === "/api/v1/auth/sign-in/start").length;
+
+  test("POP-UP READY: prepared before the click, the button opens the pop-up at once (nothing awaited first)", async () => {
+    const b = browser();
+    const p = framedPage(b);
+    const out = await p.prepare();
+    loginAs(p, "ana");
+    assert.equal(await out.entra.prepareFrameSignIn(), true);
+    assert.equal(starts(p), 1, "the nonce is fetched while the sign-in screen shows");
+    const pending = out.entra.signIn();
+    assert.equal(calls(p, "loginPopup").length, 1, "loginPopup is called in the same turn as the click");
+    same(await pending, { outcome: "signed-in" });
+    assert.equal(starts(p), 1, "no second nonce");
+    assert.ok(b.cookies.has("__Host-jarc_session"));
+  });
+
+  test("POP-UP READY: a preparation older than 8 minutes isn't used; the click fetches a fresh nonce", async () => {
+    const b = browser();
+    const p = framedPage(b);
+    const out = await p.prepare();
+    loginAs(p, "ana");
+    await out.entra.prepareFrameSignIn();
+    const later = Date.now() + 9 * 60 * 1000;
+    out.entra.now = () => later;
+    same(await out.entra.signIn(), { outcome: "signed-in" });
+    assert.equal(starts(p), 2);
+  });
+
+  test("POP-UP READY: a click while it is still being prepared waits for it: one nonce, never two racing", async () => {
+    const b = browser();
+    const p = framedPage(b);
+    const out = await p.prepare();
+    loginAs(p, "ana");
+    const preparing = out.entra.prepareFrameSignIn();
+    assert.equal(out.entra.prepareFrameSignIn(), preparing, "never two preparations at once");
+    same(await out.entra.signIn(), { outcome: "signed-in" });
+    assert.equal(await preparing, true);
+    assert.equal(starts(p), 1);
+    assert.equal(out.entra.prepared, null, "used once");
+    assert.ok(b.cookies.has("__Host-jarc_session"));
+  });
+
+  test("POP-UP READY: outside a frame nothing is prepared", async () => {
+    const p = page(browser());
+    const out = await p.prepare();
+    assert.equal(await out.entra.prepareFrameSignIn(), false);
+    assert.equal(starts(p), 0);
+  });
 
   test("opened from OneJarc: a silent Microsoft sign-in in a hidden frame (no redirect), then a reload signs the page in", async () => {
     const b = browser();
