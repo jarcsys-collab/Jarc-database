@@ -193,7 +193,7 @@ describe("read-only checks: where they connect, what they send, when they stop",
       aggregate: (p, o) => { calls.push(["aggregate", o.maxTimeMS, o.allowDiskUse]); return { toArray: aggregate }; }
     }) });
     const ok = db(async () => [{ __total: [{ n: 10 }], groups: [{ _id: "g", n: 10 }] }]);
-    assert.deepEqual({ ...(await allowDiskUseCheck(ok, 100005)), ms: 0 }, { board: 100005, records: 10, accepted: true, code: null, codeName: null, appFallsBack: false, ms: 0, total: 10, distinctGroups: 1 });
+    assert.deepEqual({ ...(await allowDiskUseCheck(ok, 100005)), ms: 0 }, { accepted: true, records: 10, code: null, codeName: null, appFallsBack: false, ms: 0, total: 10, distinctGroups: 1 });
     assert.deepEqual(ok.calls, [["findOne", 2000], ["count", 2000], ["aggregate", 2000, true]], "one aggregation, maxTimeMS 2000");
     const refused = db(async () => { throw Object.assign(new Error("allowDiskUse is not allowed in this atlas tier"), { code: 8000, codeName: "AtlasError" }); });
     const r = await allowDiskUseCheck(refused, 100005);

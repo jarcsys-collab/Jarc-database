@@ -28,7 +28,9 @@ const pipeline = (boardId) => [
   { $facet: { __total: [{ $group: { _id: null, n: { $sum: 1 } } }], groups: [{ $group: { _id: "$groupId", n: { $sum: 1 } } }, { $sort: { n: -1, _id: 1 } }, { $limit: 21 }] } }
 ];
 
-// db, publicId → { board: publicId, records, accepted, code, codeName, appFallsBack, ms, total, distinctGroups }
+// db, publicId → { accepted, records, code, codeName, appFallsBack, ms, total, distinctGroups }: whether the option was accepted,
+// and non-sensitive totals. The board is found by its public ID only (one findOne; no scan or listing to discover one), and
+// nothing is done to make the aggregation spill to disk (at most 500 records, one small $group of at most 21 groups).
 async function allowDiskUseCheck(db, publicId) {
   const board = await bounded("board", MAX_TIME_MS, (maxTimeMS) => db.collection("boards").findOne({ publicId }, { projection: { _id: 1 }, maxTimeMS }));
   if (!board) throw new CheckAborted("board", { reason: "no board with that public ID" });
@@ -37,12 +39,12 @@ async function allowDiskUseCheck(db, publicId) {
   const started = Date.now();
   try {
     const [doc] = await db.collection("records").aggregate(pipeline(board._id), { allowDiskUse: true, maxTimeMS: MAX_TIME_MS }).toArray();
-    return { board: publicId, records, accepted: true, code: null, codeName: null, appFallsBack: false, ms: Date.now() - started, total: doc?.__total?.[0]?.n || 0, distinctGroups: (doc?.groups || []).length };
+    return { accepted: true, records, code: null, codeName: null, appFallsBack: false, ms: Date.now() - started, total: doc?.__total?.[0]?.n || 0, distinctGroups: (doc?.groups || []).length };
   } catch (error) {
     const ms = Date.now() - started;
     if (error?.code === 50 || error?.codeName === "MaxTimeMSExpired") throw new CheckAborted("aggregate", { reason: "over its bound", code: 50, ms });
     // Refused: reported (code and code name only), not retried here. appFallsBack: the app would ask once more without the option.
-    return { board: publicId, records, accepted: false, code: error?.code ?? null, codeName: error?.codeName ?? null, appFallsBack: refusesDiskUse(error), ms, total: null, distinctGroups: null };
+    return { accepted: false, records, code: error?.code ?? null, codeName: error?.codeName ?? null, appFallsBack: refusesDiskUse(error), ms, total: null, distinctGroups: null };
   }
 }
 
