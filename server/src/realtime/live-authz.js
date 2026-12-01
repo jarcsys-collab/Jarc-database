@@ -8,23 +8,19 @@
 // before the batch that carries them is authorized, on every instance (every instance reads the same feed). A TTL re-reads
 // anything older as a backstop. A failed read rejects: the caller fails closed.
 //
-// AccountWatch: the cross-instance feed of account-level changes (accountAudit: block, suspend, revoke, End sessions, account role
-// or workspace changes). Polled about once a second while this instance has a live connection (one indexed read on "time");
-// every person named by a new entry who has a stream open here is re-checked at once (session check + access re-read), so an
-// action taken on ANOTHER instance ends or re-scopes the stream within about a second, instead of at the 30 s session check.
-// Entries are re-read with an overlap window (late commits) and de-duplicated by ID. A failed read is logged (error class only)
-// and retried; the periodic checks stay as the backstop.
+// EpochWatch: the access epochs (realtime/access-epoch.js), clock-free. forBatch(events) reads them once per delivered batch (shared
+// by every connection), AFTER the batch was read, so a batch never goes out without the revocations committed before its events
+// being noticed. A background read about once a second (one _id read on `counters`) re-checks streams that receive nothing, so a
+// revoked person's stream also ENDS promptly: an account epoch change re-checks every stream on this instance (session check +
+// access re-read); an access epoch change marks every stream for an access re-read before its next batch and forgets BoardScope.
 const { ObjectId } = require("mongodb");
+const { readEpochs } = require("./access-epoch");
 
 const HEX = /^[0-9a-f]{24}$/;
 const BOARD_TTL_MS = 15000;
 const MAX_BOARD_ENTRIES = 5000;
 const READ_CHUNK = 500; // = boards.findManyByIds bound
-const AUDIT_POLL_MS = 1000;
-const AUDIT_OVERLAP_MS = 10000;
-const AUDIT_PAGE = 500;
-const AUDIT_MAX_PAGES = 4; // per tick (2,000 entries); a larger backlog continues on the next tick
-const INITIAL_LOOKBACK_MS = 10 * 60 * 1000; // first read after start-up (tolerates this instance's clock running ahead)
+const EPOCH_POLL_MS = 1000;
 
 class BoardScope {
   constructor({ boards, ttlMs = BOARD_TTL_MS, now = () => Date.now() }) {
@@ -32,7 +28,7 @@ class BoardScope {
     this.known = new Map(); // board hex → { ws: hex | null (gone), at }
     this.inFlight = new Map(); // board hex → Promise<ws | null>
     this.observed = new WeakSet(); // event batches already applied (every connection receives the same array)
-    this.reads = 0;
+    this.reads = 0; this.generation = 0;
   }
 
   // Applies the board / workspace changes a batch announces. Idempotent per batch.
@@ -73,78 +69,65 @@ class BoardScope {
   }
 
   async read(ids) {
-    const found = new Map();
+    const found = new Map(), generation = this.generation;
     for (let i = 0; i < ids.length; i += READ_CHUNK) {
       this.reads += 1;
       const rows = await this.boards.findManyByIds(ids.slice(i, i + READ_CHUNK).map((id) => new ObjectId(id)), { _id: 1, workspaceId: 1 });
       for (const b of rows) found.set(b._id.toHexString(), b.workspaceId ? b.workspaceId.toHexString() : null);
     }
     const at = this.now();
+    if (generation !== this.generation) return found;
     if (this.known.size + ids.length > MAX_BOARD_ENTRIES) this.known.clear();
     for (const id of ids) this.known.set(id, { ws: found.get(id) ?? null, at });
     return found;
   }
+
+  // An access epoch change (a board may have moved without its entry having reached this instance yet): forget everything.
+  // Reads already in flight are neither shared with later callers nor cached (generation).
+  clear() { this.known.clear(); this.inFlight.clear(); this.generation += 1; }
 }
 
-class AccountWatch {
-  constructor({ audit, onUsers, logger = console, pollMs = AUDIT_POLL_MS, overlapMs = AUDIT_OVERLAP_MS, pageSize = AUDIT_PAGE, maxPages = AUDIT_MAX_PAGES, now = () => Date.now() }) {
-    Object.assign(this, { audit, onUsers, logger, pollMs, overlapMs, pageSize, maxPages, now });
-    this.timer = null; this.cursor = null; this.seen = new Map(); this.polling = false; this.users = 0;
-    this.resume = null; this.floor = null; this.pages = 0;
+class EpochWatch {
+  constructor({ db, onChange, logger = console, pollMs = EPOCH_POLL_MS }) {
+    Object.assign(this, { db, onChange, logger, pollMs });
+    this.timer = null; this.polling = false; this.users = 0; this.reads = 0;
+    this.last = null; // the highest { access, account } read so far (counters only grow)
+    this.batches = new WeakMap(); // event batch → Promise of the epochs read for it
   }
 
   // Started when the first connection opens on this instance, stopped when the last one closes.
   retain() {
     this.users += 1;
-    if (this.timer || !this.audit || typeof this.audit.listChangesSince !== "function") return;
-    this.cursor = this.now() - INITIAL_LOOKBACK_MS + this.overlapMs; this.resume = null; this.seen.clear();
+    if (this.timer || !this.db) return;
     this.timer = setInterval(() => this.poll(), this.pollMs); this.timer.unref?.();
   }
   release() {
     this.users = Math.max(0, this.users - 1);
-    if (!this.users && this.timer) { clearInterval(this.timer); this.timer = null; this.seen.clear(); }
+    if (!this.users && this.timer) { clearInterval(this.timer); this.timer = null; }
   }
 
-  // V-1 (review of f70c00b): pages through EVERY entry from the scan floor on, keyset (at, _id), at most pageSize × maxPages per
-  // tick; a backlog larger than that is continued on the next tick from where it stopped (resume), never skipped.
-  // V-2 (clock skew): the cursor is the newest `at` read (the WRITERS' clocks), capped by this instance's clock (a writer whose clock
-  // runs ahead can't push it past entries still to come), and starts INITIAL_LOOKBACK_MS back. So this instance's own clock skew
-  // doesn't matter; only skew BETWEEN writers beyond the overlap (10 s) can still miss an entry (the 30 s session check then).
+  // One read; records the maximum seen and reports an increase (never a decrease: an older read finishing late changes nothing).
+  async read() {
+    if (!this.db) return { access: 0, account: 0 }; // no MongoDB data layer (nothing writes epochs either)
+    this.reads += 1;
+    const e = await readEpochs(this.db);
+    const prev = this.last;
+    const next = prev ? { access: Math.max(prev.access, e.access), account: Math.max(prev.account, e.account) } : e;
+    this.last = next;
+    if (prev && (next.access > prev.access || next.account > prev.account)) await this.onChange({ access: next.access > prev.access, account: next.account > prev.account }, next);
+    return e;
+  }
+  // The epochs for one delivered batch: read once, after the batch, shared by every connection. A failed read rejects (fail closed).
+  forBatch(events) {
+    let p = this.batches.get(events);
+    if (!p) { p = this.read(); this.batches.set(events, p); }
+    return p;
+  }
   async poll() {
     if (this.polling) return;
     this.polling = true;
-    try {
-      const now = this.now();
-      if (!this.resume) this.floor = new Date(this.cursor - this.overlapMs);
-      let after = this.resume, complete = false, newest = -Infinity;
-      const users = new Set();
-      for (let page = 0; page < this.maxPages; page += 1) {
-        const rows = await this.audit.listChangesSince(this.floor, { limit: this.pageSize, after });
-        for (const r of rows) {
-          const id = r._id.toHexString();
-          const at = r.at instanceof Date ? r.at.getTime() : now;
-          newest = Math.max(newest, at);
-          if (this.seen.has(id)) continue;
-          this.seen.set(id, at);
-          if (r.targetUserId && typeof r.targetUserId.toHexString === "function") users.add(r.targetUserId.toHexString());
-        }
-        if (rows.length < this.pageSize) { complete = true; break; }
-        const last = rows[rows.length - 1];
-        after = { at: last.at, id: last._id };
-      }
-      this.pages += 1;
-      if (complete) {
-        this.resume = null;
-        if (newest > -Infinity) this.cursor = Math.min(Math.max(this.cursor, newest), now);
-        // Entries below the next floor are never read again, so they needn't be remembered.
-        const floor = this.cursor - this.overlapMs;
-        for (const [id, at] of this.seen) if (at < floor) this.seen.delete(id);
-      } else this.resume = after;
-      if (users.size) await this.onUsers([...users]);
-    } catch (error) {
-      this.logger?.error?.(`[events] account change feed could not be read: ${error?.name || "Error"}`);
-    } finally { this.polling = false; }
+    try { await this.read(); } catch (error) { this.logger?.error?.(`[events] access epochs could not be read: ${error?.name || "Error"}`); } finally { this.polling = false; }
   }
 }
 
-module.exports = { BoardScope, AccountWatch, BOARD_TTL_MS, AUDIT_POLL_MS };
+module.exports = { BoardScope, EpochWatch, BOARD_TTL_MS, EPOCH_POLL_MS };

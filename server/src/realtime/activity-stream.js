@@ -20,14 +20,16 @@ const SWEEP_WINDOW_MS = 120000;
 const BATCH_LIMIT = 500;
 
 const logTime = (doc) => (doc.loggedAt instanceof Date ? doc.loggedAt : doc.createdAt).getTime();
-const toEvent = (doc) => ({
+// entityId (live-auth-fix): kept on the event for the server's own authorization (which membership a member.* entry is about) but
+// NOT enumerable, so it is never serialised to the browser (the event shape is unchanged).
+const toEvent = (doc) => Object.defineProperty({
   id: doc._id.toHexString(), action: doc.action,
   workspaceId: doc.workspaceId ? doc.workspaceId.toHexString() : null,
   boardId: doc.boardId ? doc.boardId.toHexString() : null,
   recordId: doc.recordId ? doc.recordId.toHexString() : null,
   actorId: doc.actorUserId ? doc.actorUserId.toHexString() : null,
   at: doc.createdAt instanceof Date ? doc.createdAt.toISOString() : null
-});
+}, "entityId", { value: doc.entityId && typeof doc.entityId.toHexString === "function" ? doc.entityId.toHexString() : null, enumerable: false });
 
 class ActivityStream {
   constructor({ activities, logger = console, pollMs = POLL_MS, overlapMs = OVERLAP_MS, sweepEveryMs = SWEEP_EVERY_MS, sweepWindowMs = SWEEP_WINDOW_MS, now = () => new Date() }) {

@@ -3,6 +3,7 @@
 // values. Entries are never updated or deleted by JARC. They hold IDs, role and status names and a display-name
 // snapshot of the administrator; never tokens, cookies, session IDs, IP addresses or device details.
 const { COLLECTIONS } = require("../../db/bootstrap");
+const { ACCOUNT_EPOCH, QUIET_AUDIT, bump } = require("../../realtime/access-epoch");
 
 const ACCOUNT_ACTIONS = ["account.created", "account.signed_in", "account.approved", "account.role_changed", "account.blocked", "account.reactivated", "account.workspace_assigned", "account.workspace_role_changed", "account.workspace_removed", "account.super_admin_bootstrapped"];
 // Employee Management P3 (Access Administration, employees/access-admin.js): the owner's account and membership actions, and
@@ -29,7 +30,7 @@ const P3_FIELDS = Object.freeze({
 });
 
 class AccountAuditRepository {
-  constructor(db) { this.collection = db.collection(COLLECTIONS.accountAudit); }
+  constructor(db) { this.db = db; this.collection = db.collection(COLLECTIONS.accountAudit); }
 
   // changes: [{ field, from, to }]; actorUserId null for the person's own sign-in. extra: the P3 fields above (an invalid value
   // is a programming error and throws; nothing else is stored).
@@ -43,6 +44,9 @@ class AccountAuditRepository {
     }
     const doc = { action, targetUserId, actorUserId, actorName, changes, ...(workspaceId ? { workspaceId } : {}), ...fields, at };
     await this.collection.insertOne(doc, { session });
+    // live-auth-fix: an account change (anything but a sign-in, a creation or a refused attempt) increments liveAccountEpoch in the
+    // SAME session/transaction (realtime/access-epoch.js): live streams then re-check their sessions, without timestamps.
+    if (!QUIET_AUDIT.includes(action)) await bump(this.db, ACCOUNT_EPOCH, session);
     return doc;
   }
 
@@ -55,16 +59,6 @@ class AccountAuditRepository {
     const and = [{ $or: who }, { action: { $ne: "account.signed_in" } }];
     if (before) and.push({ $or: [{ at: { $lt: before.at } }, { at: before.at, _id: { $lt: before.id } }] });
     return this.collection.find({ $and: and }, { sort: { at: -1, _id: -1 }, limit: Math.min(Math.max(1, limit), 101) }).toArray();
-  }
-
-  // Live-update revocation feed (routes/events.js): entries written from `since` on, oldest first, IDs only (_id, targetUserId,
-  // action, at). Sign-ins, account creation and refused attempts are left out (they never take access away). Reads the "time" index.
-  // after: { at: Date, id: ObjectId } (keyset) → only entries strictly after that one in (at, _id) order, so a caller pages through
-  // every entry without loss (V-1).
-  listChangesSince(since, { limit = 500, after = null } = {}) {
-    const filter = { at: { $gte: since }, action: { $nin: ["account.signed_in", "account.created", "employee.access.rejected"] } };
-    if (after) filter.$or = [{ at: { $gt: after.at } }, { at: after.at, _id: { $gt: after.id } }];
-    return this.collection.find(filter, { sort: { at: 1, _id: 1 }, limit: Math.min(Math.max(1, limit), 2000), projection: { _id: 1, targetUserId: 1, action: 1, at: 1 } }).toArray();
   }
 
   // Newest first. Sign-ins are left out unless asked for (they are frequent and say little).

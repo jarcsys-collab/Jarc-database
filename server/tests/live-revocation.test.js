@@ -166,7 +166,8 @@ describe("live-auth-fix: delivery-time authorization of live updates", () => {
       await admin.request("POST", `/api/v1/workspaces/${w2.id}/members`, { userId: (await extra.request("GET", "/api/v1/me")).body.user.id, role: "VIEWER" });
       counts.boards = 0; counts.memberships = 0; // only what the delivery itself reads
       await poll(A);
-      assert.equal(counts.memberships, 6, "an access batch: one membership read per member connection (none for SYSTEM_ADMIN)");
+      // Two per member connection: Access.visibleRoles, plus the person's own membership IDs (clock-free grace); none for SYSTEM_ADMIN.
+      assert.equal(counts.memberships, 12, "an access batch: two membership reads per member connection (none for SYSTEM_ADMIN)");
       console.log(`[live-auth-fix] cost: ordinary batch of 20 events × 7 connections → ${ordinary.boards} board read(s), ${ordinary.memberships} membership reads; access batch → ${counts.memberships} membership reads`);
     } finally { restore.forEach((r) => r()); await Promise.all(streams.map((s) => s.close())); }
   });
@@ -225,56 +226,124 @@ describe("live-auth-fix: residual window at the production poll rate (1 s), meas
   });
 });
 
-// V-1 / V-2 (review of f70c00b): the account change feed pages through every entry (no loss above 500 per window) and its
-// cursor doesn't depend on this instance's clock. Unit level: the real AccountAuditRepository on the fake database.
-describe("live-auth-fix: AccountWatch reads every account change (V-1) and tolerates this instance's clock skew (V-2)", () => {
-  const { FakeMongoClient } = require("./support/fake-mongo");
-  const { AccountAuditRepository } = require("../src/repositories/mongo/account-audit-repository");
-  const { AccountWatch } = require("../src/realtime/live-authz");
-  const fresh = () => new AccountAuditRepository(new FakeMongoClient().db("jarc_database"));
-  const bulk = async (repo, n, at) => { const users = []; for (let i = 0; i < n; i += 1) { const u = new ObjectId(); users.push(u.toHexString()); await repo.append({ action: "employee.access.suspended", targetUserId: u, changes: [], at }); } return users; };
-  const watcher = (repo, opts = {}) => { const got = []; const w = new AccountWatch({ audit: repo, onUsers: async (ids) => { got.push(...ids); }, logger: { error() {} }, ...opts }); w.cursor = Date.now() - 60000; return { w, got }; };
+// Owner decision on 3fe0eb4 (no clock fallback): revocations are noticed through the ACCESS EPOCHS (realtime/access-epoch.js),
+// incremented inside the revocation's own write, never through timestamps. Writers with skewed clocks (± minutes) and an entry that
+// commits late (its timestamp far older than the poll position) are simulated by rewriting the stored timestamps of the entries the
+// change wrote, before the stream reads them. Instance B holds the stream; the change is made through instance A.
+describe("live-auth-fix: clock-free revocation (skewed writer clocks, late commits, any volume)", () => {
+  let A, B, issuer, admin, ben, carl, ws, board, benId, carlId;
+  const clientOf = (app) => new SessionClient(app.url, app.entra.appOrigin);
+  const listen = (app, c) => openStream(`${app.url}/api/v1/events`, { headers: { Cookie: cookieOf(c) } });
+  const poll = async (app) => { await app.app.locals.realtime.poll(); await sleep(60); };
+  const record = async (serial) => (await admin.request("POST", `/api/v1/boards/${board.id}/records`, { values: { serial } })).body.record;
+  const memberId = async (userId) => (await admin.request("GET", `/api/v1/workspaces/${ws.id}/members`)).body.items.find((m) => m.userId === userId)?.id;
+  const shiftLast = async (app, collection, filter, ms) => { const [doc] = await app.db.collection(collection).find(filter, { sort: { _id: -1 }, limit: 1 }).toArray(); const set = {}; for (const k of ["loggedAt", "createdAt", "at"]) if (doc[k] instanceof Date) set[k] = new Date(doc[k].getTime() + ms); await app.db.collection(collection).updateOne({ _id: doc._id }, { $set: set }); };
+  const addMember = (userId) => admin.request("POST", `/api/v1/workspaces/${ws.id}/members`, { userId, role: "MEMBER" });
 
-  test("V-1: 1,300 changes with the SAME timestamp, 500 per page, 1 page per tick → all 1,300 people re-checked over 3 ticks, each once", async () => {
-    const repo = fresh(); const at = new Date();
-    const users = await bulk(repo, 1300, at);
-    const { w, got } = watcher(repo, { pageSize: 500, maxPages: 1 });
-    await w.poll(); assert.equal(got.length, 500); assert.ok(w.resume, "the backlog continues on the next tick");
-    await w.poll(); await w.poll();
-    assert.equal(w.resume, null, "complete");
-    assert.equal(got.length, 1300); assert.equal(new Set(got).size, 1300);
-    assert.ok(users.every((u) => got.includes(u)), "no change skipped (the last revocation included)");
-    await w.poll(); assert.equal(got.length, 1300, "nothing is re-checked twice");
+  before(async () => {
+    issuer = await createTokenIssuer();
+    A = await startEntraApp({ issuer, live: MANUAL });
+    B = await startEntraApp({ issuer, live: MANUAL, fake: A.fake });
+    admin = clientOf(A); ben = clientOf(A); carl = clientOf(A);
+    await admin.signIn(issuer.person("Synthetic Skew Admin", { admin: true }));
+    await ben.signIn(issuer.person("Synthetic Skew Ben")); await carl.signIn(issuer.person("Synthetic Skew Carl"));
+    benId = (await ben.request("GET", "/api/v1/me")).body.user.id; carlId = (await carl.request("GET", "/api/v1/me")).body.user.id;
+    ws = (await admin.request("POST", "/api/v1/workspaces", { name: "Synthetic Skew WS" })).body.workspace;
+    board = (await admin.request("POST", `/api/v1/workspaces/${ws.id}/boards`, { name: "Synthetic Skew", columns: COLUMNS })).body.board;
+  });
+  after(async () => { for (const x of [A, B]) { x?.app?.locals?.realtime?.closeAll(); await x?.close(); } });
+
+  for (const [label, shift] of [["writer clock 5 min BEHIND (or a commit 5 min late)", -5 * 60000], ["writer clock 5 min AHEAD", 5 * 60000], ["a commit 10 min late", -10 * 60000]]) {
+    test(`membership removal, ${label}: nothing after the removal reaches the removed person`, async () => {
+      await addMember(benId);
+      const s = await listen(B, ben); assert.ok(await s.waitFor((m) => m.event === "ready"));
+      const before = await record("Synthetic skew before"); await poll(B);
+      assert.ok(changes(s).some((e) => e.recordId === before.id), "authorized delivery unchanged");
+      await admin.request("DELETE", `/api/v1/workspaces/${ws.id}/members/${await memberId(benId)}`);
+      await shiftLast(A, "activities", { action: "member.removed" }, shift); // the removal entry's timestamps as the skewed writer wrote them
+      const afterRemoval = await record("Synthetic skew after"); // a correct-clock writer, after the removal committed
+      await poll(B); await poll(B);
+      assert.ok(!changes(s).some((e) => e.recordId === afterRemoval.id), `${label}: not delivered`);
+      assert.equal(s.ended, false);
+      await s.close();
+    });
+  }
+
+  test("someone ELSE's removal later, stamped 5 min in the past, is not sent to a person who just lost the workspace (clock-free grace)", async () => {
+    await addMember(benId); await addMember(carlId);
+    const s = await listen(B, ben); assert.ok(await s.waitFor((m) => m.event === "ready"));
+    await admin.request("DELETE", `/api/v1/workspaces/${ws.id}/members/${await memberId(benId)}`);
+    await poll(B);
+    assert.ok(changes(s).some((e) => e.action === "member.removed"), "Ben's own removal notice is delivered");
+    const count = changes(s).filter((e) => e.action === "member.removed").length;
+    await admin.request("DELETE", `/api/v1/workspaces/${ws.id}/members/${await memberId(carlId)}`);
+    await shiftLast(A, "activities", { action: "member.removed" }, -5 * 60000);
+    await poll(B);
+    assert.equal(changes(s).filter((e) => e.action === "member.removed").length, count, "Carl's removal is not sent to Ben");
+    await s.close();
   });
 
-  test("V-1: default bounds (500 × 4 per tick): 2,600 changes within 10 s → all re-checked; a change during the backlog too", async () => {
-    const repo = fresh();
-    const users = await bulk(repo, 2600, new Date());
-    const { w, got } = watcher(repo);
-    await w.poll(); assert.equal(got.length, 2000);
-    const late = await bulk(repo, 1, new Date());
-    await w.poll(); await w.poll();
-    assert.ok([...users, ...late].every((u) => got.includes(u)));
-    assert.equal(got.length, 2601);
-  });
+  for (const [label, shift] of [["audit entry stamped 5 min behind", -5 * 60000], ["audit entry stamped 5 min ahead", 5 * 60000], ["after 2,500 other account changes", 0]]) {
+    test(`account suspended on another instance, ${label}: the stream on B ends without waiting for the 30 s check`, async () => {
+      const c = clientOf(A); const person = issuer.person(`Synthetic Skew Leaver ${shift} ${label.length}`);
+      await c.signIn(person);
+      const s = await listen(B, c); assert.ok(await s.waitFor((m) => m.event === "ready"));
+      await sleep(1100);
+      if (!shift) for (let i = 0; i < 2500; i += 1) await A.dataLayer.repos.accountAudit.append({ action: "account.role_changed", targetUserId: new ObjectId(), changes: [] });
+      const user = await A.db.collection("users").findOne({ entraObjectId: person.oid });
+      await A.db.collection("users").updateOne({ _id: user._id }, { $set: { status: "suspended" } });
+      await A.dataLayer.repos.accountAudit.append({ action: "employee.access.suspended", targetUserId: user._id, changes: [], at: new Date(Date.now() + shift) });
+      const t0 = Date.now();
+      assert.equal(await waitEnded(s, 5000), true, `${label}: ended`);
+      assert.ok(s.messages.some((m) => m.event === "session-ended"));
+      console.log(`[live-auth-fix] epoch: suspend (${label}) → stream on B ended after ${Date.now() - t0} ms`);
+    });
+  }
 
-  // Not covered (documented in doc 56, V-2): this instance ahead AND another writer far ahead at the same time, or a writer behind
-  // the others by more than the 10 s overlap; those fall back to the 30 s session check.
-  test("V-2: this instance's clock 5 minutes ahead or behind still sees new changes; with a correct clock, a writer 1 h ahead can't push the cursor past later entries", async () => {
-    for (const skew of [5 * 60000, -5 * 60000, 0]) {
-      const repo = fresh();
-      const got = []; const w = new AccountWatch({ audit: repo, onUsers: async (ids) => { got.push(...ids); }, logger: { error() {} }, now: () => Date.now() + skew });
-      w.retain(); clearInterval(w.timer); // start as in production (initial look-back), poll by hand
-      await w.poll();
-      const [a] = await bulk(repo, 1, new Date()); // written with the writer's (true) clock
-      await w.poll();
-      assert.ok(got.includes(a), `skew ${skew}: seen`);
-      if (skew > 0) continue; // the combination case (see above)
-      const [ahead] = await bulk(repo, 1, new Date(Date.now() + 3600000));
-      await w.poll();
-      const [b] = await bulk(repo, 1, new Date());
-      await w.poll();
-      assert.ok(got.includes(ahead) && got.includes(b), `skew ${skew}: an entry after a far-ahead writer is still seen`);
-    }
+  test("an event batch is never delivered on the old account state: suspend, then a change, read in one batch → the stream ends first", async () => {
+    await addMember(benId);
+    const c = ben;
+    const s = await listen(B, c); assert.ok(await s.waitFor((m) => m.event === "ready"));
+    const user = await A.db.collection("users").findOne({ _id: new ObjectId(benId) });
+    await A.db.collection("users").updateOne({ _id: user._id }, { $set: { status: "suspended" } });
+    await A.dataLayer.repos.accountAudit.append({ action: "employee.access.suspended", targetUserId: user._id, changes: [], at: new Date(Date.now() - 10 * 60000) });
+    const after = await record("Synthetic after suspend");
+    await B.app.locals.realtime.poll(); // the epoch read for this batch happens before anything is judged
+    await sleep(100);
+    assert.ok(!changes(s).some((e) => e.recordId === after.id), "not delivered");
+    assert.equal(s.ended, true, "ended by the session check the epoch change triggered");
+    await A.db.collection("users").updateOne({ _id: user._id }, { $set: { status: "active" } });
   });
 });
+
+describe("live-auth-fix: access epochs (unit)", () => {
+  const { FakeMongoClient } = require("./support/fake-mongo");
+  const { AccountAuditRepository } = require("../src/repositories/mongo/account-audit-repository");
+  const { ActivityRepository } = require("../src/repositories/mongo/activity-repository");
+  const { readEpochs } = require("../src/realtime/access-epoch");
+  const { EpochWatch } = require("../src/realtime/live-authz");
+  test("revoking activities and account changes increment their epoch; sign-ins, creations, refusals and ordinary activity don't", async () => {
+    const db = new FakeMongoClient().db("jarc_database");
+    const acts = new ActivityRepository(db), audit = new AccountAuditRepository(db);
+    assert.deepEqual(await readEpochs(db), { access: 0, account: 0 });
+    for (const action of ["record.created", "member.added", "board.updated"]) await acts.append({ action, createdAt: new Date() });
+    for (const action of ["account.signed_in", "account.created", "employee.access.rejected"]) await audit.append({ action, targetUserId: new ObjectId() });
+    assert.deepEqual(await readEpochs(db), { access: 0, account: 0 });
+    for (const action of ["member.removed", "member.role_changed", "workspace.deleted", "board.moved"]) await acts.append({ action, createdAt: new Date() });
+    await acts.appendMany([{ action: "record.created", createdAt: new Date() }, { action: "member.removed", createdAt: new Date() }]);
+    for (const action of ["account.blocked", "employee.access.suspended", "employee.sessions.ended", "account.role_changed"]) await audit.append({ action, targetUserId: new ObjectId() });
+    assert.deepEqual(await readEpochs(db), { access: 5, account: 4 });
+  });
+  test("EpochWatch: one read per batch whatever the number of connections; increases reported once; an older read finishing late changes nothing", async () => {
+    const db = new FakeMongoClient().db("jarc_database");
+    const changesSeen = [];
+    const w = new EpochWatch({ db, onChange: async (c) => { changesSeen.push(c); }, logger: { error() {} } });
+    const batch = [];
+    await Promise.all([w.forBatch(batch), w.forBatch(batch), w.forBatch(batch)]);
+    assert.equal(w.reads, 1);
+    await new ActivityRepository(db).append({ action: "member.removed", createdAt: new Date() });
+    await w.read(); await w.read();
+    assert.deepEqual(changesSeen, [{ access: true, account: false }]);
+  });
+});
+

@@ -7,14 +7,16 @@
 //              the stored board decides). Events without a workspace go only to people who see every workspace, or, when they
 //              name an existing board, to people who see that board's current workspace.
 //              Authorized at DELIVERY time (live-auth-fix, plan 56): every batch (live, replayed or held back during a replay)
-//              is judged just before it is written. Access is re-read BEFORE a batch that carries a membership / workspace /
-//              board-move change is judged (never after, so nothing in that batch goes out on the old scope), whenever the
-//              copy is older than 15 s, and at once when the account change feed names this person (below); the 15 s timer
-//              stays as a backstop. A deletion or removal that ends someone's access is still announced to them (IDs only), so
-//              their screen can drop it.
-//   accounts   (live-auth-fix) realtime/live-authz.js AccountWatch reads the accountAudit feed about once a second while this
-//              instance has a stream: block, suspend, revoke, End sessions, account role and workspace changes made on ANY
-//              instance re-check that person's streams here at once (session check + access re-read).
+//              is judged just before it is written, after reading the ACCESS EPOCHS (realtime/access-epoch.js) once for that batch:
+//              every revocation increments one inside its own transaction, so a revocation committed before any event of the
+//              batch was written is always noticed, whatever the clocks or commit delays. An access epoch change → access is
+//              re-read before the batch is judged; an account epoch change → the session check runs first (it may end the
+//              stream). Access is also re-read before a batch carrying a membership / workspace / board change, and when the copy
+//              is older than 15 s (the timer stays as a backstop). A removal that ends someone's access is still announced to the
+//              person removed (IDs only, their OWN membership's entry only), and a deletion of a workspace to its former members.
+//   epochs     (live-auth-fix) read about once a second while this instance has a stream (one _id read on `counters`), so a
+//              revoked person's stream ends promptly even when nothing is being delivered: an account epoch change re-checks every
+//              stream on this instance (session check + access re-read).
 //   session    re-checked every 30 s: an expired or signed-out session, or a disabled account, ends the stream with a
 //              "session-ended" event. The stream itself never extends the session's idle time.
 //   fail-closed (P4-0, D-H6) when the access re-read or the session check throws, the stream ends (no "session-ended": the
@@ -35,7 +37,7 @@ const { ObjectId } = require("mongodb");
 const { allowOnly, queryString, fail } = require("../validation/common");
 const { sendError } = require("../middleware/errors");
 const { accountOf } = require("../auth/accounts");
-const { BoardScope, AccountWatch, BOARD_TTL_MS, AUDIT_POLL_MS } = require("../realtime/live-authz");
+const { BoardScope, EpochWatch, BOARD_TTL_MS, EPOCH_POLL_MS } = require("../realtime/live-authz");
 
 const HEARTBEAT_MS = 20000;
 const ACCESS_REFRESH_MS = 15000;
@@ -51,13 +53,20 @@ const LOST_ACCESS_GRACE_MS = 60000;
 
 function eventRoutes({ stream, access, repos, sessionCheck = null, timings = {}, logger = console }) {
   const router = express.Router();
-  const t = { heartbeat: HEARTBEAT_MS, access: ACCESS_REFRESH_MS, session: SESSION_CHECK_MS, audit: AUDIT_POLL_MS, boardScope: BOARD_TTL_MS, ...timings };
+  const t = { heartbeat: HEARTBEAT_MS, access: ACCESS_REFRESH_MS, session: SESSION_CHECK_MS, epoch: EPOCH_POLL_MS, boardScope: BOARD_TTL_MS, ...timings };
   const openByUser = new Map();
-  const checksByUser = new Map(); // user ID (hex) → the re-checks of that person's open streams (O5 End sessions, account feed)
-  // Shared by every connection of this instance (live-auth-fix): the boards' current workspaces, and the account change feed.
+  const checksByUser = new Map(); // user ID (hex) → the re-checks of that person's open streams (O5 End sessions)
+  const connections = new Set(); // every open stream's { onEpochs } on this instance
+  // Shared by every connection of this instance (live-auth-fix): the boards' current workspaces, and the access epochs.
   const scope = repos?.boards && typeof repos.boards.findManyByIds === "function" ? new BoardScope({ boards: repos.boards, ttlMs: t.boardScope }) : null;
-  const watch = new AccountWatch({ audit: repos?.accountAudit, onUsers: (ids) => Promise.all(ids.map((id) => router.recheckUser(id))), logger, pollMs: t.audit });
-  router.liveAuthz = { scope, watch };
+  const epochs = new EpochWatch({
+    db: repos?.activities?.db || null, logger, pollMs: t.epoch,
+    onChange: async (changed, next) => {
+      if (changed.access) scope?.clear();
+      await Promise.all([...connections].map((c) => c.onEpochs(changed, next)));
+    }
+  });
+  router.liveAuthz = { scope, epochs };
 
   router.get("/events", async (req, res) => {
     allowOnly(req.query, ["lastEventId", "since"], "the query");
@@ -69,11 +78,23 @@ function eventRoutes({ stream, access, repos, sessionCheck = null, timings = {},
     const userKey = req.actor.userId.toHexString();
     if ((openByUser.get(userKey) || 0) >= MAX_STREAMS_PER_USER) return sendError(res, 429, "RATE_LIMITED", "Too many live connections are open. Close some JARC tabs and try again.");
 
+    // The epochs known BEFORE access is read (older is safe: a later mismatch only causes one more re-read). null: unknown yet.
+    let seenEpochs = epochs.last;
     let roles = await access.visibleRoles(req.actor); // null = every workspace
-    let rolesAt = Date.now(), stale = false; // when `roles` was read; stale: the account feed named this person
-    const lost = new Map(); // workspace ID → when this person stopped seeing it
-    // Grace only for notices of changes made no later than when access was lost (the one that ended it), never later.
-    const graced = (event) => { const at = lost.get(event.workspaceId); return at !== undefined && ENDING_ACTIONS.test(event.action) && Date.now() - at < LOST_ACCESS_GRACE_MS && Date.parse(event.at) <= at + 5000; };
+    // This person's own membership IDs per workspace (only when memberships decide), to recognise their own removal notice.
+    const ownMemberships = async (r) => (r === null ? new Map() : new Map((await repos.memberships.listForUser(req.actor.userId)).map((m) => [m.workspaceId.toHexString(), m._id.toHexString()])));
+    let own = await ownMemberships(roles);
+    let rolesAt = Date.now(), stale = false; // when `roles` was read; stale: re-read before the next batch
+    const lost = new Map(); // workspace ID → { at: when this person stopped seeing it (this instance's clock only), memberId }
+    // Grace (clock-free, live-auth-fix): within a minute of losing a workspace, only the notice about THIS person's own membership
+    // there (member.removed / member.role_changed whose entity is that membership), or the deletion of that workspace, is sent.
+    // Never any other entry of that workspace (e.g. someone else's removal), whatever its timestamp says.
+    const graced = (event) => {
+      const l = lost.get(event.workspaceId);
+      if (!l || Date.now() - l.at >= LOST_ACCESS_GRACE_MS || !ENDING_ACTIONS.test(event.action)) return false;
+      if (event.action === "workspace.deleted") return true;
+      return event.action.startsWith("member.") && Boolean(l.memberId) && event.entityId === l.memberId;
+    };
     // live-auth-fix: an event without a workspace goes only to people who see every workspace (fail closed).
     const visible = (event) => roles === null || (Boolean(event.workspaceId) && roles.has(event.workspaceId)) || graced(event);
     // The board's current workspace (null: the board no longer exists, so the event's own workspace decides: deletion notices).
@@ -81,9 +102,10 @@ function eventRoutes({ stream, access, repos, sessionCheck = null, timings = {},
     res.status(200).set({ "Content-Type": "text/event-stream; charset=utf-8", "Cache-Control": "no-store, no-transform", Connection: "keep-alive", "X-Accel-Buffering": "no" });
     res.flushHeaders?.();
     openByUser.set(userKey, (openByUser.get(userKey) || 0) + 1);
-    watch.retain();
+    epochs.retain();
 
     let closed = false, unsubscribe = null, checkNow = null, recheck = null;
+    const connection = { onEpochs: async () => {} };
     const write = (text) => { if (!closed) res.write(text); };
     const send = (event, data, id) => write(`${id ? `id: ${id}\n` : ""}event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
     const timers = [];
@@ -94,7 +116,8 @@ function eventRoutes({ stream, access, repos, sessionCheck = null, timings = {},
       timers.forEach(clearInterval);
       if (recheck) { const set = checksByUser.get(userKey); set?.delete(recheck); if (set && !set.size) checksByUser.delete(userKey); }
       unsubscribe?.();
-      watch.release();
+      connections.delete(connection);
+      epochs.release();
       openByUser.set(userKey, Math.max(0, (openByUser.get(userKey) || 1) - 1));
       if (!openByUser.get(userKey)) openByUser.delete(userKey);
       res.end();
@@ -103,9 +126,11 @@ function eventRoutes({ stream, access, repos, sessionCheck = null, timings = {},
       if (closed) return;
       try {
         const next = await access.visibleRoles(req.actor);
-        if (roles && next) for (const id of roles.keys()) if (!next.has(id)) lost.set(id, Date.now());
-        for (const [id, at] of lost) if (Date.now() - at > LOST_ACCESS_GRACE_MS) lost.delete(id);
-        roles = next; rolesAt = Date.now(); stale = false;
+        const nextOwn = await ownMemberships(next);
+        if (closed) return;
+        if (roles && next) for (const id of roles.keys()) if (!next.has(id)) lost.set(id, { at: Date.now(), memberId: own.get(id) || null });
+        for (const [id, l] of lost) if (Date.now() - l.at > LOST_ACCESS_GRACE_MS) lost.delete(id);
+        roles = next; own = nextOwn; rolesAt = Date.now(); stale = false;
       } catch (error) {
         // P4-0 (D-H6): never keep the old scope on a failed re-read: end the stream; the browser reconnects and is re-authorized.
         logger?.error?.(`[events] access re-read failed; live stream closed: ${error?.name || "Error"}`);
@@ -122,9 +147,19 @@ function eventRoutes({ stream, access, repos, sessionCheck = null, timings = {},
     const emit = (event) => { if (!sent.has(event.id)) { sent.add(event.id); if (sent.size > 2000) sent.delete(sent.values().next().value); send("change", event, event.id); } };
     const authorize = async (events) => {
       if (!events.length || closed) return [];
-      scope?.observe(events);
-      if (stale || Date.now() - rolesAt >= t.access || events.some((e) => ACCESS_ACTIONS.test(e.action))) await refreshAccess();
+      // The epochs, read AFTER this batch was read (shared by every connection). Failure → fail closed.
+      let now;
+      try { now = await epochs.forBatch(events); } catch (error) {
+        logger?.error?.(`[events] access epochs could not be read; live stream closed: ${error?.name || "Error"}`);
+        close("refresh"); return [];
+      }
       if (closed) return [];
+      scope?.observe(events);
+      if (!seenEpochs || now.account !== seenEpochs.account) { await checkNow?.(); if (closed) return []; stale = true; }
+      if (stale || !seenEpochs || now.access !== seenEpochs.access || Date.now() - rolesAt >= t.access || events.some((e) => ACCESS_ACTIONS.test(e.action))) await refreshAccess();
+      if (closed) return [];
+      // Access (and the session) are now at least as new as `now` (read after it).
+      seenEpochs = { access: Math.max(now.access, seenEpochs?.access ?? 0), account: Math.max(now.account, seenEpochs?.account ?? 0) };
       if (roles === null) return events;
       let where = null;
       const named = scope ? events.filter((e) => e.boardId && (visible(e) || !e.workspaceId)).map((e) => e.boardId) : [];
@@ -166,6 +201,14 @@ function eventRoutes({ stream, access, repos, sessionCheck = null, timings = {},
     // O5 End sessions and the account change feed (live-auth-fix): the session check now, then a fresh access copy; until that
     // copy is read, the next batch re-reads it first (stale). Registered before the replay, so a change during it counts too.
     recheck = async () => { if (closed) return; stale = true; await checkNow?.(); await refreshAccess(); };
+    // The background epoch read saw a change (made on any instance): an account change re-checks the session now (the stream may
+    // end at once); an access change makes the next batch re-read access first. Records what this stream has caught up with.
+    connection.onEpochs = async (changed, next) => {
+      if (closed) return;
+      if (changed.account) { await recheck(); if (closed) return; seenEpochs = { access: seenEpochs?.access ?? 0, account: next.account }; }
+      if (changed.access) stale = true;
+    };
+    connections.add(connection);
     if (!checksByUser.has(userKey)) checksByUser.set(userKey, new Set());
     checksByUser.get(userKey).add(recheck);
     // Subscribe first, then replay: nothing saved in between can slip through the gap.

@@ -1,0 +1,30 @@
+// Access epochs (live-auth-fix, plan 56 §9): two counters in the existing `counters` collection ({ _id, value }, read and written by
+// _id only: no new collection, no new index). Every change that can TAKE AWAY access increments one of them INSIDE the same
+// transaction as the change itself (the activity / account-audit append that already runs in that transaction does it):
+//
+//   liveAccessEpoch   member.removed, member.role_changed, workspace.deleted, board.moved (activities)
+//   liveAccountEpoch  every account-audit entry except sign-ins, account creation and refused attempts (block, suspend, revoke,
+//                     account role / status, End sessions, workspace access changes)
+//
+// Why this is clock-free and loses nothing: the increment becomes visible exactly when the revocation commits (same transaction).
+// The live stream reads the epochs AFTER reading a batch of events; any event in that batch that was written after a revocation
+// committed therefore sees that revocation's increment, and the stream re-checks access before judging the batch. No timestamp,
+// cursor or overlap window is involved, so clock skew and late-committing transactions can't make a revocation be missed.
+// Concurrent revocations conflict on the counter document and are retried by the driver's withTransaction (they are serialised).
+const { COLLECTIONS } = require("../db/bootstrap");
+
+const ACCESS_EPOCH = "liveAccessEpoch";
+const ACCOUNT_EPOCH = "liveAccountEpoch";
+const REVOKING_ACTIVITIES = Object.freeze(["member.removed", "member.role_changed", "workspace.deleted", "board.moved"]);
+const QUIET_AUDIT = Object.freeze(["account.signed_in", "account.created", "employee.access.rejected"]);
+
+const bump = (db, name, session) => db.collection(COLLECTIONS.counters).updateOne({ _id: name }, { $inc: { value: 1 } }, { upsert: true, ...(session ? { session } : {}) });
+
+// → { access, account } (0 when a counter doesn't exist yet). One _id $in read.
+async function readEpochs(db) {
+  const docs = await db.collection(COLLECTIONS.counters).find({ _id: { $in: [ACCESS_EPOCH, ACCOUNT_EPOCH] } }, { projection: { _id: 1, value: 1 } }).toArray();
+  const get = (id) => Number(docs.find((d) => d._id === id)?.value || 0);
+  return { access: get(ACCESS_EPOCH), account: get(ACCOUNT_EPOCH) };
+}
+
+module.exports = { ACCESS_EPOCH, ACCOUNT_EPOCH, REVOKING_ACTIVITIES, QUIET_AUDIT, bump, readEpochs };
