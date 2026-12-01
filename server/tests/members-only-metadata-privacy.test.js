@@ -304,19 +304,32 @@ describe("members-only workspace metadata privacy (Employee Management)", () => 
 
   // Review 55 R-1: past the server's fill bound (2,020 entries) a page may be empty WITH a cursor; following it reaches every
   // later visible entry (the UI then shows Load more: tests/mo1-offboarding-ui.test.js).
-  test("R-1: behind 2,200 hidden entries a short or empty page carries a cursor and the older visible entries stay reachable", async () => {
+  // Owner decision (review 55 F-2): hidden entries are excluded in the query, so pages have exactly the unrestricted shape: full
+  // pages, a short page only at the proven end (nextBefore null), never an empty page with a cursor, one read per request.
+  test("F-2: behind 2,200 hidden entries every page is full until the proven end, with one read per request", async () => {
     const umaId = (await listed.db.collection("users").findOne({ entraObjectId: P.uma.oid }))._id, base = Date.now() - 2 * 86400000;
     const entry = (i, ws, name) => ({ _id: new ObjectId(), action: "employee.membership.added", targetUserId: umaId, actorUserId: null, actorName: name, changes: [], workspaceId: ws, result: "ok", source: "employee_management", at: new Date(base + i * 1000) });
-    await listed.db.collection("accountAudit").insertMany([entry(0, W.open, "Synthetic old"), ...Array.from({ length: 2200 }, (_, i) => entry(10 + i, W.secret, "Synthetic hidden"))]);
-    let before = null, seen = [], pages = 0, emptyWithCursor = 0;
-    do {
-      const page = (await as(listed, "emA", "GET", `${BASE}/all/records/${idOf("uma")}/access-history?limit=5${before ? `&before=${before}` : ""}`)).body;
-      if (page.items.length < 5 && page.nextBefore) emptyWithCursor += 1;
-      seen.push(...page.items); before = page.nextBefore; pages += 1;
-    } while (before && pages < 10);
-    assert.ok(seen.some((h) => h.actor === "Synthetic old"), "the old visible entry is reachable");
-    assert.ok(!seen.some((h) => h.actor === "Synthetic hidden"));
-    assert.ok(emptyWithCursor >= 1, "a short (or empty) page came with a cursor: not the end (the UI shows Load more for it)");
+    await listed.db.collection("accountAudit").insertMany([...[0, 1, 2, 3, 4, 5, 6].map((i) => entry(i, W.open, "Synthetic old")), ...Array.from({ length: 2200 }, (_, i) => entry(10 + i, W.secret, "Synthetic hidden"))]);
+    const repo = listed.repos.accountAudit, original = repo.listForTarget.bind(repo);
+    let reads = 0;
+    repo.listForTarget = (args) => { reads += 1; return original(args); };
+    try {
+      let before = null, pages = [];
+      do {
+        const r0 = reads;
+        const page = (await as(listed, "emA", "GET", `${BASE}/all/records/${idOf("uma")}/access-history?limit=3${before ? `&before=${before}` : ""}`)).body;
+        assert.equal(reads - r0, 1, "exactly one read per page");
+        pages.push(page); before = page.nextBefore;
+      } while (before && pages.length < 20);
+      const sizes = pages.map((p) => p.items.length);
+      assert.ok(sizes.slice(0, -1).every((n) => n === 3), `full pages until the end: ${sizes}`);
+      assert.equal(pages.at(-1).nextBefore, null, "the end is proven");
+      assert.ok(pages.every((p) => p.items.length > 0 || p.nextBefore === null), "never an empty page with a cursor");
+      const seen = pages.flatMap((p) => p.items);
+      assert.equal(seen.filter((h) => h.actor === "Synthetic old").length, 7, "every visible entry is reachable");
+      assert.ok(!seen.some((h) => h.actor === "Synthetic hidden"));
+      assert.deepEqual(leaks(pages), []);
+    } finally { repo.listForTarget = original; }
   });
 
   test("workspace membership alone never grants API key management", async () => {

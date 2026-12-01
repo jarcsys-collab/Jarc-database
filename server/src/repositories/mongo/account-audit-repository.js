@@ -15,6 +15,7 @@ const EMPLOYEE_ACTIONS = Object.freeze(["employee.access.granted", "employee.acc
 const ADMIN_POLICY_ACTIONS = Object.freeze(["admin_policy.readiness_verified"]);
 const ACTIONS = Object.freeze([...ACCOUNT_ACTIONS, ...EMPLOYEE_ACTIONS, ...ADMIN_POLICY_ACTIONS]);
 const QUIET = Object.freeze(["account.signed_in", ...ADMIN_POLICY_ACTIONS]);
+const HISTORY_MAX_TIME_MS = 5000; // listForTarget with excluded workspaces: a server-side time bound
 // The P3 fields, each checked here (allow-listed values only), so no request body can reach the collection:
 //   result     "ok" | "rejected"
 //   reason     the administrator's reason text (at most 500 characters, no control characters)
@@ -54,12 +55,17 @@ class AccountAuditRepository {
   // P3 history (Employee Management): one person's entries, newest first, keyset-paged on (at, _id). targetUserId (null for
   // someone never registered) or targetRef (their profile ID: entries written before a users document existed). Sign-ins are
   // left out. before: { at: Date, id: ObjectId } from the previous page's last entry.
-  listForTarget({ targetUserId = null, targetRef = null, before = null, limit = 50 }) {
+  // excludeWorkspaceIds (members-only metadata privacy; owner decision on history pagination): entries about these workspaces are
+  // filtered out IN THE QUERY, so a page holds up to `limit` visible entries whatever was skipped (uniform page shape, no scan loop
+  // in the app). Still bounded: the same `limit`, plus maxTimeMS while anything is excluded. Entries without a workspace are kept.
+  listForTarget({ targetUserId = null, targetRef = null, before = null, limit = 50, excludeWorkspaceIds = null }) {
     const who = [...(targetUserId ? [{ targetUserId }] : []), ...(targetRef ? [{ targetRef }] : [])];
     if (!who.length) throw new Error("listForTarget needs targetUserId or targetRef.");
     const and = [{ $or: who }, { action: { $nin: [...QUIET] } }];
     if (before) and.push({ $or: [{ at: { $lt: before.at } }, { at: before.at, _id: { $lt: before.id } }] });
-    return this.collection.find({ $and: and }, { sort: { at: -1, _id: -1 }, limit: Math.min(Math.max(1, limit), 101) }).toArray();
+    const excluded = Array.isArray(excludeWorkspaceIds) && excludeWorkspaceIds.length ? excludeWorkspaceIds : null;
+    if (excluded) and.push({ workspaceId: { $nin: excluded } });
+    return this.collection.find({ $and: and }, { sort: { at: -1, _id: -1 }, limit: Math.min(Math.max(1, limit), 101), ...(excluded ? { maxTimeMS: HISTORY_MAX_TIME_MS } : {}) }).toArray();
   }
 
   // Newest first. Sign-ins are left out unless asked for (they are frequent and say little).

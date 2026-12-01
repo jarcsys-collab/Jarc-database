@@ -75,7 +75,6 @@ const STATES = Object.freeze(["not_registered", "active", "suspended", "revoked"
 const HISTORY = Object.freeze({ defaultLimit: 50, maxLimit: 100, maxCursor: 200 });
 // A JARC API key entirely in workspaces this administrator may not see (members-only metadata privacy; Fabric keys have none).
 const keyHidden = (doc, hidden) => { if (!hidden?.size) return false; const spaces = (Array.isArray(doc.workspaceIds) && doc.workspaceIds.length ? doc.workspaceIds : [doc.workspaceId]).filter(Boolean); return spaces.length > 0 && spaces.every((w) => hidden.has(String(w.toHexString ? w.toHexString() : w).toLowerCase())); };
-const HISTORY_FILL_ROUNDS = 20, HISTORY_FILL_BATCH = 101; // members-only privacy: reads to fill one history page (history())
 // state → action → new users.status
 const TRANSITIONS = Object.freeze({
   not_registered: Object.freeze({ grant: "active", revoke: "revoked" }),
@@ -695,31 +694,16 @@ class AccessAdminService {
     const { record, oid } = await this.target(dsName, id, access);
     const before = q.before !== undefined ? this.decodeCursor(q.before, record.id) : null;
     const user = await this.findUser(oid);
-    const read = (from, size = limit + 1) => this.repos.accountAudit.listForTarget({ targetUserId: user?._id ?? null, targetRef: record.id, before: from, limit: size });
     // Members-only metadata privacy (hiddenFor): entries about a workspace this administrator may not see are left out entirely
-    // (not "Deleted workspace", not counted). The page is filled from older entries in batches of HISTORY_FILL_BATCH, at most
-    // HISTORY_FILL_ROUNDS reads (review M-4: ~2,000 entries, far more than one person's access history holds), so a page is short
-    // only at the true end of the history; past that bound (a run of 2,000+ hidden entries) a short page with a cursor is possible
-    // (documented residual). The cursor stays opaque. Nothing hidden: one read, exactly as before.
+    // (not "Deleted workspace", not counted). Owner decision (review 55 F-2, the scan-loop disclosure is NOT accepted): they are
+    // excluded IN THE DATABASE QUERY (listForTarget excludeWorkspaceIds), so every page is exactly what an unrestricted page is: up
+    // to `limit` visible entries, nextBefore only when another visible entry exists, a short page only at the proven end. No app
+    // scan loop, so neither the page shape, the item count nor the number of reads depends on hidden entries. Bounded: one read of
+    // limit + 1, with maxTimeMS. Residual (documented, EM 53 §12.6): the database's own time to skip excluded entries.
     const hidden = await this.hiddenFor(actor);
-    let shown, more, anchor;
-    if (!hidden?.size) {
-      const rows = await read(before);
-      more = rows.length > limit; shown = rows.slice(0, limit); anchor = shown.at(-1);
-    } else {
-      const hides = (r) => Boolean(r.workspaceId && hidden.has(hex(r.workspaceId).toLowerCase()));
-      const visible = [];
-      let from = before, exhausted = false, scanned = null;
-      for (let round = 0; round < HISTORY_FILL_ROUNDS && visible.length <= limit && !exhausted; round++) {
-        const batch = await read(from, HISTORY_FILL_BATCH);
-        exhausted = batch.length < HISTORY_FILL_BATCH;
-        for (const r of batch) { scanned = r; if (!hides(r)) visible.push(r); }
-        if (scanned) from = { at: scanned.at, id: scanned._id };
-      }
-      more = visible.length > limit || !exhausted;
-      shown = visible.slice(0, limit);
-      anchor = visible.length > limit ? shown.at(-1) : scanned;
-    }
+    const excluded = hidden?.size ? [...hidden].flatMap((id) => [ObjectId.createFromHexString(id), id]) : null;
+    const rows = await this.repos.accountAudit.listForTarget({ targetUserId: user?._id ?? null, targetRef: record.id, before, limit: limit + 1, ...(excluded ? { excludeWorkspaceIds: excluded } : {}) });
+    const more = rows.length > limit, shown = rows.slice(0, limit), anchor = shown.at(-1);
     const names = shown.some((r) => r.workspaceId) ? new Map((await this.workspaces(hidden)).map((w) => [hex(w._id), w.name])) : new Map();
     const items = shown.map((r) => ({
       at: iso(r.at), action: r.action, result: r.result === "rejected" ? "rejected" : "ok",
