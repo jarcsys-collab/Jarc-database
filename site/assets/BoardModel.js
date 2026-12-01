@@ -1570,14 +1570,17 @@ class BoardModel {
     const base=v?.filter&&typeof v.filter==="object"?v.filter:null;
     const asIs={filter:base,status,personFilter:person,quickFilter:quick,columnFilter:cf&&has(cf.key)?cf:null};
     if(!board)return asIs;
-    const st=cols.find((c)=>c.type==="status"), ow=cols.find((c)=>c.type==="owner"), due=this.dueColumn(board);
+    const st=cols.find((c)=>c.type==="status"), ow=cols.find((c)=>c.type==="owner");
     const extra=[], keep={status:"All",personFilter:"",quickFilter:"all",columnFilter:null};
     if(status!=="All"){if(st)extra.push({key:st.key,cmp:"in",values:[String(status)]});else keep.status=status;}
     if(person){if(ow)extra.push({key:ow.key,cmp:"in",values:[person]});else keep.personFilter=person;}
-    if(quick==="mine"&&ow)extra.push({key:ow.key,cmp:"in",values:["@me"]});
-    else if(quick==="due"&&due)extra.push({key:due.key,cmp:"datePreset",values:["nextDays","7"]});
-    else if(quick!=="all")keep.quickFilter=quick;
-    if(cf&&has(cf.key)){const r=BoardModel.ruleFromColumnFilter(cf);if(r)extra.push(r);else keep.columnFilter=cf;} // a deleted column's filter drops out, as before
+    // Owner decision (release prep): only settings whose condition gives the SAME records on both paths are lifted (status and
+    // person: exact equality, in the browser and on the server alike). The older "My records" (it also matches the person's
+    // initials, name and email), "Due soon" (local midnight + 7 days) and column filter (the browser trims the cell) stay
+    // settings of their own and keep production's matching on each path: a complete board filters them here as before, a large
+    // board sends the same condition as before (serverQuery). Opening or saving a view never rewrites them.
+    if(quick!=="all")keep.quickFilter=quick;
+    if(cf&&has(cf.key))keep.columnFilter=cf; // a deleted column's filter drops out, as before
     if(!extra.length)return {...keep,filter:base};
     const filter=!base?{op:"and",rules:extra}:base.op!=="or"?BoardModel.filterNode("and",[...(base.rules||[]),...extra],base.groups):{op:"and",rules:extra,groups:[base]};
     return BoardModel.filterLimitError(filter)?asIs:{...keep,filter};

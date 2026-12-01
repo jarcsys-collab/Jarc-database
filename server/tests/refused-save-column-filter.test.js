@@ -1,5 +1,5 @@
 // B1 (refused save keeps the board) together with T0 / T1 (a column-header filter kept with a saved view: T0's columnFilter
-// text, read by T1 as a condition of the view's one filter, and written by T1 into `filter`): the
+// text, kept by this release as its own setting with production's matching — owner decision, release prep): the
 // unchanged browser model (resource mode) against the real API on the fake MongoDB, refusals injected at fetch.
 // A refused save goes back to the last saved state: that state must carry the view's saved columnFilter, and the live
 // column filter (view-only state) must stay, so the rows, the filter and "changed / unchanged" are what they were before.
@@ -57,7 +57,7 @@ describe("A refused save while a column-header filter is active in a saved view"
   test("saved filter, unchanged view: a refused edit keeps all rows, the filter and 'unchanged'; Undo keeps the view's filter", async () => {
     const { model, events } = await openNorth();
     assert.equal(model.rows.length, 30);
-    assert.deepEqual(plain(model.viewFilter), ruleOf(NORTH), "the view opens with its column filter (read as a rule)");
+    assert.deepEqual(plain(model.columnFilter), NORTH, "the view opens with its column filter (kept as its own setting: owner decision)"); assert.equal(model.viewFilter, null);
     const shown = visibleIds(model); assert.equal(shown.length, 10);
     assert.equal(model.viewChanged, false);
     const [row, other] = model.visibleRows;
@@ -65,7 +65,7 @@ describe("A refused save while a column-header filter is active in a saved view"
     try { model.updateCell(row.id, "note", "north refused"); assert.equal(await model.lastSave, false); } finally { fault = null; }
     assert.equal(model.rows.length, 30, "every loaded row is still there");
     assert.equal(model.rows.find((r) => r.id === row.id).note, "north yard", "only the refused value went back");
-    assert.deepEqual(plain(model.viewFilter), ruleOf(NORTH), "the column filter is still applied");
+    assert.deepEqual(plain(model.columnFilter), NORTH, "the column filter is still applied");
     assert.deepEqual(visibleIds(model), shown, "the same filtered rows");
     assert.equal(String(model.activeSavedViewId), String(viewId), "the same view is open");
     assert.equal(typeof model.activeView.columnFilter, "string", "the restored saved state still has the view's columnFilter");
@@ -76,7 +76,7 @@ describe("A refused save while a column-header filter is active in a saved view"
     model.undo(); assert.equal(await model.lastSave, true);
     assert.equal(model.rows.length, 30);
     assert.equal(typeof model.activeView.columnFilter, "string");
-    assert.deepEqual(plain(model.viewFilter), ruleOf(NORTH));
+    assert.deepEqual(plain(model.columnFilter), NORTH);
     assert.equal(model.viewChanged, false);
     const stored = (await call("GET", `/api/v1/boards/${board.id}`)).body.board.savedViews.find((v) => v.name === "North");
     assert.deepEqual(JSON.parse(stored.state.columnFilter), NORTH, "the server's view is untouched");

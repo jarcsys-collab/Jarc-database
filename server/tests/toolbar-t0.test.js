@@ -95,17 +95,16 @@ describe("T0 → T1: column-header filters are saved with views", () => {
       // A view T0 saved: the flat text setting.
       view.columnFilter = window.BoardModel.columnFilterText(f); delete view.filter;
       m.applyView(view.id);
-      assert.equal(m.columnFilter, null, `${f.op}: read as a rule`);
+      assert.deepEqual(plain(m.columnFilter), plain(f), `${f.op}: kept as its own setting (owner decision: production matching on each path)`); assert.equal(m.viewFilter, null);
       assert.deepEqual(plain(m.visibleRows.map((r) => r.id)), t0, `${f.op}: the same records as T0`);
       assert.equal(m.viewChanged, false, `${f.op}: not shown as changed`);
       assert.equal(view.columnFilter, window.BoardModel.columnFilterText(f), `${f.op}: kept as stored until saved`);
       m.saveActiveView(); m.applyView(view.id);
-      assert.equal("columnFilter" in view, false);
-      assert.deepEqual(plain(stored(window, view).filter.rules), [plain(window.BoardModel.ruleFromColumnFilter(f))]);
+      assert.equal(view.columnFilter, window.BoardModel.columnFilterText(f), `${f.op}: saved again as it was`); assert.equal(stored(window, view).filter ?? null, null);
       assert.deepEqual(plain(m.visibleRows.map((r) => r.id)), t0, `${f.op}: the same records after saving`);
     }
     const copy = m.duplicateView(view.id);
-    assert.deepEqual(plain(m.viewFilter), { op: "and", rules: [{ key: "notes", cmp: "notEmpty" }] }, "a duplicate opens with it");
+    assert.deepEqual(plain(m.columnFilter), { key: "notes", op: "not-empty", value: "" }, "a duplicate opens with it");
     assert.equal(m.activeView, copy);
     m.board.columns = m.board.columns.filter((c) => c.key !== "notes");
     assert.equal(m.viewChanged, false, "a condition on a deleted column is neither applied nor a change");

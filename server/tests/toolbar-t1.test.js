@@ -45,34 +45,42 @@ function legacyRows(m, v) {
   return out;
 }
 
-describe("T1: legacy view settings are read as rules of the one filter", () => {
+// Owner decision (release prep): only status and person are lifted into conditions (exact equality: the same records on a
+// complete board and on a large board). The older "My records", "Due soon" and column filter stay settings of their own and keep
+// production's matching on each path; opening or saving a view never rewrites them.
+describe("T1: legacy view settings: status and person become rules; My records, Due soon and column filters stay as they are", () => {
+  const CF = JSON.stringify({ key: "notes", op: "contains", value: "north" }), CF2 = JSON.stringify({ key: "notes", op: "not-empty", value: "" });
   const cases = [
-    ["status", { status: "Done" }, [{ key: "status", cmp: "in", values: ["Done"] }]],
-    ["personFilter", { personFilter: ANA }, [{ key: "owner", cmp: "in", values: [ANA] }]],
-    ["quickFilter mine", { quickFilter: "mine" }, [{ key: "owner", cmp: "in", values: ["@me"] }]],
-    ["quickFilter due", { quickFilter: "due" }, [{ key: "dueDate", cmp: "datePreset", values: ["nextDays", "7"] }]],
-    ["columnFilter (T0)", { columnFilter: JSON.stringify({ key: "notes", op: "contains", value: "north" }) }, [{ key: "notes", cmp: "contains", values: ["north"] }]],
-    ["all of them", { status: "Done", personFilter: ME, quickFilter: "due", columnFilter: JSON.stringify({ key: "notes", op: "not-empty", value: "" }) }, [{ key: "status", cmp: "in", values: ["Done"] }, { key: "owner", cmp: "in", values: [ME] }, { key: "dueDate", cmp: "datePreset", values: ["nextDays", "7"] }, { key: "notes", cmp: "notEmpty" }]]
+    ["status", { status: "Done" }, [{ key: "status", cmp: "in", values: ["Done"] }], {}],
+    ["personFilter", { personFilter: ANA }, [{ key: "owner", cmp: "in", values: [ANA] }], {}],
+    ["quickFilter mine", { quickFilter: "mine" }, [], { quickFilter: "mine" }],
+    ["quickFilter due", { quickFilter: "due" }, [], { quickFilter: "due" }],
+    ["columnFilter (T0)", { columnFilter: CF }, [], { columnFilter: CF }],
+    ["all of them", { status: "Done", personFilter: ME, quickFilter: "due", columnFilter: CF2 }, [{ key: "status", cmp: "in", values: ["Done"] }, { key: "owner", cmp: "in", values: [ME] }], { quickFilter: "due", columnFilter: CF2 }]
   ];
-  for (const [name, settings, rules] of cases) {
-    test(`${name}: the same records, the rules in the filter, the view unchanged, the stored settings untouched`, async () => {
+  for (const [name, settings, rules, kept] of cases) {
+    test(`${name}: the same records; ${rules.length ? "status / person as rules" : "kept as it is"}; the view unchanged; the stored settings untouched`, async () => {
       const m = await boardModel();
       const view = { id: 7, name: "Legacy", view: "table", ...settings };
       m.board.savedViews = [view];
       const before = legacyRows(m, view);
       const stored = plain(view);
       m.applyView(7);
-      assert.deepEqual(plain(m.viewFilter), { op: "and", rules });
-      assert.equal(m.status, "All"); assert.equal(m.personFilter, ""); assert.equal(m.quickFilter, "all"); assert.equal(m.columnFilter, null);
+      assert.deepEqual(plain(m.viewFilter), rules.length ? { op: "and", rules } : null);
+      assert.equal(m.status, "All"); assert.equal(m.personFilter, "");
+      assert.equal(m.quickFilter, kept.quickFilter || "all");
+      assert.deepEqual(plain(m.columnFilter), kept.columnFilter ? JSON.parse(kept.columnFilter) : null);
       assert.deepEqual(ids(m), before, "the same records as the older settings showed");
       assert.equal(m.viewChanged, false, "a view nobody changed is not shown as changed");
       assert.deepEqual(plain(view), stored, "stored exactly as it was (until saved again)");
-      assert.equal(m.filterConditionCount, rules.length, "the Filter badge counts conditions");
-      // Saving writes `filter` (which every older release reads) and resets the older settings to their defaults.
+      assert.equal(m.filterConditionCount, rules.length + Object.keys(kept).length, "the Filter badge counts conditions and kept settings");
+      // Saving writes status / person as `filter` (every older release reads it) and keeps the other older settings exactly.
       m.saveActiveView();
       const state = viewState(plain(m.__window.ResourceApiAdapter.viewState(view)), 0);
-      assert.deepEqual(state.filter, { op: "and", rules }, "the server accepts and keeps it");
-      assert.equal(state.status, "All"); assert.equal(state.quickFilter, "all"); assert.equal(state.personFilter, ""); assert.equal("columnFilter" in state, false);
+      if (rules.length) assert.deepEqual(state.filter, { op: "and", rules }, "the server accepts and keeps it"); else assert.equal(state.filter ?? null, null);
+      assert.equal(state.status, "All"); assert.equal(state.personFilter, "");
+      assert.equal(state.quickFilter, kept.quickFilter || "all");
+      if (kept.columnFilter) assert.deepEqual(JSON.parse(state.columnFilter), JSON.parse(kept.columnFilter), "the column filter is saved as it was"); else assert.equal(state.columnFilter ?? null, null);
       m.applyView(7);
       assert.deepEqual(ids(m), before);
       assert.equal(m.viewChanged, false);
