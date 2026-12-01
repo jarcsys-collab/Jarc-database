@@ -84,13 +84,13 @@ const workspacesIn = (boardIds, boards) => {
   return [...seen.values()];
 };
 
-// MEMBERS-ONLY WORKSPACES IN THE ADMINISTRATOR VIEWS (review EM 54 I-1): list, revoke and activity name a listed workspace, its ID
-// and its boards' names and IDs only to a VIEWER who can see that workspace in the app (access.roleIn(sessionActor, w): a real
-// membership, or System Admin). Anyone else sees this neutral placeholder without an ID, so an API administrator who is not a
-// member can still oversee and revoke the token (its own ID, name, prefix, owner and status stay) but can't discover the
-// workspace. Unlisted workspaces are unchanged (and nothing extra is read while no workspace is listed).
-const RESTRICTED_WORKSPACE = "Restricted workspace";
-const restrictedWorkspace = (extra = {}) => ({ id: null, name: RESTRICTED_WORKSPACE, restricted: true, ...extra });
+// MEMBERS-ONLY WORKSPACES IN THE ADMINISTRATOR VIEWS (review EM 54 I-1; owner decision 2026-12-01, EM plan 53 §12.6): list,
+// revoke and activity show a listed workspace, its ID and its boards only to a VIEWER who may see its metadata
+// (access.hiddenWorkspaceIds: the Super Admin, a JARC administrator, or a real member). For anyone else such a workspace and its
+// boards are LEFT OUT entirely (no placeholder, not counted); a key whose every workspace is hidden is not listed, its activity
+// is not shown and revoking it answers 404 like an unknown key (oversight of those keys: the Super Admin, JARC administrators and
+// the workspace's members; Employee Management Revoke still ends all of a person's keys). Unlisted workspaces are unchanged, and
+// nothing extra is read while no workspace is listed.
 
 const invalidToken = () => new ApiError(401, "INVALID_TOKEN", "This API token isn't valid.");
 const conflict = (code, message) => new ApiError(409, code, message);
@@ -124,14 +124,16 @@ class ApiTokenService {
     if (!this.isAdmin(sessionActor)) throw new ApiError(403, "API_ADMIN_REQUIRED", "Only JARC API administrators can manage API tokens.");
   }
 
-  // The listed (members-only) workspaces among these IDs that this signed-in viewer can't see: a Set of hex IDs (see
-  // RESTRICTED_WORKSPACE). Empty, with no read, when none of them is listed.
+  // The listed (members-only) workspaces among these IDs whose metadata this signed-in viewer may not see (Access
+  // hiddenWorkspaceIds, the one central rule): a Set of hex IDs. Empty, with no read, when none of them is listed.
   async hiddenFrom(sessionActor, workspaceIds) {
     const listed = [...new Set(workspaceIds.filter(Boolean).map((w) => hex(w)))].filter((id) => this.access.membersOnlyWorkspace(id));
-    const hidden = new Set();
-    await Promise.all(listed.map(async (id) => { if (!sessionActor || !await this.access.roleIn(sessionActor, new ObjectId(id))) hidden.add(id); }));
-    return hidden;
+    if (!listed.length) return new Set();
+    const hidden = await this.access.hiddenWorkspaceIds(sessionActor || null);
+    return new Set(listed.filter((id) => hidden.has(id)));
   }
+  // Whether a key is entirely in hidden workspaces (then it isn't shown to this viewer at all).
+  static allHidden(doc, hidden) { const spaces = workspacesOf(doc); return Boolean(hidden?.size && spaces.length && spaces.every((w) => hidden.has(hex(w)))); }
   // The same for a scopeContext(): the tokens' workspaces and the workspaces their boards are in now.
   hiddenIn(sessionActor, docs, ctx) {
     return this.hiddenFrom(sessionActor, [...docs.flatMap((d) => workspacesOf(d)), ...[...ctx.boards.values()].map((b) => b.workspaceId)]);
@@ -295,7 +297,7 @@ class ApiTokenService {
     // Every workspace and board named by any token, read once for the whole list (names only).
     const context = await this.scopeContext(docs);
     const hidden = await this.hiddenIn(sessionActor, docs, context);
-    return Promise.all(docs.map((doc) => this.describe(doc, owners.get(hex(doc.ownerUserId)), new Map(workspacesOf(doc).map((w) => [hex(w), roles.get(`${hex(doc.ownerUserId)}:${hex(w)}`) ?? null])), { viewerUserId: sessionActor.userId, people, context, hidden })));
+    return Promise.all(docs.filter((doc) => !ApiTokenService.allHidden(doc, hidden)).map((doc) => this.describe(doc, owners.get(hex(doc.ownerUserId)), new Map(workspacesOf(doc).map((w) => [hex(w), roles.get(`${hex(doc.ownerUserId)}:${hex(w)}`) ?? null])), { viewerUserId: sessionActor.userId, people, context, hidden })));
   }
 
   // The workspaces and boards these tokens name, as they are now: { workspaces: Map(id → doc), boards: Map(id → summary) }.
@@ -318,8 +320,9 @@ class ApiTokenService {
   // knownRoles: Map(workspace id → the owner's role there, or null), when the caller has worked them out already.
   // workspace is the first (or only) workspace, as before; workspaces lists them all. A board is named, and counted as reachable,
   // only while it is still in one of the token's workspaces and the owner can read that workspace (what the token can read now).
-  // hidden: a Set of the listed workspaces (hex) the VIEWER can't see (hiddenFrom); they and their boards are shown as
-  // RESTRICTED_WORKSPACE, with no workspace or board name or ID. Callers that show a token to someone other than its issuer pass it.
+  // hidden: a Set of the listed workspaces (hex) the VIEWER may not see (hiddenFrom); they and the boards stored in them are left
+  // out (workspace: the first workspace the viewer may see, or null). Callers that show a token to someone other than its issuer
+  // pass it. The key's status stays its real status (whether it works), which names nothing.
   async describe(doc, actor, knownRoles, { viewerUserId = actor?.userId ?? null, people = null, context = null, hidden = null } = {}) {
     const spaces = workspacesOf(doc);
     const roles = knownRoles instanceof Map ? knownRoles : new Map(await Promise.all(spaces.map(async (w) => [hex(w), actor ? await this.roleOf(actor, w) : null])));
@@ -338,12 +341,13 @@ class ApiTokenService {
     const hides = (id) => Boolean(hidden && id && hidden.has(id));
     // A board is hidden while it is stored in a hidden workspace now, whether or not the token can still read it.
     const boardHidden = (id) => hides(ctx.boards.get(hex(id))?.workspaceId ? hex(ctx.boards.get(hex(id)).workspaceId) : null);
-    const boards = all.map((b, i) => (boardHidden(doc.boardIds[i]) ? { id: null, name: null, workspaceId: null, archived: false, available: b.available, restricted: true } : b));
+    const boards = all.filter((b, i) => !boardHidden(doc.boardIds[i]));
+    const first = hides(hex(doc.workspaceId)) ? spaces.find((w) => !hides(hex(w))) ?? null : doc.workspaceId;
     return {
       id: hex(doc._id), name: doc.name, description: doc.description || "", prefix: displayPrefix(doc.publicId), status, canRotate, mine, scopes: [...doc.scopes],
       owner: { id: hex(doc.ownerUserId), name: named.get(hex(doc.ownerUserId)) ?? null },
-      workspace: hides(hex(doc.workspaceId)) ? restrictedWorkspace() : { id: hex(doc.workspaceId), name: workspaceName(doc.workspaceId) },
-      workspaces: spaces.map((w) => (hides(hex(w)) ? restrictedWorkspace({ available: canRead.has(hex(w)), boardCount: counts.get(hex(w)) }) : { id: hex(w), name: workspaceName(w), available: canRead.has(hex(w)), boardCount: counts.get(hex(w)) })),
+      workspace: first === null ? null : { id: hex(first), name: workspaceName(first) },
+      workspaces: spaces.filter((w) => !hides(hex(w))).map((w) => ({ id: hex(w), name: workspaceName(w), available: canRead.has(hex(w)), boardCount: counts.get(hex(w)) })),
       boards,
       createdAt: iso(doc.createdAt), expiresAt: iso(doc.expiresAt), lastUsedAt: iso(doc.lastUsedAt), revokedAt: iso(doc.revokedAt), requestCount: doc.requestCount || 0,
       revokedBy: doc.revokedByUserId ? { id: hex(doc.revokedByUserId), name: named.get(hex(doc.revokedByUserId)) ?? null } : null,
@@ -397,6 +401,12 @@ class ApiTokenService {
   async revoke(sessionActor, tokenId) {
     this.requireAdmin(sessionActor);
     const now = new Date();
+    // Members-only metadata privacy: a key entirely in workspaces this viewer may not see answers exactly like an unknown key (and is
+    // not revoked by them). Only while something is listed (one read of the key first).
+    if (this.access.membersOnlyIds?.size > 0) {
+      const existing = await this.repos.apiTokens.findById(tokenId);
+      if (existing && ApiTokenService.allHidden(existing, await this.hiddenFrom(sessionActor, workspacesOf(existing)))) throw new ApiError(404, "NOT_FOUND", "This token doesn't exist.");
+    }
     const revoked = await this.repos.apiTokens.revokeAny(tokenId, sessionActor.userId, now);
     if (revoked) await this.repos.apiTokens.appendAudit({ action: "token.revoked", tokenId, ownerUserId: revoked.ownerUserId, actorUserId: sessionActor.userId, actorName: sessionActor.displayName ?? null, workspaceId: revoked.workspaceId, workspaceIds: revoked.workspaceIds, at: now });
     const doc = revoked || await this.repos.apiTokens.findById(tokenId);
@@ -415,21 +425,28 @@ class ApiTokenService {
     const workspaces = new Map((await this.repos.workspaces.list()).map((w) => [hex(w._id), w.name]));
     const person = (id, fallback = null) => (id ? { id: hex(id), name: people.get(hex(id)) ?? fallback } : null);
     const spacesOf = (e) => (Array.isArray(e.workspaceIds) && e.workspaceIds.length ? e.workspaceIds : e.workspaceId ? [e.workspaceId] : []);
-    // Listed workspaces this viewer can't see (RESTRICTED_WORKSPACE): the entries' workspaces and, only while a workspace is listed,
-    // the workspaces the tokens' boards are stored in now (one extra read), so a hidden board's ID isn't listed either.
+    // Listed workspaces this viewer may not see (hiddenFrom): the entries' and the tokens' workspaces and, only while a workspace is
+    // listed, the workspaces the tokens' boards are stored in now (one extra read), so a hidden board's ID isn't listed either. An
+    // entry whose workspaces, or whose key's workspaces, are all hidden is left out; otherwise only the hidden ones are.
     const boardIds = [...new Set([...tokens.values()].flatMap((t) => (t.boardIds || []).map(hex)))];
     const boardSpace = this.access.membersOnlyIds?.size > 0 && boardIds.length ? new Map((await this.repos.boards.findSummariesByIds(boardIds.map((id) => new ObjectId(id)))).map((b) => [hex(b._id), b.workspaceId])) : new Map();
-    const hidden = await this.hiddenFrom(sessionActor, [...entries.flatMap(spacesOf), ...boardSpace.values()]);
-    const space = (w) => (hidden.has(hex(w)) ? restrictedWorkspace() : { id: hex(w), name: workspaces.get(hex(w)) ?? null });
+    const hidden = await this.hiddenFrom(sessionActor, [...entries.flatMap(spacesOf), ...[...tokens.values()].flatMap(workspacesOf), ...boardSpace.values()]);
+    const shows = (w) => !hidden.has(hex(w));
+    const space = (w) => ({ id: hex(w), name: workspaces.get(hex(w)) ?? null });
     const shownBoard = (id) => !boardSpace.has(hex(id)) || !hidden.has(hex(boardSpace.get(hex(id))));
+    const shownEntry = (e) => {
+      if (!hidden.size) return true;
+      const spaces = spacesOf(e), t = tokens.get(hex(e.tokenId));
+      return !(spaces.length && !spaces.some(shows)) && !(t && ApiTokenService.allHidden(t, hidden));
+    };
     return {
-      items: entries.map((e) => { const t = tokens.get(hex(e.tokenId)); return {
+      items: entries.filter(shownEntry).map((e) => { const t = tokens.get(hex(e.tokenId)); const first = e.workspaceId && !shows(e.workspaceId) ? spacesOf(e).find(shows) ?? null : e.workspaceId; return {
         action: e.action, at: iso(e.at), reason: e.reason || null,
         // boardIds: the token's boards (identifiers, not secrets), so Activity can be filtered by board. Requests aren't logged per board.
         token: e.tokenId ? { id: hex(e.tokenId), name: t?.name ?? null, prefix: t ? displayPrefix(t.publicId) : null, boardIds: (t?.boardIds || []).filter(shownBoard).map(hex) } : null,
         actor: person(e.actorUserId, e.actorName || null), owner: person(e.ownerUserId),
-        workspace: e.workspaceId ? space(e.workspaceId) : null,
-        workspaces: spacesOf(e).map(space)
+        workspace: first ? space(first) : null,
+        workspaces: spacesOf(e).filter(shows).map(space)
       }; })
     };
   }

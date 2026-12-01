@@ -39,8 +39,9 @@ const P3_PATH = /^\/[^/]+\/records\/[^/]+\/(?:manage-access|access|access-histor
 // jarcAccess: the JARC fields and GET /:ds/records/:id/jarc-access don't exist for anyone (403 EMPLOYEES_FORBIDDEN on that path).
 // accessAdmin (P3): an AccessAdminService (access-admin.js), or null while JARC_FEATURE_EMPLOYEE_ACCESS_ADMIN is off. writeLimiter:
 // (adminKey) → boolean for the P3 writes (tests). endSessionsLimiter: (adminKey) → boolean for O5 End sessions (default
-// END_SESSIONS_PER_WINDOW per END_SESSIONS_WINDOW_MS per administrator).
-function employeeRoutes({ employees, savedFilterRepo = null, jarcAccess = null, accessAdmin = null, limiter = searchLimiter({ perWindow: READS_PER_WINDOW, windowMs: WINDOW_MS }), writeLimiter = searchLimiter({ perWindow: WRITES_PER_MINUTE, windowMs: 60 * 1000 }), endSessionsLimiter = searchLimiter({ perWindow: END_SESSIONS_PER_WINDOW, windowMs: END_SESSIONS_WINDOW_MS }), savedFilters = {}, logger = console, perCallerInFlight = PER_CALLER_IN_FLIGHT, writesInFlight = WRITES_IN_FLIGHT }) {
+// END_SESSIONS_PER_WINDOW per END_SESSIONS_WINDOW_MS per administrator). access: the app's Access (members-only metadata privacy;
+// null in unit mounts = nothing hidden).
+function employeeRoutes({ employees, savedFilterRepo = null, jarcAccess = null, accessAdmin = null, access = null, limiter = searchLimiter({ perWindow: READS_PER_WINDOW, windowMs: WINDOW_MS }), writeLimiter = searchLimiter({ perWindow: WRITES_PER_MINUTE, windowMs: 60 * 1000 }), endSessionsLimiter = searchLimiter({ perWindow: END_SESSIONS_PER_WINDOW, windowMs: END_SESSIONS_WINDOW_MS }), savedFilters = {}, logger = console, perCallerInFlight = PER_CALLER_IN_FLIGHT, writesInFlight = WRITES_IN_FLIGHT }) {
   if (!employees?.service || typeof employees.accessFor !== "function") throw new Error("employeeRoutes needs createEmployees(...).");
   if (jarcAccess && typeof jarcAccess.current !== "function") throw new Error("employeeRoutes jarcAccess must be a JarcAccessIndex.");
   const { service } = employees;
@@ -94,7 +95,7 @@ function employeeRoutes({ employees, savedFilterRepo = null, jarcAccess = null, 
     const noQuery = (req) => { if (Object.keys(req.query || {}).length) throw invalidQuery(); };
     const p = "/:ds/records/:id";
     router.get(`${p}/manage-access`, adminOnly, readGate, async (req, res) => { noQuery(req); send(res, await accessAdmin.manageAccess(req.params.ds, req.params.id, req.employeeAccess, req.actor)); });
-    router.get(`${p}/access-history`, adminOnly, readGate, async (req, res) => send(res, await accessAdmin.history(req.params.ds, req.params.id, req.query, req.employeeAccess)));
+    router.get(`${p}/access-history`, adminOnly, readGate, async (req, res) => send(res, await accessAdmin.history(req.params.ds, req.params.id, req.query, req.employeeAccess, req.actor)));
     router.post(`${p}/access`, adminOnly, writeGate, async (req, res) => { noQuery(req); send(res, await accessAdmin.changeAccess(req.params.ds, req.params.id, req.body, req.employeeAccess, req.actor)); });
     const endSessionsGate = (req, res, next) => {
       if (endSessionsLimiter && !endSessionsLimiter(req.employeeAccess.who)) { res.set("Retry-After", String(Math.ceil(END_SESSIONS_WINDOW_MS / 1000))); return sendError(res, 429, "RATE_LIMITED", MESSAGES.RATE_LIMITED); }
@@ -112,14 +113,21 @@ function employeeRoutes({ employees, savedFilterRepo = null, jarcAccess = null, 
     return readGate(req, res, next);
   });
 
-  // The index only for jarcAccess callers; everyone else's requests never touch it.
-  const jarcOf = (req) => (req.employeeAccess.jarcAccess === true ? jarcAccess : null);
-  router.get("/status", async (req, res) => send(res, await service.status(req.query, req.employeeAccess, jarcOf(req))));
+  // The index only for jarcAccess callers; everyone else's requests never touch it. Workspace metadata privacy (owner decision
+  // 2026-12-01, auth/access.js hiddenWorkspaceIds): an administrator who isn't the Super Admin, a JARC administrator or a member
+  // of a listed workspace reads the index without it (jarc-access.js forViewer): its name is in no field, filter value list,
+  // count, profile or access page. Nothing listed: the index itself, no extra read.
+  const jarcOf = async (req) => {
+    if (req.employeeAccess.jarcAccess !== true || !jarcAccess) return null;
+    const hidden = access && typeof access.hiddenWorkspaceIds === "function" ? await access.hiddenWorkspaceIds(req.actor) : null;
+    return hidden?.size ? jarcAccess.forViewer(hidden) : jarcAccess;
+  };
+  router.get("/status", async (req, res) => send(res, await service.status(req.query, req.employeeAccess, await jarcOf(req))));
   router.get("/:ds/schema", (req, res) => send(res, service.schema(req.params.ds, req.query, req.employeeAccess)));
-  router.get("/:ds/records", async (req, res) => send(res, await service.listRecords(req.params.ds, req.query, req.employeeAccess, jarcOf(req))));
-  router.get("/:ds/records/:id", async (req, res) => send(res, await service.getRecord(req.params.ds, req.params.id, req.query, req.employeeAccess, jarcOf(req))));
-  router.get("/:ds/records/:id/jarc-access", async (req, res) => send(res, await service.jarcAccessOf(req.params.ds, req.params.id, req.query, req.employeeAccess, jarcOf(req))));
-  router.get("/:ds/values", async (req, res) => send(res, await service.values(req.params.ds, req.query, req.employeeAccess, jarcOf(req))));
+  router.get("/:ds/records", async (req, res) => send(res, await service.listRecords(req.params.ds, req.query, req.employeeAccess, await jarcOf(req))));
+  router.get("/:ds/records/:id", async (req, res) => send(res, await service.getRecord(req.params.ds, req.params.id, req.query, req.employeeAccess, await jarcOf(req))));
+  router.get("/:ds/records/:id/jarc-access", async (req, res) => send(res, await service.jarcAccessOf(req.params.ds, req.params.id, req.query, req.employeeAccess, await jarcOf(req))));
+  router.get("/:ds/values", async (req, res) => send(res, await service.values(req.params.ds, req.query, req.employeeAccess, await jarcOf(req))));
   router.use((req, res) => { const e = employeeError("NOT_FOUND"); sendError(res, e.status, e.code, e.message); });
 
   // Known errors keep their code; anything else is logged by route (never its message, the path or the query) and is a 500.

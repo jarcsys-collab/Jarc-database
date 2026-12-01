@@ -8,7 +8,9 @@
 //   2. under the configured policy AND under development_shared (the case the list exists for), for a non-member: roleIn null,
 //      check() → 404, visibleRoles leaves it out (unlisted stays visible), seesWorkspace false, board → 404; AuthzContext agrees
 //      (workspaceRole null, not in visibleWorkspaceIds, canBoard false) and token mode gives no role; a real MEMBER keeps MEMBER;
-//   3. a listed workspace named with the validation marker is a validation workspace (never token-issuable).
+//   3. a listed workspace named with the validation marker is a validation workspace (never token-issuable);
+//   4. workspace metadata privacy (hiddenWorkspaceIds): hidden from a non-member administrator and an API key, shown to a member
+//      and a JARC administrator, never for an unlisted workspace.
 // Result: { ok, enforcement, checks, failures: [code] } — codes only, never an id.
 const { ObjectId } = require("mongodb");
 const { MEMBERS_ONLY_ENFORCEMENT, VALIDATION_PREFIX } = require("./access");
@@ -72,6 +74,13 @@ async function membersOnlySelfCheck(access) {
       // NBSP + lower case; full-width "ZZ-SYNTH-"; Greek capital zeta for Z; zero-width space inside + non-breaking hyphens.
       const variants = [`${cp(0xa0)}${VALIDATION_PREFIX.toLowerCase()}x`, `${cp(0xff3a, 0xff3a, 0xff0d, 0xff33, 0xff39, 0xff2e, 0xff34, 0xff28, 0xff0d)}x`, `${cp(0x396)}Z-SYNTH-x`, `Z${cp(0x200b)}Z${cp(0x2011)}SYNTH${cp(0x2011)}x`];
       expect(variants.every((name) => probe.validationWorkspace({ _id: ids.listed, name })) && probe.validationWorkspace({ _id: ids.listed }) === true && probe.validationWorkspace({ _id: ids.listed, name: "Self-check open" }) === false, "VALIDATION_MARKER_NORMALIZATION");
+      // 4. Workspace metadata privacy (owner decision 2026-12-01): the listed workspace's name / ID is hidden from a non-member
+      //    administrator (EM / API administrator without JARC.Admin) and from an API key, shown to a member and a JARC
+      //    administrator; an unlisted workspace is never hidden.
+      const hiddenFrom = async (actor) => (typeof probe.hiddenWorkspaceIds === "function" ? probe.hiddenWorkspaceIds(actor) : null);
+      const outsiderHidden = await hiddenFrom(outsider), memberHidden = await hiddenFrom(member), tokenHidden = await hiddenFrom({ ...member, kind: "api_token_owner" });
+      expect(Boolean(outsiderHidden?.has(ids.listed.toHexString())) && !outsiderHidden.has(ids.open.toHexString()) && Boolean(tokenHidden?.has(ids.listed.toHexString())), "METADATA_OPEN");
+      expect(memberHidden?.size === 0 && (await hiddenFrom({ ...outsider, isSystemAdmin: true }))?.size === 0, "METADATA_MEMBER_HIDDEN");
     }
   } catch (error) {
     failures.push(`ERROR_${String(error?.name || "Error").replace(/[^A-Za-z]/g, "").toUpperCase().slice(0, 30)}`);

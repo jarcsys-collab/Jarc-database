@@ -1,0 +1,177 @@
+// Members-only workspace METADATA privacy (owner decision 2026-12-01, EM plan 53 §12.6; auth/access.js hiddenWorkspaceIds), through
+// the REAL app (createApp with Employee Management P2 + P3, API keys, Entra sign-in) on the fake MongoDB. Synthetic data only.
+// Policy: development_shared + beta open editing (production-like). One listed workspace carries the ZZ-SYNTH- marker; a second
+// ZZ-SYNTH- workspace is NOT listed (the marker alone never hides anything).
+//
+// Actor classes (every one an Employee Management administrator unless said otherwise):
+//   emA     EM administrator only: not a member, no JARC.Admin                         -> may NOT see the listed workspace
+//   emM     EM administrator and a real VIEWER member of the listed workspace          -> may see it
+//   emSys   EM administrator with JARC.Admin (isSystemAdmin through adminFlags)        -> may see it
+//   emSam   EM administrator and the designated Super Admin (JARC_SUPER_ADMIN_*)      -> may see it (names only, no records)
+//   viewer  EM viewer (no JARC access fields at all)                                   -> may NOT see it
+// Targets: tina (sole usable WORKSPACE_ADMIN of the listed workspace, MEMBER of the open one), zed (MEMBER of the listed one and of
+// the unlisted ZZ-SYNTH- one).
+// Surfaces: EM status, records (JARC fields), filters, value lists (dropdowns), profile, access page, Manage access, access history,
+// the sole-admin refusal, membership writes by reference, and the same with the variable unset (today: everything named).
+const { test, describe, before, after } = require("node:test");
+const assert = require("node:assert/strict");
+const { ObjectId } = require("mongodb");
+const { SessionClient, startApp } = require("./helpers");
+const { createTokenIssuer } = require("./support/entra-tokens");
+const { FakeMongoClient } = require("./support/fake-mongo");
+const { MongoConnection } = require("../src/db/connection");
+const { ensureDatabase } = require("../src/db/bootstrap");
+const { createDataLayer } = require("../src/data-layer");
+const { MemoryFileStore } = require("../src/files/file-store");
+const { createEntraVerifier } = require("../src/auth/entra-token");
+const { createEmployees, profileId } = require("../src/employees");
+const fm = require("../src/fabric/filter-model");
+const { EmployeeFakeClient, syntheticPeople, COLLECTION, DB_NAME, TEST_ID_KEY } = require("./support/employee-fake");
+
+const BASE = "/api/v1/admin/employees";
+const KEYS = ["emA", "emM", "emSys", "emSam", "viewer", "tina", "zed"];
+const SECRET = "ZZ-SYNTH-MOP Secret", OPEN = "MOP Open", MARKED = "ZZ-SYNTH-MOP Unlisted";
+const and = (...items) => ({ v: 1, op: "and", items });
+const enc = (model) => fm.encodeFilterParam(model);
+const silent = () => ({ lines: [], errors: [], error() {}, warn() {}, info() {} });
+
+describe("members-only workspace metadata privacy (Employee Management)", () => {
+  let issuer, P, fake, unlisted, listed, W = {}, secretRef;
+  const clients = new Map();
+  const idOf = (k) => profileId(TEST_ID_KEY, P[k].oid);
+
+  async function boot(membersOnly) {
+    const connection = new MongoConnection({ uri: "mongodb://fake.invalid", dbName: "jarc_database", createClient: () => fake });
+    await connection.connect();
+    await ensureDatabase(connection.db);
+    const logger = silent();
+    const dataLayer = createDataLayer({ connection, logger, fileStore: new MemoryFileStore(), environment: "test" });
+    const docs = syntheticPeople(KEYS.length, { seed: "mop" });
+    KEYS.forEach((k, i) => { docs[i].user_id = P[k].oid; docs[i].user_type = "Member"; docs[i].account_enabled = true; });
+    const config = Object.defineProperty({ enabled: true, collection: COLLECTION, dbName: DB_NAME, tenantId: issuer.config.tenantId, viewerObjectIds: [P.viewer.oid], adminObjectIds: [P.emA.oid, P.emM.oid, P.emSys.oid, P.emSam.oid], accessAdmin: true }, "uri", { value: "mongodb://directory.invalid", enumerable: false });
+    const employees = createEmployees({ config, createClient: () => new EmployeeFakeClient({ docs }), idKey: TEST_ID_KEY, logger });
+    const started = await startApp({ dataLayer, logger, employees, auth: { mode: "entra", entra: issuer.config, verify: createEntraVerifier({ ...issuer.config, keySet: issuer.keySet }) }, accessPolicy: "development_shared", betaOpenEditing: true, accounts: { mode: "off", superAdmin: { tenantId: issuer.config.tenantId, objectId: P.emSam.oid } }, apiTokens: { key: Buffer.alloc(32, 9), adminObjectIds: [] }, employeeWriteLimiter: () => true, ...(membersOnly ? { membersOnly } : {}) });
+    return { ...started, db: connection.db, repos: dataLayer.repos, close: async () => { await started.close(); await employees.close(); } };
+  }
+  const as = async (target, k, method, path, body) => {
+    const key = `${target.url}|${k}`;
+    if (!clients.has(key)) { const c = new SessionClient(target.url, issuer.config.appOrigin); assert.equal((await c.signIn(P[k])).status, 201, `sign-in ${k}`); clients.set(key, c); }
+    return clients.get(key).request(method, path, body);
+  };
+  const userOf = (k) => listed.db.collection("users").findOne({ tenantId: issuer.config.tenantId, entraObjectId: P[k].oid });
+  const RECORDS = `${BASE}/all/records?fields=displayName,jarcWorkspaces,jarcMemberships,jarcWorkspaceRole,jarcAccessSource&limit=200`;
+  const rowOf = (body, k) => body.items.find((r) => r.id === idOf(k))?.values;
+  // Every EM read an administrator can make about the targets (the JSON text of each).
+  const reads = async (target, k) => {
+    const paths = [`${BASE}/status`, RECORDS, `${BASE}/all/values?field=jarcWorkspaces`, `${BASE}/all/values?field=jarcWorkspaceRole`,
+      `${BASE}/all/records?fields=displayName&filter=${enc(and({ field: "jarcWorkspaces", op: "eq", value: SECRET }))}`,
+      ...["tina", "zed"].flatMap((t) => [`${BASE}/all/records/${idOf(t)}`, `${BASE}/all/records/${idOf(t)}/jarc-access`, `${BASE}/all/records/${idOf(t)}/manage-access`, `${BASE}/all/records/${idOf(t)}/access-history`])];
+    const out = {};
+    for (const p of paths) { const r = await as(target, k, "GET", p); out[p] = { status: r.status, body: r.body }; }
+    return out;
+  };
+  const secrets = () => [SECRET, W.secret.toHexString(), secretRef, "ZZ-SYNTH-MOP Secret".toLowerCase()];
+  const leaks = (value) => { const text = JSON.stringify(value); return secrets().filter((s) => s && text.includes(s)); };
+
+  before(async () => {
+    issuer = await createTokenIssuer();
+    P = Object.fromEntries(KEYS.map((k) => [k, issuer.person(`Synthetic ${k}`, k === "emSys" ? { admin: true } : {})]));
+    fake = new FakeMongoClient();
+    unlisted = await boot(null);
+    for (const k of KEYS) await as(unlisted, k, "GET", "/api/v1/me");
+    const now = new Date();
+    for (const [key, name, i] of [["secret", SECRET, 1], ["open", OPEN, 2], ["marked", MARKED, 3]]) { W[key] = new ObjectId(); await unlisted.db.collection("workspaces").insertOne({ _id: W[key], name, archived: false, position: i, createdAt: now, updatedAt: now, version: 1 }); }
+    const uid = async (k) => (await unlisted.db.collection("users").findOne({ entraObjectId: P[k].oid }))._id;
+    await unlisted.repos.memberships.add({ workspaceId: W.open, userId: await uid("tina"), role: "MEMBER", now });
+    await unlisted.repos.memberships.add({ workspaceId: W.secret, userId: await uid("emM"), role: "VIEWER", now });
+    await unlisted.repos.memberships.add({ workspaceId: W.secret, userId: await uid("zed"), role: "MEMBER", now });
+    await unlisted.repos.memberships.add({ workspaceId: W.marked, userId: await uid("zed"), role: "MEMBER", now });
+    // tina becomes the listed workspace's only Workspace admin through Employee Management (an audit entry naming it).
+    const rows = (await as(unlisted, "emSys", "GET", `${BASE}/all/records/${idOf("tina")}/manage-access`)).body.workspaces;
+    secretRef = rows.find((w) => w.name === SECRET).workspaceRef;
+    assert.equal((await as(unlisted, "emSys", "POST", `${BASE}/all/records/${idOf("tina")}/memberships`, { workspaceRef: secretRef, role: "WORKSPACE_ADMIN" })).status, 201);
+    listed = await boot({ workspaceIds: [W.secret.toHexString()], tokenIssuance: "off" });
+  });
+  after(async () => { await listed?.close(); await unlisted?.close(); });
+
+  test("variables unset: every administrator sees the workspace everywhere, as today", async () => {
+    for (const k of ["emA", "emM", "emSys", "emSam"]) {
+      const r = await reads(unlisted, k);
+      const tina = rowOf(r[RECORDS].body, "tina");
+      assert.equal(tina.jarcWorkspaces, [OPEN, SECRET].sort().join(", "), k);
+      assert.equal(tina.jarcMemberships, 2, k);
+      assert.ok(leaks(r).includes(SECRET), `${k} sees the name`);
+    }
+  });
+
+  test("listed: an EM administrator who is not authorized sees no name, ID, reference, placeholder or count of it", async () => {
+    const r = await reads(listed, "emA");
+    for (const [p, x] of Object.entries(r)) assert.equal(x.status, 200, p);
+    // (The filter request echoes the caller's own text as appliedFilter: it is checked by its result below, not for the name.)
+    assert.deepEqual(Object.entries(r).filter(([p, x]) => !p.includes("filter=") && leaks(x).length).map(([p]) => p), []);
+    assert.ok(!JSON.stringify(r).includes("Restricted workspace"));
+    const tina = rowOf(r[RECORDS].body, "tina"), zed = rowOf(r[RECORDS].body, "zed");
+    assert.deepEqual([tina.jarcWorkspaces, tina.jarcMemberships, tina.jarcWorkspaceRole, tina.jarcAccessSource], [OPEN, 1, "Member", "Membership and shared access"]);
+    // The unlisted ZZ-SYNTH- workspace is not hidden: the marker counts only when listed.
+    assert.deepEqual([zed.jarcWorkspaces, zed.jarcMemberships], [MARKED, 1]);
+    assert.deepEqual(r[`${BASE}/all/values?field=jarcWorkspaces`].body.values.map((v) => v.value).filter(Boolean).sort(), [MARKED, OPEN].sort());
+    assert.deepEqual(r[`${BASE}/all/records?fields=displayName&filter=${enc(and({ field: "jarcWorkspaces", op: "eq", value: SECRET }))}`].body.items, [], "filtering by the hidden name finds nobody");
+    const access = r[`${BASE}/all/records/${idOf("tina")}/jarc-access`].body;
+    assert.deepEqual(access.workspaces.filter((w) => w.membership).map((w) => w.name), [OPEN]);
+    const manage = r[`${BASE}/all/records/${idOf("tina")}/manage-access`].body;
+    assert.ok(!manage.workspaces.some((w) => w.workspaceRef === secretRef));
+    // tina is still protected as the only usable admin there: the warning has no name and no count.
+    const warn = manage.warnings.find((w) => w.code === "LAST_WORKSPACE_ADMIN_OF");
+    assert.deepEqual(warn.workspaces, []);
+    assert.doesNotMatch(warn.message, /:/);
+    assert.equal(manage.actions.find((a) => a.action === "suspend").code, "LAST_USABLE_WORKSPACE_ADMIN");
+    // History: the entry about the hidden workspace is left out (not "Deleted workspace").
+    const history = r[`${BASE}/all/records/${idOf("tina")}/access-history`].body.items;
+    assert.equal(history.filter((h) => h.action === "employee.membership.added").length, 0);
+    assert.ok(!history.some((h) => h.workspace === "Deleted workspace"));
+  });
+
+  test("listed: the sole-admin refusal and membership writes by reference give the hidden workspace away nowhere", async () => {
+    const loaded = (await as(listed, "emA", "GET", `${BASE}/all/records/${idOf("tina")}/manage-access`)).body;
+    const res = await as(listed, "emA", "POST", `${BASE}/all/records/${idOf("tina")}/access`, { action: "suspend", reason: "Synthetic check", expectedState: loaded.account.state, expectedVersion: loaded.version });
+    assert.equal(res.status, 409);
+    assert.equal(res.body.error.code, "LAST_USABLE_WORKSPACE_ADMIN");
+    assert.deepEqual(leaks(res.body), []);
+    assert.equal((await userOf("tina")).status, "active", "still refused (safety), whatever the viewer may see");
+    const unknown = await as(listed, "emA", "POST", `${BASE}/all/records/${idOf("zed")}/memberships`, { workspaceRef: "A".repeat(22), role: "VIEWER" });
+    const hidden = await as(listed, "emA", "POST", `${BASE}/all/records/${idOf("zed")}/memberships`, { workspaceRef: secretRef, role: "VIEWER" });
+    assert.deepEqual([hidden.status, hidden.body], [unknown.status, unknown.body], "a hidden reference answers like an unknown one");
+    assert.equal(hidden.body.error.code, "WORKSPACE_NOT_FOUND");
+  });
+
+  test("listed: a member, a JARC administrator and the designated Super Admin still see it (the Super Admin: names only)", async () => {
+    for (const k of ["emM", "emSys", "emSam"]) {
+      const r = await reads(listed, k);
+      const tina = rowOf(r[RECORDS].body, "tina");
+      assert.equal(tina.jarcWorkspaces, [OPEN, SECRET].sort().join(", "), k);
+      assert.equal(tina.jarcMemberships, 2, k);
+      assert.ok(r[`${BASE}/all/records/${idOf("tina")}/manage-access`].body.workspaces.some((w) => w.name === SECRET), k);
+      assert.ok(r[`${BASE}/all/records/${idOf("tina")}/access-history`].body.items.some((h) => h.workspace === SECRET), k);
+    }
+    assert.equal((await as(listed, "emSam", "GET", `/api/v1/workspaces/${W.secret}`)).status, 404, "metadata never grants the workspace itself");
+    assert.ok(!(await as(listed, "emSam", "GET", "/api/v1/workspaces")).body.items.some((w) => w.id === W.secret.toHexString()));
+  });
+
+  test("listed: an EM viewer has no JARC fields and sees nothing of it", async () => {
+    for (const p of [`${BASE}/status`, `${BASE}/active/records?limit=200`, `${BASE}/active/records/${idOf("tina")}`]) {
+      const r = await as(listed, "viewer", "GET", p);
+      assert.equal(r.status, 200, p);
+      assert.deepEqual(leaks(r.body), [], p);
+    }
+    assert.equal((await as(listed, "viewer", "GET", `${BASE}/all/values?field=jarcWorkspaces`)).status, 403);
+  });
+
+  test("listed: app surfaces (workspaces, search, activity) follow access for the unauthorized administrator", async () => {
+    for (const p of ["/api/v1/workspaces", "/api/v1/activity", `/api/v1/search?q=${encodeURIComponent("ZZ-SYNTH")}`, `/api/v1/search/global?q=${encodeURIComponent("ZZ-SYNTH")}`]) {
+      const r = await as(listed, "emA", "GET", p);
+      assert.equal(r.status, 200, p);
+      assert.deepEqual(leaks(r.body), [], p);
+    }
+    assert.equal((await as(listed, "emA", "GET", `/api/v1/workspaces/${W.secret}/members`)).status, 404);
+  });
+});

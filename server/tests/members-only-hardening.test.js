@@ -240,6 +240,12 @@ describe("Members-only self-check (fail closed at start-up)", () => {
     assert.ok(!JSON.stringify(r).includes(A));
     class Partial extends Access { async visibleRoles() { return null; } }
     assert.ok((await membersOnlySelfCheck(new Partial({}, { policy: "development_shared", membersOnly: [A] }))).failures.includes("VISIBLE_ROLES_OPEN"));
+    // Workspace metadata privacy (owner decision 2026-12-01): a build whose filter hides nothing, or hides from members, can't start.
+    class NoPrivacy extends Access { async hiddenWorkspaceIds() { return new Set(); } }
+    assert.ok((await membersOnlySelfCheck(new NoPrivacy({}, { policy: "development_shared", membersOnly: [A] }))).failures.includes("METADATA_OPEN"));
+    class OverHidden extends Access { async hiddenWorkspaceIds(actor) { return new Set(this.membersOnlyIds.values()); } }
+    assert.ok((await membersOnlySelfCheck(new OverHidden({}, { policy: "development_shared", membersOnly: [A] }))).failures.includes("METADATA_MEMBER_HIDDEN"));
+    assert.equal((await membersOnlySelfCheck(new Access({}, { policy: "development_shared", membersOnly: [A] }))).ok, true);
     assert.equal((await membersOnlySelfCheck({})).ok, false, "a build without members-only support");
     const app = { locals: { membersOnlyCheck: () => membersOnlySelfCheck(new Leaky({}, { policy: "development_shared", membersOnly: [A] })) } };
     await assert.rejects(assertMembersOnlyEnforced(app, { membersOnly: { workspaceIds: [A] } }), (e) => e.name === "ConfigError" && /self-check failed/.test(e.message) && !e.message.includes(A));

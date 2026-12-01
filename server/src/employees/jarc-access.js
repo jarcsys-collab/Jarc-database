@@ -223,6 +223,8 @@ class JarcAccessIndex {
         key: w.key, name: w.name, archived: w.archived,
         membership: m ? Object.freeze({ role: ROLE_LABEL[m.role] ? m.role : null, status: m.status === "active" ? "active" : "invited", since: isoOf(m.createdAt) }) : null,
         sharedRole: wsShared ? "WORKSPACE_ADMIN" : null, effectiveRole, source, ...(this.access.membersOnlyWorkspace?.(w.key) ? { membersOnly: true } : {}),
+        // Internal (never serialised): what visibleEntry() needs to recount a person without the workspaces a viewer can't see.
+        memberActive: Boolean(active), memberRole, explicit,
         permissions: Object.freeze({
           view: atLeast(effectiveRole, "VIEWER"), editContent: atLeast(effectiveRole, "MEMBER"), importSpreadsheets: this.features.spreadsheetImports && atLeast(effectiveRole, "MEMBER"),
           manageBoards: atLeast(effectiveRole, "WORKSPACE_ADMIN"), manageMembers: atLeast(membershipOnly, "WORKSPACE_ADMIN"),
@@ -243,15 +245,43 @@ class JarcAccessIndex {
     });
   }
 
-  // ---- Directory join (memoised per snapshot and index)
+  // ---- Workspace metadata privacy (owner decision 2026-12-01, EM plan 53 §12.6; auth/access.js hiddenWorkspaceIds)
+  // One person's entry as a viewer who can't see the `hidden` listed workspaces sees it: those workspaces are left out entirely
+  // and every derived value (names, membership count, highest membership role, access source, "has access") is recounted without
+  // them, so no count, flag or placeholder points at a hidden workspace. Nothing hidden (or none of them in this entry): the entry
+  // itself, unchanged.
+  visibleEntry(e, hidden) {
+    if (!e || !hidden?.size || !e.workspaces.some((w) => hidden.has(w.key))) return e;
+    const workspaces = e.workspaces.filter((w) => !hidden.has(w.key));
+    let membershipRole = null, anyExplicit = false, anyAccess = false;
+    const memberOf = [];
+    for (const w of workspaces) {
+      if (w.memberActive) { memberOf.push(w.name); membershipRole = higher(membershipRole, w.memberRole); }
+      if (w.explicit) anyExplicit = true;
+      if (w.effectiveRole) anyAccess = true;
+    }
+    memberOf.sort((x, y) => byName({ name: x }, { name: y }));
+    const personSource = e.sys ? "system_admin" : anyExplicit && e.shared ? "membership_and_shared" : anyExplicit ? "membership" : e.shared ? "shared" : null;
+    return Object.freeze({ ...e, workspaces: Object.freeze(workspaces), membershipRole, memberships: memberOf.length, memberOf: Object.freeze(memberOf), personSource, hasAccess: anyAccess || e.sys });
+  }
+  // The index as one viewer may read it (employees/router.js): the same interface the service uses (current, meta, joined,
+  // detail), with the hidden workspaces left out. Only built when something is hidden from this viewer.
+  forViewer(hidden) {
+    if (!hidden?.size) return this;
+    return Object.freeze({ current: () => this.current(), meta: (state) => this.meta(state), joined: (snap, state) => this.joined(snap, state, hidden), detail: (snap, state, record) => this.detail(snap, state, record, hidden) });
+  }
+
+  // ---- Directory join (memoised per snapshot and index, and per hidden set)
   // → { rows (directory records with the JARC access values added), byId, summary }.
-  joined(snap, state) {
-    const hit = state.joined.get(snap);
+  joined(snap, state, hidden = null) {
+    const viewKey = hidden?.size ? [...hidden].sort().join(",") : null;
+    const memo = viewKey === null ? state.joined : (state.joinedHidden ??= new WeakMap()).get(snap) || state.joinedHidden.set(snap, new Map()).get(snap);
+    const hit = viewKey === null ? memo.get(snap) : memo.get(viewKey);
     if (hit) return hit;
     const rows = [], byId = new Map();
     let registered = 0, disabledWithAccess = 0;
     for (const r of snap.records) {
-      const e = state.byOid.get(snap.oidById.get(r.id)) || null;
+      const e = this.visibleEntry(state.byOid.get(snap.oidById.get(r.id)) || null, hidden);
       const values = Object.freeze({ ...r.values, ...this.valuesOf(e, r.values.accountEnabled) });
       if (e) registered += 1;
       if (values.jarcDisabledWithAccess) disabledWithAccess += 1;
@@ -260,7 +290,7 @@ class JarcAccessIndex {
     }
     const summary = Object.freeze({ registered, notRegistered: snap.records.length - registered, disabledWithAccess, ambiguous: state.ambiguous, jarcAccountsWithoutDirectoryMatch: state.entraUsers - registered, truncated: state.truncated });
     const out = Object.freeze({ rows: Object.freeze(rows), byId, summary });
-    state.joined.set(snap, out);
+    if (viewKey === null) memo.set(snap, out); else memo.set(viewKey, out);
     return out;
   }
 
@@ -282,9 +312,10 @@ class JarcAccessIndex {
   entryOf(snap, state, record) { return state.byOid.get(snap.oidById.get(record.id)) || null; }
 
   // ---- The access endpoint body for one directory record (service.js checks the dataset, the ID and jarcAccess first).
-  detail(snap, state, record) {
+  // hidden: the listed workspaces this viewer can't see (forViewer): left out of the workspaces, the boards and their totals.
+  detail(snap, state, record, hidden = null) {
     const oid = snap.oidById.get(record.id);
-    const e = state.byOid.get(oid) || null;
+    const e = this.visibleEntry(state.byOid.get(oid) || null, hidden);
     const accountEnabled = record.values.accountEnabled;
     const entraDisabledWithAccess = this.disabledWithAccess(e, accountEnabled);
     const notes = [];
@@ -295,7 +326,7 @@ class JarcAccessIndex {
       accountRole: e && e.account ? { status: e.account.legacy ? "legacy" : e.account.status, role: e.account.role } : null,
       entraEnabled: typeof accountEnabled === "boolean" ? accountEnabled : null, entraDisabledWithAccess, matchedBy: e ? "entra_object_id" : null
     };
-    const appPermissions = this.appPermissions(e, oid);
+    const appPermissions = this.appPermissions(e, oid, hidden);
     const workspaces = e ? [...e.workspaces].sort((x, y) => (Boolean(y.effectiveRole) - Boolean(x.effectiveRole)) || byName(x, y)) : [];
     const items = [];
     let total = 0;
@@ -340,7 +371,10 @@ class JarcAccessIndex {
     };
   }
 
-  appPermissions(e, oid) {
+  appPermissions(e, oid, hidden = null) {
+    // The members-only note below names no workspace, but it would still tell a viewer who can see NO listed workspace that one
+    // exists: shown only to a viewer who can see at least one (owner decision 2026-12-01: no hidden-workspace oracle).
+    const listedSeen = (this.access.membersOnlyIds?.size || 0) - (hidden?.size || 0) > 0;
     const sys = Boolean(e && e.sys), shared = Boolean(e && e.shared);
     const unknown = e && e.usable && e.jarcAdmin === "unknown" ? { note: "Depends on the JARC administrator role, unknown until the person signs in." } : {};
     const adminOnly = (key, label) => ({ key, label, granted: sys, source: sys ? "system_admin" : null, ...(sys ? {} : unknown) });
@@ -355,7 +389,7 @@ class JarcAccessIndex {
       { key: "manageWorkspaces", label: "Create workspaces", granted: sys || shared, source: sys ? "system_admin" : shared ? "shared" : null, ...(sys || shared ? {} : unknown) },
       // Shared access deletes only UNLISTED workspaces: a members-only workspace needs SYSTEM_ADMIN (access.js deletableWorkspace;
       // review EM 54 M-3), so with any workspace listed the shared grant says so.
-      { key: "deleteWorkspace", label: "Delete workspaces", granted: sys || shared, source: sys ? "system_admin" : shared ? "shared" : null, ...(sys || shared ? {} : unknown), ...(!sys && shared && this.access.membersOnlyIds?.size > 0 ? { scope: "unlisted_only", note: "Except members-only workspaces: deleting one needs a JARC administrator." } : {}) },
+      { key: "deleteWorkspace", label: "Delete workspaces", granted: sys || shared, source: sys ? "system_admin" : shared ? "shared" : null, ...(sys || shared ? {} : unknown), ...(!sys && shared && listedSeen ? { scope: "unlisted_only", note: "Except members-only workspaces: deleting one needs a JARC administrator." } : {}) },
       adminOnly("legacyImport", "Import a legacy JARC backup"),
       this.features.mondayIntegration ? adminOnly("mondayIntegration", "Manage the monday.com integration") : { key: "mondayIntegration", label: "Manage the monday.com integration", granted: false, source: null, note: "Not available: the monday.com integration is off on this server." },
       adminOnly("systemHealth", "View System Health and the activity log"),

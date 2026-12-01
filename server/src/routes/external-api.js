@@ -248,10 +248,21 @@ function externalApiRoutes({ tokens, repos, environment = "development", rate = 
   };
 
   // workspaceId stays the token's first (or only) workspace, as before; workspaceIds lists every workspace it was issued for.
+  // Members-only metadata privacy (owner decision 2026-12-01, EM plan 53 §12.6): a LISTED workspace this key can't reach now
+  // (outside its authorized scope: tokens.authorize) is left out, and so is the ID of every board now stored in such a workspace.
+  // Nothing listed: exactly as before, no extra read.
   router.get("/me", async (req, res) => {
     noQuery(req);
     const { doc } = req.apiToken;
-    send(res, { token: { id: hex(doc._id), name: doc.name, scopes: [...doc.scopes], workspaceId: hex(doc.workspaceId), workspaceIds: workspacesOf(doc).map(hex), boardIds: doc.boardIds.map(hex), createdAt: iso(doc.createdAt), expiresAt: iso(doc.expiresAt) } });
+    const listed = tokens.access?.membersOnlyIds?.size > 0 ? (id) => typeof id === "string" && tokens.access.membersOnlyWorkspace(id) && !req.apiToken.workspaceIds.has(id) : null; // id: hex text
+    let workspaceIds = workspacesOf(doc).map(hex), boardIds = doc.boardIds.map(hex), first = hex(doc.workspaceId);
+    if (listed) {
+      workspaceIds = workspaceIds.filter((id) => !listed(id));
+      if (listed(first)) first = workspaceIds[0] ?? null;
+      const where = new Map((await repos.boards.findSummariesByIds(doc.boardIds)).map((b) => [hex(b._id), hex(b.workspaceId)]));
+      boardIds = boardIds.filter((id) => !where.has(id) || !listed(where.get(id)));
+    }
+    send(res, { token: { id: hex(doc._id), name: doc.name, scopes: [...doc.scopes], workspaceId: first, workspaceIds, boardIds, createdAt: iso(doc.createdAt), expiresAt: iso(doc.expiresAt) } });
   });
 
   router.get("/workspaces", async (req, res) => {

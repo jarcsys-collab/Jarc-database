@@ -203,7 +203,7 @@ function createApp({ securityHeadersOptions = {}, employees: employeesOption = n
   if (enableDevResourceApi || auth) {
     if (!dataLayer) throw new Error("createApp needs a data layer for the resource API.");
     if (enableDevResourceApi && !devActor) throw new Error("createApp needs the development actor for the development resource API.");
-    const access = new Access(dataLayer.repos, { policy: accessPolicy, betaOpenEditing, accountMode, membersOnly: membersOnly?.workspaceIds || [], membersOnlyTokenIssuance: membersOnly?.tokenIssuance || "off", logger });
+    const access = new Access(dataLayer.repos, { policy: accessPolicy, betaOpenEditing, accountMode, membersOnly: membersOnly?.workspaceIds || [], membersOnlyTokenIssuance: membersOnly?.tokenIssuance || "off", superAdmin: accounts?.superAdmin || null, logger });
     // Members-only enforcement self-check (auth/members-only-check.js, EM plan 53 §10): server.js awaits it before listening and
     // refuses to start when it fails; System Health reports the result. Memoised: one synthetic run per process.
     let membersOnlyCheck = null;
@@ -302,7 +302,7 @@ function createApp({ securityHeadersOptions = {}, employees: employeesOption = n
     let liveEvents = null;
     const onSessionsEnded = (userId) => liveEvents?.recheckUser?.(userId);
     const accessAdmin = jarcAccess && employees.config.accessAdmin === true && dataLayer.services?.members ? new AccessAdminService({ employees, jarcAccess, repos: dataLayer.repos, connection: dataLayer.connection, members: dataLayer.services.members, access, adminPolicy: policy, tenantId: auth.entra.tenantId, superAdmin: accounts?.superAdmin || null, logger, onSessionsEnded }) : null;
-    if (employees) api.use("/admin/employees", identify, employeeRoutes({ employees, savedFilterRepo: dataLayer.repos.employeeSavedFilters || null, jarcAccess, accessAdmin, logger, ...(employeeWriteLimiter ? { writeLimiter: employeeWriteLimiter } : {}) }));
+    if (employees) api.use("/admin/employees", identify, employeeRoutes({ employees, savedFilterRepo: dataLayer.repos.employeeSavedFilters || null, jarcAccess, accessAdmin, access, logger, ...(employeeWriteLimiter ? { writeLimiter: employeeWriteLimiter } : {}) }));
     // employees.jarcAccess only when true (an admin, with the index wired): viewers and outsiders never see the key.
     // employees.accessAdmin (P3) only for that admin with the switch on.
     const employeeFlags = (actor) => { const { jarcAccess: jarc, ...flags } = employees.accessFor(actor); const admin = jarc === true && jarcAccess; return { ...flags, ...(admin ? { jarcAccess: true } : {}), ...(admin && accessAdmin ? { accessAdmin: true } : {}) }; };

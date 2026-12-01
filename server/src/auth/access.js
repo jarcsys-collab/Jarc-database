@@ -35,9 +35,22 @@
 // workspace is unlisted). Empty list (default) = byte-for-byte the rules above. AuthzContext (authz-context.js) applies the same
 // set through membersOnlyWorkspace(); tests/authz-parity.test.js and tests/members-only-workspaces.test.js keep the two equal.
 // membersOnlyTokenIssuance: "off" | "workspace_admins" (services/api-token-service.js).
+//
+// WORKSPACE METADATA PRIVACY (owner decision 2026-12-01, EM plan 53 §12.6): the NAME, ID and counts of a LISTED workspace appear in
+// administrative views (Employee Management, API key administration, token API /me) only to someone who may see them:
+//   - the designated Super Admin: an active Super Admin account (ACCOUNT_MANAGEMENT staged / enforced) or the configured
+//     JARC_SUPER_ADMIN_TENANT_ID + JARC_SUPER_ADMIN_OBJECT_ID identity (a signed-in Entra session only);
+//   - a JARC administrator as the code decides it today: actor.isSystemAdmin, which session.js / routes/auth.js take from the
+//     centralized adminFlags (JARC_ADMIN_POLICY claim | observe = the JARC.Admin claim; list = claim AND listed; ACCOUNT_MANAGEMENT
+//     enforced = an active Super Admin account);
+//   - a real ACTIVE member of that workspace (membership role still usable after the account cap).
+// Nobody else: Employee Management administrators or viewers, API administrators and ordinary employees who are none of the
+// above, and API keys (kind api_token_owner: their scope decides, never their owner's admin standing). Seeing metadata never
+// grants the workspace's records (those follow roleIn / visibleRoles above). hiddenWorkspaceIds() is the ONE filter every
+// administrative surface uses; with nothing listed it returns an empty set without reading anything (byte-for-byte today).
 const { ApiError } = require("../middleware/errors");
 const { notFound } = require("../services/shared");
-const { capWorkspaceRole } = require("./accounts");
+const { capWorkspaceRole, isActiveSuperAdmin } = require("./accounts");
 const { AuthzContext } = require("./authz-context");
 
 const RANK = Object.freeze({ VIEWER: 1, MEMBER: 2, WORKSPACE_ADMIN: 3, SYSTEM_ADMIN: 4 });
@@ -56,9 +69,12 @@ const { VALIDATION_PREFIX, hasValidationMarker, normalizeMarkerName } = require(
 // JARC_MEMBERS_ONLY_WORKSPACE_IDS reports "MO1" (System Health, start-up log). A release that doesn't report it must never serve
 // while a listed workspace holds restricted data.
 const MEMBERS_ONLY_ENFORCEMENT = "MO1";
+// hiddenWorkspaceIds() with nothing hidden (read it with .size / .has only).
+const NO_HIDDEN = Object.freeze({ size: 0, has: () => false, [Symbol.iterator]: () => [][Symbol.iterator]() });
+const lowerText = (v) => (typeof v === "string" ? v.toLowerCase() : null);
 
 class Access {
-  constructor(repos, { policy = "role_based", betaOpenEditing = false, accountMode = "off", membersOnly = [], membersOnlyTokenIssuance = "off", logger = null } = {}) {
+  constructor(repos, { policy = "role_based", betaOpenEditing = false, accountMode = "off", membersOnly = [], membersOnlyTokenIssuance = "off", superAdmin = null, logger = null } = {}) {
     if (!ACCESS_POLICIES.includes(policy)) throw new Error(`Unknown access policy: ${policy}`);
     if (!["off", "staged", "enforced"].includes(accountMode)) throw new Error(`Unknown account management mode: ${accountMode}`);
     if (!membersOnly || typeof membersOnly[Symbol.iterator] !== "function" || [...membersOnly].some((id) => typeof id !== "string" || !/^[0-9a-f]{24}$/.test(id))) throw new Error("membersOnly must list workspace IDs (24 lower-case hex).");
@@ -79,6 +95,38 @@ class Access {
     const listed = new Set(membersOnly);
     Object.defineProperty(this, "membersOnlyIds", { value: Object.freeze({ has: (id) => listed.has(id), get size() { return listed.size; }, values: () => [...listed] }), enumerable: false });
     this.membersOnlyTokenIssuance = membersOnlyTokenIssuance;
+    // The configured JARC_SUPER_ADMIN_* identity (config accounts.superAdmin), used only by metadataAdmin().
+    const owner = superAdmin && typeof superAdmin.objectId === "string" && typeof superAdmin.tenantId === "string" ? Object.freeze({ tenantId: superAdmin.tenantId.toLowerCase(), objectId: superAdmin.objectId.toLowerCase() }) : null;
+    Object.defineProperty(this, "superAdminIdentity", { value: owner, enumerable: false });
+  }
+
+  // ---- Workspace metadata privacy (see the header): who may see every listed workspace's name / ID in administrative views.
+  metadataAdmin(actor) {
+    if (!actor || actor.kind === "api_token_owner") return false;
+    if (actor.isSystemAdmin) return true;
+    if (actor.kind !== "entra") return false;
+    if (this.accountMode !== "off" && isActiveSuperAdmin(actor.account)) return true;
+    const owner = this.superAdminIdentity;
+    return Boolean(owner && lowerText(actor.tenantId) === owner.tenantId && lowerText(actor.entraObjectId) === owner.objectId);
+  }
+  // The listed workspaces (lower-case hex IDs) whose metadata this actor may NOT see: a Set (read .size / .has). Nothing
+  // listed: an empty one, with no read. Otherwise at most one memberships read (the actor's active memberships).
+  async hiddenWorkspaceIds(actor) {
+    if (this.membersOnlyIds.size === 0 || this.metadataAdmin(actor)) return NO_HIDDEN;
+    const seen = new Set();
+    if (actor?.userId && actor.kind !== "api_token_owner") {
+      for (const m of await this.repos.memberships.listForUser(actor.userId)) {
+        const id = lowerHex(m.workspaceId);
+        if (id && this.membersOnlyIds.has(id) && m.status !== "invited" && this.effective(actor, m.role)) seen.add(id);
+      }
+    }
+    return new Set(this.membersOnlyIds.values().filter((id) => !seen.has(id)));
+  }
+  // One workspace: true when its metadata may be shown to this actor (always for an unlisted one, without a read).
+  async canSeeWorkspaceMetadata(actor, workspaceId) {
+    const id = lowerHex(workspaceId);
+    if (!id || !this.membersOnlyIds.has(id)) return true;
+    return !(await this.hiddenWorkspaceIds(actor)).has(id);
   }
 
   // Whether this workspace is on JARC_MEMBERS_ONLY_WORKSPACE_IDS (configured; applies whatever the policy).
@@ -222,4 +270,4 @@ class Access {
   require(actor, cap, boardOrId, options) { return this.context(actor).require(cap, boardOrId, options); }
 }
 
-module.exports = { Access, RANK, ACCESS_POLICIES, forbidden, VALIDATION_PREFIX, hasValidationMarker, normalizeMarkerName, MEMBERS_ONLY_ENFORCEMENT };
+module.exports = { Access, NO_HIDDEN, RANK, ACCESS_POLICIES, forbidden, VALIDATION_PREFIX, hasValidationMarker, normalizeMarkerName, MEMBERS_ONLY_ENFORCEMENT };

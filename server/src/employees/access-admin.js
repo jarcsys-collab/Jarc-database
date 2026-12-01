@@ -73,6 +73,7 @@ const TOKEN_REVOKE_REASON = "JARC access revoked in Employee Management";
 const TOKEN_LIST_MAX = 5000; // active tokens per owner and product (the issue limit keeps the real number far lower)
 const STATES = Object.freeze(["not_registered", "active", "suspended", "revoked", "disabled"]);
 const HISTORY = Object.freeze({ defaultLimit: 50, maxLimit: 100, maxCursor: 200 });
+const HISTORY_FILL_ROUNDS = 5; // members-only privacy: at most this many reads to fill one history page (history())
 // state → action → new users.status
 const TRANSITIONS = Object.freeze({
   not_registered: Object.freeze({ grant: "active", revoke: "revoked" }),
@@ -107,6 +108,9 @@ const STATUS = Object.freeze({ INVALID_TRANSITION: 409, CONFLICT: 409, SELF_LOCK
 // O5: what the End sessions confirmation says (the UI shows the same words).
 const END_SESSIONS_NOTE = "This signs them out of JARC now. It does not suspend the account: if their Microsoft account is still active they can sign in again. API keys are separate: revoke them in Developer → API Keys and Fabric Data → API Management.";
 const soleAdminMessage = (names) => `This person is the only usable Workspace admin of: ${names.join(", ")}. Make someone else an admin of ${names.length === 1 ? "that workspace" : "those workspaces"} first.`;
+// Members-only metadata privacy: when every such workspace is hidden from this administrator, no name (and no count) is given.
+const soleAdminText = (names) => (names.length ? soleAdminMessage(names) : MESSAGES.LAST_USABLE_WORKSPACE_ADMIN);
+const SOLE_ADMIN_UNNAMED_WARNING = "This person is the only usable Workspace admin of a workspace. Suspend and Revoke are refused until someone else is an admin of it.";
 // TARGET_JARC_ADMIN / ADMIN_STATUS_UNKNOWN with the basis in words (auth/accounts.js jarcAdminMessage); details.basis is the kind.
 // account.jarcAdministratorLabel, per jarcAdminStatus kind: worded as what JARC saw, never as Microsoft Entra ID now.
 const JARC_ADMIN_LABEL = Object.freeze({
@@ -189,9 +193,14 @@ class AccessAdminService {
     return { ds, snap, record, oid };
   }
   findUser(oid, session) { return this.repos.users.findEntraIdentity(this.tenantId, oid, session ? { session } : {}); }
-  async workspaces() { return (await this.repos.workspaces.listForAccessIndex()).map((w) => ({ _id: w._id, name: typeof w.name === "string" && w.name.trim() ? w.name.trim().slice(0, 200) : "Untitled workspace", archived: w.archived === true, ref: this.workspaceRef(w._id) })); }
-  async workspaceByRef(ref) {
-    const found = (await this.workspaces()).find((w) => w.ref === ref);
+  // Workspace metadata privacy (owner decision 2026-12-01; auth/access.js hiddenWorkspaceIds): the listed workspaces this
+  // administrator may not see. They are left out entirely: no row, reference, name or count anywhere in Access Administration.
+  // Nothing listed: empty, no read.
+  hiddenFor(actor) { return typeof this.access.hiddenWorkspaceIds === "function" ? this.access.hiddenWorkspaceIds(actor) : null; }
+  async workspaces(hidden = null) { return (await this.repos.workspaces.listForAccessIndex()).filter((w) => !hidden?.size || !hidden.has(hex(w._id).toLowerCase())).map((w) => ({ _id: w._id, name: typeof w.name === "string" && w.name.trim() ? w.name.trim().slice(0, 200) : "Untitled workspace", archived: w.archived === true, ref: this.workspaceRef(w._id) })); }
+  // A hidden workspace's reference answers exactly like an unknown one (WORKSPACE_NOT_FOUND).
+  async workspaceByRef(ref, hidden = null) {
+    const found = (await this.workspaces(hidden)).find((w) => w.ref === ref);
     if (!found) throw p3Error("WORKSPACE_NOT_FOUND");
     return found;
   }
@@ -284,8 +293,9 @@ class AccessAdminService {
     const entraEnabled = typeof record.values.accountEnabled === "boolean" ? record.values.accountEnabled : null;
     // Effective roles and live sessions come from the access index (refreshed after every P3 write).
     const { entry, index } = await this.indexEntry(snap, record);
+    const hidden = await this.hiddenFor(actor);
     const [workspaces, memberships, mine, jarcActive, fabricActive, liveSessions] = await Promise.all([
-      this.workspaces(),
+      this.workspaces(hidden),
       user ? this.repos.memberships.listForUser(user._id) : [],
       actor.isSystemAdmin ? [] : this.repos.memberships.listForUser(actor.userId),
       user ? this.repos.apiTokens.countActive(user._id, now) : 0,
@@ -320,16 +330,19 @@ class AccessAdminService {
     rows.sort(byName);
     // Workspaces where this person is the only USABLE Workspace admin (P4-0, the same count the writes use): suspending or
     // revoking them is refused (LAST_USABLE_WORKSPACE_ADMIN); the warning names them.
+    // The refusal counts EVERY such workspace (safety); only the ones this administrator may see are named (hidden: none named, the
+    // generic wording instead).
     const names = new Map(workspaces.map((w) => [hex(w._id), w.name]));
-    const soleAdminOf = (await this.soleUsableAdminOf(user, null)).map((id) => names.get(hex(id)) ?? "Untitled workspace");
+    const soleIds = await this.soleUsableAdminOf(user, null);
+    const soleAdminOf = soleIds.filter((id) => !hidden?.size || !hidden.has(hex(id).toLowerCase())).map((id) => names.get(hex(id)) ?? "Untitled workspace");
     soleAdminOf.sort((a, b) => a.localeCompare(b, "en", { sensitivity: "base", numeric: true }));
-    const soleAdminWarning = soleAdminOf.length ? { code: "LAST_WORKSPACE_ADMIN_OF", message: `This person is the only usable Workspace admin of: ${soleAdminOf.join(", ")}. Suspend and Revoke are refused until someone else is an admin of ${soleAdminOf.length === 1 ? "that workspace" : "those workspaces"}.`, workspaces: soleAdminOf } : null;
+    const soleAdminWarning = soleIds.length ? { code: "LAST_WORKSPACE_ADMIN_OF", message: soleAdminOf.length ? `This person is the only usable Workspace admin of: ${soleAdminOf.join(", ")}. Suspend and Revoke are refused until someone else is an admin of ${soleAdminOf.length === 1 ? "that workspace" : "those workspaces"}.` : SOLE_ADMIN_UNNAMED_WARNING, workspaces: soleAdminOf } : null;
     const jarcAdmin = user ? await this.jarcAdminKind(user, entry, null) : null;
-    const ctx = { state, isSelf, isEmployeeAdmin, othersActive, jarcAdmin, soleAdminOf };
+    const ctx = { state, isSelf, isEmployeeAdmin, othersActive, jarcAdmin, soleAdminOf: soleIds };
     const actions = ACCOUNT_ACTIONS.map((action) => {
       const code = this.refusal(action, ctx);
       const ending = action === "suspend" || action === "revoke";
-      return code ? { action, allowed: false, code, reason: code === "LAST_USABLE_WORKSPACE_ADMIN" ? soleAdminMessage(soleAdminOf) : code === "TARGET_JARC_ADMIN" || code === "ADMIN_STATUS_UNKNOWN" ? jarcAdminMessage(jarcAdmin) : MESSAGES[code] } : { action, allowed: true, ...(ending ? { reasonRequired: true } : {}), ...(action === "revoke" ? { confirm: CONFIRM_REVOKE } : {}), ...(ending && soleAdminWarning ? { warnings: [soleAdminWarning] } : {}) };
+      return code ? { action, allowed: false, code, reason: code === "LAST_USABLE_WORKSPACE_ADMIN" ? soleAdminText(soleAdminOf) : code === "TARGET_JARC_ADMIN" || code === "ADMIN_STATUS_UNKNOWN" ? jarcAdminMessage(jarcAdmin) : MESSAGES[code] } : { action, allowed: true, ...(ending ? { reasonRequired: true } : {}), ...(action === "revoke" ? { confirm: CONFIRM_REVOKE } : {}), ...(ending && soleAdminWarning ? { warnings: [soleAdminWarning] } : {}) };
     });
     // O5 End sessions: for a registered person only (someone without a JARC account has no session). Unknown status: allowed.
     if (user) {
@@ -404,7 +417,8 @@ class AccessAdminService {
       // Live JARC.Admin sessions (the access index, read before the transaction; a sign-in since then also wrote adminRoleSeenAt,
       // which the transaction reads) and the workspace names for LAST_USABLE_WORKSPACE_ADMIN.
       const { entry } = ending ? await this.indexEntry(snap, record) : { entry: null };
-      const names = ending ? new Map((await this.workspaces()).map((w) => [hex(w._id), w.name])) : new Map();
+      const hidden = ending ? await this.hiddenFor(actor) : null;
+      const names = ending ? new Map((await this.workspaces(hidden)).map((w) => [hex(w._id), w.name])) : new Map();
       const done = await this.connection.withTransaction(async (session) => {
         const me = await this.repos.users.findByIdIn(actor.userId, { session });
         if (!me || me.status !== "active") throw employeeError("EMPLOYEES_FORBIDDEN");
@@ -424,8 +438,9 @@ class AccessAdminService {
         if (ending && state === "active") {
           const sole = await this.soleUsableAdminOf(user, session, { touch: true });
           if (sole.length) {
-            const list = sole.map((x) => names.get(hex(x)) ?? "Untitled workspace").sort((a, b) => a.localeCompare(b, "en", { sensitivity: "base", numeric: true }));
-            throw new ApiError(409, "LAST_USABLE_WORKSPACE_ADMIN", soleAdminMessage(list), { workspaces: list });
+            // Refused whatever this administrator may see; hidden workspaces are not named (soleAdminText).
+            const list = sole.filter((x) => !hidden?.size || !hidden.has(hex(x).toLowerCase())).map((x) => names.get(hex(x)) ?? "Untitled workspace").sort((a, b) => a.localeCompare(b, "en", { sensitivity: "base", numeric: true }));
+            throw new ApiError(409, "LAST_USABLE_WORKSPACE_ADMIN", soleAdminText(list), { workspaces: list });
           }
         }
         // Two Employee Management administrators acting on each other at once conflict on this write (one transaction is retried,
@@ -565,7 +580,7 @@ class AccessAdminService {
       const role = roleOf(b.role);
       const ref = refOf(b.workspaceRef);
       const { record, user } = await this.membershipTarget(dsName, id, access, ctx, { requireActive: true });
-      const workspace = await this.workspaceByRef(ref);
+      const workspace = await this.workspaceByRef(ref, await this.hiddenFor(actor));
       await this.authority(actor, workspace, ctx);
       this.assignable(user, role);
       await this.membershipChange("employee.membership.added", actor, user, record, workspace, [{ field: "workspaceRole", from: null, to: role }], async (session) => {
@@ -589,7 +604,7 @@ class AccessAdminService {
       const role = roleOf(b.role);
       const ref = refOf(refParam);
       const { record, user } = await this.membershipTarget(dsName, id, access, ctx);
-      const workspace = await this.workspaceByRef(ref);
+      const workspace = await this.workspaceByRef(ref, await this.hiddenFor(actor));
       await this.authority(actor, workspace, ctx);
       const current = await this.repos.memberships.findActive(workspace._id, user._id);
       if (!current) throw p3Error("NOT_MEMBER");
@@ -615,7 +630,7 @@ class AccessAdminService {
       if (raw !== undefined && !(isPlain(raw) && !Object.keys(raw).length)) throw invalid("This request takes no body.", "body");
       const ref = refOf(refParam);
       const { record, user } = await this.membershipTarget(dsName, id, access, ctx);
-      const workspace = await this.workspaceByRef(ref);
+      const workspace = await this.workspaceByRef(ref, await this.hiddenFor(actor));
       await this.authority(actor, workspace, ctx);
       const current = await this.repos.memberships.findActive(workspace._id, user._id);
       if (!current) throw p3Error("NOT_MEMBER");
@@ -654,7 +669,7 @@ class AccessAdminService {
       return { at: new Date(t), id: ObjectId.createFromHexString(i) };
     } catch { throw bad(); }
   }
-  async history(dsName, id, query, access) {
+  async history(dsName, id, query, access, actor = null) {
     const q = query || {};
     for (const key of Object.keys(q)) {
       if (key !== "limit" && key !== "before") throw invalid("Unknown parameter.", "query");
@@ -668,10 +683,30 @@ class AccessAdminService {
     const { record, oid } = await this.target(dsName, id, access);
     const before = q.before !== undefined ? this.decodeCursor(q.before, record.id) : null;
     const user = await this.findUser(oid);
-    const rows = await this.repos.accountAudit.listForTarget({ targetUserId: user?._id ?? null, targetRef: record.id, before, limit: limit + 1 });
-    const more = rows.length > limit;
-    const shown = rows.slice(0, limit);
-    const names = shown.some((r) => r.workspaceId) ? new Map((await this.workspaces()).map((w) => [hex(w._id), w.name])) : new Map();
+    const read = (from) => this.repos.accountAudit.listForTarget({ targetUserId: user?._id ?? null, targetRef: record.id, before: from, limit: limit + 1 });
+    // Members-only metadata privacy (hiddenFor): entries about a workspace this administrator may not see are left out entirely
+    // (not "Deleted workspace", not counted). The page is filled from older entries (at most HISTORY_FILL_ROUNDS reads) so its
+    // size doesn't point at them; the cursor stays opaque wherever it stops. Nothing hidden: one read, exactly as before.
+    const hidden = await this.hiddenFor(actor);
+    let shown, more, anchor;
+    if (!hidden?.size) {
+      const rows = await read(before);
+      more = rows.length > limit; shown = rows.slice(0, limit); anchor = shown.at(-1);
+    } else {
+      const hides = (r) => Boolean(r.workspaceId && hidden.has(hex(r.workspaceId).toLowerCase()));
+      const visible = [];
+      let from = before, exhausted = false, scanned = null;
+      for (let round = 0; round < HISTORY_FILL_ROUNDS && visible.length <= limit && !exhausted; round++) {
+        const batch = await read(from);
+        exhausted = batch.length <= limit;
+        for (const r of batch) { scanned = r; if (!hides(r)) visible.push(r); }
+        if (scanned) from = { at: scanned.at, id: scanned._id };
+      }
+      more = visible.length > limit || !exhausted;
+      shown = visible.slice(0, limit);
+      anchor = visible.length > limit ? shown.at(-1) : scanned;
+    }
+    const names = shown.some((r) => r.workspaceId) ? new Map((await this.workspaces(hidden)).map((w) => [hex(w._id), w.name])) : new Map();
     const items = shown.map((r) => ({
       at: iso(r.at), action: r.action, result: r.result === "rejected" ? "rejected" : "ok",
       actor: typeof r.actorName === "string" ? r.actorName.slice(0, 200) : r.actorUserId ? null : "JARC",
@@ -681,8 +716,7 @@ class AccessAdminService {
       ...(typeof r.attempted === "string" ? { attempted: r.attempted } : {}),
       ...(r.workspaceId ? { workspace: names.get(hex(r.workspaceId)) ?? "Deleted workspace" } : {})
     }));
-    const last = shown.at(-1);
-    return { id: record.id, items, nextBefore: more && last ? this.encodeCursor(last, record.id) : null };
+    return { id: record.id, items, nextBefore: more && anchor ? this.encodeCursor(anchor, record.id) : null };
   }
 }
 
