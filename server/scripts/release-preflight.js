@@ -153,8 +153,10 @@ function declaresEnforcement(commit, { git = defaultGit } = {}) {
 // The full hash of a commit reference, or null when git can't resolve it.
 function fullHash(commit, { git = defaultGit } = {}) { try { const h = String(git(["rev-parse", "--verify", `${commit}^{commit}`])).trim().toLowerCase(); return /^[0-9a-f]{40}$/.test(h) ? h : null; } catch { return null; } }
 
-// Pure decision. listed: true | false | null; generation: number (0 = none); boundary: number; partial / denied: rule 3a.
-function decide({ listed, generation, boundary = 1, partial = false, denied = false }) {
+// Pure decision. listed: true | false | null; generation: number (0 = none); boundary: number; partial / denied / notDescendant:
+// rule 3a (notDescendant, review 55 R-5: the commit has the full capability but doesn't contain the recorded boundaryCommit).
+function decide({ listed, generation, boundary = 1, partial = false, denied = false, notDescendant = false }) {
+  if (notDescendant && !denied) return { ok: false, code: "NOT_DESCENDANT_OF_BOUNDARY", message: "REFUSED whatever production lists: this build has members-only enforcement with metadata privacy, but it doesn't contain the recorded boundary commit (release-boundary.json boundaryCommit). Deploy the boundary commit or a descendant of it." };
   if (denied) return { ok: false, code: "DENIED_COMMIT", message: "REFUSED whatever production lists: this commit is on the denylist in server/scripts/release-boundary.json (deniedCommits). Deploy a reviewed build >= the boundary." };
   if (partial) return { ok: false, code: "PARTIAL_MEMBERS_ONLY", message: `REFUSED whatever production lists: this build declares members-only enforcement but lacks the workspace metadata privacy filter and its start-up check, so once ${VARIABLE} is set it would name members-only workspaces to Employee Management administrators. Deploy a build >= MO${boundary} with metadata privacy.` };
   if (listed === false) return { ok: true, code: "NOTHING_LISTED", message: `Production lists no members-only workspace: any build may be deployed${generation >= boundary ? "" : " (this one is below the members-only boundary: list nothing until a build >= the boundary is live)"}.` };
@@ -220,14 +222,18 @@ function run(argv, { git = defaultGit, exec = defaultRailway, stdin = "", log = 
   let code = 0;
   for (const commit of commits) {
     let generation;
-    let partial = false, denied = false;
+    let partial = false, denied = false, notDescendant = false;
     try {
-      generation = commitGeneration(commit, { git, boundaryCommit: file.boundaryCommit });
-      partial = generation === 0 && declaresEnforcement(commit, { git });
+      // Capability first (the commit's own files), then the recorded boundary's ancestry: a capable commit that isn't a descendant
+      // is NOT_DESCENDANT_OF_BOUNDARY, never misreported as partial (review 55 R-5).
+      const capability = commitGeneration(commit, { git });
+      generation = capability && file.boundaryCommit ? commitGeneration(commit, { git, boundaryCommit: file.boundaryCommit }) : capability;
+      notDescendant = capability > 0 && generation === 0;
+      partial = capability === 0 && declaresEnforcement(commit, { git });
       const hash = file.denied.length ? fullHash(commit, { git }) : null;
       denied = Boolean(hash && file.denied.includes(hash));
     } catch (error) { log(`release-preflight: ${error.message}`); return 2; }
-    const d = decide({ listed, generation, boundary: opts.boundary, partial, denied });
+    const d = decide({ listed, generation, boundary: opts.boundary, partial, denied, notDescendant });
     log(`release-preflight ${String(commit).slice(0, 12)}: ${d.code}. ${d.message}`);
     if (!d.ok) code = Math.max(code, d.code === "UNKNOWN_PRODUCTION_STATE" ? 2 : 1);
   }

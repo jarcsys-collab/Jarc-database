@@ -157,6 +157,22 @@ describe("release preflight: the commit check ignores comments and strings; comm
 
   // Review 54 I-2 / owner decision 6: the mandatory floor applies only while production lists something; the STRICTER rule
   // (partial members-only builds and the denylist) applies whatever production lists, even nothing or unknown.
+  // Review 55 R-5: every undeployed MO1 candidate (pre-rebase on 197f2d9 and rebased on ffd2887 up to f69fdbc) is denied; a capable
+  // commit outside the recorded boundary's history gets its own code.
+  test("R-5: undeployed MO1 candidates are denied; a capable non-descendant of boundaryCommit is NOT_DESCENDANT_OF_BOUNDARY", () => {
+    const lines = [];
+    const at = (commit, extra = {}) => { lines.length = 0; return run(["--commit", commit, "--listed=yes"], { git, log: (l) => lines.push(l), ...extra }); };
+    for (const c of ["00bbdbd", "baa55ba", "2308096", "f69fdbc"]) { assert.equal(at(c), 1, c); assert.match(lines.join(" "), /DENIED_COMMIT/, c); }
+    assert.equal(at("HEAD"), 0, "the new head is not denied");
+    const full = (c) => git(["rev-parse", c]).trim();
+    const boundaryAt = (c) => ({ readBoundary: () => JSON.stringify({ boundary: "MO1", boundaryCommit: full(c) }) });
+    assert.equal(at("HEAD", boundaryAt("2308096")), 1);
+    assert.match(lines.join(" "), /NOT_DESCENDANT_OF_BOUNDARY/);
+    assert.doesNotMatch(lines.join(" "), /PARTIAL_MEMBERS_ONLY|lacks the workspace metadata privacy/);
+    assert.equal(at("HEAD", boundaryAt("ffd2887")), 0, "a descendant of the recorded boundary passes");
+    assert.equal(at("HEAD", boundaryAt("HEAD")), 0);
+  });
+
   test("partial MO1 and denied commits are refused whatever production lists; 197f2d9 only while something is listed", () => {
     const lines = [];
     const at = (listed, commit, exec) => { lines.length = 0; return run(["--commit", commit, ...(listed ? [`--listed=${listed}`] : [])], { git, log: (l) => lines.push(l), ...(exec ? { exec } : {}) }); };
@@ -207,7 +223,9 @@ describe("release preflight: the commit check ignores comments and strings; comm
   });
 
   test("the committed file sets the boundary; a missing or invalid file fails closed; --boundary only raises it", () => {
-    assert.deepEqual(loadBoundary(), { boundary: 1, boundaryCommit: null, denied: ["a58c4293aaacd1eb09f57560f90e63f2eae27cd2"] });
+    const b = loadBoundary();
+    assert.deepEqual([b.boundary, b.boundaryCommit], [1, null]);
+    assert.ok(b.denied.includes("a58c4293aaacd1eb09f57560f90e63f2eae27cd2") && b.denied.length === 42, "a58c429 plus the 41 other undeployed MO1 commits");
     assert.throws(() => loadBoundary(() => '{"boundary":"MO1","boundaryCommit":null,"deniedCommits":[{"commit":"a58c429"}]}'), /invalid/, "a short hash on the denylist fails closed");
     const quiet = { git, log: () => {}, exec: railwayWith({ [VARIABLE]: SECRET_LIST }) };
     assert.equal(run(["--commit", "HEAD"], { ...quiet, readBoundary: () => { throw new Error("missing"); } }), 2);
