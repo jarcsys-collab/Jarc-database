@@ -111,7 +111,7 @@ describe("Add Column + and table minimum width across the board matrix (real app
     await connection.connect();
     await ensureDatabase(connection.db);
     const dataLayer = createDataLayer({ connection, logger: { error() {} }, fileStore: new MemoryFileStore(), recordSearch: "off" });
-    app = createApp({ repository: new MemoryStateRepository(), environment: "test", dataLayer, auth: { mode: "entra", entra, verify: createEntraVerifier({ ...entra, keySet: issuer.keySet }) }, accessPolicy: "role_based", logger: { error() {} } });
+    app = createApp({ /* D-35-1: Mirror columns are test fixtures here */ testOnly: { mirrorConfig: true }, repository: new MemoryStateRepository(), environment: "test", dataLayer, auth: { mode: "entra", entra, verify: createEntraVerifier({ ...entra, keySet: issuer.keySet }) }, accessPolicy: "role_based", logger: { error() {} } });
     const outer = express();
     outer.get("/__test/id-token", async (req, res) => {
       const email = String(req.query.email || "");

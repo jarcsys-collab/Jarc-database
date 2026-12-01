@@ -80,7 +80,8 @@ class ColumnMenu {
       // Its targets replace the menu's items in place (no second popup), so no aria-haspopup.
       targets.length ? item("change-column-type", "swap", "Change type") : "",
       item("add-column-right", "plus", `Add column to the right${full ? reason("200 columns at most") : ""}`, full ? "disabled" : ""),
-      primary || !this.can(c, "duplicate") ? "" : item("duplicate-column", "copy", "Duplicate column"),
+      // D-35-1: R7 refuses a new Mirror column (a duplicate is one); with the switch off the menu is as in 197f2d9.
+      primary || !this.can(c, "duplicate") || (c.type === "mirror" && model.connectOn === true && model.mirrorConfigAvailable !== true) ? "" : item("duplicate-column", "copy", "Duplicate column"),
       inView ? "" : arrange
     ].join("") : "";
     const viewItems = [

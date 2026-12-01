@@ -15,7 +15,8 @@ const { archivedAmong, archivedLinkError } = require("../relations/record-links"
 const { MAX_BOARD_IDS } = require("../auth/authz-context");
 
 // Explicit bounds (plan 17 §2, D-REL-6). A bound that is hit is reported in `partial: { [key]: reason }`, never silently.
-const LIMITS = Object.freeze({ records: 200, perCell: 100, targetBoards: 10, linked: 10000, mirrors: 30, budgetMS: 2000, timeMS: 5000, parallel: 4, writeIds: 10000 });
+// bytes (doc 35 F4, D-35-7): the /related response's JSON size budget; rows past it are left out with partial._rows "payload-limit".
+const LIMITS = Object.freeze({ records: 200, perCell: 100, targetBoards: 10, linked: 10000, mirrors: 30, budgetMS: 2000, timeMS: 5000, parallel: 4, writeIds: 10000, bytes: 1000000 });
 // Backlinks (C3.1-5): at most sourceBoards VISIBLE source boards (= MAX_BOARD_IDS, one inboundRows $in), found among at most
 // sourceScan source boards (review 32 M-5).
 const BACKLINKS = Object.freeze({ sourceBoards: MAX_BOARD_IDS, sourceScan: 1500 });
@@ -29,6 +30,14 @@ const label = (c) => String(c.label || c.key).slice(0, 60);
 const NUMERIC_SHOWS = new Set(["sum", "avg", "min", "max"]), DATE_SHOWS = new Set(["earliest", "latest"]);
 const NUMERIC_SOURCES = new Set(["number", "text"]), DATE_SOURCES = new Set(["date", "text"]);
 const NOT_MIRRORABLE = new Set(["mirror", "connect", "files"]);
+// D-35-1 (doc 35 F1; doc 25 §20.7 gate G-13): one-way Connect (R7) ships WITHOUT Mirror configuration. While the Connect switch is
+// on, a NEW Mirror column, or a change to a Mirror column's type / settings (and turning any column into a Mirror), is refused —
+// the prototype rules (no source checks, mirror-of-mirror accepted, `count` of values) never reach production. A CODE constant, not
+// an environment variable: Mirror v1 lifts it in its own release. Stored Mirror columns are never touched (they keep reading as
+// before) and can still be deleted. With the switch off, checkColumns refuses every new / changed Connect or Mirror column exactly
+// as before (197f2d9), so this constant changes nothing there.
+const MIRROR_CONFIG_ENABLED = false;
+const mirrorRefused = (c) => new ApiError(400, "VALIDATION_ERROR", `"${label(c)}": Mirror columns can't be added or changed yet. Existing Mirror columns keep working.`, { reason: "mirror-not-available", column: String(c?.key ?? "").slice(0, 64) });
 const unavailableError = () => new ApiError(503, "RELATIONS_UNAVAILABLE", "Connect and Mirror columns are temporarily read-only: their link index isn't ready. Everything else works as usual.");
 
 class RelatedService {
@@ -40,7 +49,9 @@ class RelatedService {
   // archived board or a board in an archived workspace (400, reason connect-archived, after authorization), and /related lists the
   // Connect columns whose linked board is archived in `archived: [keys]` (existing links read normally). Off (the default for direct
   // callers, and the routes with the switch off): reads and refusals exactly as before, no workspace read.
-  constructor({ repos, access, relations = null, broken = true, archived = false }) { this.repos = repos; this.access = access; this.relations = relations; this.brokenState = broken !== false; this.archivedState = archived === true; }
+  // mirrorConfig: Mirror configuration allowed (MIRROR_CONFIG_ENABLED; only test fixtures outside production pass true, through
+  // createApp's testOnly option — never an environment variable).
+  constructor({ repos, access, relations = null, broken = true, archived = false, mirrorConfig = MIRROR_CONFIG_ENABLED }) { this.repos = repos; this.access = access; this.relations = relations; this.brokenState = broken !== false; this.archivedState = archived === true; this.mirrorConfig = mirrorConfig === true; this.byteBudget = LIMITS.bytes; }
 
   // C3.0-b: of these loaded linked boards → Map(board hex → "board" | "workspace") for the archived ones (none while off).
   async archivedOf(boards) {
@@ -137,6 +148,8 @@ class RelatedService {
     const changed = (c) => { const p = prev.get(c.key); return !p ? true : JSON.stringify([p.type, p.link ?? null, p.mirror ?? null, Boolean(p.multiple)]) !== JSON.stringify([c.type, c.link ?? null, c.mirror ?? null, Boolean(c.multiple)]); };
     const touches = columns.some((c) => (c?.type === "connect" || c?.type === "mirror" || ["connect", "mirror"].includes(prev.get(c?.key)?.type)) && changed(c));
     if (!allowNew && touches) throw new ApiError(400, "VALIDATION_ERROR", "Connect and Mirror columns are switched off: they can't be added or changed.");
+    // D-35-1 (switch on): no new or changed Mirror column in R7 (before any other check: no read).
+    if (!this.mirrorConfig) { const m = columns.find((c) => (c?.type === "mirror" || prev.get(c?.key)?.type === "mirror") && changed(c)); if (m) throw mirrorRefused(m); }
     if (this.frozen && touches) throw unavailableError();
     const was = new Map(before.filter((c) => c.type === "connect").map((c) => [c.key, c.link?.boardId]));
     const fresh = columns.filter((c) => c?.type === "connect" && c.link?.boardId && was.get(c.key) !== c.link.boardId);
@@ -338,7 +351,33 @@ class RelatedService {
         }
       }
     }
-    return out;
+    return this.fitBudget(out, ids.map((id) => id.toHexString()), records);
+  }
+
+  // F4 (doc 35, D-35-7): at most byteBudget bytes of JSON. Over it, whole rows are kept in request order while they fit (each with
+  // its mirrored values and the names of ITS linked records); the rest are left out and `partial._rows` = "payload-limit", so the
+  // browser shows them as cut ("partial") and asks again as they come on screen. Only what this reader may see is ever measured
+  // (restricted columns add nothing), so the mark reveals nothing about restricted links. → the (possibly trimmed) response
+  fitBudget(out, order, records) {
+    const bytes = (x) => Buffer.byteLength(JSON.stringify(x), "utf8");
+    if (bytes(out) <= this.byteBudget) return out;
+    const byId = new Map(records.map((r) => [r._id.toHexString(), r]));
+    const keys = Object.keys(out.linked);
+    const fit = { ...out, linked: Object.fromEntries(keys.map((k) => [k, {}])), values: {}, partial: { ...out.partial, _rows: "payload-limit" } };
+    let size = bytes(fit);
+    for (const id of order) {
+      const v = out.values[id], r = byId.get(id);
+      if (!v || !r) continue;
+      const names = [];
+      for (const k of keys) for (const linkedId of (Array.isArray(r.values?.[k]) ? r.values[k] : []).slice(0, LIMITS.perCell)) if (out.linked[k][linkedId] && !fit.linked[k][linkedId] && !names.some((n) => n[0] === k && n[1] === linkedId)) names.push([k, linkedId]);
+      // JSON cost: "id":{…}, plus "linkedId":{…}, for each new name (+ separators); a little generous, checked again below.
+      const extra = bytes(v) + id.length + 4 + names.reduce((n, [k, l]) => n + bytes(out.linked[k][l]) + l.length + 4, 0);
+      if (size + extra > this.byteBudget) break;
+      fit.values[id] = v;
+      for (const [k, l] of names) fit.linked[k][l] = out.linked[k][l];
+      size += extra;
+    }
+    return fit;
   }
 
   // The mirrored value: the linked records' values as a list, or one number / date worked out from them.
@@ -361,4 +400,4 @@ class RelatedService {
   }
 }
 
-module.exports = { RelatedService, LIMITS };
+module.exports = { RelatedService, LIMITS, MIRROR_CONFIG_ENABLED };

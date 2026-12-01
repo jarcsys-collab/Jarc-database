@@ -1300,6 +1300,8 @@ class BoardModel {
   // JARC_FEATURE_CONNECT_BOARDS on (whatever the link index's readiness): the Connect-on texts (owner decision 2026-12-01: one generic
   // "Linked board unavailable" for restricted columns, deleted or not); off: the S0-B texts of 197f2d9.
   get connectOn(){return this.features?.connectBoards===true;}
+  // D-35-1 (doc 35 F1): R7 doesn't offer Mirror configuration (the server refuses it: MIRROR_CONFIG_ENABLED). Mirror v1 lifts both.
+  get mirrorConfigAvailable(){return false;}
   get serverMoves(){return this.relationsAvailable&&this.storage?.adapter?.serverMove===true;}
   static RELATED_TTL=30000;
   relatedState(){return (this.relatedStore||={values:new Map(),names:new Map(),access:new Map(),wanted:new Set(),pending:new Set(),timer:null});}

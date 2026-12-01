@@ -394,9 +394,11 @@
     BY_ID.set(id, freezeDeep(descriptor));
   }
 
-  const ctxOf = (ctx) => ({ relationsAvailable: Boolean(ctx?.relationsAvailable), filesAvailable: ctx?.filesAvailable !== false, hasConnectColumn: ctx?.hasConnectColumn !== false });
+  // mirrorConfig (D-35-1, R7): Mirror is offered only when the release allows configuring it (BoardModel.mirrorConfigAvailable;
+  // false in R7, whatever the Connect switch says). Absent = false.
+  const ctxOf = (ctx) => ({ relationsAvailable: Boolean(ctx?.relationsAvailable), filesAvailable: ctx?.filesAvailable !== false, hasConnectColumn: ctx?.hasConnectColumn !== false, mirrorConfig: ctx?.mirrorConfig === true });
   const offered = (d, c) => d.requires === "relations" ? c.relationsAvailable
-    : d.requires === "connectColumn" ? c.relationsAvailable && c.hasConnectColumn
+    : d.requires === "connectColumn" ? c.relationsAvailable && c.hasConnectColumn && c.mirrorConfig
     : d.requires === "files" ? c.filesAvailable : true;
 
   function get(id) { return typeof id === "string" && BY_ID.has(id) ? BY_ID.get(id) : null; }

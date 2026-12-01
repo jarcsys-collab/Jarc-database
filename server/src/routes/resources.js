@@ -28,7 +28,9 @@ const writable = (board) => { if (board?.source?.readOnly) throw readOnly(); };
 // nothing new of that kind can be made; what already exists keeps working and stays private (see the deployment notes).
 // relations: the record link index status (relations/record-links.js; null = not checked). When it isn't ready, Connect and Mirror
 // fail CLOSED (read-only, not resolved, with a clear status) and every other board function keeps working.
-function resourceRoutes({ services, access, features = { personalViews: true, connectBoards: true }, relations = null }) {
+// testOnly.mirrorConfig: test fixtures only (createApp refuses it in production): lets a test create Mirror columns through the API
+// while R7 refuses them (D-35-1, RelatedService MIRROR_CONFIG_ENABLED).
+function resourceRoutes({ services, access, features = { personalViews: true, connectBoards: true }, relations = null, testOnly = null }) {
   const router = express.Router();
   const send = (res, status, body) => res.status(status).set("Cache-Control", "no-store").json(body);
   const deleteQuery = (req) => { allowOnly(req.query, ["expectedVersion"], "the query"); return versionParam(req.query.expectedVersion); };
@@ -50,7 +52,7 @@ function resourceRoutes({ services, access, features = { personalViews: true, co
   const personalRepo = services?.records?.repos?.personalViews;
   const boardOut = async (req, doc) => boardToApi(doc, { personal: personalRepo && req.actor?.userId ? await personalRepo.get(doc._id, req.actor.userId) : null });
   // Connect / Mirror columns: cross-board checks and lookups, always for the person asking (services/related-service.js).
-  const related = new RelatedService({ repos: services?.records?.repos, access, relations, broken: Boolean(features.connectBoards), archived: Boolean(features.connectBoards) }); // services is absent only in start-up checks that fail later
+  const related = new RelatedService({ repos: services?.records?.repos, access, relations, broken: Boolean(features.connectBoards), archived: Boolean(features.connectBoards), ...(testOnly?.mirrorConfig === true ? { mirrorConfig: true } : {}) }); // services is absent only in start-up checks that fail later
   // S0-B: one authorization context per request (auth/authz-context.js); records leave through recordsOut (restricted Connect
   // cells left out), activity through activityOut (restricted Connect changes redacted).
   const ctxOf = (req) => authzFor(req, access);

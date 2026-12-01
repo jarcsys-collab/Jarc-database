@@ -96,7 +96,7 @@ describe("Connect UI (stream D) in the real app: picker, chips, drawer, deletes,
       await connection.connect();
       await ensureDatabase(connection.db);
       const dataLayer = createDataLayer({ connection, logger: { error() {}, warn() {}, info() {}, log() {} }, fileStore: new MemoryFileStore(), recordSearch: "off" });
-      return createApp({ repository: new MemoryStateRepository(), environment: "test", dataLayer, auth: { mode: "entra", entra, verify: createEntraVerifier({ ...entra, keySet: issuer.keySet }) }, accessPolicy: "role_based", features: { connectBoards }, ...(connectBoards ? { relations: new RecordLinkStatus({ ok: true, jobs: true }) } : {}), logger: { error() {} } });
+      return createApp({ /* D-35-1: Mirror columns are test fixtures here */ testOnly: { mirrorConfig: true }, repository: new MemoryStateRepository(), environment: "test", dataLayer, auth: { mode: "entra", entra, verify: createEntraVerifier({ ...entra, keySet: issuer.keySet }) }, accessPolicy: "role_based", features: { connectBoards }, ...(connectBoards ? { relations: new RecordLinkStatus({ ok: true, jobs: true }) } : {}), logger: { error() {} } });
     };
     on = await make(true); off = await make(false); current = on;
     const outer = express();
