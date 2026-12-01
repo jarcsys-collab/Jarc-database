@@ -16,7 +16,13 @@ const { MAX_BOARD_IDS } = require("../auth/authz-context");
 
 // Explicit bounds (plan 17 §2, D-REL-6). A bound that is hit is reported in `partial: { [key]: reason }`, never silently.
 // bytes (doc 35 F4, D-35-7): the /related response's JSON size budget; rows past it are left out with partial._rows "payload-limit".
-const LIMITS = Object.freeze({ records: 200, perCell: 100, targetBoards: 10, linked: 10000, mirrors: 30, budgetMS: 2000, timeMS: 5000, parallel: 4, writeIds: 10000, bytes: 1000000 });
+const LIMITS = Object.freeze({ records: 200, perCell: 100, targetBoards: 10, linked: 10000, mirrors: 30, budgetMS: 2000, timeMS: 5000, parallel: 4, writeIds: 10000, bytes: 1000000, listCellBytes: 4000, listItemChars: 300, nameChars: 200 });
+// Presentation caps (doc 35 §9 R-F2; owner 2026-12-01): a Mirror LIST cell keeps at most listCellBytes of items (each item at most
+// listItemChars), a linked record's name at most nameChars. Display only: applied AFTER every aggregate is worked out from the
+// complete per-record resolution; marked per cell in `listTruncated` ({ shown, total, shortened }: total counts only authorized
+// items, so "+N more" never counts anything hidden) and per name (`truncated: true`). The full values stay reachable through the
+// linked records themselves (the linked-record drawer reads the record). Connect on only (switch off: as in 197f2d9).
+const shorten = (text, max) => (text.length > max ? { text: `${text.slice(0, max)}…`, cut: true } : { text, cut: false });
 // Backlinks (C3.1-5): at most sourceBoards VISIBLE source boards (= MAX_BOARD_IDS, one inboundRows $in), found among at most
 // sourceScan source boards (review 32 M-5).
 const BACKLINKS = Object.freeze({ sourceBoards: MAX_BOARD_IDS, sourceScan: 1500 });
@@ -368,7 +374,7 @@ class RelatedService {
       const groupName = (d) => (target.groups || []).find((g) => g.id === d.groupId)?.name ?? "";
       for (const { c, sources } of w.entry.columns) {
         const linked = {};
-        for (const r of ordered) for (const id of cellIds(r, c)) { const d = byId.get(id); if (d) linked[id] = { name: String(d.values?.serial ?? ""), archived: Boolean(d.archived) }; }
+        for (const r of ordered) for (const id of cellIds(r, c)) { const d = byId.get(id); if (d) { const n = this.brokenState ? shorten(String(d.values?.serial ?? ""), LIMITS.nameChars) : { text: String(d.values?.serial ?? ""), cut: false }; linked[id] = { name: n.text, archived: Boolean(d.archived), ...(n.cut ? { truncated: true } : {}) }; } }
         out.linked[c.key] = linked;
         for (const r of ordered) {
           const rid = r._id.toHexString();
@@ -378,7 +384,7 @@ class RelatedService {
             if (isIncomplete(rid, key)) continue; // never a partial aggregate
             const show = board.columns.find((m) => m.key === key).mirror.show;
             const value = RelatedService.summarise(docs.map((d) => (src.type === "group" ? groupName(d) : d.values?.[src.key])), src, show);
-            out.values[rid][key] = value;
+            out.values[rid][key] = Array.isArray(value) && this.brokenState ? RelatedService.capList(value, (t) => (((out.listTruncated ||= {})[rid] ||= {})[key] = t)) : value;
             // Two distinct counts, by name: linkedRecords (resolving, authorized links) and nonEmptyValues (of the source column).
             if (show === "count") ((out.counts ||= {})[rid] ||= {})[key] = { linkedRecords: docs.length, nonEmptyValues: value };
           }
@@ -408,9 +414,9 @@ class RelatedService {
     const budget = this.byteBudget;
     const byId = new Map(records.map((r) => [r._id.toHexString(), r]));
     const keys = Object.keys(out.linked);
-    const fit = { ...out, linked: Object.fromEntries(keys.map((k) => [k, {}])), values: {}, partial: { ...out.partial, _rows: "payload-limit" }, rowsUnavailable: [], omitted: [], incomplete: {}, counts: {} };
+    const fit = { ...out, linked: Object.fromEntries(keys.map((k) => [k, {}])), values: {}, partial: { ...out.partial, _rows: "payload-limit" }, rowsUnavailable: [], omitted: [], incomplete: {}, counts: {}, listTruncated: {} };
     // A row's own parts (they travel with the row): mirrored values, its incomplete marks, its two counts.
-    const partsOf = (id) => [["values", out.values[id]], ["incomplete", out.incomplete?.[id]], ["counts", out.counts?.[id]]].filter(([, v]) => v !== undefined);
+    const partsOf = (id) => [["values", out.values[id]], ["incomplete", out.incomplete?.[id]], ["counts", out.counts?.[id]], ["listTruncated", out.listTruncated?.[id]]].filter(([, v]) => v !== undefined);
     const base = bytes(fit);
     let size = base, cut = false;
     const kept = [];
@@ -434,11 +440,26 @@ class RelatedService {
     while (kept.length && bytes(fit) > budget) { const [id, fresh, parts] = kept.pop(); for (const [part] of parts) delete fit[part][id]; for (const [k, l] of fresh) delete fit.linked[k][l]; fit.omitted.push(id); cut = true; }
     if (!cut) { delete fit.partial._rows; if (Object.prototype.hasOwnProperty.call(out.partial, "_rows")) fit.partial._rows = out.partial._rows; }
     for (const part of ["rowsUnavailable", "omitted"]) if (!fit[part].length) delete fit[part];
-    for (const part of ["incomplete", "counts"]) if (!Object.keys(fit[part]).length) delete fit[part];
+    for (const part of ["incomplete", "counts", "listTruncated"]) if (!Object.keys(fit[part]).length) delete fit[part];
     return fit;
   }
 
   // The mirrored value: the linked records' values as a list, or one number / date worked out from them.
+  // Display cap of a Mirror list (presentation only; see LIMITS.listCellBytes). onCut({ shown, total, shortened }) when anything was
+  // left out or shortened. → the items to show
+  static capList(items, onCut) {
+    const shown = [];
+    let bytes = 2, shortened = false;
+    for (const item of items) {
+      const s = shorten(String(item), LIMITS.listItemChars);
+      const cost = Buffer.byteLength(JSON.stringify(s.text), "utf8") + 1;
+      if (bytes + cost > LIMITS.listCellBytes) break;
+      shown.push(s.text); bytes += cost; shortened ||= s.cut;
+    }
+    if (shown.length < items.length || shortened) onCut({ shown: shown.length, total: items.length, shortened });
+    return shown;
+  }
+
   static summarise(values, source, show) {
     const filled = values.filter(present);
     if (show === "count") return filled.length;

@@ -1302,6 +1302,9 @@ class BoardModel {
   get connectOn(){return this.features?.connectBoards===true;}
   // D-35-1 (doc 35 F1): R7 doesn't offer Mirror configuration (the server refuses it: MIRROR_CONFIG_ENABLED). Mirror v1 lifts both.
   get mirrorConfigAvailable(){return false;}
+  // Owner requirement (2026-12-01): Mirror columns can't be filtered, sorted, counted (facets) or searched while Connect is on (their
+  // values live on another board and may be incomplete). Switch off: the menus of 197f2d9.
+  mirrorQueryOff(column){return this.connectOn===true&&column?.type==="mirror";}
   get serverMoves(){return this.relationsAvailable&&this.storage?.adapter?.serverMove===true;}
   static RELATED_TTL=30000;
   relatedState(){return (this.relatedStore||={values:new Map(),names:new Map(),access:new Map(),wanted:new Set(),pending:new Set(),timer:null});}
@@ -1317,6 +1320,8 @@ class BoardModel {
   // Why a row's Connect / Mirror value is incomplete (the server's partial reason), or null when it is complete.
   // cell-limit is reported per column; only the rows whose own Connect cell holds more than 100 links are cut.
   // A count Mirror's two counts for this row ({ linkedRecords, nonEmptyValues }), or null.
+  // A Mirror list cut for display ({ shown, total, shortened }; total counts authorized items only), or null. Presentation only.
+  relatedListTruncated(row,key){const t=this.relatedState().values.get(this.serverId(row.id))?.listTruncated?.[key];return t&&typeof t==="object"?t:null;}
   relatedCounts(row,key){const c=this.relatedState().values.get(this.serverId(row.id))?.counts?.[key];return c&&typeof c==="object"?c:null;}
   relatedPartial(row,key){
     const hit=this.relatedState().values.get(this.serverId(row.id));if(!hit)return null;
@@ -1362,8 +1367,8 @@ class BoardModel {
       const tooLarge=new Set(Array.isArray(r.rowsUnavailable)?r.rowsUnavailable.map(String):[]);
       // Owner requirement (aggregates): incomplete = this row's Connect / Mirror keys that couldn't be resolved completely (no value
       // is shown for them, only the partial mark); counts = { linkedRecords, nonEmptyValues } of a count Mirror.
-      const inc=r.incomplete&&typeof r.incomplete==="object"?r.incomplete:{},cnt=r.counts&&typeof r.counts==="object"?r.counts:{};
-      for(const id of ids)s.values.set(id,{at,values:r.values?.[id]||{},partial,cut:rowsCut&&!Object.hasOwn(r.values||{},id)&&!tooLarge.has(String(id)),...(tooLarge.has(String(id))?{tooLarge:true}:{}),...(inc[id]?{incomplete:inc[id]}:{}),...(cnt[id]?{counts:cnt[id]}:{})});
+      const inc=r.incomplete&&typeof r.incomplete==="object"?r.incomplete:{},cnt=r.counts&&typeof r.counts==="object"?r.counts:{},cap=r.listTruncated&&typeof r.listTruncated==="object"?r.listTruncated:{};
+      for(const id of ids)s.values.set(id,{at,values:r.values?.[id]||{},partial,cut:rowsCut&&!Object.hasOwn(r.values||{},id)&&!tooLarge.has(String(id)),...(tooLarge.has(String(id))?{tooLarge:true}:{}),...(inc[id]?{incomplete:inc[id]}:{}),...(cnt[id]?{counts:cnt[id]}:{}),...(cap[id]?{listTruncated:cap[id]}:{})});
       // F6 continuation: rows the server left out for the byte budget (`omitted`) are asked for again at once (first in the next
       // request, so each follow-up makes progress); they show as partial meanwhile.
       const again=(Array.isArray(r.omitted)?r.omitted:[]).map(String).filter((id)=>ids.includes(id));

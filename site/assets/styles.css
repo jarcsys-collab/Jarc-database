@@ -63,3 +63,4 @@ button.link-chip:focus-visible{outline:2px solid var(--accent);outline-offset:2p
 .drawer-backlinks{display:grid;gap:6px;padding-top:8px;border-top:1px solid var(--line)}
 .drawer-backlinks h3{margin:0}
 .backlinks-group{display:grid;gap:4px}
+.relation-more{display:inline-block;margin-left:4px;color:var(--muted);font-size:11px}

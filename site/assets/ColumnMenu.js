@@ -85,9 +85,9 @@ class ColumnMenu {
       inView ? "" : arrange
     ].join("") : "";
     const viewItems = [
-      this.can(c, "sort") ? item("sort-column", "arrowUp", `Sort ascending${sortedHere && model.sortDirection === "asc" ? reason("Active") : ""}`, 'data-direction="asc"') + item("sort-column", "arrowDown", `Sort descending${sortedHere && model.sortDirection === "desc" ? reason("Active") : ""}`, 'data-direction="desc"') : "",
+      this.can(c, "sort") && !model.mirrorQueryOff?.(c) ? item("sort-column", "arrowUp", `Sort ascending${sortedHere && model.sortDirection === "asc" ? reason("Active") : ""}`, 'data-direction="asc"') + item("sort-column", "arrowDown", `Sort descending${sortedHere && model.sortDirection === "desc" ? reason("Active") : ""}`, 'data-direction="desc"') : "",
       sortedHere ? `<button role="menuitem" data-action="clear-sort">${v.iconHtml("close")} <span class="menu-label">Clear sort</span></button>` : "",
-      c.type === "files" || !this.can(c, "filter") ? "" : item("filter-column", "filter", `Filter…${filteredHere ? reason("Active") : ""}`),
+      c.type === "files" || !this.can(c, "filter") || model.mirrorQueryOff?.(c) ? "" : item("filter-column", "filter", `Filter…${filteredHere ? reason("Active") : ""}`),
       filteredHere ? `<button role="menuitem" data-action="clear-column-filter">${v.iconHtml("close")} <span class="menu-label">Clear filter</span></button>` : "",
       groupable ? item("column-group-by", "group", groupedHere ? `Stop grouping by this column` : "Group by this column", groupedHere ? 'data-off="1"' : "") : "",
       inView ? arrange : "",

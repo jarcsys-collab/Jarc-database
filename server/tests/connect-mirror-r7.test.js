@@ -184,19 +184,29 @@ describe("/related byte budget (doc 35 F4, D-35-7)", () => {
     return { target, host, hosts, docs: [...huge, ...small, ...hosts] };
   }
 
-  test("F6: a row over 1 MB (100 links × 10,000-character values) is unavailable alone; every following row is returned, no rows cut", async () => {
+  test("F6: a row of 100 links × 10,000-character values now FITS thanks to the display caps (marked), and every following row is returned", async () => {
     const w = bigFirst();
     const ids = w.hosts.map((h) => hex(h._id));
     const out = await svc(w.docs).resolve(W.fakeCtx([w.host, w.target]), w.host, ids);
     assert.ok(bytes(out) <= LIMITS.bytes, `${bytes(out)} bytes`);
+    assert.equal(out.rowsUnavailable, undefined);
+    assert.equal(out.partial._rows, undefined, "nothing was cut");
+    assert.deepEqual(Object.keys(out.values), ids, "the big row and every following row");
+    assert.equal(out.listTruncated[ids[0]].notes.total, 100, "its list is capped for display and says so");
+    for (const id of ids.slice(1)) assert.equal(out.values[id].notes.length, 1);
+  });
+
+  test("F6: a row that can't fit even alone is unavailable (no data); every following row is returned, no rows cut", async () => {
+    const w = bigFirst();
+    const ids = w.hosts.map((h) => hex(h._id));
+    const budget = 20000; // smaller than the big row even after the caps (100 names × ~200 chars), larger than all the others together
+    const out = await svc(w.docs, budget).resolve(W.fakeCtx([w.host, w.target]), w.host, ids);
+    assert.ok(bytes(out) <= budget, `${bytes(out)} bytes`);
     assert.deepEqual(out.rowsUnavailable, [ids[0]], "only the oversized row");
     assert.equal(out.values[ids[0]], undefined, "no data for it");
     assert.equal(out.partial._rows, undefined, "nothing else was cut");
     assert.deepEqual(Object.keys(out.values), ids.slice(1), "all following rows");
-    for (const id of ids.slice(1)) assert.equal(out.values[id].notes.length, 1);
-    assert.doesNotMatch(JSON.stringify(out.linked), /s{10000}/, "none of the oversized row's names");
-    // A retry of the same rows answers the same (never permanently partial for the others).
-    assert.deepEqual(await svc(w.docs).resolve(W.fakeCtx([w.host, w.target]), w.host, ids), out);
+    assert.deepEqual(await svc(w.docs, budget).resolve(W.fakeCtx([w.host, w.target]), w.host, ids), out, "a retry answers the same");
   });
 
   test("F6: a row that fits alone but not in what is left is skipped (cut, asked again) and later rows still go in", async () => {
@@ -309,6 +319,69 @@ describe("/related byte budget (doc 35 F4, D-35-7)", () => {
     assert.match(model, /relatedCounts\(row,key\)/);
     assert.match(view, /Non-empty values: \$\{Number\(counts\.nonEmptyValues\)\|\|0\} · Linked records: \$\{Number\(counts\.linkedRecords\)\|\|0\}/);
     assert.match(model, /Array\.isArray\(r\.omitted\)/, "omitted rows are asked for again");
+  });
+
+  // Owner requirement (display truncation, 2026-12-01): presentation only, never feeding an aggregate.
+  function listWorld({ links = 100, noteChars = 300, nameChars = 20 } = {}) {
+    const target = { _id: new ObjectId(), workspaceId: new ObjectId(), name: "Clients", columns: [{ key: "serial", type: "text" }, { key: "note", type: "text" }, { key: "amount", type: "number" }], groups: [] };
+    const host = { _id: new ObjectId(), workspaceId: new ObjectId(), name: "Orders", columns: [{ key: "serial", type: "text" }, { key: "client", type: "connect", multiple: true, link: { boardId: hex(target._id) } },
+      { key: "notes", type: "mirror", mirror: { via: "client", column: "note", show: "list" } }, { key: "total", type: "mirror", mirror: { via: "client", column: "amount", show: "sum" } }, { key: "n", type: "mirror", mirror: { via: "client", column: "note", show: "count" } }] };
+    const linked = Array.from({ length: links }, (_, i) => ({ _id: new ObjectId(), boardId: target._id, values: { serial: `${i}`.padEnd(nameChars, "x"), note: `${i}`.padEnd(noteChars, "n"), amount: 1 }, archived: false }));
+    const h = { _id: new ObjectId(), boardId: host._id, values: { serial: "H", client: linked.map((d) => hex(d._id)) } };
+    return { target, host, linked, h, docs: [...linked, h] };
+  }
+
+  test("display truncation: a long Mirror list is capped per cell with { shown, total } (authorized items only); sum and count use the COMPLETE resolution", async () => {
+    const w = listWorld();
+    const id = hex(w.h._id);
+    const out = await svc(w.docs).resolve(W.fakeCtx([w.host, w.target]), w.host, [id]);
+    const shown = out.values[id].notes;
+    assert.ok(Buffer.byteLength(JSON.stringify(shown)) <= LIMITS.listCellBytes);
+    assert.deepEqual(out.listTruncated[id].notes, { shown: shown.length, total: 100, shortened: false });
+    assert.ok(shown.length < 100);
+    assert.equal(out.values[id].total, 100, "the sum covers all 100 linked records, not the displayed ones");
+    assert.equal(out.values[id].n, 100, "the count too");
+    assert.deepEqual(out.counts[id].n, { linkedRecords: 100, nonEmptyValues: 100 });
+    assert.equal(out.incomplete, undefined, "a display cap is not incompleteness");
+  });
+
+  test("display truncation: an over-long item or name is shortened and marked (neutral 'more…' when nothing is left out); restricted readers get no marks", async () => {
+    const w = listWorld({ links: 2, noteChars: 5000, nameChars: 1000 });
+    const id = hex(w.h._id);
+    const out = await svc(w.docs).resolve(W.fakeCtx([w.host, w.target]), w.host, [id]);
+    assert.ok(out.values[id].notes.every((t) => t.length <= LIMITS.listItemChars + 1 && t.endsWith("…")));
+    assert.deepEqual(out.listTruncated[id].notes, { shown: 2, total: 2, shortened: true });
+    for (const d of w.linked) { const n = out.linked.client[hex(d._id)]; assert.equal(n.truncated, true); assert.equal(n.name.length, LIMITS.nameChars + 1); }
+    const hidden = await svc(w.docs).resolve(W.fakeCtx([w.host, w.target], { visible: (b) => b.name === "Orders" }), w.host, [id]);
+    assert.equal(hidden.listTruncated, undefined);
+    assert.deepEqual(hidden.linked, {});
+  });
+
+  test("display truncation UI: '+N more' from authorized counts, neutral 'more…' otherwise, CSV marks it; never an aggregate input", () => {
+    const view = read(SITE, "AppView.js"), model = read(SITE, "BoardModel.js"), ctl = read(SITE, "AppController.js");
+    assert.match(view, /\$\{more\?`\+\$\{more\} more`:"more…"\}/);
+    assert.match(model, /relatedListTruncated\(row,key\)/);
+    assert.match(ctl, /\[\+\$\{cut\.total-cut\.shown\} more\]/);
+    const src = read(SRC, "services", "related-service.js");
+    assert.match(src, /const value = RelatedService\.summarise\([^;]*;\s*out\.values\[rid\]\[key\] = Array\.isArray\(value\) && this\.brokenState \? RelatedService\.capList/, "the cap is applied after summarise");
+  });
+
+  test("Mirror columns can't be filtered, sorted, faceted or searched (server and, with Connect on, the browser)", () => {
+    const RF = require("../src/domain/record-filter");
+    const board = { columns: [{ key: "serial", type: "text" }, { key: "client", type: "connect", link: { boardId: "a".repeat(24) } }, { key: "m", type: "mirror", mirror: { via: "client", column: "x", show: "list" } }] };
+    assert.throws(() => RF.filterForBoard({ op: "and", rules: [{ key: "m", cmp: "contains", values: ["a"] }] }, board), /can't be filtered/);
+    assert.ok(!RF.orderByForBoard([{ key: "m", dir: "asc" }], board).some((o) => o.key === "m"), "the server never sorts by a Mirror");
+    assert.ok(!require("../src/services/search-service").SEARCHABLE_TYPES.has("mirror"));
+    assert.ok(!require("../src/services/record-search-index").SEARCHABLE_TYPES.has("mirror"));
+    const model = read(SITE, "BoardModel.js"), menu = read(SITE, "ColumnMenu.js"), view = read(SITE, "AppView.js"), ctl = read(SITE, "AppController.js");
+    assert.match(model, /mirrorQueryOff\(column\)\{return this\.connectOn===true&&column\?\.type==="mirror";\}/);
+    assert.match(menu, /this\.can\(c, "sort"\) && !model\.mirrorQueryOff\?\.\(c\)/);
+    assert.match(menu, /!this\.can\(c, "filter"\) \|\| model\.mirrorQueryOff\?\.\(c\)/);
+    assert.match(view, /model\.board\.columns\.filter\(c=>!model\.mirrorQueryOff\?\.\(c\)\)\.map\(c=>`<option/, "Sort dialog");
+    assert.match(view, /const cols=model\.board\.columns\.filter\(\(c\)=>c\.type!=="mirror"\)/, "view filter builder (no Mirror)");
+    assert.match(ctl, /Mirror columns can't be sorted/);
+    assert.match(ctl, /Mirror columns can't be filtered/);
+    assert.match(model, /get groupByColumns\(\)\{return this\.board\.columns\.filter\(\(c\)=>\["status","priority","owner","checkbox"\]/, "no group by / facets on Mirror");
   });
 
   test("no restricted count leaks: a reader who can't open the linked board gets no payload-limit mark and the same restricted answer, whatever the hidden data's size", async () => {

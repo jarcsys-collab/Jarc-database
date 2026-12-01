@@ -947,7 +947,7 @@ class AppController {
     if (action === "inline-add") { this.startInlineAdd(target); return; }
     if (action === "sort-column") { this.applySort(target.dataset.key,target.dataset.direction); return; }
     if (action === "clear-sort") { this.applySort("","desc"); return; }
-    if (action === "filter-column") { this.view.showColumnFilter(this.model,target.dataset.key); return; }
+    if (action === "filter-column") { if(this.model.mirrorQueryOff?.(this.model.board.columns.find((c)=>c.key===target.dataset.key))){this.view.toast("Mirror columns can't be filtered");return;} this.view.showColumnFilter(this.model,target.dataset.key); return; }
     if (action === "clear-column-filter") { this.model.columnFilter=null; this.view.closeOverlay(); this.update(); return; }
     if (action === "move-column-menu") { const moved=this.model.moveColumn(target.dataset.key,target.dataset.direction); this.view.closeOverlay(); this.update(); if(moved){this.view.toast("Column moved",true);this.root.querySelector(`[data-action="column-menu"][data-key="${CSS.escape(target.dataset.key)}"]`)?.focus();} return; }
     if (action === "show-column" || action === "show-all-columns") { const keys=action==="show-column"?[target.dataset.key]:this.model.board.columns.filter((c)=>!this.model.columnShown(c)).map((c)=>c.key); if(this.model.activeView)keys.forEach((key)=>this.model.setColumnVisible(key,true)); else this.model.updateColumnConfig(Object.fromEntries(keys.map((key)=>[key,{visible:true}]))); this.update(); this.view.showColumnManager(this.model); this.markPanel("columns"); this.view.toast(keys.length===1?"Column shown":`${keys.length} columns shown`,true); return; }
@@ -1495,6 +1495,8 @@ class AppController {
       if(access==="restricted")return this.csvCell(m.connectOn?"[unavailable]":"[restricted]");
       if(access==="broken"||access==="connect-broken")return this.csvCell("[linked board deleted]");
       let text=field.type==="connect"?m.valueText(field,row[field.key]):(()=>{const v=m.relatedCached?.(row)?.[field.key];return Array.isArray(v)?v.join(", "):v===null||v===undefined?"":String(v);})();
+      const cut=field.type==="mirror"?m.relatedListTruncated?.(row,field.key):null;
+      if(cut)text=`${text}${text?" ":""}${cut.total>cut.shown?`[+${cut.total-cut.shown} more]`:"[shortened]"}`;
       if(m.relatedPartial?.(row,field.key))text=`${text}${text?" ":""}[partial]`;
       return this.csvCell(text);
     }
@@ -2377,6 +2379,7 @@ class AppController {
   // Copies an identifier (never a secret); if the browser refuses, shows it so it can be copied by hand.
   async copyText(text,label){try{await navigator.clipboard.writeText(text);this.view.toast(`${label} copied`);}catch{this.view.showMessage(label,text);}}
   applySort(key,direction){
+    if(key&&this.model.mirrorQueryOff?.(this.model.board.columns.find((c)=>c.key===key))){this.view.toast("Mirror columns can't be sorted");return;}
     this.model.sortKey=key; this.model.sortDirection=direction||"desc";
     this.model.manualSort=key?false:Boolean(this.model.board.manualOrder);
     this.view.closeOverlay(); this.update();
