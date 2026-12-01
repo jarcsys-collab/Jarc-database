@@ -22,6 +22,9 @@ const MAX_BOARD_ENTRIES = 5000;
 const READ_CHUNK = 500; // = boards.findManyByIds bound
 const AUDIT_POLL_MS = 1000;
 const AUDIT_OVERLAP_MS = 10000;
+const AUDIT_PAGE = 500;
+const AUDIT_MAX_PAGES = 4; // per tick (2,000 entries); a larger backlog continues on the next tick
+const INITIAL_LOOKBACK_MS = 10 * 60 * 1000; // first read after start-up (tolerates this instance's clock running ahead)
 
 class BoardScope {
   constructor({ boards, ttlMs = BOARD_TTL_MS, now = () => Date.now() }) {
@@ -84,16 +87,17 @@ class BoardScope {
 }
 
 class AccountWatch {
-  constructor({ audit, onUsers, logger = console, pollMs = AUDIT_POLL_MS, overlapMs = AUDIT_OVERLAP_MS, now = () => Date.now() }) {
-    Object.assign(this, { audit, onUsers, logger, pollMs, overlapMs, now });
+  constructor({ audit, onUsers, logger = console, pollMs = AUDIT_POLL_MS, overlapMs = AUDIT_OVERLAP_MS, pageSize = AUDIT_PAGE, maxPages = AUDIT_MAX_PAGES, now = () => Date.now() }) {
+    Object.assign(this, { audit, onUsers, logger, pollMs, overlapMs, pageSize, maxPages, now });
     this.timer = null; this.cursor = null; this.seen = new Map(); this.polling = false; this.users = 0;
+    this.resume = null; this.floor = null; this.pages = 0;
   }
 
   // Started when the first connection opens on this instance, stopped when the last one closes.
   retain() {
     this.users += 1;
     if (this.timer || !this.audit || typeof this.audit.listChangesSince !== "function") return;
-    this.cursor = this.now();
+    this.cursor = this.now() - INITIAL_LOOKBACK_MS + this.overlapMs; this.resume = null; this.seen.clear();
     this.timer = setInterval(() => this.poll(), this.pollMs); this.timer.unref?.();
   }
   release() {
@@ -101,22 +105,41 @@ class AccountWatch {
     if (!this.users && this.timer) { clearInterval(this.timer); this.timer = null; this.seen.clear(); }
   }
 
+  // V-1 (review of f70c00b): pages through EVERY entry from the scan floor on, keyset (at, _id), at most pageSize × maxPages per
+  // tick; a backlog larger than that is continued on the next tick from where it stopped (resume), never skipped.
+  // V-2 (clock skew): the cursor is the newest `at` read (the WRITERS' clocks), capped by this instance's clock (a writer whose clock
+  // runs ahead can't push it past entries still to come), and starts INITIAL_LOOKBACK_MS back. So this instance's own clock skew
+  // doesn't matter; only skew BETWEEN writers beyond the overlap (10 s) can still miss an entry (the 30 s session check then).
   async poll() {
     if (this.polling) return;
     this.polling = true;
     try {
       const now = this.now();
-      const rows = await this.audit.listChangesSince(new Date(this.cursor - this.overlapMs));
+      if (!this.resume) this.floor = new Date(this.cursor - this.overlapMs);
+      let after = this.resume, complete = false, newest = -Infinity;
       const users = new Set();
-      for (const r of rows) {
-        const id = r._id.toHexString();
-        if (this.seen.has(id)) continue;
-        const at = r.at instanceof Date ? r.at.getTime() : now;
-        this.seen.set(id, at);
-        if (r.targetUserId && typeof r.targetUserId.toHexString === "function") users.add(r.targetUserId.toHexString());
+      for (let page = 0; page < this.maxPages; page += 1) {
+        const rows = await this.audit.listChangesSince(this.floor, { limit: this.pageSize, after });
+        for (const r of rows) {
+          const id = r._id.toHexString();
+          const at = r.at instanceof Date ? r.at.getTime() : now;
+          newest = Math.max(newest, at);
+          if (this.seen.has(id)) continue;
+          this.seen.set(id, at);
+          if (r.targetUserId && typeof r.targetUserId.toHexString === "function") users.add(r.targetUserId.toHexString());
+        }
+        if (rows.length < this.pageSize) { complete = true; break; }
+        const last = rows[rows.length - 1];
+        after = { at: last.at, id: last._id };
       }
-      this.cursor = now;
-      for (const [id, at] of this.seen) if (at < now - this.overlapMs * 3) this.seen.delete(id);
+      this.pages += 1;
+      if (complete) {
+        this.resume = null;
+        if (newest > -Infinity) this.cursor = Math.min(Math.max(this.cursor, newest), now);
+        // Entries below the next floor are never read again, so they needn't be remembered.
+        const floor = this.cursor - this.overlapMs;
+        for (const [id, at] of this.seen) if (at < floor) this.seen.delete(id);
+      } else this.resume = after;
       if (users.size) await this.onUsers([...users]);
     } catch (error) {
       this.logger?.error?.(`[events] account change feed could not be read: ${error?.name || "Error"}`);

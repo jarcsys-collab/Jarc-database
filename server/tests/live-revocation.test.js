@@ -224,3 +224,57 @@ describe("live-auth-fix: residual window at the production poll rate (1 s), meas
     await s.close();
   });
 });
+
+// V-1 / V-2 (review of f70c00b): the account change feed pages through every entry (no loss above 500 per window) and its
+// cursor doesn't depend on this instance's clock. Unit level: the real AccountAuditRepository on the fake database.
+describe("live-auth-fix: AccountWatch reads every account change (V-1) and tolerates this instance's clock skew (V-2)", () => {
+  const { FakeMongoClient } = require("./support/fake-mongo");
+  const { AccountAuditRepository } = require("../src/repositories/mongo/account-audit-repository");
+  const { AccountWatch } = require("../src/realtime/live-authz");
+  const fresh = () => new AccountAuditRepository(new FakeMongoClient().db("jarc_database"));
+  const bulk = async (repo, n, at) => { const users = []; for (let i = 0; i < n; i += 1) { const u = new ObjectId(); users.push(u.toHexString()); await repo.append({ action: "employee.access.suspended", targetUserId: u, changes: [], at }); } return users; };
+  const watcher = (repo, opts = {}) => { const got = []; const w = new AccountWatch({ audit: repo, onUsers: async (ids) => { got.push(...ids); }, logger: { error() {} }, ...opts }); w.cursor = Date.now() - 60000; return { w, got }; };
+
+  test("V-1: 1,300 changes with the SAME timestamp, 500 per page, 1 page per tick → all 1,300 people re-checked over 3 ticks, each once", async () => {
+    const repo = fresh(); const at = new Date();
+    const users = await bulk(repo, 1300, at);
+    const { w, got } = watcher(repo, { pageSize: 500, maxPages: 1 });
+    await w.poll(); assert.equal(got.length, 500); assert.ok(w.resume, "the backlog continues on the next tick");
+    await w.poll(); await w.poll();
+    assert.equal(w.resume, null, "complete");
+    assert.equal(got.length, 1300); assert.equal(new Set(got).size, 1300);
+    assert.ok(users.every((u) => got.includes(u)), "no change skipped (the last revocation included)");
+    await w.poll(); assert.equal(got.length, 1300, "nothing is re-checked twice");
+  });
+
+  test("V-1: default bounds (500 × 4 per tick): 2,600 changes within 10 s → all re-checked; a change during the backlog too", async () => {
+    const repo = fresh();
+    const users = await bulk(repo, 2600, new Date());
+    const { w, got } = watcher(repo);
+    await w.poll(); assert.equal(got.length, 2000);
+    const late = await bulk(repo, 1, new Date());
+    await w.poll(); await w.poll();
+    assert.ok([...users, ...late].every((u) => got.includes(u)));
+    assert.equal(got.length, 2601);
+  });
+
+  // Not covered (documented in doc 56, V-2): this instance ahead AND another writer far ahead at the same time, or a writer behind
+  // the others by more than the 10 s overlap; those fall back to the 30 s session check.
+  test("V-2: this instance's clock 5 minutes ahead or behind still sees new changes; with a correct clock, a writer 1 h ahead can't push the cursor past later entries", async () => {
+    for (const skew of [5 * 60000, -5 * 60000, 0]) {
+      const repo = fresh();
+      const got = []; const w = new AccountWatch({ audit: repo, onUsers: async (ids) => { got.push(...ids); }, logger: { error() {} }, now: () => Date.now() + skew });
+      w.retain(); clearInterval(w.timer); // start as in production (initial look-back), poll by hand
+      await w.poll();
+      const [a] = await bulk(repo, 1, new Date()); // written with the writer's (true) clock
+      await w.poll();
+      assert.ok(got.includes(a), `skew ${skew}: seen`);
+      if (skew > 0) continue; // the combination case (see above)
+      const [ahead] = await bulk(repo, 1, new Date(Date.now() + 3600000));
+      await w.poll();
+      const [b] = await bulk(repo, 1, new Date());
+      await w.poll();
+      assert.ok(got.includes(ahead) && got.includes(b), `skew ${skew}: an entry after a far-ahead writer is still seen`);
+    }
+  });
+});
