@@ -14,7 +14,13 @@
 //      exports MEMBERS_ONLY_ENFORCEMENT = "MO<n>", members-only-check.js defines and exports the self-check, AND server.js
 //      awaits assertMembersOnlyEnforced(app, config) at start-up. Missing any of them = no enforcement (generation 0). Once
 //      release-boundary.json records the MO1 commit (boundaryCommit), the commit must also contain it (git ancestry).
-//   3. decision: nothing listed -> OK (any build). Listed + generation >= boundary -> OK. Listed + below -> REFUSE.
+//   3. decision, in this order (review 54 I-2, owner decision 6):
+//      a. STRICTER RULE, whatever production lists (even nothing, even unknown): a commit on the denylist (release-boundary.json
+//         deniedCommits) or a PARTIAL members-only build (it declares MEMBERS_ONLY_ENFORCEMENT but lacks the workspace metadata
+//         privacy capability: generation 0 although declared, e.g. the undeployed a58c429) -> REFUSE (exit 1). Such a build would
+//         enforce membership once listed later, yet name listed workspaces to Employee Management administrators.
+//      b. MANDATORY ROLLBACK FLOOR while production lists something: generation >= boundary -> OK, below -> REFUSE (exit 1).
+//      c. Nothing listed -> OK (any build without enforcement, e.g. 197f2d9). Unknown production state -> REFUSE (exit 2).
 //   The boundary ("MO1") and the boundary commit come from the committed server/scripts/release-boundary.json, never from a
 //   Railway variable; --boundary can only raise it.
 //
@@ -119,7 +125,10 @@ function loadBoundary(read = () => require("fs").readFileSync(require("path").jo
   const boundary = generationOf(data?.boundary);
   const boundaryCommit = data?.boundaryCommit ?? null;
   if (!boundary || (boundaryCommit !== null && !/^[0-9a-f]{7,40}$/.test(String(boundaryCommit)))) throw new Error("server/scripts/release-boundary.json is invalid.");
-  return { boundary, boundaryCommit };
+  // deniedCommits (optional): [{ commit: "<40-hex>", reason }] never deployable (rule 3a). Anything malformed fails closed.
+  const list = data?.deniedCommits ?? [];
+  if (!Array.isArray(list) || list.some((d) => !d || typeof d.commit !== "string" || !/^[0-9a-f]{40}$/.test(d.commit))) throw new Error("server/scripts/release-boundary.json is invalid.");
+  return { boundary, boundaryCommit, denied: list.map((d) => d.commit) };
 }
 
 // Whether production lists anything: true | false | null (unknown). Never returns or prints the value.
@@ -133,8 +142,21 @@ function productionListed({ service = "jarc-database", environment = "production
   return typeof value === "string" ? value.trim() !== "" : value === undefined || value === null ? false : null;
 }
 
-// Pure decision. listed: true | false | null; generation: number (0 = none); boundary: number.
-function decide({ listed, generation, boundary = 1 }) {
+// Whether a commit's access.js DECLARES the release marker in code (comments stripped), whatever else it has. With generation 0
+// this is a partial members-only build (see the header, rule 3a).
+function declaresEnforcement(commit, { git = defaultGit } = {}) {
+  if (!/^[0-9A-Za-z][0-9A-Za-z._/-]{0,199}$/.test(String(commit || ""))) throw new Error("Not a commit reference.");
+  let access;
+  try { access = git(["show", `${commit}:server/src/auth/access.js`]); } catch { return false; }
+  return /(?:^|[\s;])const\s+MEMBERS_ONLY_ENFORCEMENT\s*=\s*"MO[1-9]\d{0,3}"\s*;/.test(stripComments(access));
+}
+// The full hash of a commit reference, or null when git can't resolve it.
+function fullHash(commit, { git = defaultGit } = {}) { try { const h = String(git(["rev-parse", "--verify", `${commit}^{commit}`])).trim().toLowerCase(); return /^[0-9a-f]{40}$/.test(h) ? h : null; } catch { return null; } }
+
+// Pure decision. listed: true | false | null; generation: number (0 = none); boundary: number; partial / denied: rule 3a.
+function decide({ listed, generation, boundary = 1, partial = false, denied = false }) {
+  if (denied) return { ok: false, code: "DENIED_COMMIT", message: "REFUSED whatever production lists: this commit is on the denylist in server/scripts/release-boundary.json (deniedCommits). Deploy a reviewed build >= the boundary." };
+  if (partial) return { ok: false, code: "PARTIAL_MEMBERS_ONLY", message: `REFUSED whatever production lists: this build declares members-only enforcement but lacks the workspace metadata privacy filter and its start-up check, so once ${VARIABLE} is set it would name members-only workspaces to Employee Management administrators. Deploy a build >= MO${boundary} with metadata privacy.` };
   if (listed === false) return { ok: true, code: "NOTHING_LISTED", message: `Production lists no members-only workspace: any build may be deployed${generation >= boundary ? "" : " (this one is below the members-only boundary: list nothing until a build >= the boundary is live)"}.` };
   if (listed === null) return { ok: false, code: "UNKNOWN_PRODUCTION_STATE", message: `Couldn't read whether production sets ${VARIABLE} (Railway CLI missing, not logged in or not linked). Refusing (fail closed). Check in Railway, then re-run with --listed=no or --listed=yes.` };
   if (generation >= boundary) return { ok: true, code: "AT_OR_ABOVE_BOUNDARY", message: `Production lists members-only workspaces; this build enforces them (MO${generation} >= MO${boundary}).` };
@@ -198,8 +220,14 @@ function run(argv, { git = defaultGit, exec = defaultRailway, stdin = "", log = 
   let code = 0;
   for (const commit of commits) {
     let generation;
-    try { generation = commitGeneration(commit, { git, boundaryCommit: file.boundaryCommit }); } catch (error) { log(`release-preflight: ${error.message}`); return 2; }
-    const d = decide({ listed, generation, boundary: opts.boundary });
+    let partial = false, denied = false;
+    try {
+      generation = commitGeneration(commit, { git, boundaryCommit: file.boundaryCommit });
+      partial = generation === 0 && declaresEnforcement(commit, { git });
+      const hash = file.denied.length ? fullHash(commit, { git }) : null;
+      denied = Boolean(hash && file.denied.includes(hash));
+    } catch (error) { log(`release-preflight: ${error.message}`); return 2; }
+    const d = decide({ listed, generation, boundary: opts.boundary, partial, denied });
     log(`release-preflight ${String(commit).slice(0, 12)}: ${d.code}. ${d.message}`);
     if (!d.ok) code = Math.max(code, d.code === "UNKNOWN_PRODUCTION_STATE" ? 2 : 1);
   }
@@ -216,4 +244,4 @@ if (require.main === module) {
   } else process.exitCode = run(argv);
 }
 
-module.exports = { run, decide, commitGeneration, productionListed, deployUpdates, parseArgs, generationOf, defaultRailway, stripComments, loadBoundary, VARIABLE, DEPLOY_BRANCH };
+module.exports = { run, decide, commitGeneration, declaresEnforcement, fullHash,productionListed, deployUpdates, parseArgs, generationOf, defaultRailway, stripComments, loadBoundary, VARIABLE, DEPLOY_BRANCH };

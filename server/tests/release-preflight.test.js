@@ -155,6 +155,29 @@ describe("release preflight: the commit check ignores comments and strings; comm
     assert.equal(gen({ check: (s) => s.replace(/async function assertMembersOnlyEnforced\(/, "/* async function assertMembersOnlyEnforced( */ async function unused(") }), 0, "assertion definition commented out");
   });
 
+  // Review 54 I-2 / owner decision 6: the mandatory floor applies only while production lists something; the STRICTER rule
+  // (partial members-only builds and the denylist) applies whatever production lists, even nothing or unknown.
+  test("partial MO1 and denied commits are refused whatever production lists; 197f2d9 only while something is listed", () => {
+    const lines = [];
+    const at = (listed, commit, exec) => { lines.length = 0; return run(["--commit", commit, ...(listed ? [`--listed=${listed}`] : [])], { git, log: (l) => lines.push(l), ...(exec ? { exec } : {}) }); };
+    const failing = () => { throw new Error("no railway"); };
+    assert.equal(at("no", "a58c429"), 1); assert.match(lines.join(" "), /DENIED_COMMIT/);
+    assert.equal(at("yes", "a58c429"), 1); assert.match(lines.join(" "), /DENIED_COMMIT/);
+    assert.equal(at(null, "a58c429", failing), 1, "unknown production state: still refused, exit 1");
+    assert.equal(at("no", R6), 0); assert.match(lines.join(" "), /NOTHING_LISTED/);
+    assert.equal(at("yes", R6), 1); assert.match(lines.join(" "), /BELOW_BOUNDARY.*has no members-only enforcement/);
+    assert.equal(at("no", "HEAD"), 0);
+    assert.equal(at("yes", "HEAD"), 0);
+    // Without the denylist, the capability rule alone refuses a58c429 (and any other partial build) whatever is listed.
+    const noDeny = { readBoundary: () => '{"boundary":"MO1","boundaryCommit":null}' };
+    lines.length = 0;
+    assert.equal(run(["--commit", "a58c429", "--listed=no"], { git, log: (l) => lines.push(l), ...noDeny }), 1);
+    assert.match(lines.join(" "), /PARTIAL_MEMBERS_ONLY/);
+    assert.doesNotMatch(lines.join(" "), /has no members-only enforcement/, "the message no longer misdescribes a58c429");
+    const partial = (args) => (args[0] === "show" && args[1].endsWith("server/src/auth/access.js") ? git(args).replace("async hiddenWorkspaceIds(", "async unusedHidden(") : git(args));
+    assert.equal(run(["--commit", "HEAD", "--listed=no"], { git: partial, log: () => {}, ...noDeny }), 1, "a build without the filter is partial");
+  });
+
   test("MO1 includes workspace metadata privacy: without the central filter or its self-check the build is below the boundary", () => {
     assert.equal(gen({ access: (s) => s.replace("async hiddenWorkspaceIds(", "async unusedHidden(") }), 0, "no central filter");
     assert.equal(gen({ check: (s) => s.split('"METADATA_OPEN"').join('/* "METADATA_OPEN" */ "X"') }), 0, "self-check 4 removed");
@@ -184,7 +207,8 @@ describe("release preflight: the commit check ignores comments and strings; comm
   });
 
   test("the committed file sets the boundary; a missing or invalid file fails closed; --boundary only raises it", () => {
-    assert.deepEqual(loadBoundary(), { boundary: 1, boundaryCommit: null });
+    assert.deepEqual(loadBoundary(), { boundary: 1, boundaryCommit: null, denied: ["a58c4293aaacd1eb09f57560f90e63f2eae27cd2"] });
+    assert.throws(() => loadBoundary(() => '{"boundary":"MO1","boundaryCommit":null,"deniedCommits":[{"commit":"a58c429"}]}'), /invalid/, "a short hash on the denylist fails closed");
     const quiet = { git, log: () => {}, exec: railwayWith({ [VARIABLE]: SECRET_LIST }) };
     assert.equal(run(["--commit", "HEAD"], { ...quiet, readBoundary: () => { throw new Error("missing"); } }), 2);
     assert.equal(run(["--commit", "HEAD"], { ...quiet, readBoundary: () => '{"boundary":"M1"}' }), 2);
