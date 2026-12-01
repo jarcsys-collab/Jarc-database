@@ -353,7 +353,8 @@ class ApiTokenService {
     return {
       id: hex(doc._id), name: doc.name, description: doc.description || "", prefix: displayPrefix(doc.publicId), status, canRotate, mine, scopes: [...doc.scopes],
       owner: { id: hex(doc.ownerUserId), name: named.get(hex(doc.ownerUserId)) ?? null },
-      workspace: first === null ? null : { id: hex(first), name: workspaceName(first) },
+      // (review nit: always the { id, name } shape, as before, also for a key without workspaceId.)
+      workspace: { id: first === null ? null : hex(first), name: first === null ? null : workspaceName(first) },
       workspaces: spaces.filter((w) => !hides(hex(w))).map((w) => ({ id: hex(w), name: workspaceName(w), available: canRead.has(hex(w)), boardCount: counts.get(hex(w)) })),
       boards,
       createdAt: iso(doc.createdAt), expiresAt: iso(doc.expiresAt), lastUsedAt: iso(doc.lastUsedAt), revokedAt: iso(doc.revokedAt), requestCount: doc.requestCount || 0,
