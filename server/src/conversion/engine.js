@@ -75,7 +75,11 @@ const DEFAULTS = Object.freeze({
   // Contention: a batch transaction runs at most batchAttempts times per step (halving the batch after each abort, backoff
   // retryBaseMs·2^n with jitter), then the step ends and the batch is re-queued after requeueBaseMs·2^n (≤ requeueMaxMs).
   batchAttempts: 4, retryBaseMs: 20, requeueBaseMs: 200, requeueMaxMs: 5000,
-  undoWindowMs: 7 * DAY, backupTtlMs: 30 * DAY, staleMs: 7 * DAY, rollbackAfterMs: 14 * DAY, maxConflictIds: 100
+  undoWindowMs: 7 * DAY, backupTtlMs: 30 * DAY, staleMs: 7 * DAY, rollbackAfterMs: 14 * DAY, maxConflictIds: 100,
+  // Recovery (review 34 M4): each run reads the boards of active / recently changed jobs (≤ recoveryJobBoards), plus ONE page
+  // (≤ recoverySweepPage boards, by _id) of a full sweep of the boards that is started at most every recoveryFullSweepMs and
+  // continued page by page on the following runs. So a run never reads every board, and every board is still looked at.
+  recoveryJobBoards: 500, recoverySweepPage: 500, recoveryFullSweepMs: 10 * 60000, recoveryRecentMs: DAY
 });
 // Convert jobs in these states pause at the next step (= batch boundary) while the kill switch is off. Undo jobs and
 // cancelling keep running: recovery never depends on the switch.
@@ -745,8 +749,19 @@ class ConversionEngine {
   }
 
   async recoverNow() {
-    const repaired = [], released = [];
-    const boards = await this.boards.find({ columnMeta: { $exists: true } }, { projection: { _id: 1, columnMeta: 1 } }).toArray();
+    const repaired = [], released = [], o = this.options, nowMs = this.now().getTime();
+    // Bounded (review 34 M4): the boards of active or recently changed jobs, then one page of the rolling full sweep.
+    const sweep = (this.recoverySweep ??= { after: null, lastFullAt: -Infinity, pages: 0 });
+    const jobBoards = await this.jobs.find({ $or: [{ active: true }, { updatedAt: { $gte: new Date(nowMs - o.recoveryRecentMs) } }] }, { projection: { boardId: 1 }, limit: o.recoveryJobBoards }).toArray();
+    const ids = [...new Map(jobBoards.map((j) => [String(j.boardId), j.boardId])).values()];
+    const boards = ids.length ? await this.boards.find({ _id: { $in: ids } }, { projection: { _id: 1, columnMeta: 1 } }).toArray() : [];
+    if (sweep.after !== null || nowMs - sweep.lastFullAt >= o.recoveryFullSweepMs) {
+      const page = await this.boards.find({ columnMeta: { $exists: true }, ...(sweep.after ? { _id: { $gt: sweep.after } } : {}) }, { projection: { _id: 1, columnMeta: 1 }, sort: { _id: 1 }, limit: o.recoverySweepPage }).toArray();
+      sweep.pages += 1;
+      if (page.length < o.recoverySweepPage) { sweep.after = null; sweep.lastFullAt = nowMs; } else sweep.after = page.at(-1)._id;
+      const seen = new Set(boards.map((b) => String(b._id)));
+      for (const b of page) if (!seen.has(String(b._id))) boards.push(b);
+    }
     for (const b of boards) {
       for (const [key, meta] of Object.entries(b.columnMeta || {})) {
         const lock = meta?.lock;
