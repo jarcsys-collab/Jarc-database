@@ -172,6 +172,10 @@ const RECORD_SORTS = Object.freeze({ position: "position", createdAt: "createdAt
 // maxFilteredLimit: lists with filter, orderBy, q or group, whose sorting and matching cost grows with the page.
 const PAGE = Object.freeze({ defaultLimit: 50, maxLimit: 1000, maxFilteredLimit: 200, maxIds: 100 });
 
+// A filter applied to a list, a count or Quick counts: values longer than a saved filter's 500 characters are matched exactly
+// (an older view's long status / person setting), bounded by the parameter's 6,000 characters (domain/record-filter.js).
+const APPLIED = Object.freeze({ valueMax: recordFilter.QUERY_VALUE_MAX });
+
 // ?filter= and ?orderBy= (JSON, see domain/record-filter.js). Null when neither is given: the list works as it always has.
 function parseJsonParam(raw, label) {
   const text = queryString(raw, label);
@@ -191,8 +195,8 @@ function filteredQuery(query, board) {
   const rawFilter = parseJsonParam(query.filter, "filter"), rawOrder = parseJsonParam(query.orderBy, "orderBy"), rawAlso = parseJsonParam(query.also, "also"), q = searchText(query);
   if (rawFilter === undefined && rawOrder === undefined && rawAlso === undefined && q === null && query.group === undefined) return null;
   return {
-    filter: rawFilter === undefined ? null : recordFilter.filterForBoard(rawFilter, board),
-    also: rawAlso === undefined ? null : recordFilter.filterForBoard(rawAlso, board),
+    filter: rawFilter === undefined ? null : recordFilter.filterForBoard(rawFilter, board, APPLIED),
+    also: rawAlso === undefined ? null : recordFilter.filterForBoard(rawAlso, board, APPLIED),
     q,
     orderBy: rawOrder === undefined ? [{ key: "position", dir: "asc", path: "position" }] : recordFilter.orderByForBoard(rawOrder, board)
   };
@@ -203,7 +207,7 @@ function recordCountQuery(query, board) {
   const rawFilter = parseJsonParam(query.filter, "filter"), rawAlso = parseJsonParam(query.also, "also"), q = searchText(query);
   const archived = queryString(query.archived, "archived");
   if (archived !== undefined && !["true", "false"].includes(archived)) fail("archived must be true or false.");
-  return { filter: rawFilter === undefined ? null : recordFilter.filterForBoard(rawFilter, board), also: rawAlso === undefined ? null : recordFilter.filterForBoard(rawAlso, board), q, archived: archived === "true" };
+  return { filter: rawFilter === undefined ? null : recordFilter.filterForBoard(rawFilter, board, APPLIED), also: rawAlso === undefined ? null : recordFilter.filterForBoard(rawAlso, board, APPLIED), q, archived: archived === "true" };
 }
 
 // GET /boards/:id/records/facets (domain/record-facets.js): the count query's conditions plus keys, search and limit.

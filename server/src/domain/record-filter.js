@@ -53,15 +53,21 @@ const META_FILTERS = new Set(["updatedAt", RECORD_ID_KEY]);
 const MAX = Object.freeze({ rules: 25, groups: 10, depth: 3, values: 100, value: 500, orderBy: 4, text: 6000, days: 3650 });
 const isPlain = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
 const escapeRegex = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+// Value length (release prep, owner decision): a SAVED filter (board-schema.js viewState) keeps MAX.value (500), as every
+// release has, so nothing saved now is unreadable by an older one. A filter APPLIED to a list, a count or Quick counts
+// (validation/resources.js) may hold longer values, matched exactly: an older view's status / person setting (stored as text of
+// up to 1,000 characters, sent as an `in` condition) keeps working on large boards. Its bound is the whole parameter's
+// 6,000 characters (MAX.text, checked before parsing), so no value can be longer than that.
+const QUERY_VALUE_MAX = MAX.text;
 
-function cleanRule(rule, where) {
+function cleanRule(rule, where, valueMax = MAX.value) {
   if (!isPlain(rule)) fail(`${where} must be an object.`);
   for (const k of Object.keys(rule)) if (!["key", "cmp", "values"].includes(k)) fail(`${where} has an unknown field.`);
   if (!isSafeKey(rule.key)) fail(`${where} names an invalid column.`);
   if (!CMPS.includes(rule.cmp)) fail(`${where} has an unknown comparison.`);
   if (NO_VALUES.has(rule.cmp)) return { key: rule.key, cmp: rule.cmp };
   if (!Array.isArray(rule.values) || !rule.values.length || rule.values.length > MAX.values) fail(`${where} needs 1 to ${MAX.values} values.`);
-  if (rule.values.some((v) => typeof v !== "string" || v.length > MAX.value)) fail(`${where} has a value that isn't text or is too long.`);
+  if (rule.values.some((v) => typeof v !== "string" || v.length > valueMax)) fail(`${where} has a value that isn't text or is too long.`);
   if (rule.cmp === "between" && rule.values.length !== 2) fail(`${where} needs a from and a to.`);
   if (NUMERIC.has(rule.cmp) && rule.values.slice(0, rule.cmp === "between" ? 2 : 1).some((v) => v.trim() === "" || !Number.isFinite(Number(v)))) fail(`${where} needs a number.`);
   if (rule.cmp === "datePreset") {
@@ -74,7 +80,7 @@ function cleanRule(rule, where) {
 }
 
 // The stored shape, without looking at any board: a saved view can outlive a column.
-function cleanFilter(raw) {
+function cleanFilter(raw, { valueMax = MAX.value } = {}) {
   let groups = 0, total = 0;
   const op = (v) => { if (v !== "and" && v !== "or") fail('A filter\x27s op must be "and" or "or".'); return v; };
   const node = (n, depth, where) => {
@@ -85,7 +91,7 @@ function cleanFilter(raw) {
     if (!Array.isArray(kids)) fail(`${where}'s groups must be a list.`);
     if (kids.length && depth >= MAX.depth) fail(`Groups can be nested at most ${MAX.depth} levels deep.`);
     groups += kids.length; if (groups > MAX.groups) fail(`A filter can have at most ${MAX.groups} groups.`);
-    const clean = { op: op(n.op), rules: list.map((r, i) => cleanRule(r, `Condition ${i + 1}`)) };
+    const clean = { op: op(n.op), rules: list.map((r, i) => cleanRule(r, `Condition ${i + 1}`, valueMax)) };
     total += clean.rules.length; if (total > MAX.rules) fail(`A filter can have at most ${MAX.rules} conditions.`);
     const cleanKids = kids.map((g) => node(g, depth + 1, "A filter group"));
     if (cleanKids.length) clean.groups = cleanKids;
@@ -110,8 +116,9 @@ function cleanOrderBy(raw, { pinnedFirst = false } = {}) {
 
 const rulesIn = (filter) => [...(filter.rules || []), ...(filter.groups || []).flatMap(rulesIn)];
 // Against a board: every column must exist, and each comparison must suit the column's type (checkRuleType).
-function filterForBoard(raw, board) {
-  const filter = cleanFilter(raw), byKey = new Map(board.columns.map((c) => [c.key, c]));
+// valueMax: QUERY_VALUE_MAX for a filter applied to a request (validation/resources.js); the stored limit otherwise.
+function filterForBoard(raw, board, { valueMax = MAX.value } = {}) {
+  const filter = cleanFilter(raw, { valueMax }), byKey = new Map(board.columns.map((c) => [c.key, c]));
   for (const r of rulesIn(filter)) {
     if (r.key === RECORD_ID_KEY && !byKey.has(r.key)) { if (r.cmp !== "in" || !r.values.every((v) => OBJECT_ID.test(v))) fail("A Record ID filter needs exact record IDs (24 hexadecimal characters)."); continue; }
     if (META_FILTERS.has(r.key) && !byKey.has(r.key)) { if (r.cmp !== "onOrAfter" || Number.isNaN(Date.parse(r.values?.[0]))) fail("updatedAt can only be filtered from a date."); continue; } const c = byKey.get(r.key); if (!c) fail(`The filter names a column this board doesn't have (${r.key.slice(0, 40)}).`); checkRuleType(r, c); }
@@ -345,4 +352,4 @@ function decodeCursor(text, orderBy) {
 // Sorting by a column: numbers kept as text order numerically, as people expect, and comparisons stay case-sensitive.
 const COLLATION = Object.freeze({ locale: "en", numericOrdering: true });
 
-module.exports = { TIME_ZONE, ME, PRESETS, dayIn, addDays, presetRange, resolveFilter, RECORD_ID_KEY, columnSortStages, SORT_FIELD, cleanFilter, cleanOrderBy, filterForBoard, refuseRestricted, orderByForBoard, filterQuery, afterQuery, encodeCursor, decodeCursor, rulesIn, escapeRegex, COLLATION, CMPS, MAX };
+module.exports = { QUERY_VALUE_MAX, TIME_ZONE, ME, PRESETS, dayIn, addDays, presetRange, resolveFilter, RECORD_ID_KEY, columnSortStages, SORT_FIELD, cleanFilter, cleanOrderBy, filterForBoard, refuseRestricted, orderByForBoard, filterQuery, afterQuery, encodeCursor, decodeCursor, rulesIn, escapeRegex, COLLATION, CMPS, MAX };

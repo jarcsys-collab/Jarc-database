@@ -85,6 +85,9 @@
     const column = columnOf(model, key);
     if (!column) return "This column no longer exists.";
     if (model.quickEditable === false) return "These conditions match any of them, so they can only be changed in Advanced filters.";
+    // An older view's status / person setting longer than a condition can hold (500 characters) stays a setting of its own and
+    // still applies exactly; choosing here would replace it, so it is never dropped silently: clear it first.
+    if (model.constructor.longLegacy?.(model, column)) return "This view has a saved condition on this column that is too long to show here. Use Clear filters first if you want to replace it.";
     const f = model.viewFilter, rules = [...(f?.rules || [])], groups = [...(f?.groups || [])], part = selectionPart(model, key), next = partFor(column, values);
     if (part?.at.kind === "rule") rules.splice(part.at.index, 1); else if (part?.at.kind === "group") groups.splice(part.at.index, 1);
     if (next?.rule) { if (part?.at.kind === "rule") rules.splice(part.at.index, 0, next.rule); else rules.push(next.rule); }

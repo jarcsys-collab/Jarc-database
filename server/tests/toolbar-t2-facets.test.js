@@ -250,7 +250,8 @@ describe("T2 facets API (fake MongoDB)", () => {
   // Release prep (doc 11): a shortened value can never change what a filter means. Two long values sharing their first 500
   // characters stay two entries (own hash, own count); a cell that IS those 500 characters is a third, choosable entry; a condition
   // is at most 500 characters and matches exactly (never a beginning); a longer one is refused, never cut; Blank is unaffected;
-  // a saved view's condition still applies exactly.
+  // a saved view's condition still applies exactly. (Owner decision, release prep: a SAVED filter keeps 500 characters per value,
+  // as every release has; an APPLIED one — list, count, Quick counts — takes longer values exactly, see the next test.)
   test("long values: same 500-character beginning → separate entries and counts; conditions stay exact; Blank unaffected; saved views exact", async () => {
     const P = w.people, head = "k".repeat(500), memo = (n) => ({ key: "memo", cmp: "in", values: [n] });
     const made = (await w.as(P.owner, "POST", `/api/v1/workspaces/${w.ws.id}/boards`, { name: "Same beginning", columns: [{ key: "serial", label: "Item", type: "text", required: true }, { key: "memo", label: "Memo", type: "text" }] })).body.board;
@@ -271,9 +272,9 @@ describe("T2 facets API (fake MongoDB)", () => {
     assert.equal(await count({ op: "and", rules: [{ key: "memo", cmp: "notIn", values: [head] }] }), 5);
     assert.equal(await count({ op: "and", rules: [{ key: "memo", cmp: "contains", values: ["kkkk"] }] }), 4, "contains finds the long ones");
     assert.equal(await count({ op: "and", rules: [memo("")] }), 2, "Blank"); assert.equal(await count({ op: "and", rules: [{ key: "memo", cmp: "notIn", values: [""] }] }), 4, "not Blank");
-    // A longer condition is refused (400), never shortened to its beginning.
-    const tooLong = await w.as(P.owner, "GET", `/api/v1/boards/${made.id}/records/count?${new URLSearchParams({ filter: JSON.stringify({ op: "and", rules: [memo(`${head}-alpha`)] }) })}`);
-    assert.equal(tooLong.status, 400);
+    // An APPLIED condition longer than 500 characters (an older view's long setting) matches exactly, never by its beginning.
+    const longCount = await w.as(P.owner, "GET", `/api/v1/boards/${made.id}/records/count?${new URLSearchParams({ filter: JSON.stringify({ op: "and", rules: [memo(`${head}-alpha`)] }) })}`);
+    assert.equal(longCount.status, 200); assert.equal(longCount.body.total, 2, "exactly the two -alpha records");
     const board = (await w.as(P.owner, "GET", `/api/v1/boards/${made.id}`)).body.board;
     const refused = await w.as(P.owner, "PATCH", `/api/v1/boards/${made.id}`, { expectedVersion: board.version, savedViews: [{ name: "Too long", state: { view: "table", filter: { op: "and", rules: [memo(`${head}-beta`)] } } }] });
     assert.equal(refused.status, 400, "a saved condition is never cut to 500 characters");
@@ -289,6 +290,45 @@ describe("T2 facets API (fake MongoDB)", () => {
     // Searching within the values keeps the long ones apart too.
     const found = await w.facets(P.owner, { keys: "memo", search: "kkk" }, made);
     assert.deepEqual(found.body.facets.memo.values.filter((v) => v.truncated).map((v) => v.hash).sort(), long.map((v) => v.hash).sort());
+  });
+
+  // Owner decision (release prep): conditions APPLIED on the server (list, count, Quick counts — the large-board path) match values
+  // of 500, 501 and 5,000 characters exactly, within the 6,000-character parameter; an older view's long person setting (stored
+  // as text, as every release accepted) is kept as it is and still applies exactly; a SAVED filter keeps the 500 limit.
+  test("long applied conditions (500 / 501 / 5,000 characters): list, count and Quick counts exact; older long settings kept", async () => {
+    const P = w.people, v500 = "q".repeat(500), v501 = `${v500}x`, v5000 = "z".repeat(5000), name700 = `Legacy ${"n".repeat(693)}`;
+    const made = (await w.as(P.owner, "POST", `/api/v1/workspaces/${w.ws.id}/boards`, { name: "Long conditions", columns: [{ key: "serial", label: "Item", type: "text", required: true }, { key: "memo", label: "Memo", type: "text" }, { key: "who", label: "Who", type: "owner" }] })).body.board;
+    const rows = [["E500", v500], ["L501a", v501], ["L501b", v501], ["L5000", v5000], ["P5000", `${v5000.slice(0, 4999)}y`], ["S", "short"], ["N", ""]];
+    assert.equal((await w.as(P.owner, "POST", `/api/v1/boards/${made.id}/records/batch`, { records: [...rows.map(([serial, memo]) => ({ values: { serial, memo } })), { values: { serial: "WHO", who: name700 } }] })).status, 201);
+    const q = (filter, extra = {}) => new URLSearchParams({ filter: JSON.stringify(filter), ...extra });
+    const serials = async (filter) => (await w.as(P.owner, "GET", `/api/v1/boards/${made.id}/records?${q(filter, { limit: "50" })}`)).body.items.map((r) => r.values.serial).sort();
+    for (const [value, expected] of [[v500, ["E500"]], [v501, ["L501a", "L501b"]], [v5000, ["L5000"]]]) {
+      const filter = { op: "and", rules: [{ key: "memo", cmp: "in", values: [value] }] };
+      assert.ok(JSON.stringify(filter).length <= 6000);
+      assert.deepEqual(await serials(filter), expected, `list, ${value.length} characters`);
+      const c = await w.as(P.owner, "GET", `/api/v1/boards/${made.id}/records/count?${q(filter)}`);
+      assert.equal(c.status, 200); assert.equal(c.body.total, expected.length, `count, ${value.length} characters`);
+      const f = await w.facets(P.owner, { keys: "serial", filter }, made);
+      assert.equal(f.status, 200); assert.deepEqual(f.body.facets.serial.values.map((v) => v.value).sort(), expected, `Quick counts, ${value.length} characters`);
+      // notIn and contains exact too (no beginning-only match).
+      const not = await w.as(P.owner, "GET", `/api/v1/boards/${made.id}/records/count?${q({ op: "and", rules: [{ key: "memo", cmp: "notIn", values: [value] }] })}`);
+      assert.equal(not.body.total, 8 - expected.length);
+    }
+    assert.deepEqual(await serials({ op: "and", rules: [{ key: "memo", cmp: "contains", values: [v5000.slice(0, 4999)] }] }), ["L5000", "P5000"]);
+    // Over the 6,000-character parameter: refused (400), never cut.
+    const over = await w.as(P.owner, "GET", `/api/v1/boards/${made.id}/records/count?${q({ op: "and", rules: [{ key: "memo", cmp: "in", values: ["w".repeat(6000)] }] })}`);
+    assert.equal(over.status, 400);
+    // An older view's person setting of 700 characters (text, as releases before T1 stored it): accepted, kept as it is, and its
+    // `also` condition (BoardModel.serverQuery) counts exactly the one record.
+    const board = (await w.as(P.owner, "GET", `/api/v1/boards/${made.id}`)).body.board;
+    const old = await w.as(P.owner, "PATCH", `/api/v1/boards/${made.id}`, { expectedVersion: board.version, savedViews: [{ name: "Older view", state: { view: "table", personFilter: name700 } }] });
+    assert.equal(old.status, 200, JSON.stringify(old.body).slice(0, 200));
+    assert.equal((await w.as(P.owner, "GET", `/api/v1/boards/${made.id}`)).body.board.savedViews.find((v) => v.name === "Older view").state.personFilter, name700);
+    const also = await w.as(P.owner, "GET", `/api/v1/boards/${made.id}/records/count?${new URLSearchParams({ also: JSON.stringify({ op: "and", rules: [{ key: "who", cmp: "in", values: [name700] }] }) })}`);
+    assert.equal(also.status, 200); assert.equal(also.body.total, 1);
+    // A SAVED filter still keeps 500 characters per value (what older releases can read back).
+    const saved = await w.as(P.owner, "PATCH", `/api/v1/boards/${made.id}`, { expectedVersion: (await w.as(P.owner, "GET", `/api/v1/boards/${made.id}`)).body.board.version, savedViews: [{ name: "New long", state: { view: "table", filter: { op: "and", rules: [{ key: "memo", cmp: "in", values: [v501] }] } } }] });
+    assert.equal(saved.status, 400);
   });
 
   // Atlas Flex: allowDiskUse is NOT assumed to work. A server that refuses the option itself (simulated: Atlas answers

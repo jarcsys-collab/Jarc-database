@@ -204,3 +204,63 @@ describe("read-only checks: where they connect, what they send, when they stop",
     await assert.rejects(allowDiskUseCheck(big, 100005), (e) => e.step === "count"); assert.equal(big.calls.some((c) => c[0] === "aggregate"), false);
   });
 });
+
+// Owner decision (release prep): an older view's long setting is never rewritten, cut or refused, and filters exactly in the
+// browser (small boards) and through serverQuery (large boards: the server applies values of any length up to 6,000 characters).
+describe("older long settings and long conditions in the browser", () => {
+  const V500 = "q".repeat(500), V501 = `${V500}x`, V5000 = "z".repeat(5000), NAME700 = `Legacy ${"n".repeat(693)}`;
+  async function board() {
+    const { window } = loadBrowser();
+    const m = new window.BoardModel(new window.StorageService(new window.LocalAsyncAdapter()));
+    await m.init();
+    m.screen = "board"; m.currentBoardId = m.workspace.boards[0].id; m.me = ME;
+    m.board.columns = [{ key: "serial", label: "Item", type: "text", required: true }, { key: "memo", label: "Memo", type: "text" }, { key: "who", label: "Who", type: "owner" }, { key: "state", label: "State", type: "status", options: ["Open", "Done"] }];
+    m.board.records = [["E500", V500], ["L501a", V501], ["L501b", V501], ["L5000", V5000], ["P5000", `${V5000.slice(0, 4999)}y`], ["S", "short"]].map(([serial, memo], i) => ({ id: `r${i}`, serial, memo, who: [], state: "Open" }));
+    m.board.records.push({ id: "rw", serial: "WHO", memo: "", who: NAME700, state: "Done" });
+    return { window, m };
+  }
+  const shown = (m) => plain(m.visibleRows.map((r) => r.serial).sort());
+  test("conditions of 500 / 501 / 5,000 characters filter exactly in the browser (in, notIn, contains)", async () => {
+    const { m } = await board();
+    for (const [value, expected] of [[V500, ["E500"]], [V501, ["L501a", "L501b"]], [V5000, ["L5000"]]]) {
+      m.setViewFilter({ op: "and", rules: [{ key: "memo", cmp: "in", values: [value] }] }); assert.deepEqual(shown(m), expected, `${value.length}`);
+      m.setViewFilter({ op: "and", rules: [{ key: "memo", cmp: "notIn", values: [value] }] }); assert.equal(m.visibleRows.length, 7 - expected.length);
+    }
+    m.setViewFilter({ op: "and", rules: [{ key: "memo", cmp: "contains", values: [V5000.slice(0, 4999)] }] }); assert.deepEqual(shown(m), ["L5000", "P5000"]);
+  });
+  test("an older view with a 700-character person setting: kept as it is, exact here and in the server query, re-saved unchanged, never dropped by Quick choices", async () => {
+    const { m } = await board();
+    m.board.savedViews = [{ id: "v-old", name: "Older view", view: "table", personFilter: NAME700 }];
+    m.applyView("v-old");
+    assert.equal(m.personFilter, NAME700, "not lifted (a condition holds 500 characters), not cut");
+    assert.ok(!m.viewFilter, "no rewritten condition");
+    assert.deepEqual(shown(m), ["WHO"], "small board: exact in the browser");
+    const sq = m.serverQuery();
+    assert.deepEqual(plain(sq.also), { op: "and", rules: [{ key: "who", cmp: "in", values: [NAME700] }] }, "large board: the same condition goes to the server whole");
+    // Quick choices on that column refuse with a message instead of dropping it; other columns still work alongside it.
+    assert.match(FV.setSelection(m, "who", ["@me"]), /too long to show here/);
+    assert.equal(m.togglePerson(ME), false);
+    assert.equal(m.personFilter, NAME700);
+    assert.equal(FV.setSelection(m, "state", ["Done"]), ""); assert.deepEqual(shown(m), ["WHO"]); assert.equal(m.personFilter, NAME700);
+    // Saving the view keeps the setting exactly.
+    assert.equal(plain(m.viewSnapshot()).personFilter, NAME700, "what Save writes");
+    // Clear filters is the explicit way to remove it.
+    m.clearAllFilters(); assert.equal(m.personFilter, ""); assert.equal(m.visibleRows.length, 7);
+  });
+  test("an older status setting longer than 500 characters is kept; the Quick status choice refuses instead of replacing it", async () => {
+    const { m } = await board();
+    const long = "S".repeat(600);
+    m.board.savedViews = [{ id: "v-st", name: "Old status", view: "table", status: long }];
+    m.applyView("v-st");
+    assert.equal(m.status, long); assert.ok(!m.viewFilter);
+    assert.equal(m.setQuickStatus("Done"), false); assert.equal(m.status, long);
+    assert.match(FV.setSelection(m, "state", ["Done"]), /too long to show here/);
+    assert.deepEqual(plain(m.serverQuery().also.rules[0]), { key: "state", cmp: "in", values: [long] });
+  });
+  test("short older settings are still lifted into conditions (T1 unchanged)", async () => {
+    const { m } = await board();
+    m.board.savedViews = [{ id: "v-short", name: "Short", view: "table", status: "Done" }];
+    m.applyView("v-short");
+    assert.equal(m.status, "All"); assert.deepEqual(plain(m.viewFilter), { op: "and", rules: [{ key: "state", cmp: "in", values: ["Done"] }] });
+  });
+});

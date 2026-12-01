@@ -1613,10 +1613,14 @@ class BoardModel {
   }
   // The status menu's choice: one label, or "All" when there is none (several labels chosen elsewhere: listed, none ticked).
   get quickStatus(){const st=this.statusColumn;if(this.status!=="All")return this.status;const r=st?this.quickRule(st.key):null;return !r?"All":r.values.join(", ");}
-  setQuickStatus(value){const st=this.statusColumn;if(!st)return false;this.status="All";this.setQuickRule(st.key,value&&value!=="All"?[value]:[]);return true;}
+  setQuickStatus(value){const st=this.statusColumn;if(!st||BoardModel.longLegacy(this,st))return false;this.status="All";this.setQuickRule(st.key,value&&value!=="All"?[value]:[]);return true;}
   // The Person button: the people chosen ("@me" = whoever is viewing), several at once (any of them).
   get quickPeople(){const ow=this.ownerColumn,r=ow?this.quickRule(ow.key):null,list=[...(r?.values||[])];if(this.personFilter&&ow&&!list.includes(this.personFilter))list.push(this.personFilter);return list;}
-  togglePerson(id){const ow=this.ownerColumn;if(!ow||!id)return false;const now=this.quickPeople,on=now.includes(id);this.personFilter="";return this.setQuickRule(ow.key,on?now.filter((p)=>p!==id):[...now,id]);}
+  // An older view's status / person setting longer than a condition holds (FILTER_LIMITS.value) is never lifted into the filter
+  // (liftLegacy) and keeps applying exactly as its own setting, in the browser and as an `also` condition on the server
+  // (applied filters take longer values: domain/record-filter.js QUERY_VALUE_MAX). Quick choices never drop it silently.
+  static longLegacy(m,column){const max=BoardModel.FILTER_LIMITS.value;return Boolean(column)&&((column===m.statusColumn&&m.status!=="All"&&String(m.status).length>max)||(column===m.ownerColumn&&Boolean(m.personFilter)&&String(m.personFilter).length>max));}
+  togglePerson(id){const ow=this.ownerColumn;if(!ow||!id||BoardModel.longLegacy(this,ow))return false;const now=this.quickPeople,on=now.includes(id);this.personFilter="";return this.setQuickRule(ow.key,on?now.filter((p)=>p!==id):[...now,id]);}
   clearPeople(){const ow=this.ownerColumn;this.personFilter="";return ow?this.setQuickRule(ow.key,[]):false;}
   // Show: All records / My records / Due soon / Recently updated (as before), now kept as rules.
   get quickShow(){
@@ -1654,6 +1658,8 @@ class BoardModel {
     else if(this.quickEditable){const rules=[...(f.rules||[])],i=rules.findIndex((r)=>r.key===key);if(rule){if(i>=0)rules[i]=rule;else rules.push(rule);}else if(i>=0)rules.splice(i,1);next=BoardModel.filterNode("and",rules,f.groups);}
     else next=rule?{op:"and",rules:[rule],groups:[f]}:f;
     const error=BoardModel.filterLimitError(next);if(error)return error;
+    // An older column filter too long to be a condition (kept as its own setting by liftLegacy) is never replaced silently.
+    if(this.columnFilter?.key===key&&BoardModel.filterLimitError({op:"and",rules:[BoardModel.ruleFromColumnFilter(this.columnFilter)].filter(Boolean)}))return "This view has a saved filter on this column that is too long to edit here. Use Clear filters first if you want to replace it.";
     if(this.columnFilter?.key===key)this.columnFilter=null;
     this.setViewFilter(next);return "";
   }

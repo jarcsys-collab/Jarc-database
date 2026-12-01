@@ -71,7 +71,7 @@ async function auditBlankSemantics(db, { maxTimeMS = 10000, findMaxTimeMS = 1000
       const filter = viewFilter(v.state);
       if (!filter) continue;
       let rules;
-      try { rules = blankRules(F.filterForBoard(filter, board), board); } catch { continue; } // a view the server would refuse anyway
+      try { rules = blankRules(F.filterForBoard(filter, board, { valueMax: F.QUERY_VALUE_MAX }), board); } catch { continue; } // a view the server would refuse anyway
       if (!rules.length) continue;
       if (total === null) { if (counted++ && between) await between(); total = await guard(`total ${step}`, maxTimeMS, (ms) => records.countDocuments({ boardId: board._id, archived: false }, { maxTimeMS: ms })); }
       const ctx = { me: v.me, today }, base = { boardId: board._id, archived: false };

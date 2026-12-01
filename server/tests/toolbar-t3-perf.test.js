@@ -63,11 +63,16 @@ describe("T3 toolbar performance (real app, 2,000 and 18,000 records)", { timeou
   for (const n of [2000, 18000]) {
     test(`${n.toLocaleString("en")} records: panels open / close, filter apply, sort apply`, async () => {
       const name = `Perf ${n}`;
+      // Where the time goes (release prep): seeding and opening are timed apart from the measured operations.
+      const t0 = Date.now(), seedBatchMs = [];
       const board = (await api("POST", `/workspaces/${ws.id}/boards`, { name, columns: COLUMNS, groups: [{ name: "Main" }] })).body.board;
-      for (let i = 0; i < n; i += 5000) assert.equal((await api("POST", `/boards/${board.id}/records/batch`, { records: Array.from({ length: Math.min(5000, n - i) }, (_, j) => ({ values: row(i + j), groupId: board.groups[0].id })) })).status, 201);
+      for (let i = 0; i < n; i += 5000) { const s = Date.now(); assert.equal((await api("POST", `/boards/${board.id}/records/batch`, { records: Array.from({ length: Math.min(5000, n - i) }, (_, j) => ({ values: row(i + j), groupId: board.groups[0].id })) })).status, 201); seedBatchMs.push(Date.now() - s); }
+      const t1 = Date.now();
       await openBoard(name);
+      const t2 = Date.now();
       const state = await b.evaluate("document.querySelector('.partial-notice') ? 'partial' : 'full'");
-      const out = { records: n, loaded: state };
+      const out = { records: n, loaded: state, setup: { seedMs: t1 - t0, seedBatchMs, openBoardMs: t2 - t1 } };
+      const t3 = Date.now();
       for (const [label, button, panel] of [["quick", '.board-tools [data-menu="filter"]', ".quick-filter-panel"], ["advanced", ".board-tools [data-action=view-filter]", "form.view-filter-panel"], ["sort", ".board-tools [data-action=sort]", "#overlay-root .sort-panel"], ["hide", ".board-tools [data-action=column-picker]", "#overlay-root .column-picker"]]) {
         const runs = [];
         for (let i = 0; i < 5; i += 1) { const r = await openClose(button, panel); assert.ok(r && r.closed, `${label} opens and closes (${JSON.stringify(r)})`); runs.push(r); await sleep(150); }
@@ -92,6 +97,7 @@ describe("T3 toolbar performance (real app, 2,000 and 18,000 records)", { timeou
       out.sortApplyMs = Math.round(await until("document.querySelector('#overlay-root .sort-panel').requestSubmit()", `document.querySelector('tr[data-record-context] td[data-column-key=serial]')?.textContent.trim() === ${JSON.stringify(first)}`));
       assert.ok(out.sortApplyMs >= 0, `sorted (first row ${first})`);
       assert.ok(out.filterApplyMs < (n > 2000 ? 6000 : 1500) && out.sortApplyMs < (n > 2000 ? 6000 : 1500), JSON.stringify(out));
+      out.setup.measuredPhaseMs = Date.now() - t3;
       results.push(out);
     });
   }
