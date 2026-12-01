@@ -139,7 +139,7 @@ class EmployeeManage {
     const version = Number.isInteger(d?.version) && d.version >= 0 ? d.version : null;
     const snap = EmployeeManage.obj(d?.snapshot) || {};
     const suggested = EmployeeManage.str(acc.suggestedSuspendReason, 200);
-    return { acc, state, actions, workspaces, targetWarnings, snapshot: { stale: snap.stale === true, ingestedAt: snap.ingestedAt }, suggested, tokens: { jarc: EmployeeManage.int(tokens.jarcActive), fabric: EmployeeManage.int(tokens.fabricActive) }, shared: { on: shared.on === true, note: EmployeeManage.explain(shared.note, "") }, warnings, version };
+    return { acc, state, actions, workspaces, targetWarnings, snapshot: { stale: snap.stale === true, ingestedAt: snap.ingestedAt }, suggested, tokens: { jarc: EmployeeManage.int(tokens.jarcActive), fabric: EmployeeManage.int(tokens.fabricActive), jarcAtLeast: tokens.jarcActiveAtLeast === true }, shared: { on: shared.on === true, note: EmployeeManage.explain(shared.note, "") }, warnings, version };
   }
 
   // ---- States
@@ -197,6 +197,8 @@ class EmployeeManage {
     const yn = (v) => (v === true ? `<span class="emp-p__text">Yes</span>` : v === false ? `<span class="emp-p__text">No</span>` : EmployeeManage.none("Unknown"));
     const entra = acc.entraEnabled === true ? `<span class="emp-p__text">Enabled</span>` : acc.entraEnabled === false ? EmployeeManage.badge("Disabled", "off") : EmployeeManage.none("Unknown");
     const tok = (n) => (n === null ? "unknown" : EmployeeManage.plural(n, "active token", "active tokens"));
+    // Review 55 R-3: a lower bound for an administrator who can't see every workspace (never a definite "0").
+    const jarcTok = (n) => (m.tokens.jarcAtLeast && n !== null ? `at least ${tok(n)} (others may not be visible to you)` : tok(n));
     const reason = EmployeeManage.str(acc.statusReason, 500), changed = EmployeeManage.timeHtml(explorer, acc.statusChangedAt);
     const rows = [
       row("JARC account", status, "state"),
@@ -207,7 +209,7 @@ class EmployeeManage {
       // P4-0: the JARC administrator role as JARC last saw it (the server's wording: "seen at their last sign-in" or "unknown").
       EmployeeManage.str(acc.jarcAdministratorLabel) ? row("JARC administrator", `<span class="emp-p__text">${e(EmployeeManage.str(acc.jarcAdministratorLabel))}</span>`, "jarc-admin") : "",
       acc.isSelf === true ? row("Your account", `<span class="emp-p__text">Yes, this is you</span>`, "self") : "",
-      m.state === "not_registered" ? "" : row("API tokens", `<span class="emp-p__text">JARC API: ${e(tok(m.tokens.jarc))} · Fabric API: ${e(tok(m.tokens.fabric))}</span>`, "tokens")
+      m.state === "not_registered" ? "" : row("API tokens", `<span class="emp-p__text">JARC API: ${e(jarcTok(m.tokens.jarc))} · Fabric API: ${e(tok(m.tokens.fabric))}</span>`, "tokens")
     ].join("");
     // The actions the server lists: allowed ones as buttons; refused ones disabled with the server's reason, or hidden without one.
     const buttons = [], whys = [];
@@ -414,12 +416,14 @@ class EmployeeManage {
     if (d.kind === "account") {
       // P4-0 O5: sessions only; the account, memberships and API keys stay as they are.
       if (d.act === "end_sessions") return { title: `End ${name}'s JARC sessions?`, lead: [...EmployeeManage.END_SESSIONS_LEAD], reason: "required", submit: "End sessions", danger: true };
-      if (d.act === "suspend") return { title: `Suspend ${name}?`, lead: ["Their JARC sessions end now, and JARC sign-in is refused until the account is restored.", `Their JARC API${tok(m.tokens.jarc)} and Fabric API${tok(m.tokens.fabric)} tokens are refused while suspended. They aren't revoked: Restore makes them usable again.`, "Memberships are kept."], reason: "required", submit: "Suspend account", danger: true };
+      // Review 55 R-3: an administrator who can't see every workspace gets no counts, and the words say ALL keys and sessions.
+      const all = m.tokens.jarcAtLeast;
+      if (d.act === "suspend") return { title: `Suspend ${name}?`, lead: [all ? "All of their JARC sessions end now, and JARC sign-in is refused until the account is restored." : "Their JARC sessions end now, and JARC sign-in is refused until the account is restored.", all ? "All of their JARC API and Fabric API tokens are refused while suspended, including any not visible to you. They aren't revoked: Restore makes them usable again." : `Their JARC API${tok(m.tokens.jarc)} and Fabric API${tok(m.tokens.fabric)} tokens are refused while suspended. They aren't revoked: Restore makes them usable again.`, "Memberships are kept."], reason: "required", submit: "Suspend account", danger: true };
       if (d.act === "restore" && m.state === "disabled") return { title: `Restore ${name}?`, lead: ["The JARC account was disabled outside Employee Management. Restore makes it active: the person can sign in to JARC again.", `Their existing API tokens become usable again: JARC API${tok(m.tokens.jarc)} and Fabric API${tok(m.tokens.fabric)}.`], reason: "optional", submit: "Restore account" };
-      if (d.act === "restore") return { title: `Restore ${name}?`, lead: ["The person can sign in to JARC again.", `Their existing API tokens become usable again: JARC API${tok(m.tokens.jarc)} and Fabric API${tok(m.tokens.fabric)}.`, ...(shared ? ["With shared access on, they are Workspace admin in every workspace again."] : [])], reason: "optional", submit: "Restore account" };
+      if (d.act === "restore") return { title: `Restore ${name}?`, lead: ["The person can sign in to JARC again.", all ? "All of their existing API tokens become usable again, including any not visible to you." : `Their existing API tokens become usable again: JARC API${tok(m.tokens.jarc)} and Fabric API${tok(m.tokens.fabric)}.`, ...(shared ? ["With shared access on, they are Workspace admin in every workspace again."] : [])], reason: "optional", submit: "Restore account" };
       if (d.act === "revoke") {
         if (m.state === "not_registered") return { title: `Block ${name} from JARC?`, lead: ["This records a revoked JARC account before their first sign-in, so a later Microsoft sign-in is refused instead of creating an account.", "Only Grant lets them in later."], reason: "required", confirm: true, submit: "Revoke access", danger: true };
-        return { title: `Revoke ${name}'s JARC access?`, lead: ["Their JARC sessions end now and JARC sign-in is refused.", `Their active API tokens are revoked: JARC API${tok(m.tokens.jarc)} and Fabric API${tok(m.tokens.fabric)}. A later Grant doesn't bring them back.`, "Memberships are kept but give nothing while revoked.", "To come back they need Grant; old tokens stay revoked."], reason: "required", confirm: true, submit: "Revoke access", danger: true };
+        return { title: `Revoke ${name}'s JARC access?`, lead: [all ? "All of their JARC sessions end now and JARC sign-in is refused." : "Their JARC sessions end now and JARC sign-in is refused.", all ? "All of their active JARC API and Fabric API tokens are revoked, including any not visible to you. A later Grant doesn't bring them back." : `Their active API tokens are revoked: JARC API${tok(m.tokens.jarc)} and Fabric API${tok(m.tokens.fabric)}. A later Grant doesn't bring them back.`, "Memberships are kept but give nothing while revoked.", "To come back they need Grant; old tokens stay revoked."], reason: "required", confirm: true, submit: "Revoke access", danger: true };
       }
       if (d.act === "grant") {
         if (m.state === "revoked") return { title: `Grant ${name} JARC access again?`, lead: ["The JARC account becomes active again and they can sign in with Microsoft.", "Their old API tokens stay revoked. Their kept memberships apply again.", ...(shared ? ["With shared access on, they are Workspace admin in every workspace."] : [])], reason: "optional", submit: "Grant access" };
@@ -573,6 +577,8 @@ class EmployeeManage {
   static revokedTokens(res) {
     const r = EmployeeManage.obj(EmployeeManage.obj(res?.result)?.tokensRevoked);
     if (r) {
+      // Review 55 R-3: for an administrator who can't see every workspace the server revoked ALL keys; no counts are claimed.
+      if (r.jarcAtLeast === true) return "All of their JARC API and Fabric API tokens were revoked, including any not visible to you.";
       const parts = [["jarc", "JARC API"], ["fabric", "Fabric API"]].map(([k, l]) => [EmployeeManage.int(r[k]), l]).filter(([n]) => n !== null).map(([n, l]) => `${l}: ${EmployeeManage.plural(n, "token", "tokens")} revoked`);
       return parts.length ? `${parts.join("; ")}.` : "";
     }

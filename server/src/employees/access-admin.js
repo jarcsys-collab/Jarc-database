@@ -386,7 +386,8 @@ class AccessAdminService {
         ...(entraEnabled === false ? { suggestedSuspendReason: ENTRA_DISABLED_REASON } : {})
       },
       actions,
-      tokens: { jarcActive, fabricActive },
+      // Review 55 R-3: for EVERY restricted administrator (whether or not hidden keys exist) the JARC count is a lower bound.
+      tokens: { jarcActive, fabricActive, ...(hidden?.size ? { jarcActiveAtLeast: true } : {}) },
       workspaces: rows,
       sharedAccess: { on: shared, note: shared ? "Shared access is on: every signed-in employee is a Workspace admin in every workspace. Removing or demoting a membership takes away only member management and comment moderation; only Suspend and Revoke remove access." : "Shared access is off: workspace memberships decide what this person can see and change." },
       warnings,
@@ -489,7 +490,7 @@ class AccessAdminService {
         } catch (error) { this.logger.error?.(`[employees] couldn't finish revoking tokens after an access change: ${describe(error)}`); }
       }
       this.jarcAccess.invalidate();
-      return { manageAccess: await this.manageAccess(dsName, id, access, actor), result: { action, from: done.from, to: done.to, sessionsEnded, tokensRevoked: done.tokens } };
+      return { manageAccess: await this.manageAccess(dsName, id, access, actor), result: { action, from: done.from, to: done.to, sessionsEnded, tokensRevoked: { ...done.tokens, ...(action === "revoke" && (await this.hiddenFor(actor))?.size ? { jarcAtLeast: true } : {}) } } };
     });
   }
 
