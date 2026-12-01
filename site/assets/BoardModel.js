@@ -1307,6 +1307,7 @@ class BoardModel {
   mirrorQueryOff(column){return this.connectOn===true&&column?.type==="mirror";}
   get serverMoves(){return this.relationsAvailable&&this.storage?.adapter?.serverMove===true;}
   static RELATED_TTL=30000;
+  static RELATED_RETRIES=3; // I-1: follow-ups per omitted row before it is marked unavailable
   relatedState(){return (this.relatedStore||={values:new Map(),names:new Map(),access:new Map(),wanted:new Set(),pending:new Set(),timer:null});}
   // A row's mirror values ({ key: value }), or undefined while they're on their way (asked for now if missing or old).
   relatedFor(row){
@@ -1371,7 +1372,12 @@ class BoardModel {
       for(const id of ids)s.values.set(id,{at,values:r.values?.[id]||{},partial,cut:rowsCut&&!Object.hasOwn(r.values||{},id)&&!tooLarge.has(String(id)),...(tooLarge.has(String(id))?{tooLarge:true}:{}),...(inc[id]?{incomplete:inc[id]}:{}),...(cnt[id]?{counts:cnt[id]}:{}),...(cap[id]?{listTruncated:cap[id]}:{})});
       // F6 continuation: rows the server left out for the byte budget (`omitted`) are asked for again at once (first in the next
       // request, so each follow-up makes progress); they show as partial meanwhile.
-      const again=(Array.isArray(r.omitted)?r.omitted:[]).map(String).filter((id)=>ids.includes(id));
+      // I-1 (review 32b): at most RELATED_RETRIES follow-ups per row; after that the row is marked unavailable for this read (like
+      // rowsUnavailable) and asked for again only when it expires (RELATED_TTL). A returned row resets its count.
+      const retries=(s.retries||=new Map());
+      for(const id of ids)if(Object.hasOwn(r.values||{},id))retries.delete(id);
+      const again=[];
+      for(const id of (Array.isArray(r.omitted)?r.omitted:[]).map(String).filter((x)=>ids.includes(x))){const n=(retries.get(id)||0)+1;retries.set(id,n);if(n>BoardModel.RELATED_RETRIES){const hit=s.values.get(id);if(hit){hit.cut=false;hit.tooLarge=true;}retries.delete(id);}else again.push(id);}
       if(again.length){again.forEach((id)=>s.wanted.add(id));if(!s.timer)s.timer=setTimeout(()=>this.flushRelated(),80);}
     }catch{const at=Date.now();for(const id of ids)s.values.set(id,{at,values:{},error:true});}
     // Only the Connect/Mirror cells on screen are redrawn (AppController.patchRelationCells), not the whole board.

@@ -418,29 +418,40 @@ class RelatedService {
     // A row's own parts (they travel with the row): mirrored values, its incomplete marks, its two counts.
     const partsOf = (id) => [["values", out.values[id]], ["incomplete", out.incomplete?.[id]], ["counts", out.counts?.[id]], ["listTruncated", out.listTruncated?.[id]]].filter(([, v]) => v !== undefined);
     const base = bytes(fit);
-    let size = base, cut = false;
-    const kept = [];
+    // I-1 (review 32b): every row asked for RESERVES its slot in a list up front ("<id>", in omitted or rowsUnavailable), so the
+    // decisions below can never be undone by those lists: a row that fits alone with every other row omitted is always kept when it
+    // comes first, and a kept row is never taken back. Rows that can't fit alone even then go to rowsUnavailable.
+    const slot = (id) => id.length + 3;
+    const reserved = order.reduce((n, id) => n + (out.values[id] && byId.get(id) ? slot(id) : 0), 0);
+    let size = base + reserved, cut = false;
     const namesOf = (r) => { const list = []; for (const k of keys) for (const l of (Array.isArray(r.values?.[k]) ? r.values[k] : []).slice(0, LIMITS.perCell)) if (out.linked[k][l] && !list.some((n) => n[0] === k && n[1] === l)) list.push([k, l]); return list; };
     const nameCost = ([k, l]) => bytes(out.linked[k][l]) + l.length + 4;
     for (const id of order) {
       const v = out.values[id], r = byId.get(id);
       if (!v || !r) continue;
-      const parts = partsOf(id), names = namesOf(r), rowCost = parts.reduce((n, [, x]) => n + bytes(x) + id.length + 4, 0) + id.length + 3;
+      const parts = partsOf(id), names = namesOf(r), rowCost = parts.reduce((n, [, x]) => n + bytes(x) + id.length + 4, 0);
       const alone = rowCost + names.reduce((n, x) => n + nameCost(x), 0);
-      if (base + alone + id.length + 4 > budget) { fit.rowsUnavailable.push(id); size += id.length + 3; continue; }
+      if (base + reserved + alone > budget) { fit.rowsUnavailable.push(id); continue; }
       const fresh = names.filter(([k, l]) => !fit.linked[k][l]);
       const cost = rowCost + fresh.reduce((n, x) => n + nameCost(x), 0);
-      if (size + cost > budget) { cut = true; fit.omitted.push(id); size += id.length + 3; continue; }
+      if (size + cost > budget) { cut = true; fit.omitted.push(id); continue; }
       for (const [part, x] of parts) fit[part][id] = x;
       for (const [k, l] of fresh) fit.linked[k][l] = out.linked[k][l];
-      kept.push([id, fresh, parts]);
       size += cost;
     }
-    // The estimate is generous; if it ever isn't, the last kept rows are cut until the response fits.
-    while (kept.length && bytes(fit) > budget) { const [id, fresh, parts] = kept.pop(); for (const [part] of parts) delete fit[part][id]; for (const [k, l] of fresh) delete fit.linked[k][l]; fit.omitted.push(id); cut = true; }
     if (!cut) { delete fit.partial._rows; if (Object.prototype.hasOwnProperty.call(out.partial, "_rows")) fit.partial._rows = out.partial._rows; }
     for (const part of ["rowsUnavailable", "omitted"]) if (!fit[part].length) delete fit[part];
     for (const part of ["incomplete", "counts", "listTruncated"]) if (!Object.keys(fit[part]).length) delete fit[part];
+    // m-1: strict. The accounting above is an upper bound (each part's key is counted, every list slot reserved), so this holds;
+    // the guard only matters if the lists alone outgrow a tiny budget: omitted IDs are then dropped (the rows stay cut: _rows).
+    // Only reachable when the lists alone outgrow the budget (≥ 200 + 27 B per row: never at 1 MB): IDs are dropped from the lists
+    // (omitted first), and those rows stay cut (_rows) without a follow-up.
+    while (bytes(fit) > budget) {
+      const list = fit.omitted?.length ? "omitted" : fit.rowsUnavailable?.length ? "rowsUnavailable" : null;
+      if (!list) break;
+      fit[list].pop(); if (!fit[list].length) delete fit[list];
+      fit.partial._rows = "payload-limit";
+    }
     return fit;
   }
 

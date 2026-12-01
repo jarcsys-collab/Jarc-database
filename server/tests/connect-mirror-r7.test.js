@@ -384,6 +384,40 @@ describe("/related byte budget (doc 35 F4, D-35-7)", () => {
     assert.match(model, /get groupByColumns\(\)\{return this\.board\.columns\.filter\(\(c\)=>\["status","priority","owner","checkbox"\]/, "no group by / facets on Mirror");
   });
 
+  // I-1 (review 32b, probe P3): rows that each fit alone but not with the omitted list must never cycle.
+  test("I-1: every follow-up returns at least one row (kept or unavailable); the loop ends within N rounds; the budget is strict", () => {
+    const s = new RelatedService({ repos: null, access: null, broken: true });
+    const build = (order, pads) => ({ linked: { c1: {} }, values: Object.fromEntries(order.map((id) => [id, { m: "y".repeat(pads.get(id)) }])), restricted: [], unavailable: [], unavailableReasons: {}, partial: {} });
+    let seed = 7; const rnd = () => ((seed = (seed * 48271) % 2147483647) / 2147483647);
+    const cases = [];
+    for (const N of [3, 4, 6, 10, 30]) for (let pad = 1500; pad < 2000; pad += 37) cases.push({ N, budget: 2000, pad: () => pad });
+    for (let i = 0; i < 400; i += 1) { const budget = 600 + Math.floor(rnd() * 3000); cases.push({ N: 2 + Math.floor(rnd() * 20), budget, pad: () => Math.floor(rnd() * budget * 1.2) }); }
+    for (const { N, budget, pad } of cases) {
+      s.byteBudget = budget;
+      const rows = Array.from({ length: N }, () => ({ _id: new ObjectId(), values: { c1: [] } }));
+      const pads = new Map(rows.map((r) => [hex(r._id), pad()]));
+      let wanted = rows.map((r) => hex(r._id)), rounds = 0;
+      while (wanted.length) {
+        rounds += 1;
+        const out = s.fitBudget(build(wanted, pads), wanted, rows.filter((r) => wanted.includes(hex(r._id))));
+        assert.ok(bytes(out) <= budget, `strict budget: ${bytes(out)} > ${budget}`);
+        const done = Object.keys(out.values).length + (out.rowsUnavailable || []).length;
+        if (budget >= 300 + wanted.length * 27) assert.ok(done >= 1, `round ${rounds} returned a row (N ${N}, budget ${budget})`);
+        const next = (out.omitted || []).filter((id) => wanted.includes(id));
+        assert.ok(next.length < wanted.length);
+        wanted = next;
+      }
+      assert.ok(rounds <= N, `${rounds} rounds for ${N} rows`);
+    }
+  });
+
+  test("I-1: the browser re-requests an omitted row at most RELATED_RETRIES times, then marks it unavailable", () => {
+    const model = read(SITE, "BoardModel.js");
+    assert.match(model, /static RELATED_RETRIES=3;/);
+    assert.match(model, /const n=\(retries\.get\(id\)\|\|0\)\+1;retries\.set\(id,n\);if\(n>BoardModel\.RELATED_RETRIES\)\{const hit=s\.values\.get\(id\);if\(hit\)\{hit\.cut=false;hit\.tooLarge=true;\}/);
+    assert.match(model, /if\(Object\.hasOwn\(r\.values\|\|\{\},id\)\)retries\.delete\(id\)/, "a returned row resets its count");
+  });
+
   test("no restricted count leaks: a reader who can't open the linked board gets no payload-limit mark and the same restricted answer, whatever the hidden data's size", async () => {
     const small = world(40, 1), big = world(40, 4000);
     const hidden = (w) => svc(w.docs, 5000).resolve(W.fakeCtx([w.host, w.target], { visible: (b) => b.name === "Orders" }), w.host, w.hosts.map((h) => hex(h._id)));
