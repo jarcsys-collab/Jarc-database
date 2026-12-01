@@ -309,6 +309,10 @@ class RelatedService {
     // linked board is archived or in an archived workspace. Their links read as usual; the picker takes no new ones.
     const archived = await this.archivedOf([...plan.values()].map((e) => e.board));
     for (const [t, entry] of plan) if (archived.has(t)) for (const { c } of entry.columns) (out.archived ||= []).push(c.key);
+    // I-2 (review 32b): with the Connect switch OFF, the rest is the production code of ffd2887, verbatim (resolveLegacy): same
+    // keys, same column-level partial values, same per-ID link budget, same order. The per-record completeness, counts, budget and
+    // display caps below apply only while Connect is on.
+    if (!this.brokenState) return this.resolveLegacy(out, plan, records, board, started);
     // Linked IDs per visible target board, deduplicated across its Connect columns, bounded per cell and in all.
     // Owner requirement (Mirror aggregates, 2026-12-01): every RECORD is resolved completely or not at all. A bound hit for a record
     // marks THAT record's Connect column and every Mirror through it in `incomplete: { [recordId]: { [key]: reason } }`, and its
@@ -393,6 +397,60 @@ class RelatedService {
     }
     if (incomplete.size) out.incomplete = Object.fromEntries([...incomplete].map(([rid, m]) => [rid, Object.fromEntries(m)]));
     return this.fitBudget(out, ids.map((id) => id.toHexString()), records);
+  }
+
+  // Switch OFF (I-2): the bound handling and Mirror computation of production ffd2887, unchanged line for line (do not edit; the
+  // parity test compares the whole /related answer with ffd2887's own code).
+  async resolveLegacy(out, plan, records, board, started) {
+    // Linked IDs per visible target board, deduplicated across its Connect columns, bounded per cell and in all.
+    // A bound hit on a Connect column is also reported on every Mirror computed through it (its count / sum / list is incomplete).
+    const mirrorsOf = new Map();
+    for (const [, entry] of plan) for (const { c, sources } of entry.columns) mirrorsOf.set(c.key, [...sources.keys()]);
+    const flag = (c, reason) => { out.partial[c.key] = reason; for (const k of mirrorsOf.get(c.key) || []) out.partial[k] = reason; };
+    let budget = LIMITS.linked;
+    const targets = [...plan].slice(0, LIMITS.targetBoards);
+    for (const [, entry] of [...plan].slice(LIMITS.targetBoards)) for (const { c } of entry.columns) flag(c, "target-boards");
+    const cellIds = (r, c) => {
+      const v = Array.isArray(r.values?.[c.key]) ? r.values[c.key].filter((id) => typeof id === "string" && HEX.test(id)) : [];
+      if (v.length > LIMITS.perCell) { flag(c, "cell-limit"); return v.slice(0, LIMITS.perCell); }
+      return v;
+    };
+    const work = targets.map(([t, entry]) => {
+      const wanted = new Set();
+      for (const { c } of entry.columns) for (const r of records) for (const id of cellIds(r, c)) {
+        if (wanted.has(id)) continue;
+        if (budget <= 0) { flag(c, "linked-limit"); continue; }
+        wanted.add(id); budget -= 1;
+      }
+      const fields = { archived: 1, groupId: 1, "values.serial": 1 };
+      for (const { sources } of entry.columns) for (const s of sources.values()) if (s.type !== "group") fields[`values.${s.key}`] = 1;
+      return { t, entry, wanted, fields };
+    });
+    const docsByTarget = new Map();
+    for (let i = 0; i < work.length; i += LIMITS.parallel) {
+      const slice = work.slice(i, i + LIMITS.parallel);
+      if (Date.now() - started > LIMITS.budgetMS) { for (const w of slice) for (const { c } of w.entry.columns) flag(c, "time-budget"); continue; }
+      await Promise.all(slice.map(async (w) => {
+        const docs = w.wanted.size ? await this.repos.records.findByIds(w.entry.board._id, [...w.wanted].map((id) => new ObjectId(id)), { projection: w.fields, maxTimeMS: LIMITS.timeMS }) : [];
+        docsByTarget.set(w.t, new Map(docs.map((d) => [d._id.toHexString(), d])));
+      }));
+    }
+    for (const w of work) {
+      const byId = docsByTarget.get(w.t);
+      if (!byId) continue; // skipped by the time budget (already reported as partial)
+      const target = w.entry.board;
+      const groupName = (d) => (target.groups || []).find((g) => g.id === d.groupId)?.name ?? "";
+      for (const { c, sources } of w.entry.columns) {
+        const linked = {};
+        for (const r of records) for (const id of cellIds(r, c)) { const d = byId.get(id); if (d) linked[id] = { name: String(d.values?.serial ?? ""), archived: Boolean(d.archived) }; }
+        out.linked[c.key] = linked;
+        for (const r of records) {
+          const docs = cellIds(r, c).map((id) => byId.get(id)).filter((d) => d && !d.archived);
+          for (const [key, src] of sources) out.values[r._id.toHexString()][key] = RelatedService.summarise(docs.map((d) => (src.type === "group" ? groupName(d) : d.values?.[src.key])), src, board.columns.find((m) => m.key === key).mirror.show);
+        }
+      }
+    }
+    return out;
   }
 
   // F4 + F6 (doc 35 §8, D-35-7): at most byteBudget bytes of JSON, while Connect is on (switch off: exactly as before, no budget).

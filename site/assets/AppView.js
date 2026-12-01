@@ -644,11 +644,11 @@ class AppView {
     const values=model.relatedFor(row);if(values===undefined)return `<span class="cell-empty relation-loading" aria-label="Loading">…</span>`;
     const v=values[column.key];if(v===null||v===undefined||(Array.isArray(v)&&!v.length))return `<span class="cell-empty"></span>${partial()}`;
     // Display cap (presentation only): "+N more" counts authorized items only; just shortened items → a neutral "more…".
-    const cut=model.relatedListTruncated?.(row,column.key),more=cut?Math.max(0,(Number(cut.total)||0)-(Number(cut.shown)||0)):0;
+    const cut=model.connectOn?model.relatedListTruncated?.(row,column.key):null,more=cut?Math.max(0,(Number(cut.total)||0)-(Number(cut.shown)||0)):0;
     const moreMark=cut?`<span class="relation-more" title="Shortened for display. Open the linked records to see everything.">${more?`+${more} more`:"more…"}</span>`:"";
     if(Array.isArray(v)){const shown=v.map((x)=>model.isUserRef?.(x)?model.personName(x):x);return `<span class="cell-text relation-mirror" title="${this.attr(shown.join(", "))}">${this.escape(shown.join(", "))}</span>${moreMark}${partial()}`;}
     // A count Mirror names both counts (owner requirement): non-empty values of the source column vs linked records.
-    const counts=model.relatedCounts?.(row,column.key),countTitle=counts?`Non-empty values: ${Number(counts.nonEmptyValues)||0} · Linked records: ${Number(counts.linkedRecords)||0}`:"";
+    const counts=model.connectOn?model.relatedCounts?.(row,column.key):null,countTitle=counts?`Non-empty values: ${Number(counts.nonEmptyValues)||0} · Linked records: ${Number(counts.linkedRecords)||0}`:"";
     return `<span class="cell-number relation-mirror"${countTitle?` title="${this.attr(countTitle)}" aria-label="${this.attr(countTitle)}"`:""}>${this.escape(typeof v==="number"?this.number(String(Math.round(v*100)/100)):String(v))}</span>${partial()}`;
   }
   // Pick linked records: search the linked board by name; chosen records listed first. Saving replaces the cell's links.
