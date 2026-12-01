@@ -276,6 +276,9 @@ class EmployeeManage {
     const items = EmployeeManage.list(s.items).map(EmployeeManage.obj).filter(Boolean);
     if (!items.length) {
       if (s.error) return `<div class="fx-status fx-status--error emp-m__hist-state" role="alert"><span class="fx-status__text">${e(s.error.message || "The access history didn't load.")}</span><span class="fx-status__actions"><button type="button" class="fx-btn" data-action="emp-m-history-retry" data-ds="${ds}" data-focus-key="emp-m-history-retry">Try again</button></span></div>`;
+      // Review 55 R-1: a page can be empty while older entries follow (the server skips entries about workspaces this viewer can't
+      // see). With a cursor it is never "the end": neutral wording, no count, and Load more.
+      if (s.next) return `<p class="emp-p__note" role="status">Nothing to show on this page. Older entries may follow.</p><button type="button" class="fx-btn emp-m__more" data-action="emp-m-history-more" data-ds="${ds}" data-focus-key="emp-m-history-more"${EmployeeManage.dis(busy || s.loading)}>${s.loading ? "Loading…" : "Load more"}</button>`;
       if (s.loading || !s.loaded) return `<p class="emp-p__note" role="status" aria-busy="true">Loading the access history…</p>`;
       return `<p class="emp-p__note">No access changes recorded yet.</p>`;
     }
