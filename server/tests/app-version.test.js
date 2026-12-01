@@ -73,14 +73,29 @@ describe("Application version (Microsoft sign-in configured)", () => {
     assert.equal(unauth.error?.code, "UNAUTHENTICATED", "401 body unchanged");
   });
 
-  test("versioned assets keep ETag revalidation (304); a changed file gets a new URL", async () => {
+  test("cache headers: versioned assets long-lived + immutable; another ?v= no-store; unversioned no-cache (ETag/304 kept)", async () => {
     const html = await (await get("/")).text();
     const css = /href="(assets\/ui-foundation\.css\?v=[0-9a-f]{10})"/.exec(html)[1];
     const first = await get("/" + css);
     assert.equal(first.status, 200);
     const etag = first.headers.get("etag");
     assert.ok(etag, "ETag");
-    assert.match(first.headers.get("cache-control") || "", /max-age=0/);
+    assert.equal(first.headers.get("cache-control"), "public, max-age=31536000, immutable", "its own content hash: cached for a year, never revalidated");
+    const js = /src="(assets\/AppView\.js\?v=[0-9a-f]{10})"/.exec(html)[1];
+    assert.equal((await get("/" + js)).headers.get("cache-control"), "public, max-age=31536000, immutable", "scripts too");
+    assert.equal((await get("/" + js, { method: "HEAD" })).headers.get("cache-control"), "public, max-age=31536000, immutable", "HEAD too");
+    const other = await get("/assets/AppView.js?v=0000000000");
+    assert.equal(other.status, 200, "another release's URL still gets the current file (an open tab keeps working)");
+    assert.equal(other.headers.get("cache-control"), "no-store", "... but never cached under that URL");
+    for (const p of ["/assets/AppView.js", "/assets/ui-foundation.css", `/boards/assets/AppView.js`]) {
+      const r = await get(p);
+      if (r.status === 200 && /javascript|css/.test(r.headers.get("content-type") || "")) assert.equal(r.headers.get("cache-control"), "no-cache", `${p}: unversioned fallback revalidates`);
+    }
+    const msal = /<meta name="jarc-msal-src" content="([^"]+)">/.exec(html)[1];
+    assert.equal((await get(msal)).headers.get("cache-control"), "public, max-age=31536000, immutable", "versioned sign-in library");
+    assert.equal((await get("/vendor/msal-browser.min.js")).headers.get("cache-control"), "public, max-age=3600", "unversioned sign-in library as before");
+    assert.equal((await get("/vendor/msal-browser.min.js?v=0000000000")).headers.get("cache-control"), "no-store");
+    assert.equal((await get("/")).headers.get("cache-control"), "no-cache", "the page itself is always revalidated");
     // node:http, not fetch: fetch adds Cache-Control: no-cache to a conditional request (a browser revalidating doesn't).
     const status = await new Promise((resolve, reject) => require("http").get(`${app.url}/${css}`, { headers: { "If-None-Match": etag } }, (r) => { r.resume(); resolve(r.statusCode); }).on("error", reject));
     assert.equal(status, 304, "unchanged: 304");
@@ -124,5 +139,6 @@ describe("Application version: local mode (no Microsoft sign-in) is unchanged", 
     assert.match(html, /src="assets\/AppController\.js"/);
     assert.equal((await fetch(app.url + "/api/v1/version")).status, 404);
     assert.equal((await fetch(app.url + "/api/v1/health")).headers.get("x-jarc-version"), null);
+    assert.match((await fetch(app.url + "/assets/AppView.js")).headers.get("cache-control") || "", /max-age=0/, "asset cache headers as before");
   });
 });

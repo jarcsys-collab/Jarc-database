@@ -319,11 +319,13 @@ class AppController {
   }
   scheduleFeed() { clearTimeout(this.feedTimerSoon); this.feedTimerSoon = setTimeout(() => this.loadFeed(), Math.max(0, 1500 - (Date.now() - (this.feedAt || 0)))); }
   // What a reload would lose (the update notice's Reload asks first; BuildCheck.js): saves still running or failed, edits in
-  // the open record form, unsaved changes to the open saved view (filters, sort, columns), text being typed. Labels only.
+  // the open record form, unsaved changes to the open saved view (filters, sort, columns), text being typed. Labels only
+  // (strings; saves as { text, kind }).
   unsavedWork() {
     const m = this.model, out = [];
-    if (m.pendingSaves > 0 || this.busy) out.push("Changes are still being saved");
-    if (m.failure || m.saveState === "error") out.push("A change couldn't be saved yet");
+    // A save running or failed is never discarded by Reload: it waits for the first and refuses with the second (BuildCheck.js).
+    if (m.pendingSaves > 0 || this.busy) out.push({ text: "Changes are still being saved", kind: "saving" });
+    if (m.failure || m.saveState === "error") out.push({ text: "A change couldn't be saved yet", kind: "failed" });
     const form = document.querySelector('form.record-drawer[data-action="record-form"]');
     if (form?.dataset.initial) { try { if (JSON.stringify(this.view.formValues(form)) !== JSON.stringify(JSON.parse(form.dataset.initial))) out.push("The open record has unsaved edits"); } catch { /* can't tell */ } }
     try { if (m.viewChanged) out.push(`The view “${m.activeView?.name || "this view"}” has unsaved changes`); } catch { /* can't tell */ }

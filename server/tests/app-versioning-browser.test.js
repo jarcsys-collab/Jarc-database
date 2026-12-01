@@ -8,7 +8,10 @@
 // show nothing and back off, then one notice); "Later" remembered per version; Reload asks first about an open record's
 // edits, an unsaved view change (filter/search) and a save in flight, and can be cancelled; reload keeps saved views; only
 // the changed files get new URLs (the others come from the cache / 304); return from sleep (visibility + time jump);
-// back/forward cache; signed-out (401) unaffected; two tabs; mobile and desktop; rollback NEW -> OLD shows the notice.
+// back/forward cache; signed-out (401) unaffected; two tabs ("Later" in one hides it in the other); mobile and desktop;
+// rollback NEW -> OLD shows the notice; a failed save blocks Reload; a tab restored from the HTTP cache (session restore)
+// runs exactly its own release's files (immutable ?v= URLs) and gets the notice; session expiry and a proxy error page
+// cause no notice storm, no reload and no sign-out loop.
 // Never reloads by itself. Offline, synthetic values only; one headless browser. Skipped when no Chrome or Edge is installed.
 const { test, describe, before, after } = require("node:test");
 const assert = require("node:assert/strict");
@@ -62,12 +65,20 @@ async function serve(serverDir, { fake, issuer, port, siteDir = null }) {
   const entra = { ...issuer.config, redirectUri: `http://localhost:${port}/`, appOrigin: `http://localhost:${port}` };
   const app = createApp({ repository: new MemoryStateRepository(), environment: "test", dataLayer, auth: { mode: "entra", entra, verify: createEntraVerifier({ ...entra, keySet: issuer.keySet }) }, accessPolicy: "role_based", logger: { error() {} }, ...(siteDir ? { siteDir } : {}) });
   const outer = express();
+  // Test switches: a proxy error page for every API request (Railway while deploying), and an older page served for board
+  // links as a browser restoring a tab from its HTTP cache would (session restore).
+  outer.use((req, res, next) => {
+    if (HOOKS.proxyDown && req.path.startsWith("/api/v1/")) return res.status(502).type("html").send("<html><body>Application failed to respond</body></html>");
+    if (HOOKS.replay && req.method === "GET" && req.path.startsWith("/boards/")) return res.set("Cache-Control", "no-cache").type("html").send(HOOKS.replay);
+    next();
+  });
   outer.get("/__test/id-token", async (req, res) => res.set("Cache-Control", "no-store").json({ token: await issuer.token({ oid: String(req.query.oid), name: String(req.query.name), email: `${req.query.name}@example.invalid`, preferred_username: `${req.query.name}@example.invalid`, nonce: String(req.query.nonce || ""), roles: req.query.admin === "1" ? ["JARC.Admin"] : [] }) }));
   outer.use((req, res, next) => app(req, res, next));
   const server = await new Promise((resolve) => { const s = outer.listen(port, "127.0.0.1", () => resolve(s)); });
   return { db: connection.db, close: () => { app.locals.realtime?.closeAll(); server.closeAllConnections?.(); return new Promise((resolve) => server.close(resolve)); } };
 }
 
+const HOOKS = { proxyDown: false, replay: null };
 const OID = "0d0d0d0d-0000-4000-8000-0000000000f1";
 const COLUMNS = [{ key: "serial", label: "Name", type: "text", required: true }, { key: "state", label: "State", type: "status", options: ["Open", "Done"] }, { key: "note", label: "Note", type: "text" }];
 const DONE_ONLY = { op: "and", rules: [{ key: "state", cmp: "in", values: ["Done"] }] };
@@ -105,7 +116,7 @@ describe(`Application versioning in the real app (${OLD_REF} -> this release -> 
         window.__setVisible = (v) => { vis = v ? "visible" : "hidden"; document.dispatchEvent(new Event("visibilitychange")); };
         const realNow = Date.now.bind(Date); let offset = 0; Date.now = () => realNow() + offset; window.__sleepFor = (ms) => { offset += ms; }; })();
       (() => { const real = window.fetch.bind(window), held = []; window.__versionRequests = 0; window.__noVersion = []; window.__heldSaves = () => held.length; window.__releaseSave = () => { sessionStorage.removeItem("hold-save"); held.splice(0).forEach((go) => go()); };
-        window.fetch = (input, init) => { const u = String(input?.url || input), m = String(init?.method || input?.method || "GET").toUpperCase(); if (u.includes("/api/v1/version") && !u.includes("probe=1")) { window.__versionRequests += 1; (window.__versionWhy ||= []).push(String(new Error().stack).slice(0, 600)); } if (sessionStorage.getItem("hold-save") === "hold" && m === "PATCH" && /\\/records\\/[0-9a-f]{24}/.test(u)) return new Promise((resolve, reject) => held.push(() => real(input, init).then(resolve, reject))); return real(input, init).then((r) => { if (u.includes("/api/v1/") && r.ok && !r.headers.get("X-JARC-Version")) window.__noVersion.push(m + " " + new URL(u, location.href).pathname); return r; }); }; })();` })).result?.identifier;
+        window.fetch = (input, init) => { const u = String(input?.url || input), m = String(init?.method || input?.method || "GET").toUpperCase(); if (u.includes("/api/v1/version") && !u.includes("probe=1")) { window.__versionRequests += 1; (window.__versionWhy ||= []).push(String(new Error().stack).slice(0, 600)); } if (sessionStorage.getItem("fail-save") === "fail" && m === "PATCH" && /\\/records\\/[0-9a-f]{24}/.test(u)) return Promise.resolve(new Response(JSON.stringify({ error: { code: "INTERNAL", message: "test failure" } }), { status: 500, headers: { "Content-Type": "application/json" } })); if (sessionStorage.getItem("hold-save") === "hold" && m === "PATCH" && /\\/records\\/[0-9a-f]{24}/.test(u)) return new Promise((resolve, reject) => held.push(() => real(input, init).then(resolve, reject))); return real(input, init).then((r) => { if (u.includes("/api/v1/") && r.ok && !r.headers.get("X-JARC-Version")) window.__noVersion.push(m + " " + new URL(u, location.href).pathname); return r; }); }; })();` })).result?.identifier;
   };
   const cell = (serial, key) => `tr:has([aria-label="Name: ${serial}"]) td[data-column-key="${key}"]`;
   // Real data finished loading: the board's own rows in its group tables, no skeleton/loading table, the server's copy.
@@ -189,11 +200,11 @@ describe(`Application versioning in the real app (${OLD_REF} -> this release -> 
     assert.equal(await notices(), 1, "one notice, however many checks");
   });
 
-  test("4. Later hides it for that version in this tab (sessionStorage); another version shows it again", async () => {
+  test("4. Later hides it for that version (remembered in this browser); another version shows it again", async () => {
     await click(`${NOTICE} [data-action="build-later"]`);
     assert.equal(await notices(), 0);
     const next = await serverVersion();
-    assert.equal(await b.evaluate(`sessionStorage.getItem("jarc-update-dismissed")`), next);
+    assert.equal(await b.evaluate(`localStorage.getItem("jarc-update-dismissed")`), next);
     await b.evaluate("JarcBuildCheck.check()"); await sleep(400);
     await b.evaluate(`JarcBuildCheck.observe(${JSON.stringify(next)}, true)`);
     await b.evaluate("__setVisible(false)"); await b.evaluate(`__sleepFor(${10 * 60 * 1000})`); await b.evaluate("__setVisible(true)"); await sleep(400);
@@ -201,12 +212,12 @@ describe(`Application versioning in the real app (${OLD_REF} -> this release -> 
     await b.evaluate(`JarcBuildCheck.observe("abcdefabcdef", true)`);
     assert.equal(await notices(), 1, "a different version: shown again");
     await click(`${NOTICE} [data-action="build-later"]`);
-    await b.evaluate(`sessionStorage.removeItem("jarc-update-dismissed")`);
+    await b.evaluate(`localStorage.removeItem("jarc-update-dismissed")`);
     await b.evaluate("JarcBuildCheck.check()");
     assert.ok(await b.waitFor(`!!document.querySelector(${JSON.stringify(NOTICE)})`, 5000));
   });
 
-  test("5. Reload asks first: open record edits, unsaved view/filter change, save in flight; Cancel keeps everything", async () => {
+  test("5. Reload asks first (record edits, unsaved view/filter change); a save in flight is waited for, never cut off", async () => {
     const loadId = await b.evaluate("window.__loadId");
     const reloadAsks = async (pattern, label) => {
       await click(`${NOTICE} [data-action="build-reload"]`);
@@ -237,18 +248,25 @@ describe(`Application versioning in the real app (${OLD_REF} -> this release -> 
     await reloadAsks(/view “Yard work” has unsaved changes/, "view change");
     await b.evaluate("(() => { const i = document.querySelector('#board-search'); i.value = ''; i.dispatchEvent(new Event('input', { bubbles: true })); i.blur(); })()");
     assert.ok(await b.waitFor("document.querySelectorAll('tr[data-record-context]').length === 3", 5000), "search cleared");
-    // (c) a save still in flight
+    // (c) a save still in flight: Reload waits (no "Reload anyway"); Cancel stops waiting; it reloads only once the save is done
     await b.evaluate(`sessionStorage.setItem("hold-save", "hold")`);
     await edit("Job 3", "note", "in flight");
     assert.ok(await b.waitFor("window.__heldSaves() === 1", 5000), "a save is in flight");
-    await reloadAsks(/still being saved/, "save in flight");
-    await b.evaluate("window.__releaseSave()");
-    assert.ok(await waitStored("Job 3", "note", "in flight"), "the save completes");
-    await sleep(500);
-    // (d) nothing unsaved: Reload reloads at once; the next release's code runs; saved views kept
-    const viewsBefore = await sharedViews();
     await click(`${NOTICE} [data-action="build-reload"]`);
-    assert.ok(await b.waitFor(`window.__loadId !== ${JSON.stringify(loadId)}`, 15000), "reloaded");
+    assert.ok(await b.waitFor(`document.querySelector(${JSON.stringify(NOTICE)})?.dataset.mode === "waiting"`, 3000), "save in flight: waits");
+    assert.match(await b.evaluate(`document.querySelector(${JSON.stringify(NOTICE)}).textContent`), /still being saved.*reload when they are saved/);
+    assert.equal(await b.evaluate(`!!document.querySelector('${NOTICE} [data-action="build-reload-confirm"]')`), false, "no way to reload over a running save");
+    await click(`${NOTICE} [data-action="build-reload-cancel"]`);
+    assert.equal(await b.evaluate(`document.querySelector(${JSON.stringify(NOTICE)})?.dataset.mode`), "notice", "Cancel stops waiting");
+    await click(`${NOTICE} [data-action="build-reload"]`);
+    assert.ok(await b.waitFor(`document.querySelector(${JSON.stringify(NOTICE)})?.dataset.mode === "waiting"`, 3000));
+    await sleep(1500);
+    assert.equal(await b.evaluate("window.__loadId"), loadId, "still waiting: not reloaded while the save runs");
+    // (d) the save finishes: the reload the person asked for happens; the save is on the server; the next release's code runs
+    const viewsBefore = await sharedViews();
+    await b.evaluate("window.__releaseSave()");
+    assert.ok(await b.waitFor(`window.__loadId !== ${JSON.stringify(loadId)}`, 15000), "reloaded after the save finished");
+    assert.equal((await stored("Job 3"))?.values?.note, "in flight", "the save was not lost");
     assert.ok(await loaded(), "board data loaded after reload");
     assert.equal(await b.evaluate("window.__appverBuild"), "next", "the next release's code runs");
     assert.equal(await b.evaluate("JarcBuildCheck.version"), await serverVersion());
@@ -324,7 +342,7 @@ describe(`Application versioning in the real app (${OLD_REF} -> this release -> 
     assert.equal(await signIn(), 201);
   });
 
-  test("10. two open tabs: each gets its own notice; Later in one doesn't hide the other", async () => {
+  test("10. two open tabs: each gets the notice once; Later in one hides it in the other too (no repeat across tabs)", async () => {
     await openBoard();
     const other = running === "next" ? "now" : "next";
     await b.send("Runtime.evaluate", { expression: `window.__w2 = window.open(${JSON.stringify(`${base}/boards/${plain.id}`)}, "_blank"); true`, userGesture: true, returnByValue: true });
@@ -333,11 +351,18 @@ describe(`Application versioning in the real app (${OLD_REF} -> this release -> 
     await b.evaluate("JarcBuildCheck.check()");
     const second = await b.evaluate(`(async () => { const w = window.__w2; await w.JarcBuildCheck.check(); return w.document.visibilityState; })()`);
     assert.ok(await b.waitFor(`!!document.querySelector(${JSON.stringify(NOTICE)}) && !!window.__w2.document.querySelector(${JSON.stringify(NOTICE)})`, 8000), `both tabs show the notice (second tab ${second})`);
+    for (let i = 0; i < 3; i += 1) { await b.evaluate("JarcBuildCheck.check()"); await b.evaluate("window.__w2.JarcBuildCheck.check()"); }
+    assert.equal(await notices(), 1, "tab 1: one notice");
+    assert.equal(await b.evaluate(`window.__w2.document.querySelectorAll(${JSON.stringify(NOTICE)}).length`), 1, "tab 2: one notice");
     await click(`${NOTICE} [data-action="build-later"]`);
     assert.equal(await notices(), 0);
-    assert.equal(await b.evaluate(`window.__w2.document.querySelectorAll(${JSON.stringify(NOTICE)}).length`), 1, "the other tab still shows it");
-    assert.equal(await b.evaluate(`window.__w2.sessionStorage.getItem("jarc-update-dismissed")`), null, "dismissal is per tab");
+    assert.ok(await b.waitFor(`window.__w2.document.querySelectorAll(${JSON.stringify(NOTICE)}).length === 0`, 3000), "Later in one tab hides the same version's notice in the other");
+    await b.evaluate("window.__w2.JarcBuildCheck.check()"); await sleep(400);
+    assert.equal(await b.evaluate(`window.__w2.document.querySelectorAll(${JSON.stringify(NOTICE)}).length`), 0, "and it isn't shown there again");
+    await b.evaluate(`window.__w2.JarcBuildCheck.observe("abcdefabcdef", true)`);
+    assert.equal(await b.evaluate(`window.__w2.document.querySelectorAll(${JSON.stringify(NOTICE)}).length`), 1, "a different version: shown again");
     await b.evaluate("window.__w2.close()");
+    await b.evaluate(`localStorage.removeItem("jarc-update-dismissed")`);
   });
 
   test("11. mobile and desktop: the notice is visible, inside the viewport, and its buttons are really usable", async () => {
@@ -359,7 +384,7 @@ describe(`Application versioning in the real app (${OLD_REF} -> this release -> 
       }
       const later = await verifyControl(b, `${NOTICE} [data-action="build-later"]`, { scroll: false, click: width < 768 ? "touch" : true, expect: `!document.querySelector(${JSON.stringify(NOTICE)})`, closeWith: null });
       assert.ok(later.ok, `${width}: Later by ${width < 768 ? "tap" : "click"} ${JSON.stringify(summary(later))}`);
-      await b.evaluate(`sessionStorage.removeItem("jarc-update-dismissed")`);
+      await b.evaluate(`localStorage.removeItem("jarc-update-dismissed")`);
     }
   });
 
@@ -378,5 +403,96 @@ describe(`Application versioning in the real app (${OLD_REF} -> this release -> 
     assert.ok((await assets()).every((u) => !u.includes("?v=")), "old release: unversioned");
     assert.deepEqual(await sharedViews(), viewsBefore, "saved views unchanged");
     assert.ok(await b.waitFor(`[...document.querySelectorAll('.view-tabs [role=tab]')].some((x) => x.textContent.includes("Yard work"))`, 5000), "saved view still offered");
+  });
+
+  // An open tab on this release with the notice shown (the server now runs another build).
+  const outdatedTab = async () => {
+    await swap("now"); await openBoard(); assert.equal(await notices(), 0);
+    await swap("next"); await b.evaluate("JarcBuildCheck.check()");
+    assert.ok(await b.waitFor(`!!document.querySelector(${JSON.stringify(NOTICE)})`, 8000), "notice shown");
+  };
+
+  test("13. a save that failed blocks Reload (no way to discard it from the notice); nothing reloads", async () => {
+    await outdatedTab();
+    const loadId = await b.evaluate("window.__loadId");
+    await b.evaluate(`sessionStorage.setItem("fail-save", "fail")`);
+    await edit("Job 4", "note", "will fail");
+    await sleep(1500);
+    await click(`${NOTICE} [data-action="build-reload"]`);
+    assert.ok(await b.waitFor(`document.querySelector(${JSON.stringify(NOTICE)})?.dataset.mode === "blocked"`, 3000), "blocked");
+    assert.match(await b.evaluate(`document.querySelector(${JSON.stringify(NOTICE)}).textContent`), /Can't reload yet: A change couldn't be saved yet/);
+    assert.equal(await b.evaluate(`!!document.querySelector('${NOTICE} [data-action="build-reload-confirm"]')`), false, "no Reload anyway");
+    await click(`${NOTICE} [data-action="build-reload-cancel"]`);
+    assert.equal(await b.evaluate(`document.querySelector(${JSON.stringify(NOTICE)})?.dataset.mode`), "notice");
+    await sleep(1000);
+    assert.equal(await b.evaluate("window.__loadId"), loadId, "not reloaded");
+    await b.evaluate(`sessionStorage.removeItem("fail-save")`);
+  });
+
+  test("14. a tab restored from the HTTP cache (session restore): its own release's files only (immutable ?v=), then the notice", async () => {
+    await swap("now");
+    await openBoard();
+    const own = await b.evaluate("JarcBuildCheck.version");
+    const html = await b.evaluate("fetch(location.href, { cache: 'no-store' }).then((r) => r.text())");
+    const appView = (await assets()).find((u) => u.includes("assets/AppView.js"));
+    await b.evaluate(`location.href = ${JSON.stringify(`${base}/api/v1/health`)}`);
+    await b.waitFor(`location.pathname === "/api/v1/health" && document.readyState === "complete"`, 8000);
+    await swap("next");
+    const next = await serverVersion();
+    assert.notEqual(next, own);
+    HOOKS.replay = html; // the browser shows the page it kept, as session restore does
+    try {
+      await b.open(`${base}/boards/${plain.id}`, { width: 1440, height: 900 });
+      assert.ok(await loaded(), "the restored page works");
+      assert.equal(await b.evaluate("JarcBuildCheck.version"), own, "it is the earlier page");
+      assert.equal(await b.evaluate("window.__appverBuild ?? null"), null, "its own AppView.js ran, not the next release's");
+      const entry = await b.evaluate(`JSON.stringify(performance.getEntriesByType("resource").filter((e) => e.name.endsWith(${JSON.stringify(appView)})).map((e) => ({ transfer: e.transferSize, body: e.encodedBodySize })))`).then(JSON.parse);
+      assert.ok(entry.length === 1 && entry[0].transfer === 0, `${appView} came from the cache without asking the server (immutable): ${JSON.stringify(entry)}`);
+      const loadId = await b.evaluate("window.__loadId");
+      assert.ok(await b.waitFor(`!!document.querySelector(${JSON.stringify(NOTICE)})`, 10000), "the notice appears by itself (API responses carry the new version)");
+      await sleep(2000);
+      assert.equal(await notices(), 1);
+      assert.equal(await b.evaluate("window.__loadId"), loadId, "never reloaded by itself");
+    } finally { HOOKS.replay = null; }
+    await click(`${NOTICE} [data-action="build-reload"]`);
+    assert.ok(await b.waitFor(`window.__appverBuild === "next" && JarcBuildCheck.version === ${JSON.stringify(next)}`, 15000), "Reload gives the current release");
+    assert.ok(await loaded());
+  });
+
+  test("15. session expiry and a proxy error page during a deployment: no notice storm, no reload, no sign-out loop", async () => {
+    await outdatedTab();
+    await click(`${NOTICE} [data-action="build-later"]`);
+    await b.evaluate(`localStorage.removeItem("jarc-update-dismissed")`);
+    await swap("now"); await openBoard();
+    const loadId = await b.evaluate("window.__loadId"), base0 = await b.evaluate("window.__versionRequests");
+    // (a) a proxy error page for every API request: checks fail quietly and back off
+    HOOKS.proxyDown = true;
+    try {
+      for (let i = 0; i < 5; i += 1) await b.evaluate("JarcBuildCheck.check()");
+      await b.evaluate("__setVisible(false)"); await b.evaluate(`__sleepFor(${10 * 60 * 1000})`); await b.evaluate("__setVisible(true)");
+      await sleep(3000);
+      assert.equal(await notices(), 0, "no notice for an error page");
+      const st = await state();
+      assert.ok(st.failures >= 1 && st.failures <= 7, `failed checks counted ${JSON.stringify(st)}`);
+      const during = await b.evaluate("window.__versionRequests");
+      assert.ok(during - base0 <= 7, `bounded requests (${during - base0})`);
+      await sleep(4000);
+      assert.equal(await b.evaluate("window.__versionRequests"), during, "no retry storm: the next retry waits (backoff >= 30 s)");
+    } finally { HOOKS.proxyDown = false; }
+    // (b) the session expires (cookies gone) and the server changes: one notice at most; the page doesn't reload or loop
+    await b.send("Network.clearBrowserCookies");
+    await swap("next");
+    const before = await b.evaluate("window.__versionRequests");
+    await b.evaluate("JarcBuildCheck.check()");
+    await sleep(8000);
+    assert.ok((await notices()) <= 1, "at most one notice");
+    assert.equal(await b.evaluate("window.__loadId"), loadId, "no reload (no sign-out/reload loop)");
+    const after1 = await b.evaluate("window.__versionRequests");
+    await sleep(5000);
+    assert.equal(await b.evaluate("window.__loadId"), loadId);
+    assert.ok((await b.evaluate("window.__versionRequests")) - after1 <= 1, `no request storm (${before} -> ${after1} -> ${await b.evaluate("window.__versionRequests")})`);
+    assert.ok((await notices()) <= 1);
+    log.push({ step: "expiry", notices: await notices(), versionRequests: await b.evaluate("window.__versionRequests") - before, signIn: await b.evaluate(`!!document.querySelector('[data-action="entra-sign-in"]')`) });
+    assert.equal(await signIn(), 201);
   });
 });

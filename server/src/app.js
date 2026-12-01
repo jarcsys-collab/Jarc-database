@@ -82,12 +82,30 @@ const rootRelative = (html) => html.replace(/(\s(?:href|src))="assets\//g, '$1="
 // it was built with; unchanged files keep their URL and cache. Fonts are left alone (the stylesheets name them unversioned
 // and a preload must match that URL). An already open tab still runs the code it loaded until it is reloaded.
 const ASSET_REF = /(\s(?:href|src))="(assets\/[^"?#]+\.(?:js|css))"/g;
-function versionAssets(html, siteDir) {
+function versionAssets(html, siteDir, hashes = new Map()) {
   return html.replace(ASSET_REF, (match, attr, url) => {
     let v = null;
     try { v = crypto.createHash("sha256").update(fs.readFileSync(path.join(siteDir, url))).digest("hex").slice(0, 10); } catch { v = null; }
+    if (v) hashes.set(`/${url}`, v);
     return v ? `${attr}="${url}?v=${v}"` : match;
   });
+}
+// Cache headers for scripts and stylesheets (Microsoft sign-in mode): a URL whose ?v= is the served file's own content hash
+// can never change, so it is cached for a year and never revalidated (immutable) — a tab restored from the cache then loads
+// exactly the files its page was built with. Any other ?v= (an older or newer page asking a server that has a different file:
+// during a deployment or after a rollback) still gets the current file, but no-store, so a wrong file is never cached under
+// that URL. Unversioned URLs (pages before this release, other pages) are revalidated each time (no-cache + ETag/304).
+const IMMUTABLE = "public, max-age=31536000, immutable";
+function assetCacheHeaders(hashes, msalHash) {
+  return (req, res, next) => {
+    if (req.method !== "GET" && req.method !== "HEAD") return next();
+    const known = req.path === MSAL_URL ? msalHash : /^\/assets\/[^?#]+\.(?:js|css)$/.test(req.path) ? (hashes.get(req.path) ?? null) : undefined;
+    if (known === undefined) return next();
+    const v = typeof req.query?.v === "string" ? req.query.v : null;
+    if (v === null) { if (req.path !== MSAL_URL) res.set("Cache-Control", "no-cache"); }
+    else res.set("Cache-Control", known && v === known ? IMMUTABLE : "no-store");
+    next();
+  };
 }
 // The application version (Microsoft sign-in mode): computed ONCE at start-up from the served page itself, i.e. from every
 // script's and stylesheet's content hash (above) and the Microsoft sign-in library's, so the page a browser loads and the
@@ -101,11 +119,12 @@ const VERSION_META = '<meta name="jarc-storage-default" content="resource">';
 function appShell(siteDir) {
   const msal = fileHash(MSAL_BUNDLE, 10);
   const msalSrc = msal ? `${MSAL_URL}?v=${msal}` : MSAL_URL;
-  let html = versionAssets(resourceModeIndex(siteDir), siteDir);
+  const hashes = new Map();
+  let html = versionAssets(resourceModeIndex(siteDir), siteDir, hashes);
   html = html.replace(VERSION_META, `${VERSION_META}\n  <meta name="jarc-msal-src" content="${msalSrc}">`);
   const version = crypto.createHash("sha256").update(html).digest("hex").slice(0, 12);
   html = html.replace(VERSION_META, `${VERSION_META}\n  <meta name="jarc-version" content="${version}">`);
-  return { html, version };
+  return { html, version, hashes, msal };
 }
 
 // An optional feature not stated is off in production and on elsewhere.
@@ -333,7 +352,8 @@ function createApp({ securityHeadersOptions = {}, employees: employeesOption = n
     try { boardLinkHtml ??= rootRelative(fs.readFileSync(path.join(siteDir, "index.html"), "utf8")); } catch { return next(); }
     res.set(pageHeaders).type("html").send(boardLinkHtml);
   });
-  app.get("/vendor/msal-browser.min.js", (req, res) => res.set("Cache-Control", "public, max-age=3600").type("text/javascript").sendFile(MSAL_BUNDLE));
+  if (shell) app.use(assetCacheHeaders(shell.hashes, shell.msal));
+  app.get("/vendor/msal-browser.min.js", (req, res) => { if (!res.get("Cache-Control")) res.set("Cache-Control", "public, max-age=3600"); res.type("text/javascript").sendFile(MSAL_BUNDLE); });
   app.use(express.static(siteDir, { index: "index.html", dotfiles: "ignore" }));
   app.use((req, res) => sendError(res, 404, "NOT_FOUND", "Not found."));
   app.use(errorHandler(logger));
