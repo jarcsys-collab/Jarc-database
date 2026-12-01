@@ -164,7 +164,8 @@ describe("audit repository (append-only, allow-listed)", () => {
     }
     await assert.rejects(repo.append({ action: "employee.access.nuked", targetUserId: null }), TypeError);
     const methods = Object.getOwnPropertyNames(AccountAuditRepository.prototype).filter((m) => m !== "constructor").sort();
-    assert.deepEqual(methods, ["append", "listForTarget", "listForUser"]);
+    // listChangesSince (live-auth-fix): a read-only, ID-only feed for the live-update stream; still no update or delete.
+    assert.deepEqual(methods, ["append", "listChangesSince", "listForTarget", "listForUser"]);
   });
 });
 

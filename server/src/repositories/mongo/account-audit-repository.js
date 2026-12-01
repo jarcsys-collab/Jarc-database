@@ -57,6 +57,12 @@ class AccountAuditRepository {
     return this.collection.find({ $and: and }, { sort: { at: -1, _id: -1 }, limit: Math.min(Math.max(1, limit), 101) }).toArray();
   }
 
+  // Live-update revocation feed (routes/events.js): entries written from `since` on, oldest first, IDs only (_id, targetUserId,
+  // action, at). Sign-ins, account creation and refused attempts are left out (they never take access away). Reads the "time" index.
+  listChangesSince(since, { limit = 500 } = {}) {
+    return this.collection.find({ at: { $gte: since }, action: { $nin: ["account.signed_in", "account.created", "employee.access.rejected"] } }, { sort: { at: 1, _id: 1 }, limit: Math.min(Math.max(1, limit), 2000), projection: { _id: 1, targetUserId: 1, action: 1, at: 1 } }).toArray();
+  }
+
   // Newest first. Sign-ins are left out unless asked for (they are frequent and say little).
   listForUser(targetUserId, { limit = 100, signIns = false } = {}) {
     const filter = signIns ? { targetUserId } : { targetUserId, action: { $ne: "account.signed_in" } };
