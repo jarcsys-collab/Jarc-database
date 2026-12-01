@@ -126,16 +126,17 @@ describe("T2 facets API (fake MongoDB)", () => {
     return res;
   }
 
-  test("every column type: values and counts, lists counted once per value, blanks (empty lists too), archived left out", async () => {
+  // Owner decision (release prep): on the server an empty list ([]) is NOT Blank (production's large-board answer); it counts
+  // under no value, so every count still equals what choosing that value shows (sweep).
+  test("every column type: values and counts, lists counted once per value, blanks (\"\", null, missing; not empty lists), archived left out", async () => {
     const res = await sweep();
     assert.equal(res.total, 39, "the archived record is left out");
     const v = (key) => Object.fromEntries(res.facets[key].values.map((x) => [x.value, x.count]));
     assert.equal(v("state")[""], 9); assert.equal(v("state").Open, 10);
     assert.equal(res.facets.state.values[0].value, "", "blank first");
-    assert.deepEqual(Object.keys(v("tags")).sort(), ["", "Blue", "Green", "Red"]);
-    assert.equal(v("tags")[""], 8, "an empty list is blank");
-    assert.equal(v("owner")[""], 9, "nobody assigned ([]) is blank, and choosing Blank finds them");
-    assert.equal(v("owner")[`user:${w.ids.owner}`] + v("owner")[`user:${w.ids.member}`] + v("owner")[""], 39 + 10, "two people on a record count once each");
+    assert.deepEqual(Object.keys(v("tags")).sort(), ["Blue", "Green", "Red"], "an empty list is not Blank on the server (production)");
+    assert.equal(v("owner")[""], undefined, "nobody assigned ([]) is not Blank on the server, and choosing Blank there doesn't find them");
+    assert.equal(v("owner")[`user:${w.ids.owner}`] + v("owner")[`user:${w.ids.member}`], 39 + 10 - 9, "two people on a record count once each; the 9 empty lists under none");
     assert.deepEqual(res.facets.ok.values.map((x) => x.value), ["true", "false"]);
     assert.equal(v("ok").true + v("ok").false, 39, "checkbox: ticked or not");
     assert.equal(v("due").today, 7); assert.equal(v("due")[""], 6); assert.ok(v("due").thisWeek >= v("due").today, "periods overlap (today is in this week)");
@@ -576,10 +577,11 @@ describe("T2 backend hardening (audit 03 §6)", () => {
       assert.ok(parts.some((p) => p.$or), "the live check on the cells is always there");
     }
   });
-  test("\"\" in is / is not means an empty cell, empty lists included (the browser's reading)", () => {
+  test("\"\" in is / is not means \"\", null or missing on the server, as production (owner decision); empty / not empty include []", () => {
     const b = { columns: [{ key: "owner", label: "Owner", type: "owner" }] };
-    assert.deepEqual(F.filterQuery({ op: "and", rules: [{ key: "owner", cmp: "in", values: [""] }] }, b), { "values.owner": { $in: ["", null, []] } });
-    assert.deepEqual(F.filterQuery({ op: "and", rules: [{ key: "owner", cmp: "notIn", values: [""] }] }, b), { "values.owner": { $nin: ["", null, []] } });
+    assert.deepEqual(F.filterQuery({ op: "and", rules: [{ key: "owner", cmp: "in", values: [""] }] }, b), { "values.owner": { $in: ["", null] } });
+    assert.deepEqual(F.filterQuery({ op: "and", rules: [{ key: "owner", cmp: "notIn", values: [""] }] }, b), { "values.owner": { $nin: ["", null] } });
+    assert.deepEqual(F.filterQuery({ op: "and", rules: [{ key: "owner", cmp: "empty" }] }, b), { "values.owner": { $in: ["", null, []] } });
   });
 });
 

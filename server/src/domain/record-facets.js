@@ -61,7 +61,8 @@ function conjuncts(filter) {
 const ownOf = (part, key) => part.keys.size > 0 && [...part.keys].every((k) => k === key);
 
 const asString = (expr) => ({ $convert: { input: expr, to: "string", onError: "", onNull: "" } });
-const isBlank = (path) => ({ $in: [{ $ifNull: [path, ""] }, ["", []]] });
+// Blank as the server's filter reads it (record-filter.js literals): "", null or missing; an empty list is not Blank there.
+const isBlank = (path) => ({ $in: [{ $ifNull: [path, ""] }, [""]] });
 
 function branchFor(column, { others, today, search, limit }) {
   const stages = others.length ? [{ $match: others.length === 1 ? others[0] : { $and: others } }] : [];
@@ -79,9 +80,10 @@ function branchFor(column, { others, today, search, limit }) {
     stages.push({ $group: { _id: null, ...sums } });
     return stages;
   }
-  // Every other column: its distinct entries. A list counts each entry once; an empty list, "", null or missing is blank ("").
+  // Every other column: its distinct entries. A list counts each entry once; "", null or missing is blank (""). An empty list
+  // counts under no value: choosing Blank on the server doesn't show it (record-filter.js literals), so the counts match the list.
   const source = column.type === "group" ? "$groupId" : path;
-  stages.push({ $project: { v: { $cond: [{ $isArray: source }, { $cond: [{ $eq: [{ $size: source }, 0] }, [""], { $setUnion: [source, []] }] }, [source]] } } });
+  stages.push({ $project: { v: { $cond: [{ $isArray: source }, { $setUnion: [source, []] }, [source]] } } });
   stages.push({ $unwind: "$v" });
   stages.push({ $project: { v: asString("$v") } });
   if (search) stages.push({ $match: { v: { $regex: recordFilter.escapeRegex(search), $options: "i" } } });

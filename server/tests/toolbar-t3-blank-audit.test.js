@@ -63,24 +63,26 @@ function checks(run) {
     assert.equal(await snapshot(db), frozen, "read-only: nothing was written");
     const by = new Map(report.views.map((v) => [`${v.scope}:${v.viewId}`, v]));
     assert.deepEqual([...by.keys()].sort(), ["personal:21", "personal:22", "shared:1", "shared:10", "shared:11", "shared:2", "shared:3", "shared:4", "shared:9"].sort(), "views using Blank (empty, a Group's 'no group', and views without Blank are not listed)");
-    const e1 = expectedFor(120, { now: (r) => ownerEmpty(r) || isEmptyList(r.values.owner), before: ownerEmpty });
-    assert.deepEqual([by.get("shared:1").now, by.get("shared:1").before], [e1.now, e1.before], "People Blank: now includes the empty lists");
-    assert.ok(by.get("shared:1").difference > 0);
-    const e2 = expectedFor(120, { now: (r) => !("tags" in r.values) || isEmptyList(r.values.tags), before: (r) => !("tags" in r.values) });
+    // Owner decision (release prep): the server keeps production's Blank ("", null, missing; not []), so the audit finds no
+    // saved view whose records change: now = before for every view.
+    const e1 = expectedFor(120, { now: ownerEmpty, before: ownerEmpty });
+    assert.deepEqual([by.get("shared:1").now, by.get("shared:1").before], [e1.now, e1.before], "People Blank: unchanged (production's reading kept)");
+    assert.equal(by.get("shared:1").difference, 0);
+    const e2 = expectedFor(120, { now: (r) => !("tags" in r.values), before: (r) => !("tags" in r.values) });
     assert.deepEqual([by.get("shared:2").now, by.get("shared:2").before], [e2.now, e2.before], "multiple Dropdown Blank");
-    assert.equal(by.get("shared:3").difference, -by.get("shared:1").difference, "is not Blank: the same records, the other way");
+    assert.equal(by.get("shared:3").difference, 0, "is not Blank: unchanged too");
     assert.equal(by.get("shared:4").difference, 0, "Blank on a text column: no lists, no difference");
-    assert.equal(by.get("shared:9").difference, by.get("shared:1").difference - expectedFor(120, { now: (r) => r.values.state === "Open" && isEmptyList(r.values.owner), before: () => false }).now, "inside an 'or' group: only the records the other branch doesn't already show");
-    assert.equal(by.get("shared:10").difference, e2.now - e2.before, "an older column filter (Blank) is read as the same rule");
+    assert.equal(by.get("shared:9").difference, 0, "inside an 'or' group: no difference either");
+    assert.equal(by.get("shared:10").difference, 0, "an older column filter (Blank): unchanged");
     for (const id of [1, 2, 3, 4, 9, 10]) assert.equal(by.get(`shared:${id}`).serverFiltered, false, "the small board is filtered in the browser: nobody sees the difference there");
     const p21 = by.get("personal:21"), s11 = by.get("shared:11");
     assert.equal(p21.serverFiltered, true); assert.equal(p21.records, 2100 - 2100 / 50);
     assert.equal(p21.usesMe, true);
-    assert.ok(p21.now > 0 && p21.difference > 0, "Me in a personal view is counted for its owner, and the empty lists differ");
+    assert.ok(p21.now > 0 && p21.difference === 0, "Me in a personal view is counted for its owner; nothing differs");
     assert.deepEqual([s11.usesMe, s11.now, s11.difference], [true, 0, 0], "a shared view's Me depends on the reader: counted for nobody (listed, so it can be checked by hand)");
     assert.equal(report.summary.usingBlank, 9);
     assert.equal(report.summary.differing, report.views.filter((v) => v.difference).length);
-    assert.equal(report.summary.serverFilteredDiffering, 2, "views 21 and 22 on the large board");
+    assert.equal(report.summary.differing, 0, "no saved view changes its records"); assert.equal(report.summary.serverFilteredDiffering, 0);
     assert.equal(report.summary.boards, 2); assert.equal(report.summary.views, 11 + 2);
     void small; void big;
   });

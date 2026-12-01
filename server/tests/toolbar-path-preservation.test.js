@@ -4,8 +4,8 @@
 //   server path (a large board): the conditions each release's page sends (serverQuery), turned into a MongoDB query by THAT
 //   release's own server code (domain/record-filter.js), run on the same documents.
 // Rows cover whitespace (around and only), plain-name People values beside user references, and blanks ("", null, missing,
-// whitespace-only, empty lists). The one documented server-path difference (T2: Blank also matches an empty list) is asserted
-// as such. No browser, no network; synthetic values only.
+// whitespace-only, empty lists), Blank / not Blank on People and multiple Dropdown, Due soon, Recently updated, and checkbox,
+// date and multiple Dropdown column filters. Every shape must give production's records on both paths (owner decision). No browser, no network; synthetic values only.
 const { test, describe } = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("fs"), path = require("path"), vm = require("vm");
@@ -51,10 +51,14 @@ function olderBrowser(dir) {
 
 const ME = "user:aaaaaaaaaaaaaaaaaaaaaaaa", ANA = "user:bbbbbbbbbbbbbbbbbbbbbbbb";
 const PROFILE = { name: "Tara Tester", initials: "TT", email: "tara@example.invalid" };
-const COLUMNS = [{ key: "serial", label: "Item", type: "text", required: true }, { key: "status", label: "Status", type: "status", options: ["Open", "Done"] }, { key: "owner", label: "Owner", type: "owner" }, { key: "notes", label: "Notes", type: "text" }, { key: "dueDate", label: "Due", type: "date" }];
+const COLUMNS = [{ key: "serial", label: "Item", type: "text", required: true }, { key: "status", label: "Status", type: "status", options: ["Open", "Done"] }, { key: "owner", label: "Owner", type: "owner" }, { key: "notes", label: "Notes", type: "text" }, { key: "dueDate", label: "Due", type: "date" }, { key: "tags", label: "Tags", type: "dropdown", options: ["Red", "Blue"], multiple: true }, { key: "ok", label: "OK", type: "checkbox" }];
 const NOTES = ["north yard", " north yard", "north yard ", "North Yard", "south yard", "", null, undefined, "   ", "north", "yard north "];
 const OWNERS = [[ME], [ANA], ["Tara Tester"], ["TT"], ["tara@example.invalid"], [ME, "Tara Tester"], [], "", null, "Tara Tester", ["  "]];
-const ROWS = NOTES.flatMap((notes, i) => OWNERS.map((owner, j) => ({ id: `r${i}-${j}`, serial: `R${i}-${j}`, status: ["Open", "Done", "", " Done"][(i + j) % 4], notes, owner })));
+const DAY = (n) => { const d = new Date(); d.setHours(12, 0, 0, 0); d.setDate(d.getDate() + n); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`; };
+const TAGS = [["Red"], ["Red", "Blue"], [], "", null, undefined, ["Blue"]], OKS = [true, false, "true", null, undefined], DUES = [DAY(-1), DAY(0), DAY(3), DAY(7), DAY(8), "", null, undefined];
+const UPDATED = [1, 3, 6, 8, 30].map((d) => new Date(Date.now() - d * 86400000).toISOString());
+const extra = (k) => ({ tags: TAGS[k % TAGS.length], ok: OKS[k % OKS.length], dueDate: DUES[k % DUES.length], updatedAt: UPDATED[k % UPDATED.length] });
+const ROWS0 = NOTES.flatMap((notes, i) => OWNERS.map((owner, j) => ({ id: `r${i}-${j}`, serial: `R${i}-${j}`, status: ["Open", "Done", "", " Done"][(i + j) % 4], notes, owner })));
 
 // Views as production stores them (legacy settings, and `filter` conditions saved through Advanced filters).
 const CF = (o) => JSON.stringify(o);
@@ -77,10 +81,24 @@ const VIEWS = [
   ["saved filter: Blank (in \"\") on People", { filter: { op: "and", rules: [{ key: "owner", cmp: "in", values: [""] }] } }],
   ["saved filter: Blank (in \"\") on text", { filter: { op: "and", rules: [{ key: "notes", cmp: "in", values: [""] }] } }],
   ["saved filter: not Blank on People", { filter: { op: "and", rules: [{ key: "owner", cmp: "notIn", values: [""] }] } }],
-  ["saved filter: person is a plain name", { filter: { op: "and", rules: [{ key: "owner", cmp: "in", values: ["Tara Tester"] }] } }]
+  ["saved filter: person is a plain name", { filter: { op: "and", rules: [{ key: "owner", cmp: "in", values: ["Tara Tester"] }] } }],
+  ["saved filter: Blank on multiple Dropdown", { filter: { op: "and", rules: [{ key: "tags", cmp: "in", values: [""] }] } }],
+  ["saved filter: not Blank on multiple Dropdown", { filter: { op: "and", rules: [{ key: "tags", cmp: "notIn", values: [""] }] } }],
+  ["saved filter: Blank or Red on multiple Dropdown", { filter: { op: "and", rules: [{ key: "tags", cmp: "in", values: ["", "Red"] }] } }],
+  ["saved filter: Blank or a user on People", { filter: { op: "and", rules: [{ key: "owner", cmp: "in", values: ["", ME] }] } }],
+  ["Due soon", { quickFilter: "due" }],
+  ["Recently updated", { quickFilter: "recent" }],
+  ["column filter checked", { columnFilter: CF({ key: "ok", op: "checked", value: "" }) }],
+  ["column filter unchecked", { columnFilter: CF({ key: "ok", op: "unchecked", value: "" }) }],
+  ["column filter date on", { columnFilter: CF({ key: "dueDate", op: "on", value: DAY(3) }) }],
+  ["column filter date before", { columnFilter: CF({ key: "dueDate", op: "before", value: DAY(3) }) }],
+  ["column filter date after", { columnFilter: CF({ key: "dueDate", op: "after", value: DAY(3) }) }],
+  ["column filter multiple Dropdown is", { columnFilter: CF({ key: "tags", op: "in", value: ["Red"] }) }],
+  ["column filter multiple Dropdown empty", { columnFilter: CF({ key: "tags", op: "empty", value: "" }) }],
+  ["column filter multiple Dropdown not empty", { columnFilter: CF({ key: "tags", op: "not-empty", value: "" }) }]
 ];
 // The one server-path difference this release makes on purpose (T2, documented in doc 11, audited by check 3).
-const T2_BLANK = new Set(["saved filter: Blank (in \"\") on People", "saved filter: not Blank on People"]);
+const ROWS = ROWS0.map((r, k) => Object.fromEntries(Object.entries({ ...r, ...extra(k) }).filter(([, v]) => v !== undefined)));
 
 async function model(window) {
   const m = new window.BoardModel(new window.StorageService(new window.LocalAsyncAdapter()));
@@ -96,7 +114,7 @@ describe("saved views keep production's results on each path (older code vs this
     describe(`against ${ref}`, () => {
       const dir = olderTree(ref), OLD_FILTER = require(path.join(dir, "server", "src", "domain", "record-filter"));
       const fake = new FakeMongoClient(), boardId = new ObjectId(), board = { _id: boardId, columns: plain(COLUMNS) };
-      const docs = ROWS.map((r) => ({ _id: new ObjectId(), boardId, archived: false, serial: r.serial, values: Object.fromEntries(Object.entries(r).filter(([k, v]) => k !== "id" && v !== undefined)) }));
+      const docs = ROWS.map((r) => ({ _id: new ObjectId(), boardId, archived: false, serial: r.serial, updatedAt: new Date(r.updatedAt), values: Object.fromEntries(Object.entries(r).filter(([k, v]) => !["id", "updatedAt"].includes(k) && v !== undefined)) }));
       const ready = fake.db("p").collection("records").insertMany(docs);
       // The records a page's query gives on the server, through that release's own server code.
       const serverRows = async (F, q, opts) => {
@@ -115,12 +133,7 @@ describe("saved views keep production's results on each path (older code vs this
           assert.deepEqual(b, a, `${name}: complete board (browser)`);
           // Server path (a large board): what each page sends, as that release's server answers it.
           const oldRows = await serverRows(OLD_FILTER, older.serverQuery(), undefined), newRows = await serverRows(NEW_FILTER, now.serverQuery(), { valueMax: NEW_FILTER.QUERY_VALUE_MAX });
-          if (T2_BLANK.has(name)) {
-            // T2: Blank on People now also matches an empty list ([]): documented change, audited before release (doc 13 check 3).
-            const emptyLists = ROWS.filter((r) => Array.isArray(r.owner) && r.owner.length === 0).map((r) => r.serial).sort();
-            const expected = name.includes("not Blank") ? oldRows.filter((s) => !emptyLists.includes(s)) : [...new Set([...oldRows, ...emptyLists])].sort();
-            assert.deepEqual(newRows, expected, `${name}: large board differs only by the empty lists (T2)`);
-          } else assert.deepEqual(newRows, oldRows, `${name}: large board (server)`);
+          assert.deepEqual(newRows, oldRows, `${name}: large board (server)`);
           // Nothing in the saved view is rewritten by opening it.
           assert.deepEqual(plain(now.board.savedViews[0]), { id: 1, name: "V", view: "table", ...plain(settings) });
         });

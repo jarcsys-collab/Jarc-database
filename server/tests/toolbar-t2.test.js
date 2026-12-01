@@ -156,7 +156,13 @@ describe("T2: browser counts equal the server's for the same records", () => {
       const server = { ...(await svc.facets(new ObjectId(board.id), enc({ keys: keys.slice(0, 8).join(","), filter, limit: "200" }), {})).facets, ...(await svc.facets(new ObjectId(board.id), enc({ keys: keys.slice(8).join(","), filter, limit: "200" }), {})).facets };
       for (const key of keys) {
         const asMap = (vals) => Object.fromEntries(vals.filter((x) => x.count).map((x) => [x.value, x.count]));
-        assert.deepEqual(asMap(local.facets[key].values), asMap(server[key].values), `${key} under ${JSON.stringify(filter)}`);
+        const a = asMap(local.facets[key].values), b = asMap(server[key].values);
+        // Owner decision (release prep): Blank keeps each path's production reading. On a complete board (here) an empty list is
+        // blank; on the server it isn't (it counts under no value). Each path's counts match its own list; only "" may differ,
+        // by exactly the records whose cell is an empty list.
+        const emptyLists = m.visibleRows.filter((r) => Array.isArray(r[key]) && r[key].length === 0).length;
+        if (emptyLists) { assert.equal((a[""] || 0) - (b[""] || 0), emptyLists, `${key}: Blank differs by the empty lists only`); delete a[""]; delete b[""]; }
+        assert.deepEqual(a, b, `${key} under ${JSON.stringify(filter)}`);
       }
     }
   });
