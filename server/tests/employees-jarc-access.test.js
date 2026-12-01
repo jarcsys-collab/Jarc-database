@@ -127,10 +127,13 @@ describe("matching (contract §2)", () => {
     const unmatched = await capped.rowOf(7);
     assert.equal(unmatched.jarcAccount, "JARC account match is ambiguous or incomplete", "users read capped: matching is incomplete");
     assert.equal((await capped.rowOf(0)).jarcAccount, "Registered", "a match found is still a match");
+    const cs = capped.index.joined(capped.snap, await capped.index.current()).summary;
+    assert.deepEqual([cs.notRegistered, cs.matchUnknown + cs.registered], [0, 12], "F-3: with the users read capped nobody is counted as 'not registered'");
     const w = await world(); // the original test's remaining checks below use an unmodified world
     const summary = w.index.joined(w.snap, await w.index.current()).summary;
     // Registered: p1, p2, p5, p6, p7. Without a match: the other-tenant user, both duplicates and the orphan (the dev user isn't Entra).
-    assert.deepEqual(summary, { registered: 5, notRegistered: 7, disabledWithAccess: 1, ambiguous: 1, jarcAccountsWithoutDirectoryMatch: 4, truncated: false });
+    // Decision B follow-up (doc 55 F-3): the ambiguous p4 is in its own bucket, not "not registered".
+    assert.deepEqual(summary, { registered: 5, notRegistered: 6, matchUnknown: 1, disabledWithAccess: 1, ambiguous: 1, jarcAccountsWithoutDirectoryMatch: 4, truncated: false });
     const d = await w.detailOf(2);
     assert.equal(d.account.registered, false);
     assert.equal(d.account.matchedBy, null);
@@ -377,7 +380,7 @@ describe("the P2 fields in the service", () => {
     const src = await w.service.values("all", { field: "jarcAccessSource" }, ADMIN, w.index);
     assert.deepEqual(src.values.map((x) => [x.value, x.count]), [["JARC administrator", 1], ["Membership", 2], ["None", 8], ["Unknown", 1]], "decision B: the ambiguous p4 is Unknown");
     const status = await w.service.status({}, ADMIN, w.index);
-    assert.deepEqual(Object.keys(status.jarcAccess).sort(), ["ambiguous", "disabledWithAccess", "generatedAt", "jarcAccountsWithoutDirectoryMatch", "notRegistered", "registered", "stale", "truncated"]);
+    assert.deepEqual(Object.keys(status.jarcAccess).sort(), ["ambiguous", "disabledWithAccess", "generatedAt", "jarcAccountsWithoutDirectoryMatch", "matchUnknown", "notRegistered", "registered", "stale", "truncated"]);
     // orderBy on a JARC field pages correctly with signed cursors.
     const seen = []; let cursor;
     do { const page = await w.service.listRecords("all", { orderBy: "jarcMemberships:desc", limit: "5", ...(cursor ? { cursor } : {}) }, ADMIN, w.index); seen.push(...page.items.map((x) => x.id)); cursor = page.pagination.nextCursor; } while (cursor);

@@ -289,18 +289,22 @@ class JarcAccessIndex {
     const hit = viewKey === null ? memo.get(snap) : memo.get(viewKey);
     if (hit) return hit;
     const rows = [], byId = new Map();
-    let registered = 0, disabledWithAccess = 0, disabledAccessUnknown = 0;
+    let registered = 0, disabledWithAccess = 0, disabledAccessUnknown = 0, matchUnknown = 0;
     for (const r of snap.records) {
       const e = this.visibleEntry(state.byOid.get(snap.oidById.get(r.id)) || null, hidden);
-      const values = Object.freeze({ ...r.values, ...this.valuesOf(e, r.values.accountEnabled, hidden, !e && this.matchUnknown(state, snap.oidById.get(r.id))) });
+      const unknown = !e && this.matchUnknown(state, snap.oidById.get(r.id));
+      const values = Object.freeze({ ...r.values, ...this.valuesOf(e, r.values.accountEnabled, hidden, unknown) });
       if (e) registered += 1;
+      if (unknown) matchUnknown += 1;
       if (values.jarcDisabledWithAccess === true) disabledWithAccess += 1;
       else if (values.jarcDisabledWithAccess === null) disabledAccessUnknown += 1;
       const row = Object.freeze({ id: r.id, values });
       rows.push(row); byId.set(r.id, row);
     }
     // A viewer who can't see every workspace also gets the count of people whose answer is unknown (see disabledWithAccess).
-    const summary = Object.freeze({ registered, notRegistered: snap.records.length - registered, disabledWithAccess, ...(hidden?.size || disabledAccessUnknown > 0 ? { disabledWithAccessAtLeast: true, disabledWithAccessUnknown: disabledAccessUnknown } : {}), ambiguous: state.ambiguous, jarcAccountsWithoutDirectoryMatch: state.entraUsers - registered, truncated: state.truncated });
+    // Decision B follow-up (doc 55 F-3): ambiguous / incomplete matches are their own bucket, not "not registered" (shown only when
+    // there are any; the counts come from directory records and JARC's own users, never from workspaces).
+    const summary = Object.freeze({ registered, notRegistered: snap.records.length - registered - matchUnknown, ...(matchUnknown > 0 ? { matchUnknown } : {}), disabledWithAccess, ...(hidden?.size || disabledAccessUnknown > 0 ? { disabledWithAccessAtLeast: true, disabledWithAccessUnknown: disabledAccessUnknown } : {}), ambiguous: state.ambiguous, jarcAccountsWithoutDirectoryMatch: state.entraUsers - registered, truncated: state.truncated });
     const out = Object.freeze({ rows: Object.freeze(rows), byId, summary });
     if (viewKey === null) memo.set(snap, out); else memo.set(viewKey, out);
     return out;
