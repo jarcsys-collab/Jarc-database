@@ -702,7 +702,14 @@ class AccessAdminService {
     // limit + 1, with maxTimeMS. Residual (documented, EM 53 §12.6): the database's own time to skip excluded entries.
     const hidden = await this.hiddenFor(actor);
     const excluded = hidden?.size ? [...hidden].flatMap((id) => [ObjectId.createFromHexString(id), id]) : null;
-    const rows = await this.repos.accountAudit.listForTarget({ targetUserId: user?._id ?? null, targetRef: record.id, before, limit: limit + 1, ...(excluded ? { excludeWorkspaceIds: excluded } : {}) });
+    // Doc 55 F-3: the query's time limit (maxTimeMS) answers 503 HISTORY_TIMEOUT with no partial data — the same answer for every
+    // viewer class (any viewer's query that hits a server time limit gets it).
+    let rows;
+    try { rows = await this.repos.accountAudit.listForTarget({ targetUserId: user?._id ?? null, targetRef: record.id, before, limit: limit + 1, ...(excluded ? { excludeWorkspaceIds: excluded } : {}) }); }
+    catch (error) {
+      if (error?.code === 50 || error?.codeName === "MaxTimeMSExpired") throw new ApiError(503, "HISTORY_TIMEOUT", "The access history is taking too long to load. Try again in a moment.");
+      throw error;
+    }
     const more = rows.length > limit, shown = rows.slice(0, limit), anchor = shown.at(-1);
     const names = shown.some((r) => r.workspaceId) ? new Map((await this.workspaces(hidden)).map((w) => [hex(w._id), w.name])) : new Map();
     const items = shown.map((r) => ({

@@ -367,4 +367,22 @@ describe("members-only workspace metadata privacy (Employee Management)", () => 
     assert.equal((await as(listed, "emSys", "POST", `${BASE}/all/records/${idOf("tina")}/access`, { action: "suspend", reason: "Synthetic offboarding", expectedState: again.account.state, expectedVersion: again.version })).status, 200);
     assert.equal((await userOf("tina")).status, "suspended");
   });
+
+  // Doc 55 F-3: the history query's server time limit answers 503 HISTORY_TIMEOUT, no partial data, the same for every viewer class.
+  test("F-3: a history query that hits maxTimeMS is 503 HISTORY_TIMEOUT, identical for restricted and unrestricted viewers", async () => {
+    const repo = listed.repos.accountAudit, original = repo.listForTarget;
+    repo.listForTarget = async () => { throw Object.assign(new Error("operation exceeded time limit"), { name: "MongoServerError", code: 50, codeName: "MaxTimeMSExpired" }); };
+    try {
+      const answers = [];
+      for (const k of ["emA", "emSys", "emSam"]) {
+        const r = await as(listed, k, "GET", `${BASE}/all/records/${idOf("vic")}/access-history`);
+        answers.push({ status: r.status, body: r.body });
+      }
+      assert.equal(answers[0].status, 503);
+      assert.equal(answers[0].body.error.code, "HISTORY_TIMEOUT");
+      assert.match(answers[0].body.error.message, /taking too long.*Try again/);
+      assert.ok(!("items" in answers[0].body), "no partial data");
+      assert.deepEqual(answers[1], answers[0]); assert.deepEqual(answers[2], answers[0]);
+    } finally { repo.listForTarget = original; }
+  });
 });
