@@ -63,7 +63,11 @@ const BOARD_ITEMS_MAX = 200;
 const LAST_SIGN_IN_PRECISION_MINUTES = 15; // user-repository.js:9 PROFILE_REFRESH_MS
 const ROLE_LABEL = Object.freeze({ WORKSPACE_ADMIN: "Workspace admin", MEMBER: "Member", VIEWER: "Viewer" });
 const SOURCE_LABEL = Object.freeze({ system_admin: "JARC administrator", membership: "Membership", shared: "Shared access", membership_and_shared: "Membership and shared access" });
-const ADMIN_LABEL = Object.freeze({ yes: "Yes", no: "No", unknown: "Unknown (not signed in)" });
+// Workspace metadata privacy: what a viewer who can't see every workspace is told instead of "None" / "No" (jarcAccessSource,
+// jarcDisabledWithAccess null). Worded the same for everyone it applies to, whether or not hidden access exists.
+const SOURCE_UNKNOWN = "Unknown (not all workspaces are visible to you)";
+const ACCESS_UNKNOWN_NOTE = "This Microsoft account is disabled and the JARC account is still active. Not every JARC workspace is visible to you, so this page can't confirm that the person has no JARC access left. Suspend or Revoke on the Manage access tab ends all of it; a JARC administrator can check it.";
+const ADMIN_LABEL =Object.freeze({ yes: "Yes", no: "No", unknown: "Unknown (not signed in)" });
 // users.status → the shown status (P3 contract §5): any value not listed is "disabled" ("Disabled in JARC").
 const STATUS_OF = Object.freeze({ active: "active", suspended: "suspended", revoked: "revoked" });
 const STATUS_LABEL = Object.freeze({ active: "Active", suspended: "Suspended", revoked: "Revoked", disabled: "Disabled in JARC" });
@@ -279,33 +283,45 @@ class JarcAccessIndex {
     const hit = viewKey === null ? memo.get(snap) : memo.get(viewKey);
     if (hit) return hit;
     const rows = [], byId = new Map();
-    let registered = 0, disabledWithAccess = 0;
+    let registered = 0, disabledWithAccess = 0, disabledAccessUnknown = 0;
     for (const r of snap.records) {
       const e = this.visibleEntry(state.byOid.get(snap.oidById.get(r.id)) || null, hidden);
-      const values = Object.freeze({ ...r.values, ...this.valuesOf(e, r.values.accountEnabled) });
+      const values = Object.freeze({ ...r.values, ...this.valuesOf(e, r.values.accountEnabled, hidden) });
       if (e) registered += 1;
-      if (values.jarcDisabledWithAccess) disabledWithAccess += 1;
+      if (values.jarcDisabledWithAccess === true) disabledWithAccess += 1;
+      else if (values.jarcDisabledWithAccess === null) disabledAccessUnknown += 1;
       const row = Object.freeze({ id: r.id, values });
       rows.push(row); byId.set(r.id, row);
     }
-    const summary = Object.freeze({ registered, notRegistered: snap.records.length - registered, disabledWithAccess, ambiguous: state.ambiguous, jarcAccountsWithoutDirectoryMatch: state.entraUsers - registered, truncated: state.truncated });
+    // A viewer who can't see every workspace also gets the count of people whose answer is unknown (see disabledWithAccess).
+    const summary = Object.freeze({ registered, notRegistered: snap.records.length - registered, disabledWithAccess, ...(hidden?.size ? { disabledWithAccessUnknown: disabledAccessUnknown } : {}), ambiguous: state.ambiguous, jarcAccountsWithoutDirectoryMatch: state.entraUsers - registered, truncated: state.truncated });
     const out = Object.freeze({ rows: Object.freeze(rows), byId, summary });
     if (viewKey === null) memo.set(snap, out); else memo.set(viewKey, out);
     return out;
   }
 
   // The P2 directory fields (fields.js JARC_FIELDS) for one account.
-  valuesOf(e, accountEnabled) {
+  // hidden (forViewer): a usable person with no access the viewer can see has an UNKNOWN access source, not "None".
+  valuesOf(e, accountEnabled, hidden = null) {
     if (!e) return { jarcAccount: "Not registered", jarcStatus: null, jarcAdmin: null, jarcAccessSource: "None", jarcWorkspaceRole: null, jarcMemberships: null, jarcWorkspaces: null, jarcDisabledWithAccess: false, jarcSignedInNow: false, jarcRegistered: null, jarcLastSignIn: null };
     return {
       jarcAccount: e.provisioned ? "Provisioned (not signed in yet)" : "Registered", jarcStatus: STATUS_LABEL[e.status], jarcAdmin: ADMIN_LABEL[e.jarcAdmin],
-      jarcAccessSource: e.personSource ? SOURCE_LABEL[e.personSource] : "None", jarcWorkspaceRole: e.membershipRole ? ROLE_LABEL[e.membershipRole] : null,
+      jarcAccessSource: e.personSource ? SOURCE_LABEL[e.personSource] : hidden?.size && e.usable ? SOURCE_UNKNOWN : "None", jarcWorkspaceRole: e.membershipRole ? ROLE_LABEL[e.membershipRole] : null,
       jarcMemberships: e.memberships, jarcWorkspaces: e.memberOf.length ? e.memberOf : null,
-      jarcDisabledWithAccess: this.disabledWithAccess(e, accountEnabled), jarcSignedInNow: e.signedInNow, jarcRegistered: e.registeredAt, jarcLastSignIn: e.lastSignInAt
+      jarcDisabledWithAccess: this.disabledWithAccess(e, accountEnabled, hidden), jarcSignedInNow: e.signedInNow, jarcRegistered: e.registeredAt, jarcLastSignIn: e.lastSignInAt
     };
   }
-  // Disabled in Entra AND registered AND usable in JARC AND access to a workspace (or SYSTEM_ADMIN yes).
-  disabledWithAccess(e, accountEnabled) { return Boolean(e && accountEnabled === false && e.usable && e.hasAccess); }
+  // Disabled in Entra AND registered AND usable in JARC AND access to a workspace (or SYSTEM_ADMIN yes): true / false.
+  // Workspace metadata privacy (owner decision 2026-12-01, release blocker): for a viewer who can't see every workspace (hidden
+  // non-empty), a disabled-in-Entra, usable person WITHOUT access the viewer can see is null (unknown), never false: "No" would
+  // claim offboarding is complete without checking all access. The answer depends only on what the viewer can see, so it is the
+  // same whether or not the person really has hidden access. Only an unrestricted viewer (JARC administrator, Super Admin) or a
+  // person-wide status (suspended / revoked / disabled / blocked / pending → not usable → false) gives a definite "No".
+  disabledWithAccess(e, accountEnabled, hidden = null) {
+    if (!(e && accountEnabled === false && e.usable)) return false;
+    if (e.hasAccess) return true;
+    return hidden?.size ? null : false;
+  }
 
   // P3 (server side only, never serialised as is): the evaluated entry for one directory record, or null (not registered or
   // ambiguous). Its workspaces carry the internal workspace key.
@@ -317,7 +333,7 @@ class JarcAccessIndex {
     const oid = snap.oidById.get(record.id);
     const e = this.visibleEntry(state.byOid.get(oid) || null, hidden);
     const accountEnabled = record.values.accountEnabled;
-    const entraDisabledWithAccess = this.disabledWithAccess(e, accountEnabled);
+    const entraDisabledWithAccess = this.disabledWithAccess(e, accountEnabled, hidden);
     const notes = [];
     const account = {
       registered: Boolean(e), status: e ? e.status : null, ...(e && e.provisioned ? { provisioned: true } : {}), registeredAt: e ? isoOf(e.registeredAt) : null, lastSignInAt: e ? isoOf(e.lastSignInAt) : null,
@@ -356,7 +372,7 @@ class JarcAccessIndex {
       if (entraDisabledWithAccess) {
         notes.push("This Microsoft account is disabled, but the JARC account is still active: an open JARC session keeps working until it expires.");
         notes.push("API tokens this person owns keep working, because token owners are checked only against the JARC account status.");
-      }
+      } else if (entraDisabledWithAccess === null) notes.push(ACCESS_UNKNOWN_NOTE);
     }
     if (this.access.overridden.length) notes.push("Account Management is enforced, so shared access and beta open editing are switched off.");
     notes.push("JARC has no board-level permissions: every board follows its workspace's role. Synchronized monday.com boards are read-only whatever the role.");

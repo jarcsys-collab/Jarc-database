@@ -29,28 +29,28 @@ const fm = require("../src/fabric/filter-model");
 const { EmployeeFakeClient, syntheticPeople, COLLECTION, DB_NAME, TEST_ID_KEY } = require("./support/employee-fake");
 
 const BASE = "/api/v1/admin/employees";
-const KEYS = ["emA", "emM", "emSys", "emSam", "viewer", "tina", "zed"];
+const KEYS = ["emA", "emM", "emSys", "emSam", "viewer", "tina", "zed", "uma", "vic"];
 const SECRET = "ZZ-SYNTH-MOP Secret", OPEN = "MOP Open", MARKED = "ZZ-SYNTH-MOP Unlisted";
 const and = (...items) => ({ v: 1, op: "and", items });
 const enc = (model) => fm.encodeFilterParam(model);
 const silent = () => ({ lines: [], errors: [], error() {}, warn() {}, info() {} });
 
 describe("members-only workspace metadata privacy (Employee Management)", () => {
-  let issuer, P, fake, unlisted, listed, W = {}, secretRef;
+  let issuer, P, fake, unlisted, listed, roleBased, W = {}, secretRef;
   const clients = new Map();
   const idOf = (k) => profileId(TEST_ID_KEY, P[k].oid);
 
-  async function boot(membersOnly) {
+  async function boot(membersOnly, { policy = "development_shared" } = {}) {
     const connection = new MongoConnection({ uri: "mongodb://fake.invalid", dbName: "jarc_database", createClient: () => fake });
     await connection.connect();
     await ensureDatabase(connection.db);
     const logger = silent();
     const dataLayer = createDataLayer({ connection, logger, fileStore: new MemoryFileStore(), environment: "test" });
     const docs = syntheticPeople(KEYS.length, { seed: "mop" });
-    KEYS.forEach((k, i) => { docs[i].user_id = P[k].oid; docs[i].user_type = "Member"; docs[i].account_enabled = true; });
+    KEYS.forEach((k, i) => { docs[i].user_id = P[k].oid; docs[i].user_type = "Member"; docs[i].account_enabled = !["uma", "vic"].includes(k); });
     const config = Object.defineProperty({ enabled: true, collection: COLLECTION, dbName: DB_NAME, tenantId: issuer.config.tenantId, viewerObjectIds: [P.viewer.oid], adminObjectIds: [P.emA.oid, P.emM.oid, P.emSys.oid, P.emSam.oid], accessAdmin: true }, "uri", { value: "mongodb://directory.invalid", enumerable: false });
     const employees = createEmployees({ config, createClient: () => new EmployeeFakeClient({ docs }), idKey: TEST_ID_KEY, logger });
-    const started = await startApp({ dataLayer, logger, employees, auth: { mode: "entra", entra: issuer.config, verify: createEntraVerifier({ ...issuer.config, keySet: issuer.keySet }) }, accessPolicy: "development_shared", betaOpenEditing: true, accounts: { mode: "off", superAdmin: { tenantId: issuer.config.tenantId, objectId: P.emSam.oid } }, apiTokens: { key: Buffer.alloc(32, 9), adminObjectIds: [] }, employeeWriteLimiter: () => true, ...(membersOnly ? { membersOnly } : {}) });
+    const started = await startApp({ dataLayer, logger, employees, auth: { mode: "entra", entra: issuer.config, verify: createEntraVerifier({ ...issuer.config, keySet: issuer.keySet }) }, accessPolicy: policy, betaOpenEditing: policy === "development_shared", accounts: { mode: "off", superAdmin: { tenantId: issuer.config.tenantId, objectId: P.emSam.oid } }, apiTokens: { key: Buffer.alloc(32, 9), adminObjectIds: [] }, employeeWriteLimiter: () => true, ...(membersOnly ? { membersOnly } : {}) });
     return { ...started, db: connection.db, repos: dataLayer.repos, close: async () => { await started.close(); await employees.close(); } };
   }
   const as = async (target, k, method, path, body) => {
@@ -86,13 +86,15 @@ describe("members-only workspace metadata privacy (Employee Management)", () => 
     await unlisted.repos.memberships.add({ workspaceId: W.secret, userId: await uid("emM"), role: "VIEWER", now });
     await unlisted.repos.memberships.add({ workspaceId: W.secret, userId: await uid("zed"), role: "MEMBER", now });
     await unlisted.repos.memberships.add({ workspaceId: W.marked, userId: await uid("zed"), role: "MEMBER", now });
+    await unlisted.repos.memberships.add({ workspaceId: W.secret, userId: await uid("uma"), role: "MEMBER", now });
     // tina becomes the listed workspace's only Workspace admin through Employee Management (an audit entry naming it).
     const rows = (await as(unlisted, "emSys", "GET", `${BASE}/all/records/${idOf("tina")}/manage-access`)).body.workspaces;
     secretRef = rows.find((w) => w.name === SECRET).workspaceRef;
     assert.equal((await as(unlisted, "emSys", "POST", `${BASE}/all/records/${idOf("tina")}/memberships`, { workspaceRef: secretRef, role: "WORKSPACE_ADMIN" })).status, 201);
     listed = await boot({ workspaceIds: [W.secret.toHexString()], tokenIssuance: "off" });
+    roleBased = await boot({ workspaceIds: [W.secret.toHexString()], tokenIssuance: "off" }, { policy: "role_based" });
   });
-  after(async () => { await listed?.close(); await unlisted?.close(); });
+  after(async () => { await roleBased?.close(); await listed?.close(); await unlisted?.close(); });
 
   test("variables unset: every administrator sees the workspace everywhere, as today", async () => {
     for (const k of ["emA", "emM", "emSys", "emSam"]) {
@@ -173,5 +175,33 @@ describe("members-only workspace metadata privacy (Employee Management)", () => 
       assert.deepEqual(leaks(r.body), [], p);
     }
     assert.equal((await as(listed, "emA", "GET", `/api/v1/workspaces/${W.secret}/members`)).status, 404);
+  });
+
+  // Release blocker (owner 2026-12-01): "Disabled in Entra, still has JARC access" is never "No" for a viewer who can't see every
+  // workspace. role_based (no shared access), both people disabled in Entra and active in JARC: uma's only access is the hidden
+  // workspace, vic has none at all. The restricted viewer gets the SAME unknown answer for both (no oracle); an unrestricted viewer
+  // gets the truth.
+  test("offboarding: a viewer who can't see everything gets 'unknown', identical with and without hidden access", async () => {
+    const F = `${BASE}/all/records?fields=displayName,jarcDisabledWithAccess,jarcAccessSource,jarcMemberships&limit=200`;
+    for (const k of ["uma", "vic"]) await as(roleBased, k, "GET", "/api/v1/me");
+    const restricted = (await as(roleBased, "emA", "GET", F)).body, full = (await as(roleBased, "emSys", "GET", F)).body;
+    const pick = (body, k) => { const v = rowOf(body, k); return [v.jarcDisabledWithAccess, v.jarcAccessSource, v.jarcMemberships]; };
+    assert.deepEqual(pick(restricted, "uma"), pick(restricted, "vic"), "indistinguishable");
+    assert.deepEqual(pick(restricted, "uma"), [null, "Unknown (not all workspaces are visible to you)", 0]);
+    assert.deepEqual([pick(full, "uma")[0], pick(full, "vic")[0]], [true, false], "the unrestricted viewer sees the truth");
+    const filtered = (await as(roleBased, "emA", "GET", `${BASE}/all/records?fields=displayName&filter=${enc(and({ field: "jarcDisabledWithAccess", op: "isFalse" }))}`)).body.items.map((r) => r.id);
+    assert.ok(!filtered.includes(idOf("uma")) && !filtered.includes(idOf("vic")), "never listed as 'No'");
+    const status = (await as(roleBased, "emA", "GET", `${BASE}/status`)).body.jarcAccess;
+    assert.equal(status.disabledWithAccessUnknown, 2);
+    assert.equal((await as(roleBased, "emSys", "GET", `${BASE}/status`)).body.jarcAccess.disabledWithAccessUnknown, undefined);
+    const a = (await as(roleBased, "emA", "GET", `${BASE}/all/records/${idOf("uma")}/jarc-access`)).body, b = (await as(roleBased, "emA", "GET", `${BASE}/all/records/${idOf("vic")}/jarc-access`)).body;
+    assert.equal(a.account.entraDisabledWithAccess, null);
+    assert.deepEqual([a.account.entraDisabledWithAccess, a.notes, a.workspaces, a.boards], [b.account.entraDisabledWithAccess, b.notes, b.workspaces, b.boards]);
+    assert.ok(a.notes.some((n) => /can't confirm that the person has no JARC access left/.test(n)));
+    assert.deepEqual(leaks([restricted, a, b]), []);
+    // Suspend (person-wide) ends all access, hidden included: a definite answer for everyone afterwards.
+    const loaded = (await as(roleBased, "emA", "GET", `${BASE}/all/records/${idOf("uma")}/manage-access`)).body;
+    assert.equal((await as(roleBased, "emA", "POST", `${BASE}/all/records/${idOf("uma")}/access`, { action: "suspend", reason: "Synthetic offboarding", expectedState: loaded.account.state, expectedVersion: loaded.version })).status, 200);
+    assert.equal(rowOf((await as(roleBased, "emA", "GET", F)).body, "uma").jarcDisabledWithAccess, false);
   });
 });

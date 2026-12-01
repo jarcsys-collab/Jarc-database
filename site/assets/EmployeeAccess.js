@@ -100,6 +100,11 @@ class EmployeeAccess {
       const manage = EmployeeAccess.canManage(explorer);
       parts.push(`<div class="fx-status fx-status--error fx-status--block emp-a__alert" role="alert"><span class="fx-status__icon" aria-hidden="true">!</span><span class="fx-status__text"><strong class="emp-state__title">Disabled in Microsoft Entra ID, still has JARC access</strong> <span class="emp-state__msg">Sign-in is disabled in Microsoft Entra ID, but this person's JARC account is active${reach ? ` with access to ${e(EmployeeAccess.plural(reach, "workspace", "workspaces"))}` : acc.jarcAdmin === "yes" ? " as a JARC administrator" : ""}. ${manage ? "Suspend the account on the Manage access tab." : "JARC access isn't changed here: review it with a JARC administrator."}</span></span>${manage ? `<span class="fx-status__actions"><button type="button" class="fx-btn" data-action="emp-p-manage" data-ds="${EmployeeAccess.attr(explorer, ds)}" data-focus-key="emp-a-manage">Open Manage access</button></span>` : ""}</div>`);
     }
+    // Members-only workspaces the viewer can't see (server: entraDisabledWithAccess null): never shown as "no access left".
+    if (acc.entraDisabledWithAccess === null && acc.entraEnabled === false) {
+      const manage = EmployeeAccess.canManage(explorer);
+      parts.push(`<div class="fx-status fx-status--warning fx-status--block emp-a__alert" role="status"><span class="fx-status__icon" aria-hidden="true">!</span><span class="fx-status__text"><strong class="emp-state__title">Disabled in Microsoft Entra ID, JARC access can't be fully checked here</strong> <span class="emp-state__msg">This person's JARC account is active and not every JARC workspace is visible to you, so this page can't confirm that no JARC access is left. ${manage ? "Suspend or Revoke on the Manage access tab ends all of it." : "Review it with a JARC administrator."}</span></span></div>`);
+    }
     const sections = [
       EmployeeAccess.section(ds, "account", "JARC account", EmployeeAccess.accountHtml(explorer, acc)),
       EmployeeAccess.section(ds, "app", "Application permissions", EmployeeAccess.appHtml(explorer, d.appPermissions)),
