@@ -196,7 +196,9 @@ describe("T1 toolbar (real app, headless browser)", { timeout: 240000, skip: BRO
     assert.equal(await b.evaluate("document.querySelector('.board-tools [data-menu=filter]').dataset.status"), "Done");
     await openView("Legacy mine", 3);
     assert.equal(await b.evaluate("document.querySelector('.board-tools [data-menu=filter]').dataset.quick"), "mine");
-    assert.equal(await b.evaluate("document.querySelector('.board-tools [data-menu=people]').getAttribute('aria-label')"), "Person, 1 chosen");
+    // Owner decision (release prep): an older "My records" stays the Show setting (production matching: user ID, initials, name,
+    // email), not a Person choice.
+    assert.equal(await b.evaluate("document.querySelector('.board-tools [data-menu=people]').getAttribute('aria-label')"), "Person");
     assert.equal(await b.evaluate("!!document.querySelector('[data-action=save-active-view]')"), false, "unchanged");
   });
 

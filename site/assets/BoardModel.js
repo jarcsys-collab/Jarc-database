@@ -305,8 +305,11 @@ class BoardModel {
     // T1: the toolbar's and column header's filters are conditions too. One the open view has saved is the view's ("This view
     // filters on…"); one added on this screen (or on Main Table) is a filter ("You can't filter by…", with Clear filters).
     const own=new Set(),mark=(n)=>{for(const r of n?.rules||[])own.add(r.key);(n?.groups||[]).forEach(mark);};
-    if(this.activeView)mark(this.liftLegacy(this.activeView).filter);
-    return hit(viewKeys.filter((k)=>own.has(k)),"view")||hit(viewKeys.filter((k)=>!own.has(k)),"filter")||hit(filterKeys,"filter")||(known===null&&!related?{state:"checking"}:null);
+    const lifted=this.activeView?this.liftLegacy(this.activeView):null;
+    if(lifted)mark(lifted.filter);
+    // An older column filter the open view saved (kept as its own setting, owner decision) is the view's too.
+    const ownCf=lifted?.columnFilter?.key;
+    return hit(viewKeys.filter((k)=>own.has(k)),"view")||hit(viewKeys.filter((k)=>!own.has(k)),"filter")||hit(filterKeys.filter((k)=>k===ownCf),"view")||hit(filterKeys,"filter")||(known===null&&!related?{state:"checking"}:null);
   }
   // The server refused a filter on this column for this reader (StorageError.filterDetails): remembered for the board.
   noteRefusedFilter(boardId,key){const id=String(boardId),m=(this.refusedFilterKeys||=new Map());m.set(id,new Set([...(m.get(id)||[]),key]));}

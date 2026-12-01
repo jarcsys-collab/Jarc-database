@@ -168,12 +168,12 @@ describe("T0 saved column filter on a restricted Connect column (T0 x S0-B)", ()
   };
   const view = new ctx.AppView({ innerHTML: "" });
 
-  // T1: the saved column filter is read as one of the view's own conditions (one filter model), so it is refused as the
-  // view's ("This view filters on…"), still before anything is evaluated, and the stored setting is never stripped.
-  test("opening the view reads the filter as the view's condition and refuses it (scope view): no rows, no count, nothing evaluated", () => {
+  // Owner decision (release prep): the saved column filter stays the view's own setting (production's matching on each path);
+  // it is still refused as the view's ("This view filters on…"), before anything is evaluated, and never stripped.
+  test("opening the view keeps the column filter as the view's and refuses it (scope view): no rows, no count, nothing evaluated", () => {
     const m = open("client");
-    assert.equal(m.columnFilter, null);
-    assert.deepEqual(JSON.parse(JSON.stringify(m.viewFilter)), { op: "and", rules: [{ key: "client", cmp: "notEmpty" }] });
+    assert.deepEqual({ ...m.columnFilter }, { key: "client", op: "not-empty", value: "" });
+    assert.equal(m.viewFilter, null);
     assert.deepEqual({ ...m.viewAccess() }, { state: "refused", scope: "view", key: "client", label: "Clients" });
     assert.deepEqual([...m.visibleRows], []);
     const html = view.boardView(m);
@@ -181,19 +181,20 @@ describe("T0 saved column filter on a restricted Connect column (T0 x S0-B)", ()
     assert.doesNotMatch(html, /Alpha|Beta|record-row|<table/);
   });
 
-  test("kept as saved: the stored setting is untouched, and the snapshot 'Save to this view' writes holds the condition", () => {
+  test("kept as saved: the stored setting is untouched, and the snapshot 'Save to this view' writes holds the same column filter", () => {
     const m = open("client");
     assert.deepEqual({ ...ctx.BoardModel.columnFilterFrom(m.board.savedViews[0].columnFilter) }, { key: "client", op: "not-empty", value: "" });
-    assert.deepEqual(JSON.parse(JSON.stringify(m.viewSnapshot().filter)), { op: "and", rules: [{ key: "client", cmp: "notEmpty" }] });
+    assert.deepEqual({ ...ctx.BoardModel.columnFilterFrom(m.viewSnapshot().columnFilter) }, { key: "client", op: "not-empty", value: "" });
+    assert.equal(m.viewSnapshot().filter ?? null, null);
     assert.equal(m.viewChanged, false);
   });
 
-  test("server path: the condition travels in `filter`, which the server refuses with restricted-filter (no oracle)", () => {
+  test("server path: the condition travels in `also` (as in production), which the server refuses with restricted-filter (no oracle)", () => {
     const q = open("client").serverQuery();
-    const filter = JSON.parse(JSON.stringify(q.filter));
-    assert.deepEqual(filter, { op: "and", rules: [{ key: "client", cmp: "notEmpty" }] });
-    assert.equal(q.also, null);
-    assert.throws(() => refuseRestricted([filter, q.also], { columns }, new Set(["client"])), (e) => e.details?.reason === "restricted-filter" && e.details.field === "client");
+    const also = JSON.parse(JSON.stringify(q.also));
+    assert.deepEqual(also, { op: "and", rules: [{ key: "client", cmp: "notEmpty" }] });
+    assert.equal(q.filter ?? null, null);
+    assert.throws(() => refuseRestricted([q.filter, also], { columns }, new Set(["client"])), (e) => e.details?.reason === "restricted-filter" && e.details.field === "client");
   });
 
   test("a column-header filter added on Main Table (not saved by any view) is refused as a filter, with Clear filters", () => {
