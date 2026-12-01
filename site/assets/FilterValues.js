@@ -158,7 +158,10 @@
       }
       const n = new Map();
       for (const row of rows) for (const v of cellValues(column, row[key], row, model)) n.set(v, (n.get(v) || 0) + 1);
-      let values = [...n].map(([value, count]) => ({ value, count }));
+      // A value longer than a filter can name (500 characters) is counted on its own, whole, and marked truncated as the server
+      // marks it: listed with its count but never offered as a choice (the server would refuse the condition anyway).
+      const valueMax = B.FILTER_LIMITS?.value ?? 500;
+      let values = [...n].map(([value, count]) => (value.length > valueMax ? { value, count, truncated: true } : { value, count }));
       if (column.type === "checkbox") values = ["true", "false"].map((v) => ({ value: v, count: n.get(v) || 0 }));
       else values.sort((a, b) => (b.value === "") - (a.value === "") || b.count - a.count || (a.value < b.value ? -1 : a.value > b.value ? 1 : 0));
       out.facets[key] = { values, more: false };

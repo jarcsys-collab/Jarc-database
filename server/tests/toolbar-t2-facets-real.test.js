@@ -101,6 +101,7 @@ describe("T2 facets on real MongoDB (local test instance)", { timeout: 600000 },
       const f = wide.facets[c.key];
       assert.equal(f.failed, undefined);
       assert.equal(f.values.length, 115, "one entry per distinct value"); assert.ok(f.values.every((v) => v.truncated && v.value.length === 500 && v.count === 2));
+      assert.equal(new Set(f.values.map((v) => v.hash)).size, 115, "each long value has its own hash (real $toHashedIndexKey)"); assert.ok(f.values.every((v) => typeof v.hash === "string" && /^-?\d+$/.test(v.hash)));
     }
     await fill(230, 100000, ["serial", "t0"]);
     s.records.facetCache.clear();

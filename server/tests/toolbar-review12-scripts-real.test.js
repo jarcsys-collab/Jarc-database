@@ -56,12 +56,62 @@ describe("review 12 read-only checks (real local MongoDB)", { timeout: 120000 },
     assert.doesNotMatch(JSON.stringify(rows), /Alice|Carol|example/);
   });
 
-  test("both scripts refuse a non-loopback MongoDB before connecting", () => {
-    for (const script of ["facet-text-lengths.js", "people-plain-names.js"]) {
-      let message = "";
-      try { execFileSync(process.execPath, [path.join(__dirname, "../scripts", script), "--uri", "mongodb+srv://cluster.example.net", "--db", "jarc_database"], { stdio: "pipe" }); }
-      catch (e) { message = String(e.stderr); }
-      assert.match(message, /only connects to a loopback MongoDB/, script);
+  // Release prep (doc 13): the four checks on the real server, every command watched. Only reads go out, each find / aggregate /
+  // count with maxTimeMS; nothing is written; the printed output holds counts and keys only.
+  guarded("all four checks: only reads, each with maxTimeMS (command monitoring); nothing written; output without values; allowDiskUse accepted locally", async () => {
+    const lib = require("../scripts/lib/read-only-check");
+    const { audit } = require("../scripts/blank-semantics-audit");
+    const { allowDiskUseCheck } = require("../scripts/flex-allow-disk-use-check");
+    const small = { _id: new ObjectId(), publicId: 100020, name: "Secret small board", columns: [{ key: "serial", type: "text" }, { key: "who", type: "owner" }], groups: [{ id: "g1", name: "G" }],
+      savedViews: [{ id: "v-blank", name: "Secret view name", state: { view: "table", filter: { op: "and", rules: [{ key: "who", cmp: "in", values: [""] }] } } }] };
+    await db.collection("boards").insertOne(small);
+    await db.collection("records").insertMany([{ boardId: small._id, archived: false, groupId: "g1", values: { serial: "Secret A", who: [] } }, { boardId: small._id, archived: false, groupId: "g1", values: { serial: "Secret B", who: "" } }, { boardId: small._id, archived: false, groupId: "g1", values: { serial: "Secret C", who: ["Alice Example"] } }]);
+    const sizes = async () => Object.fromEntries(await Promise.all(["boards", "records", "personalViews"].map(async (c) => [c, await db.collection(c).countDocuments()])));
+    const before = await sizes();
+    const uri = setting("JARC_MIGRATION_TEST_MONGODB_URI"), problems = [], exits = [], commands = [];
+    const { client: watched } = await lib.connect({ uri }, { onViolation: (p) => problems.push(p), exit: (c) => exits.push(c) });
+    watched.on("commandStarted", (e) => commands.push({ name: e.commandName, maxTimeMS: e.command.maxTimeMS, readPreference: e.command.$readPreference?.mode ?? null }));
+    try {
+      const rdb = watched.db(dbName);
+      const lengths = await textLengths(rdb, { minRecords: 0 });
+      const people = await plainPeople(rdb);
+      const blank = await audit(rdb);
+      const flex = await allowDiskUseCheck(rdb, 100020);
+      assert.ok(lengths.length && people.length);
+      assert.deepEqual(blank.views.map((v) => [v.viewId, v.scope, v.now, v.before, v.difference]), [["v-blank", "shared", 2, 1, 1]], "Blank: the empty list now counts");
+      assert.deepEqual([flex.accepted, flex.records, flex.total, flex.distinctGroups], [true, 3, 3, 1], "the local server accepts allowDiskUse");
+      assert.doesNotMatch(JSON.stringify({ lengths, people, blank, flex }), /Secret|Alice|example|sss|mmm|mongodb:/, "no values, names or connection string");
+    } finally { await watched.close(); }
+    assert.deepEqual(problems, []); assert.deepEqual(exits, []);
+    const sent = new Set(commands.map((c) => c.name));
+    assert.ok([...sent].every((n) => lib.READ_COMMANDS.includes(n)), `only reads: ${[...sent].join(", ")}`);
+    const queries = commands.filter((c) => ["find", "aggregate", "count"].includes(c.name));
+    assert.ok(queries.length > 5 && queries.every((c) => Number.isInteger(c.maxTimeMS) && c.maxTimeMS > 0 && c.maxTimeMS <= 15000), "every query bounded");
+    assert.deepEqual(await sizes(), before, "nothing written");
+  });
+
+  guarded("the scripts as run: JSON with counts only; exit 0", () => {
+    const uri = setting("JARC_MIGRATION_TEST_MONGODB_URI"), env = { ...process.env }; delete env.JARC_READ_ONLY_CHECK_URI;
+    for (const [script, extra] of [["facet-text-lengths.js", ["--min", "0"]], ["people-plain-names.js", []], ["blank-semantics-audit.js", []], ["flex-allow-disk-use-check.js", ["--board", "100020"]]]) {
+      let out;
+      try { out = execFileSync(process.execPath, [path.join(__dirname, "../scripts", script), "--uri", uri, "--db", dbName, ...extra], { stdio: "pipe", env, timeout: 60000 }).toString(); }
+      catch (e) { assert.fail(`${script} failed: ${String(e.stderr).split(uri).join("<uri>")}`); } // never the local URI in a report
+      const body = JSON.parse(out);
+      assert.ok(typeof body.check === "string", script);
+      assert.doesNotMatch(out, /Secret|Alice|example\.com|mongodb:|127\.0\.0\.1/, `${script}: no values, names or connection string`);
+    }
+  });
+
+  test("every script refuses a non-loopback MongoDB, and --production-read-only without JARC_READ_ONLY_CHECK_URI or with --uri, before connecting", () => {
+    const env = { ...process.env }; delete env.JARC_READ_ONLY_CHECK_URI;
+    const refusal = (script, args, e = env) => { try { execFileSync(process.execPath, [path.join(__dirname, "../scripts", script), ...args], { stdio: "pipe", env: e, timeout: 20000 }); return ""; } catch (x) { return String(x.stderr); } };
+    for (const script of ["facet-text-lengths.js", "people-plain-names.js", "blank-semantics-audit.js", "flex-allow-disk-use-check.js"]) {
+      const board = script.startsWith("flex") ? ["--board", "100001"] : [];
+      assert.match(refusal(script, ["--uri", "mongodb+srv://cluster.example.net", "--db", "jarc_database", ...board]), /only connects to a loopback MongoDB/, script);
+      assert.match(refusal(script, ["--production-read-only", "--db", "jarc_database", ...board]), /needs JARC_READ_ONLY_CHECK_URI/, script);
+      const secret = "mongodb+srv://someone:pa55word@cluster.example.net/";
+      const both = refusal(script, ["--production-read-only", "--uri", secret, "--db", "jarc_database", ...board], { ...env, JARC_READ_ONLY_CHECK_URI: secret });
+      assert.match(both, /never from --uri/, script); assert.doesNotMatch(both, /pa55word/, `${script} never prints the connection string`);
     }
   });
 });

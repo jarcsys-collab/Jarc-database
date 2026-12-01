@@ -96,13 +96,16 @@ class QuickFilters {
   esc(v) { return this.view.escape(v); }
   attr(v) { return this.view.attr(v); }
   // A value not among those returned: 0 when the server returned every value; unknown (null) when there were more.
-  countOf(key, value, truncated = false) { const f = this.result?.facets?.[key]; if (!f || f.failed) return null; const hit = f.values.find((x) => x.value === value && Boolean(x.truncated) === truncated); return hit ? hit.count : f.more ? null : 0; }
+  // A truncated entry (a value over 500 characters) is the one with the same beginning AND the same hash: two long values that
+  // begin alike are two entries with their own counts, never one merged count.
+  static same(x, value, truncated, hash) { return x.value === value && Boolean(x.truncated) === truncated && (!truncated || (x.hash ?? null) === (hash ?? null)); }
+  countOf(key, value, truncated = false, hash = null) { const f = this.result?.facets?.[key]; if (!f || f.failed) return null; const hit = f.values.find((x) => QuickFilters.same(x, value, truncated, hash)); return hit ? hit.count : f.more ? null : 0; }
   shortLabel(text) { const t = String(text); return t.length > QuickFilters.LABEL_MAX ? `${t.slice(0, QuickFilters.LABEL_MAX)}…` : t; }
   // The values a column offers, as [{ value, label (HTML), text (for search) }].
   choices(column) {
     const m = this.model, v = this.view, facet = this.result?.facets?.[column.key], chosen = FilterValues.selection(m, column.key);
     const seen = new Set(), list = [];
-    const add = (value, label, text, truncated = false) => { const id = (truncated ? " " : "") + value; if (seen.has(id)) return; seen.add(id); list.push({ value, label, text: String(text ?? value), truncated }); };
+    const add = (value, label, text, truncated = false, hash = null) => { const id = truncated ? `\u0001${hash ?? ""}\u0001${value}` : value; if (seen.has(id)) return; seen.add(id); list.push({ value, label, text: String(text ?? value), truncated, hash }); };
     const blank = () => add("", `<span class="quick-blank">Blank</span>`, "Blank");
     const facetValues = (facet?.values || []).map((x) => x.value);
     switch (column.type) {
@@ -127,20 +130,20 @@ class QuickFilters {
         const searched = this.searched[column.key];
         const source = searched && searched.text === (this.searches[column.key] || "") ? searched.values : facet?.values || [];
         const top = this.searches[column.key] ? source : source.filter((x) => x.value !== "").slice(0, QuickFilters.TOP);
-        for (const x of [...top, ...chosen.map((value) => ({ value }))]) if (x.value !== "") add(x.value, `${this.esc(this.shortLabel(x.value))}${x.truncated ? '<small class="menu-hint"> (long text)</small>' : ""}`, x.value, Boolean(x.truncated));
+        for (const x of [...top, ...chosen.map((value) => ({ value }))]) if (x.value !== "") add(x.value, `${this.esc(this.shortLabel(x.value))}${x.truncated ? '<small class="menu-hint"> (long text)</small>' : ""}`, x.value, Boolean(x.truncated), x.truncated ? x.hash ?? null : null);
         blank();
       }
     }
     return list;
   }
-  countText(key, value, truncated = false) {
+  countText(key, value, truncated = false, hash = null) {
     const src = this.result?.source, searched = this.searched[key];
     if (src === "refused" || src === "search") return "";
-    if (searched && searched.text === (this.searches[key] || "") && searched.values) { const hit = searched.values.find((x) => x.value === value && Boolean(x.truncated) === truncated); if (hit) return hit.count.toLocaleString(); }
+    if (searched && searched.text === (this.searches[key] || "") && searched.values) { const hit = searched.values.find((x) => QuickFilters.same(x, value, truncated, hash)); if (hit) return hit.count.toLocaleString(); }
     if (this.result?.facets?.[key]?.failed) return "";
     if (this.pending.has(key) || !this.result?.facets?.[key]) return src === "pending" || src === "server" ? "…" : "";
     if (key === this.model.ownerColumn?.key && value === "@me") { const n = this.countOf(key, this.model.me); return (n ?? 0).toLocaleString(); }
-    const n = this.countOf(key, value, truncated);
+    const n = this.countOf(key, value, truncated, hash);
     return n === null ? "" : n.toLocaleString();
   }
   columnHtml(column, editable, first = false) {
@@ -150,7 +153,7 @@ class QuickFilters {
     if (text) list = list.filter((x) => x.text.toLowerCase().includes(text) || chosen.includes(x.value));
     const facet = this.result?.facets?.[column.key], more = facet?.more && !text;
     const items = list.map((x, j) => {
-      const on = !x.truncated && (chosen.includes(x.value) || (x.value === "@me" && chosen.includes("@me"))), n = this.countText(column.key, x.value, x.truncated), zero = n === "0" && !on;
+      const on = !x.truncated && (chosen.includes(x.value) || (x.value === "@me" && chosen.includes("@me"))), n = this.countText(column.key, x.value, x.truncated, x.hash), zero = n === "0" && !on;
       const long = x.text.length > QuickFilters.LABEL_MAX || x.truncated ? ` title="${this.attr(x.truncated ? `${this.shortLabel(x.text)} — too long to choose here: use Advanced filters (contains)` : x.text)}"` : "";
       const off = !editable || x.truncated;
       return `<button type="button" role="checkbox" aria-checked="${on}" class="quick-value${on ? " is-on" : ""}${zero ? " is-zero" : ""}${x.truncated ? " is-truncated" : ""}"${first && !j && !x.truncated && !editable ? " autofocus" : ""}${long} data-action="qf-value" data-key="${this.attr(column.key)}" data-value="${this.attr(x.value)}"${off ? ' disabled aria-disabled="true"' : ""}><span class="quick-value-label">${x.label}</span><span class="quick-count" aria-label="${n ? `${n} records` : ""}">${this.esc(n)}</span></button>`;
@@ -262,7 +265,8 @@ class QuickFilters {
   onAction(action, target) {
     const m = this.model, key = target.dataset.key, value = target.dataset.value ?? "";
     switch (action) {
-      case "qf-value": return this.changed(FilterValues.toggle(m, key, value));
+      // A truncated (long text) entry is never a condition: its label is only the value's beginning (the button is disabled too).
+      case "qf-value": if (target.disabled || target.classList?.contains("is-truncated")) return undefined; return this.changed(FilterValues.toggle(m, key, value));
       case "qf-clear-all": m.clearAllFilters(); return this.changed("");
       case "qf-clear": return this.changed(FilterValues.setSelection(m, key, []));
       case "qf-show": { m.setQuickShow(value || "all"); const note = m.takeQuickNotice?.(); this.changed(""); if (note) this.view.toast(note); return; }

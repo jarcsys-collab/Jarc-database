@@ -51,12 +51,17 @@ function legacyFilterQuery(filter, board, ctx = {}) {
   return node(filter);
 }
 
-async function auditBlankSemantics(db, { maxTimeMS = 10000 } = {}) {
-  const boards = await db.collection("boards").find({}).toArray();
-  const personal = await db.collection("personalViews").find({}).toArray();
+// Options for a release check (scripts/blank-semantics-audit.js): every read has maxTimeMS (the two finds findMaxTimeMS); guard
+// (step, maxTimeMS, run) wraps each read (the script's bound and stop rules); between() runs before each board after the first that
+// has a view using Blank (the script's pause). Defaults: the reads run as they are.
+async function auditBlankSemantics(db, { maxTimeMS = 10000, findMaxTimeMS = 10000, guard = (step, ms, run) => run(ms), between = null } = {}) {
+  const boards = await guard("boards", findMaxTimeMS, (ms) => db.collection("boards").find({}, { maxTimeMS: ms }).toArray());
+  const personal = await guard("personal views", findMaxTimeMS, (ms) => db.collection("personalViews").find({}, { maxTimeMS: ms }).toArray());
   const records = db.collection("records"), out = [];
   const today = F.dayIn();
-  for (const board of boards) {
+  let counted = 0;
+  for (const [i, board] of boards.entries()) {
+    const step = `board ${i + 1}/${boards.length}`;
     const views = [
       ...(board.savedViews || []).map((v) => ({ scope: "shared", id: v.id, state: v.state, me: null })),
       ...personal.filter((p) => String(p.boardId) === String(board._id)).flatMap((p) => (p.views || []).map((v) => ({ scope: "personal", id: v.id, state: v.state, me: p.userId ? `user:${String(p.userId)}` : null })))
@@ -68,10 +73,10 @@ async function auditBlankSemantics(db, { maxTimeMS = 10000 } = {}) {
       let rules;
       try { rules = blankRules(F.filterForBoard(filter, board), board); } catch { continue; } // a view the server would refuse anyway
       if (!rules.length) continue;
-      total ??= await records.countDocuments({ boardId: board._id, archived: false }, { maxTimeMS });
+      if (total === null) { if (counted++ && between) await between(); total = await guard(`total ${step}`, maxTimeMS, (ms) => records.countDocuments({ boardId: board._id, archived: false }, { maxTimeMS: ms })); }
       const ctx = { me: v.me, today }, base = { boardId: board._id, archived: false };
-      const now = await records.countDocuments({ ...base, $and: [F.filterQuery(filter, board, ctx)] }, { maxTimeMS });
-      const before = await records.countDocuments({ ...base, $and: [legacyFilterQuery(filter, board, ctx)] }, { maxTimeMS });
+      const now = await guard(`now ${step}`, maxTimeMS, (ms) => records.countDocuments({ ...base, $and: [F.filterQuery(filter, board, ctx)] }, { maxTimeMS: ms }));
+      const before = await guard(`before ${step}`, maxTimeMS, (ms) => records.countDocuments({ ...base, $and: [legacyFilterQuery(filter, board, ctx)] }, { maxTimeMS: ms }));
       const usesMe = F.rulesIn(filter).some((r) => (r.values || []).includes(F.ME));
       out.push({ boardId: String(board._id), viewId: v.id, scope: v.scope, rules, records: total, serverFiltered: total > FULL_LOAD_LIMIT, usesMe, now, before, difference: now - before });
     }

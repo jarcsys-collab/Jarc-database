@@ -119,7 +119,10 @@ function facetPipeline(board, columns, { filter, also, searchParts = [], archive
 }
 
 // The aggregation's one document → { total, facets: { key: { values: [{ value, count, truncated? }], more, failed? } } }.
-// truncated: the value is longer than VALUE_MAX; `value` is its beginning (it can't be chosen: a filter can't name it).
+// truncated: the value is longer than VALUE_MAX; `value` is its beginning (it can't be chosen: a filter can't name it) and `hash`
+// identifies the whole value, so two long values sharing their first VALUE_MAX characters are two entries, never one merged count.
+// No condition is ever built from a truncated entry: the browser disables it, and a filter value is at most VALUE_MAX characters
+// and matches exactly (so the 500-character beginning, if typed in, matches only a cell that is exactly that text).
 // failed (service level, services/record-service.js): that column's counts couldn't be computed; the other columns still are.
 function facetResult(board, columns, doc, { limit = LIMIT.default } = {}) {
   const out = { total: doc?.[TOTAL]?.[0]?.n || 0, facets: {} };
@@ -136,7 +139,8 @@ function facetResult(board, columns, doc, { limit = LIMIT.default } = {}) {
       out.facets[column.key] = { values: [...DATE_BUCKETS.map((name) => ({ value: name, count: row[`b_${name}`] || 0 })), { value: "", count: row.b_ || 0 }], more: false };
       continue;
     }
-    let values = rows.slice(0, limit).map((r) => (r._id && typeof r._id === "object" ? { value: String(r._id.p), count: r.n, truncated: true } : { value: r._id, count: r.n }));
+    // hash: tells apart two long values that begin with the same 500 characters (each keeps its own count; neither can be chosen).
+    let values = rows.slice(0, limit).map((r) => (r._id && typeof r._id === "object" ? { value: String(r._id.p), count: r.n, truncated: true, hash: String(r._id.h) } : { value: r._id, count: r.n }));
     // A group by its name ("" = no group); a group ID no longer on the board can't be chosen, so it isn't offered.
     if (column.type === "group") values = values.map((v) => (v.value === "" ? v : { value: groupName.get(v.value), count: v.count })).filter((v) => typeof v.value === "string");
     out.facets[column.key] = { values, more: rows.length > limit };

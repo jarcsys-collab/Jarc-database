@@ -247,6 +247,84 @@ describe("T2 facets API (fake MongoDB)", () => {
     assert.ok(JSON.stringify(r.body).length < 4000);
   });
 
+  // Release prep (doc 11): a shortened value can never change what a filter means. Two long values sharing their first 500
+  // characters stay two entries (own hash, own count); a cell that IS those 500 characters is a third, choosable entry; a condition
+  // is at most 500 characters and matches exactly (never a beginning); a longer one is refused, never cut; Blank is unaffected;
+  // a saved view's condition still applies exactly.
+  test("long values: same 500-character beginning → separate entries and counts; conditions stay exact; Blank unaffected; saved views exact", async () => {
+    const P = w.people, head = "k".repeat(500), memo = (n) => ({ key: "memo", cmp: "in", values: [n] });
+    const made = (await w.as(P.owner, "POST", `/api/v1/workspaces/${w.ws.id}/boards`, { name: "Same beginning", columns: [{ key: "serial", label: "Item", type: "text", required: true }, { key: "memo", label: "Memo", type: "text" }] })).body.board;
+    const rows = [["A1", `${head}-alpha`], ["A2", `${head}-alpha`], ["B1", `${head}-beta`], ["E1", head], ["N1", ""], ["N2", undefined]];
+    assert.equal((await w.as(P.owner, "POST", `/api/v1/boards/${made.id}/records/batch`, { records: rows.map(([serial, m]) => ({ values: m === undefined ? { serial } : { serial, memo: m } })) })).status, 201);
+    const id = new ObjectId(made.id), count = async (filter) => (await svc.count(id, enc({ filter }), reading)).total;
+    const r = await w.facets(P.owner, { keys: "memo", limit: "21" }, made);
+    assert.equal(r.status, 200);
+    const values = r.body.facets.memo.values, long = values.filter((v) => v.truncated), exact = values.filter((v) => v.value === head && !v.truncated);
+    assert.deepEqual(values[0], { value: "", count: 2 }, "Blank first, its count unchanged by long values");
+    assert.equal(long.length, 2, "two long values with the same beginning are two entries"); assert.ok(long.every((v) => v.value === head && typeof v.hash === "string" && v.hash.length));
+    assert.notEqual(long[0].hash, long[1].hash, "each has its own hash");
+    assert.deepEqual(long.map((v) => v.count).sort(), [1, 2], "each keeps its own count (never merged into 3)");
+    assert.deepEqual(exact, [{ value: head, count: 1 }], "the cell that is exactly the 500 characters is its own, choosable entry");
+    assert.equal(values.reduce((n, v) => n + v.count, 0), 6, "every record counted once");
+    // Conditions mean exactly what they say: the 500-character text matches only the cell that IS it, never the longer values.
+    assert.equal(await count({ op: "and", rules: [memo(head)] }), 1);
+    assert.equal(await count({ op: "and", rules: [{ key: "memo", cmp: "notIn", values: [head] }] }), 5);
+    assert.equal(await count({ op: "and", rules: [{ key: "memo", cmp: "contains", values: ["kkkk"] }] }), 4, "contains finds the long ones");
+    assert.equal(await count({ op: "and", rules: [memo("")] }), 2, "Blank"); assert.equal(await count({ op: "and", rules: [{ key: "memo", cmp: "notIn", values: [""] }] }), 4, "not Blank");
+    // A longer condition is refused (400), never shortened to its beginning.
+    const tooLong = await w.as(P.owner, "GET", `/api/v1/boards/${made.id}/records/count?${new URLSearchParams({ filter: JSON.stringify({ op: "and", rules: [memo(`${head}-alpha`)] }) })}`);
+    assert.equal(tooLong.status, 400);
+    const board = (await w.as(P.owner, "GET", `/api/v1/boards/${made.id}`)).body.board;
+    const refused = await w.as(P.owner, "PATCH", `/api/v1/boards/${made.id}`, { expectedVersion: board.version, savedViews: [{ name: "Too long", state: { view: "table", filter: { op: "and", rules: [memo(`${head}-beta`)] } } }] });
+    assert.equal(refused.status, 400, "a saved condition is never cut to 500 characters");
+    // A saved view whose condition is the 500-character text: stored as it is, and it still shows exactly that one record.
+    const saved = await w.as(P.owner, "PATCH", `/api/v1/boards/${made.id}`, { expectedVersion: board.version, savedViews: [{ name: "Exact", state: { view: "table", filter: { op: "and", rules: [memo(head)] } } }] });
+    assert.equal(saved.status, 200, JSON.stringify(saved.body).slice(0, 200));
+    const stored = (await w.as(P.owner, "GET", `/api/v1/boards/${made.id}`)).body.board.savedViews.find((v) => v.name === "Exact").state.filter;
+    assert.deepEqual(stored.rules[0].values, [head]);
+    assert.equal(await count(stored), 1);
+    // A Quick count under that saved condition (on another column) counts the same one record.
+    const under = await w.facets(P.owner, { keys: "serial", filter: stored }, made);
+    assert.equal(under.body.total, 1); assert.deepEqual(under.body.facets.serial.values, [{ value: "E1", count: 1 }]);
+    // Searching within the values keeps the long ones apart too.
+    const found = await w.facets(P.owner, { keys: "memo", search: "kkk" }, made);
+    assert.deepEqual(found.body.facets.memo.values.filter((v) => v.truncated).map((v) => v.hash).sort(), long.map((v) => v.hash).sort());
+  });
+
+  // Atlas Flex: allowDiskUse is NOT assumed to work. A server that refuses the option itself (simulated: Atlas answers
+  // AtlasError 8000 naming it) gets the same aggregation once more without it, and the option is not sent again; a column that
+  // then needs more memory than allowed (292) fails alone; the others are counted; no request loops.
+  test("allowDiskUse refused by the server (AtlasError 8000): asked again once without it; a column over the memory limit fails alone", async () => {
+    const repo = w.app.dataLayer.repos.records, coll = repo.collection, original = coll.aggregate, calls = [];
+    const refusal = () => Object.assign(new Error("allowDiskUse is not allowed in this atlas tier"), { code: 8000, codeName: "AtlasError" });
+    const memory = () => Object.assign(new Error("Exceeded memory limit for $group, but didn't allow external spilling; pass allowDiskUse:true to opt in."), { code: 292, codeName: "QueryExceededMemoryLimitNoDiskUseAllowed" });
+    coll.aggregate = function (stages, options = {}) {
+      const branches = Object.keys(stages.at(-1)?.$facet || {}); calls.push({ branches, disk: options.allowDiskUse === true });
+      if (options.allowDiskUse) return { toArray: async () => { throw refusal(); } };
+      if (branches.includes("notes")) return { toArray: async () => { throw memory(); } };
+      return original.call(this, stages, options);
+    };
+    try {
+      const r = await w.facets(w.people.owner, { keys: "state,notes,qty", filter: { op: "and", rules: [{ key: "serial", cmp: "contains", values: ["Job 1"] }] } });
+      assert.equal(r.status, 200);
+      assert.deepEqual(r.body.facets.notes, { values: [], more: false, failed: true }, "the column over the memory limit fails alone");
+      assert.ok(r.body.facets.state.values.length && r.body.facets.qty.values.length, "the other columns are counted");
+      // 1 refused (with the option) + 1 whole request without it (292) + 3 columns one by one: bounded, never a loop.
+      assert.deepEqual(calls.map((c) => c.disk), [true, false, false, false, false]);
+      assert.equal(repo.diskUseRefused, true);
+      calls.length = 0;
+      const again = await w.facets(w.people.owner, { keys: "state", filter: { op: "and", rules: [{ key: "serial", cmp: "contains", values: ["Job 2"] }] } });
+      assert.equal(again.status, 200); assert.ok(again.body.facets.state.values.length);
+      assert.deepEqual(calls.map((c) => c.disk), [false], "the option isn't sent again once refused");
+      // Any other database error is not mistaken for a refusal of the option (thrown as before: one column → a clear 503).
+      calls.length = 0; delete repo.diskUseRefused;
+      coll.aggregate = function (stages, options = {}) { calls.push({ disk: options.allowDiskUse === true }); return { toArray: async () => { throw Object.assign(new Error("boom"), { code: 11600, codeName: "InterruptedAtShutdown" }); } }; };
+      const failing = await w.facets(w.people.owner, { keys: "state", filter: { op: "and", rules: [{ key: "serial", cmp: "contains", values: ["Job 3"] }] } });
+      assert.equal(failing.status, 503); assert.deepEqual(calls.map((c) => c.disk), [true], "one attempt, no retry without the option");
+      assert.equal(repo.diskUseRefused, undefined);
+    } finally { coll.aggregate = original; delete repo.diskUseRefused; }
+  });
+
   test("cache: a repeat is served from it; a record change is seen at once; other permission scopes and other @me never share", async () => {
     const P = w.people, q = { keys: "state,owner", filter: { op: "and", rules: [{ key: "notes", cmp: "contains", values: ["yard"] }] } };
     // Whether an answer came from the cache is read from the cache's own counters: the response no longer says (review 12 minor 2).

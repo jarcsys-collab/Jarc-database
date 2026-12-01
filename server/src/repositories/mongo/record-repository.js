@@ -2,6 +2,11 @@
 const { COLLECTIONS } = require("../../db/bootstrap");
 const { VersionedRepository, scopedId } = require("./base-repository");
 
+// The server refused the allowDiskUse option itself (not a time-out, not a memory limit): its message names the option. Atlas
+// shared tiers have answered { code: 8000, codeName: "AtlasError", errmsg: "... allowDiskUse ..." }; a server that doesn't know
+// the option answers BadValue / unknown field naming it.
+const refusesDiskUse = (error) => error?.code !== 50 && error?.code !== 292 && /allowDiskUse/i.test(String(error?.errmsg || error?.message || ""));
+
 // Only these fields can ever be sorted on; the API maps its allowlisted sort names onto them.
 const SORTABLE = new Set(["position", "createdAt", "updatedAt"]);
 
@@ -34,10 +39,21 @@ class RecordRepository extends VersionedRepository {
   // values. MongoDB 6.0+ spills to disk by default anyway (allowDiskUseByDefault), so the flag only states the intent. Whether
   // Atlas Flex honours it is NOT verified; if a tier refuses to spill, that column fails alone (code 292 → retried column by
   // column in services/record-service.js, marked failed) rather than the whole request.
+  // A server that refuses the OPTION itself (Atlas shared tiers have answered AtlasError 8000 naming allowDiskUse) would refuse
+  // every request: the same aggregation is asked again once without it, within what is left of maxTimeMS, and this process stops
+  // sending the option (one retry per call at most, never a loop). Any other error is thrown as before.
   async facets(boardId, pipeline, { maxTimeMS }) {
     const [first, ...rest] = pipeline;
-    const [doc] = await this.collection.aggregate([{ $match: { boardId, ...first.$match } }, ...rest], { maxTimeMS, allowDiskUse: true }).toArray();
-    return doc || null;
+    const stages = [{ $match: { boardId, ...first.$match } }, ...rest];
+    const run = async (options) => (await this.collection.aggregate(stages, options).toArray())[0] || null;
+    if (this.diskUseRefused) return run({ maxTimeMS });
+    const started = Date.now();
+    try { return await run({ maxTimeMS, allowDiskUse: true }); }
+    catch (error) {
+      if (!refusesDiskUse(error)) throw error;
+      this.diskUseRefused = true;
+      return run({ maxTimeMS: Math.max(1, maxTimeMS - (Date.now() - started)) });
+    }
   }
 
   // One page for the token API (routes/external-api.js). Keyset pagination in an order other rows' changes can't disturb: by _id
@@ -187,4 +203,4 @@ class RecordRepository extends VersionedRepository {
   }
 }
 
-module.exports = { RecordRepository };
+module.exports = { RecordRepository, refusesDiskUse };
