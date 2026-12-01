@@ -235,6 +235,28 @@ describe("T2 facets API (fake MongoDB)", () => {
     } finally { repo.facets = original; }
   });
 
+  // Review 12b-4: a MongoDB without $toHashedIndexKey refuses the whole aggregation when it is parsed (168 InvalidPipelineOperator,
+  // checked on a local 8.0 with an unknown operator), whatever the data. Every column whose branch uses it (all but checkbox
+  // and date) then fails on its own, marked failed; checkbox and date columns are still counted; nothing else is affected.
+  test("review 12b-4: without $toHashedIndexKey (168) the text / choice columns are marked failed; checkbox and date still count", async () => {
+    const repo = w.app.dataLayer.repos.records, original = repo.facets;
+    repo.facets = async (boardId, pipeline, opts) => {
+      if (JSON.stringify(pipeline).includes("$toHashedIndexKey")) throw Object.assign(new Error("Unrecognized expression '$toHashedIndexKey'"), { code: 168, codeName: "InvalidPipelineOperator" });
+      return original.call(repo, boardId, pipeline, opts);
+    };
+    try {
+      const r = await w.facets(w.people.owner, { keys: "state,notes,ok,due", filter: { op: "and", rules: [{ key: "serial", cmp: "contains", values: ["Job 4"] }] } });
+      assert.equal(r.status, 200);
+      assert.deepEqual([r.body.facets.state.failed, r.body.facets.notes.failed], [true, true]);
+      assert.equal(r.body.facets.ok.failed, undefined); assert.equal(r.body.facets.due.failed, undefined);
+      assert.ok(r.body.facets.ok.values.length && r.body.facets.due.values.length && r.body.total > 0);
+      const alone = await w.facets(w.people.owner, { keys: "notes", filter: { op: "and", rules: [{ key: "serial", cmp: "contains", values: ["Job 4"] }] } });
+      assert.equal(alone.status, 503); assert.equal(alone.body.error.code, "FACETS_UNAVAILABLE");
+      const count = await w.as(w.people.owner, "GET", `/api/v1/boards/${w.board.id}/records/count`);
+      assert.equal(count.status, 200, "counts and lists are unaffected");
+    } finally { repo.facets = original; }
+  });
+
   test("review 12b-2: the column-by-column retry shares the request's 8 s budget (it never starts a new one)", async () => {
     const repo = w.app.dataLayer.repos.records, original = repo.facets, budgets = [];
     repo.facets = async (boardId, pipeline, opts) => {
