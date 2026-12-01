@@ -330,7 +330,9 @@ describe("Columns, groups and saved views", () => {
     assert.match(String(view.id), /^view_/);
     assert.equal(model.activeSavedViewId, view.id);
     model.resetMainView(); model.applyView(view.id); await settle(model);
-    assert.equal(model.status, "Done");
+    // T1: the status choice is a condition of the one filter (status "Done" → status in ["Done"]; the separate setting reads "All").
+    const statusRule = (model.viewFilter?.rules || []).find((r) => r.key === model.statusColumn.key);
+    assert.ok(model.status === "Done" || (statusRule?.cmp === "in" && JSON.stringify(statusRule.values) === '["Done"]'), `status Done applied: ${JSON.stringify(model.viewFilter)}`);
     model.deleteView(view.id); await settle(model);
     same((await call("GET", `/api/v1/boards/${board.id}`)).body.board.savedViews, []);
   });
