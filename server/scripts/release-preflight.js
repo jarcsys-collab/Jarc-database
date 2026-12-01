@@ -19,7 +19,10 @@
 //         deniedCommits) or a PARTIAL members-only build (it declares MEMBERS_ONLY_ENFORCEMENT but lacks the workspace metadata
 //         privacy capability: generation 0 although declared, e.g. the undeployed a58c429) -> REFUSE (exit 1). Such a build would
 //         enforce membership once listed later, yet name listed workspaces to Employee Management administrators.
-//      b. MANDATORY ROLLBACK FLOOR while production lists something: generation >= boundary -> OK, below -> REFUSE (exit 1).
+//         A capable commit that doesn't descend from a recorded boundaryCommit -> NOT_DESCENDANT_OF_BOUNDARY (exit 1).
+//      b. MANDATORY ROLLBACK FLOOR while production lists something: generation below boundary -> BELOW_BOUNDARY (exit 1); and
+//         (owner decision C) boundaryCommit not yet recorded -> BOUNDARY_NOT_RECORDED (exit 1) for EVERY target, so the
+//         variable can only be set safely after the deployed MO1 commit is recorded (procedure: EM plan 53 §12.7).
 //      c. Nothing listed -> OK (any build without enforcement, e.g. 197f2d9). Unknown production state -> REFUSE (exit 2).
 //   The boundary ("MO1") and the boundary commit come from the committed server/scripts/release-boundary.json, never from a
 //   Railway variable; --boundary can only raise it.
@@ -155,12 +158,15 @@ function fullHash(commit, { git = defaultGit } = {}) { try { const h = String(gi
 
 // Pure decision. listed: true | false | null; generation: number (0 = none); boundary: number; partial / denied / notDescendant:
 // rule 3a (notDescendant, review 55 R-5: the commit has the full capability but doesn't contain the recorded boundaryCommit).
-function decide({ listed, generation, boundary = 1, partial = false, denied = false, notDescendant = false }) {
+// boundaryRecorded: release-boundary.json has boundaryCommit (owner decision C: while production lists something, a deploy is
+// refused until the boundary is recorded — see BOUNDARY_NOT_RECORDED; undefined = not checked, for direct callers of decide()).
+function decide({ listed, generation, boundary = 1, partial = false, denied = false, notDescendant = false, boundaryRecorded }) {
   if (notDescendant && !denied) return { ok: false, code: "NOT_DESCENDANT_OF_BOUNDARY", message: "REFUSED whatever production lists: this build has members-only enforcement with metadata privacy, but it doesn't contain the recorded boundary commit (release-boundary.json boundaryCommit). Deploy the boundary commit or a descendant of it." };
   if (denied) return { ok: false, code: "DENIED_COMMIT", message: "REFUSED whatever production lists: this commit is on the denylist in server/scripts/release-boundary.json (deniedCommits). Deploy a reviewed build >= the boundary." };
   if (partial) return { ok: false, code: "PARTIAL_MEMBERS_ONLY", message: `REFUSED whatever production lists: this build declares members-only enforcement but lacks the workspace metadata privacy filter and its start-up check, so once ${VARIABLE} is set it would name members-only workspaces to Employee Management administrators. Deploy a build >= MO${boundary} with metadata privacy.` };
   if (listed === false) return { ok: true, code: "NOTHING_LISTED", message: `Production lists no members-only workspace: any build may be deployed${generation >= boundary ? "" : " (this one is below the members-only boundary: list nothing until a build >= the boundary is live)"}.` };
   if (listed === null) return { ok: false, code: "UNKNOWN_PRODUCTION_STATE", message: `Couldn't read whether production sets ${VARIABLE} (Railway CLI missing, not logged in or not linked). Refusing (fail closed). Check in Railway, then re-run with --listed=no or --listed=yes.` };
+  if (generation >= boundary && boundaryRecorded === false) return { ok: false, code: "BOUNDARY_NOT_RECORDED", message: "REFUSED: production lists members-only workspaces but server/scripts/release-boundary.json has no boundaryCommit. Record the deployed MO1 commit there (a reviewed change, deployed) BEFORE setting the variable; until then no deploy is allowed while anything is listed." };
   if (generation >= boundary) return { ok: true, code: "AT_OR_ABOVE_BOUNDARY", message: `Production lists members-only workspaces; this build enforces them (MO${generation} >= MO${boundary}).` };
   return { ok: false, code: "BELOW_BOUNDARY", message: `REFUSED: production lists members-only workspaces and this build ${generation ? `is MO${generation}, below MO${boundary}` : "has no members-only enforcement"}. Deploying it would re-open them to every employee. Deploy a build >= MO${boundary}, or (approved) remove ${VARIABLE} first.` };
 }
@@ -233,7 +239,7 @@ function run(argv, { git = defaultGit, exec = defaultRailway, stdin = "", log = 
       const hash = file.denied.length ? fullHash(commit, { git }) : null;
       denied = Boolean(hash && file.denied.includes(hash));
     } catch (error) { log(`release-preflight: ${error.message}`); return 2; }
-    const d = decide({ listed, generation, boundary: opts.boundary, partial, denied, notDescendant });
+    const d = decide({ listed, generation, boundary: opts.boundary, partial, denied, notDescendant, boundaryRecorded: Boolean(file.boundaryCommit) });
     log(`release-preflight ${String(commit).slice(0, 12)}: ${d.code}. ${d.message}`);
     if (!d.ok) code = Math.max(code, d.code === "UNKNOWN_PRODUCTION_STATE" ? 2 : 1);
   }

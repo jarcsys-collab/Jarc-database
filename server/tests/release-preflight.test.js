@@ -12,6 +12,9 @@ const git = (args) => execFileSync("git", ["-C", repo, ...args], { encoding: "ut
 const SECRET_LIST = "0123456789abcdef01234567,fedcba9876543210fedcba98";
 const railwayWith = (vars) => () => JSON.stringify(vars);
 const R6 = "197f2d9";
+// Owner decision C: while listed, a deploy needs a recorded boundaryCommit. Tests of the listed + capable path record ffd2887 (an
+// ancestor of this branch) as the boundary, without the committed denylist (synthetic boundary file).
+const RECORDED = { readBoundary: () => JSON.stringify({ boundary: "MO1", boundaryCommit: git(["rev-parse", "ffd2887"]).trim() }) };
 
 describe("release preflight (members-only rollback boundary)", () => {
   test("decision table", () => {
@@ -47,7 +50,8 @@ describe("release preflight (members-only rollback boundary)", () => {
     const quiet = { git, log: () => {} };
     assert.equal(run(["--commit", R6], { ...quiet, exec: railwayWith({ [VARIABLE]: SECRET_LIST }) }), 1);
     assert.equal(run(["--commit", R6], { ...quiet, exec: railwayWith({}) }), 0);
-    assert.equal(run(["--commit", "HEAD"], { ...quiet, exec: railwayWith({ [VARIABLE]: SECRET_LIST }) }), 0);
+    assert.equal(run(["--commit", "HEAD"], { ...quiet, ...RECORDED, exec: railwayWith({ [VARIABLE]: SECRET_LIST }) }), 0);
+    assert.equal(run(["--commit", "HEAD"], { ...quiet, exec: railwayWith({ [VARIABLE]: SECRET_LIST }) }), 1, "decision C: listed while boundaryCommit is unrecorded");
     assert.equal(run(["--commit", R6], { ...quiet, exec: () => { throw new Error("not logged in"); } }), 2);
     assert.equal(run(["--commit", R6, "--listed=no"], { ...quiet, exec: () => { throw new Error("must not be called"); } }), 0);
     assert.equal(run(["--commit", R6, "--listed=yes"], quiet), 1);
@@ -61,7 +65,7 @@ describe("release preflight (members-only rollback boundary)", () => {
     assert.deepEqual(deployUpdates(stdin), [old]);
     const listed = railwayWith({ [VARIABLE]: SECRET_LIST });
     assert.equal(run(["--pre-push", "origin", "https://example.invalid/repo.git"], { git, exec: listed, stdin, log: () => {} }), 1, "old build to the deploy branch: refused");
-    assert.equal(run(["--pre-push", "origin"], { git, exec: listed, stdin: `refs/heads/z ${head} refs/heads/backend-stage-12-entra ${old}`, log: () => {} }), 0);
+    assert.equal(run(["--pre-push", "origin"], { git, exec: listed, ...RECORDED, stdin: `refs/heads/z ${head} refs/heads/backend-stage-12-entra ${old}`, log: () => {} }), 0);
     assert.equal(run(["--pre-push", "origin"], { git, exec: () => { throw new Error("not called"); }, stdin: `refs/heads/x ${old} refs/heads/feature ${zero}`, log: () => {} }), 0, "no deploy-branch update: no Railway call");
   });
 });
@@ -163,7 +167,8 @@ describe("release preflight: the commit check ignores comments and strings; comm
     const lines = [];
     const at = (commit, extra = {}) => { lines.length = 0; return run(["--commit", commit, "--listed=yes"], { git, log: (l) => lines.push(l), ...extra }); };
     for (const c of ["00bbdbd", "baa55ba", "2308096", "f69fdbc"]) { assert.equal(at(c), 1, c); assert.match(lines.join(" "), /DENIED_COMMIT/, c); }
-    assert.equal(at("HEAD"), 0, "the new head is not denied");
+    assert.equal(at("HEAD"), 1, "decision C: listed and boundaryCommit unrecorded");
+    assert.match(lines.join(" "), /BOUNDARY_NOT_RECORDED/, "the new head is not denied, only unrecorded");
     const full = (c) => git(["rev-parse", c]).trim();
     const boundaryAt = (c) => ({ readBoundary: () => JSON.stringify({ boundary: "MO1", boundaryCommit: full(c) }) });
     assert.equal(at("HEAD", boundaryAt("2308096")), 1);
@@ -183,7 +188,7 @@ describe("release preflight: the commit check ignores comments and strings; comm
     assert.equal(at("no", R6), 0); assert.match(lines.join(" "), /NOTHING_LISTED/);
     assert.equal(at("yes", R6), 1); assert.match(lines.join(" "), /BELOW_BOUNDARY.*has no members-only enforcement/);
     assert.equal(at("no", "HEAD"), 0);
-    assert.equal(at("yes", "HEAD"), 0);
+    assert.equal(at("yes", "HEAD"), 1, "decision C: listed, boundaryCommit unrecorded");
     // Without the denylist, the capability rule alone refuses a58c429 (and any other partial build) whatever is listed.
     const noDeny = { readBoundary: () => '{"boundary":"MO1","boundaryCommit":null}' };
     lines.length = 0;
@@ -225,7 +230,8 @@ describe("release preflight: the commit check ignores comments and strings; comm
   test("the committed file sets the boundary; a missing or invalid file fails closed; --boundary only raises it", () => {
     const b = loadBoundary();
     assert.deepEqual([b.boundary, b.boundaryCommit], [1, null]);
-    assert.ok(b.denied.includes("a58c4293aaacd1eb09f57560f90e63f2eae27cd2") && b.denied.length === 42, "a58c429 plus the 41 other undeployed MO1 commits");
+    assert.ok(b.denied.includes("a58c4293aaacd1eb09f57560f90e63f2eae27cd2") && b.denied.length === 49, "a58c429 plus the 48 other undeployed MO1 commits");
+    for (const c of ["9ae3273", "c7cb58b", "b5c8f45", "6d377b5"]) assert.ok(b.denied.includes(git(["rev-parse", c]).trim()), `decision C: ${c} denied`);
     assert.throws(() => loadBoundary(() => '{"boundary":"MO1","boundaryCommit":null,"deniedCommits":[{"commit":"a58c429"}]}'), /invalid/, "a short hash on the denylist fails closed");
     const quiet = { git, log: () => {}, exec: railwayWith({ [VARIABLE]: SECRET_LIST }) };
     assert.equal(run(["--commit", "HEAD"], { ...quiet, readBoundary: () => { throw new Error("missing"); } }), 2);
@@ -233,6 +239,38 @@ describe("release preflight: the commit check ignores comments and strings; comm
     assert.equal(run(["--commit", "HEAD"], { ...quiet, readBoundary: () => '{"boundary":"MO1","boundaryCommit":"HEAD"}' }), 2);
     assert.equal(run(["--commit", "HEAD"], { ...quiet, readBoundary: () => '{"boundary":"MO2","boundaryCommit":null}' }), 1, "file boundary MO2 refuses MO1");
     assert.equal(run(["--commit", "HEAD", "--boundary", "MO1"], { ...quiet, readBoundary: () => '{"boundary":"MO2","boundaryCommit":null}' }), 1, "--boundary can't lower it");
-    assert.equal(run(["--commit", "HEAD"], quiet), 0);
+    assert.equal(run(["--commit", "HEAD"], { ...quiet, ...RECORDED }), 0);
+  });
+
+  // Owner decision C: protection relies on CAPABILITY, not only on the denylist. Synthetic targets (this branch's files with one
+  // change, served by a fake git) that are NOT on any denylist (boundary files without deniedCommits).
+  test("decision C: unsafe targets not on the denylist are refused by capability; listed deploys need a recorded boundary", () => {
+    const lines = [];
+    const FILES = { access: "server/src/auth/access.js", check: "server/src/auth/members-only-check.js", server: "server/src/server.js" };
+    const fake = (change = {}, { ancestor = true } = {}) => (args) => {
+      if (args[0] === "merge-base") { if (!ancestor) throw Object.assign(new Error("not an ancestor"), { status: 1 }); return ""; }
+      if (args[0] === "rev-parse") return "f".repeat(40) + "\n"; // a synthetic commit: on no denylist
+      const file = args[1].split(":").slice(1).join(":"), key = Object.keys(FILES).find((k) => FILES[k] === file);
+      if (!key) throw new Error("no such file");
+      const real = git(["show", `HEAD:${file}`]);
+      return change[key] ? change[key](real) : real;
+    };
+    const go = (listed, g, boundaryCommit = null) => { lines.length = 0; return run(["--commit", "HEAD", `--listed=${listed}`], { git: g, log: (l) => lines.push(l), readBoundary: () => JSON.stringify({ boundary: "MO1", boundaryCommit }) }); };
+    const noMarker = fake({ access: (s) => s.replace('const MEMBERS_ONLY_ENFORCEMENT = "MO1";', "const NOT_THE_MARKER = 1;") });
+    const partial = fake({ check: (s) => s.split('"METADATA_OPEN"').join('"X"') });
+    const BOUNDARY = "a".repeat(40);
+    // 1. A build without the capability (no enforcement at all): refused while listed, allowed while nothing is listed.
+    assert.equal(go("yes", noMarker, BOUNDARY), 1); assert.match(lines.join(" "), /BELOW_BOUNDARY/);
+    assert.equal(go("no", noMarker), 0);
+    // 2. A partial build (declares enforcement, lacks metadata privacy): refused listed AND unlisted.
+    assert.equal(go("yes", partial, BOUNDARY), 1); assert.match(lines.join(" "), /PARTIAL_MEMBERS_ONLY/);
+    assert.equal(go("no", partial), 1); assert.match(lines.join(" "), /PARTIAL_MEMBERS_ONLY/);
+    // 3. A capable non-descendant once the boundary is recorded: refused listed AND unlisted.
+    assert.equal(go("yes", fake({}, { ancestor: false }), BOUNDARY), 1); assert.match(lines.join(" "), /NOT_DESCENDANT_OF_BOUNDARY/);
+    assert.equal(go("no", fake({}, { ancestor: false }), BOUNDARY), 1); assert.match(lines.join(" "), /NOT_DESCENDANT_OF_BOUNDARY/);
+    // 4. The boundary-recording gap: listed + unrecorded boundary refuses even a capable build; recorded + descendant passes.
+    assert.equal(go("yes", fake({}), null), 1); assert.match(lines.join(" "), /BOUNDARY_NOT_RECORDED/);
+    assert.equal(go("yes", fake({}), BOUNDARY), 0); assert.match(lines.join(" "), /AT_OR_ABOVE_BOUNDARY/);
+    assert.equal(go("no", fake({}), null), 0, "nothing listed: deploying the candidate before recording is allowed (procedure step 1)");
   });
 });
