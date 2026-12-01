@@ -78,7 +78,7 @@ describe("review 12 read-only checks (real local MongoDB)", { timeout: 120000 },
       const blank = await audit(rdb);
       const flex = await allowDiskUseCheck(rdb, 100020);
       assert.ok(lengths.length && people.length);
-      assert.deepEqual(blank.views.map((v) => [v.viewId, v.scope, v.now, v.before, v.difference]), [["v-blank", "shared", 2, 1, 1]], "Blank: the empty list now counts");
+      assert.deepEqual(blank.views.map((v) => [v.viewId, v.scope, v.now, v.before, v.difference]), [["v-blank", "shared", 1, 1, 0]], "Blank: production's reading kept (owner decision): no view changes");
       assert.deepEqual([flex.accepted, flex.records, flex.total, flex.distinctGroups], [true, 3, 3, 1], "the local server accepts allowDiskUse");
       assert.doesNotMatch(JSON.stringify({ lengths, people, blank, flex }), /Secret|Alice|example|sss|mmm|mongodb:/, "no values, names or connection string");
     } finally { await watched.close(); }
@@ -127,7 +127,7 @@ describe("review 12 read-only checks (real local MongoDB)", { timeout: 120000 },
     const { client } = await lib.connect({ uri: setting("JARC_MIGRATION_TEST_MONGODB_URI") }, { onViolation: (x) => problems.push(x), exit: () => problems.push("exit"), clientOptions: CLIENT_OPTIONS });
     client.on("commandStarted", (e) => commands.push(e.commandName));
     let r; try { r = await serverVersion(client.db(dbName)); } finally { await client.close(); }
-    assert.match(r.version, /^d+.d+/); assert.deepEqual(Object.keys(r), ["version"]);
+    assert.match(r.version, /^\d+\.\d+/); assert.deepEqual(Object.keys(r), ["version"]);
     assert.deepEqual(problems, []);
     assert.deepEqual(commands.filter((c) => !["hello", "isMaster", "ismaster", "saslStart", "saslContinue", "endSessions", "ping"].includes(c)), ["buildInfo"], "one buildInfo, no read of any collection");
   });
