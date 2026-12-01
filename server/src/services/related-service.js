@@ -304,33 +304,58 @@ class RelatedService {
     const archived = await this.archivedOf([...plan.values()].map((e) => e.board));
     for (const [t, entry] of plan) if (archived.has(t)) for (const { c } of entry.columns) (out.archived ||= []).push(c.key);
     // Linked IDs per visible target board, deduplicated across its Connect columns, bounded per cell and in all.
-    // A bound hit on a Connect column is also reported on every Mirror computed through it (its count / sum / list is incomplete).
+    // Owner requirement (Mirror aggregates, 2026-12-01): every RECORD is resolved completely or not at all. A bound hit for a record
+    // marks THAT record's Connect column and every Mirror through it in `incomplete: { [recordId]: { [key]: reason } }`, and its
+    // Mirror value is left out — a partial sum / avg / min / max / count / list is never presented as complete. The column-level
+    // `partial[key]` mark is kept too (as before). Only VISIBLE linked boards take part (restricted columns are never in `plan`), so
+    // neither mark depends on data the reader can't see.
     const mirrorsOf = new Map();
     for (const [, entry] of plan) for (const { c, sources } of entry.columns) mirrorsOf.set(c.key, [...sources.keys()]);
     const flag = (c, reason) => { out.partial[c.key] = reason; for (const k of mirrorsOf.get(c.key) || []) out.partial[k] = reason; };
+    const incomplete = new Map(); // record hex → Map(key → reason)
+    const markRecord = (rid, c, reason) => {
+      flag(c, reason);
+      const m = incomplete.get(rid) || new Map();
+      for (const k of [c.key, ...(mirrorsOf.get(c.key) || [])]) if (!m.has(k)) m.set(k, reason);
+      incomplete.set(rid, m);
+    };
+    const isIncomplete = (rid, key) => Boolean(incomplete.get(rid)?.has(key));
+    const rawIds = (r, c) => (Array.isArray(r.values?.[c.key]) ? r.values[c.key].filter((id) => typeof id === "string" && HEX.test(id)) : []);
+    const cellIds = (r, c) => rawIds(r, c).slice(0, LIMITS.perCell);
+    // Records in REQUEST order (findByIds answers in any order), so the bounds favour the rows asked for first.
+    const position = new Map(ids.map((id, i) => [id.toHexString(), i]));
+    const ordered = [...records].sort((x, y) => position.get(x._id.toHexString()) - position.get(y._id.toHexString()));
     let budget = LIMITS.linked;
     const targets = [...plan].slice(0, LIMITS.targetBoards);
-    for (const [, entry] of [...plan].slice(LIMITS.targetBoards)) for (const { c } of entry.columns) flag(c, "target-boards");
-    const cellIds = (r, c) => {
-      const v = Array.isArray(r.values?.[c.key]) ? r.values[c.key].filter((id) => typeof id === "string" && HEX.test(id)) : [];
-      if (v.length > LIMITS.perCell) { flag(c, "cell-limit"); return v.slice(0, LIMITS.perCell); }
-      return v;
-    };
-    const work = targets.map(([t, entry]) => {
-      const wanted = new Set();
-      for (const { c } of entry.columns) for (const r of records) for (const id of cellIds(r, c)) {
-        if (wanted.has(id)) continue;
-        if (budget <= 0) { flag(c, "linked-limit"); continue; }
-        wanted.add(id); budget -= 1;
+    for (const [, entry] of [...plan].slice(LIMITS.targetBoards)) for (const { c } of entry.columns) { flag(c, "target-boards"); for (const r of ordered) if (rawIds(r, c).length) markRecord(r._id.toHexString(), c, "target-boards"); }
+    const wantedOf = new Map(targets.map(([t]) => [t, new Set()]));
+    // Per record, atomically: all of its new linked IDs (every visible target) fit in what is left of LIMITS.linked, or none is
+    // asked for and the record is incomplete ("linked-limit") — the 10,000-ID split never cuts through a record's links. A cell over
+    // LIMITS.perCell is incomplete for that record ("cell-limit"; its first perCell names are still listed).
+    for (const r of ordered) {
+      const rid = r._id.toHexString(), need = new Map(); let n = 0;
+      for (const [t, entry] of targets) for (const { c } of entry.columns) {
+        if (rawIds(r, c).length > LIMITS.perCell) markRecord(rid, c, "cell-limit");
+        for (const id of cellIds(r, c)) {
+          if (wantedOf.get(t).has(id)) continue;
+          const set = need.get(t) || new Set();
+          if (!set.has(id)) { set.add(id); n += 1; }
+          need.set(t, set);
+        }
       }
+      if (n > budget) { for (const [, entry] of targets) for (const { c } of entry.columns) if (rawIds(r, c).length) markRecord(rid, c, "linked-limit"); continue; }
+      for (const [t, set] of need) for (const id of set) wantedOf.get(t).add(id);
+      budget -= n;
+    }
+    const work = targets.map(([t, entry]) => {
       const fields = { archived: 1, groupId: 1, "values.serial": 1 };
       for (const { sources } of entry.columns) for (const s of sources.values()) if (s.type !== "group") fields[`values.${s.key}`] = 1;
-      return { t, entry, wanted, fields };
+      return { t, entry, wanted: wantedOf.get(t), fields };
     });
     const docsByTarget = new Map();
     for (let i = 0; i < work.length; i += LIMITS.parallel) {
       const slice = work.slice(i, i + LIMITS.parallel);
-      if (Date.now() - started > LIMITS.budgetMS) { for (const w of slice) for (const { c } of w.entry.columns) flag(c, "time-budget"); continue; }
+      if (Date.now() - started > LIMITS.budgetMS) { for (const w of slice) for (const { c } of w.entry.columns) { flag(c, "time-budget"); for (const r of ordered) if (rawIds(r, c).length) markRecord(r._id.toHexString(), c, "time-budget"); } continue; }
       await Promise.all(slice.map(async (w) => {
         const docs = w.wanted.size ? await this.repos.records.findByIds(w.entry.board._id, [...w.wanted].map((id) => new ObjectId(id)), { projection: w.fields, maxTimeMS: LIMITS.timeMS }) : [];
         docsByTarget.set(w.t, new Map(docs.map((d) => [d._id.toHexString(), d])));
@@ -338,19 +363,29 @@ class RelatedService {
     }
     for (const w of work) {
       const byId = docsByTarget.get(w.t);
-      if (!byId) continue; // skipped by the time budget (already reported as partial)
+      if (!byId) continue; // skipped by the time budget (already marked)
       const target = w.entry.board;
       const groupName = (d) => (target.groups || []).find((g) => g.id === d.groupId)?.name ?? "";
       for (const { c, sources } of w.entry.columns) {
         const linked = {};
-        for (const r of records) for (const id of cellIds(r, c)) { const d = byId.get(id); if (d) linked[id] = { name: String(d.values?.serial ?? ""), archived: Boolean(d.archived) }; }
+        for (const r of ordered) for (const id of cellIds(r, c)) { const d = byId.get(id); if (d) linked[id] = { name: String(d.values?.serial ?? ""), archived: Boolean(d.archived) }; }
         out.linked[c.key] = linked;
-        for (const r of records) {
+        for (const r of ordered) {
+          const rid = r._id.toHexString();
+          // Linked records = the cell's IDs that resolve to a live (not archived) record of this visible board; the Mirror inputs.
           const docs = cellIds(r, c).map((id) => byId.get(id)).filter((d) => d && !d.archived);
-          for (const [key, src] of sources) out.values[r._id.toHexString()][key] = RelatedService.summarise(docs.map((d) => (src.type === "group" ? groupName(d) : d.values?.[src.key])), src, board.columns.find((m) => m.key === key).mirror.show);
+          for (const [key, src] of sources) {
+            if (isIncomplete(rid, key)) continue; // never a partial aggregate
+            const show = board.columns.find((m) => m.key === key).mirror.show;
+            const value = RelatedService.summarise(docs.map((d) => (src.type === "group" ? groupName(d) : d.values?.[src.key])), src, show);
+            out.values[rid][key] = value;
+            // Two distinct counts, by name: linkedRecords (resolving, authorized links) and nonEmptyValues (of the source column).
+            if (show === "count") ((out.counts ||= {})[rid] ||= {})[key] = { linkedRecords: docs.length, nonEmptyValues: value };
+          }
         }
       }
     }
+    if (incomplete.size) out.incomplete = Object.fromEntries([...incomplete].map(([rid, m]) => [rid, Object.fromEntries(m)]));
     return this.fitBudget(out, ids.map((id) => id.toHexString()), records);
   }
 
@@ -361,6 +396,10 @@ class RelatedService {
   //     as partial and asks again), and the following rows still go in while they fit;
   //   - a row that couldn't fit even ALONE is listed in `rowsUnavailable` (no data for it; the browser shows it as partial and
   //     doesn't ask again), so one oversized row never cuts the rows after it on every retry.
+  // Continuation: cut rows are listed in `omitted` (IDs the caller asked for); the browser asks for them again at once, first in the
+  // next request, so each follow-up either returns its first row or lists it in rowsUnavailable — it always progresses.
+  // Residual (documented, doc 25 §20.7 G-14): a rowsUnavailable row is never shown until its links change; names shared by several
+  // rows are counted once (a row's cost depends on earlier rows); the estimate is checked by a final measure.
   // Only what this reader may see is measured (restricted columns contribute nothing to `values` or `linked`), so neither mark
   // reveals anything about restricted links. → the (possibly trimmed) response
   fitBudget(out, order, records) {
@@ -369,7 +408,9 @@ class RelatedService {
     const budget = this.byteBudget;
     const byId = new Map(records.map((r) => [r._id.toHexString(), r]));
     const keys = Object.keys(out.linked);
-    const fit = { ...out, linked: Object.fromEntries(keys.map((k) => [k, {}])), values: {}, partial: { ...out.partial, _rows: "payload-limit" }, rowsUnavailable: [] };
+    const fit = { ...out, linked: Object.fromEntries(keys.map((k) => [k, {}])), values: {}, partial: { ...out.partial, _rows: "payload-limit" }, rowsUnavailable: [], omitted: [], incomplete: {}, counts: {} };
+    // A row's own parts (they travel with the row): mirrored values, its incomplete marks, its two counts.
+    const partsOf = (id) => [["values", out.values[id]], ["incomplete", out.incomplete?.[id]], ["counts", out.counts?.[id]]].filter(([, v]) => v !== undefined);
     const base = bytes(fit);
     let size = base, cut = false;
     const kept = [];
@@ -378,21 +419,22 @@ class RelatedService {
     for (const id of order) {
       const v = out.values[id], r = byId.get(id);
       if (!v || !r) continue;
-      const names = namesOf(r), rowCost = bytes(v) + id.length + 4;
+      const parts = partsOf(id), names = namesOf(r), rowCost = parts.reduce((n, [, x]) => n + bytes(x) + id.length + 4, 0) + id.length + 3;
       const alone = rowCost + names.reduce((n, x) => n + nameCost(x), 0);
       if (base + alone + id.length + 4 > budget) { fit.rowsUnavailable.push(id); size += id.length + 3; continue; }
       const fresh = names.filter(([k, l]) => !fit.linked[k][l]);
       const cost = rowCost + fresh.reduce((n, x) => n + nameCost(x), 0);
-      if (size + cost > budget) { cut = true; continue; }
-      fit.values[id] = v;
+      if (size + cost > budget) { cut = true; fit.omitted.push(id); size += id.length + 3; continue; }
+      for (const [part, x] of parts) fit[part][id] = x;
       for (const [k, l] of fresh) fit.linked[k][l] = out.linked[k][l];
-      kept.push([id, fresh]);
+      kept.push([id, fresh, parts]);
       size += cost;
     }
     // The estimate is generous; if it ever isn't, the last kept rows are cut until the response fits.
-    while (kept.length && bytes(fit) > budget) { const [id, fresh] = kept.pop(); delete fit.values[id]; for (const [k, l] of fresh) delete fit.linked[k][l]; cut = true; }
+    while (kept.length && bytes(fit) > budget) { const [id, fresh, parts] = kept.pop(); for (const [part] of parts) delete fit[part][id]; for (const [k, l] of fresh) delete fit.linked[k][l]; fit.omitted.push(id); cut = true; }
     if (!cut) { delete fit.partial._rows; if (Object.prototype.hasOwnProperty.call(out.partial, "_rows")) fit.partial._rows = out.partial._rows; }
-    if (!fit.rowsUnavailable.length) delete fit.rowsUnavailable;
+    for (const part of ["rowsUnavailable", "omitted"]) if (!fit[part].length) delete fit[part];
+    for (const part of ["incomplete", "counts"]) if (!Object.keys(fit[part]).length) delete fit[part];
     return fit;
   }
 

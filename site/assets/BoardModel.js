@@ -1316,10 +1316,13 @@ class BoardModel {
   relatedCached(row){return this.relatedState().values.get(this.serverId(row.id))?.values;}
   // Why a row's Connect / Mirror value is incomplete (the server's partial reason), or null when it is complete.
   // cell-limit is reported per column; only the rows whose own Connect cell holds more than 100 links are cut.
+  // A count Mirror's two counts for this row ({ linkedRecords, nonEmptyValues }), or null.
+  relatedCounts(row,key){const c=this.relatedState().values.get(this.serverId(row.id))?.counts?.[key];return c&&typeof c==="object"?c:null;}
   relatedPartial(row,key){
     const hit=this.relatedState().values.get(this.serverId(row.id));if(!hit)return null;
     if(hit.cut)return "rows";
     if(hit.tooLarge)return "payload-limit";
+    if(hit.incomplete&&Object.hasOwn(hit.incomplete,key))return String(hit.incomplete[key]);
     const p=hit.partial||{};if(!Object.hasOwn(p,key))return null;
     const why=String(p[key]);if(why!=="cell-limit")return why;
     const column=(this.board?.columns||[]).find((c)=>c.key===key),via=column?.type==="mirror"?column.mirror?.via:key;
@@ -1334,7 +1337,7 @@ class BoardModel {
   linkedBoardArchived(key){const t=String((this.board?.columns||[]).find((c)=>c.key===key)?.link?.boardId||"");if(this.relatedState().access.get(String(this.board?.id))?.archived?.has(key))return true;return this.workspaces.some((w)=>w.boards.some((b)=>String(this.serverId(b.id))===t&&(b.archived||w.archived)));}
   // Did /related answer completely for this row's column (no error, row not cut, no partial reason for the column)? Only then is a
   // linked ID without a name a record that no longer exists; otherwise its name may simply not have been included.
-  relatedKnown(row,key){const hit=this.relatedState().values.get(this.serverId(row.id));return Boolean(hit&&!hit.error&&!hit.cut&&!hit.tooLarge&&!Object.hasOwn(hit.partial||{},key)&&!Object.hasOwn(hit.partial||{},"_rows"));}
+  relatedKnown(row,key){const hit=this.relatedState().values.get(this.serverId(row.id));return Boolean(hit&&!hit.error&&!hit.cut&&!hit.tooLarge&&!(hit.incomplete&&Object.hasOwn(hit.incomplete,key))&&!Object.hasOwn(hit.partial||{},key)&&!Object.hasOwn(hit.partial||{},"_rows"));}
   async flushRelated(){
     const s=this.relatedState(),board=this.board;s.timer=null;
     // At most 200 per request; the overflow is re-queued (S0-B: never dropped until the next redraw).
@@ -1357,7 +1360,14 @@ class BoardModel {
       const partial=r.partial&&typeof r.partial==="object"?r.partial:{},rowsCut=Object.hasOwn(partial,"_rows");
       // F6 (doc 35 §8): rowsUnavailable = rows too large for the response budget even alone: shown as partial, not asked again.
       const tooLarge=new Set(Array.isArray(r.rowsUnavailable)?r.rowsUnavailable.map(String):[]);
-      for(const id of ids)s.values.set(id,{at,values:r.values?.[id]||{},partial,cut:rowsCut&&!Object.hasOwn(r.values||{},id)&&!tooLarge.has(String(id)),...(tooLarge.has(String(id))?{tooLarge:true}:{})});
+      // Owner requirement (aggregates): incomplete = this row's Connect / Mirror keys that couldn't be resolved completely (no value
+      // is shown for them, only the partial mark); counts = { linkedRecords, nonEmptyValues } of a count Mirror.
+      const inc=r.incomplete&&typeof r.incomplete==="object"?r.incomplete:{},cnt=r.counts&&typeof r.counts==="object"?r.counts:{};
+      for(const id of ids)s.values.set(id,{at,values:r.values?.[id]||{},partial,cut:rowsCut&&!Object.hasOwn(r.values||{},id)&&!tooLarge.has(String(id)),...(tooLarge.has(String(id))?{tooLarge:true}:{}),...(inc[id]?{incomplete:inc[id]}:{}),...(cnt[id]?{counts:cnt[id]}:{})});
+      // F6 continuation: rows the server left out for the byte budget (`omitted`) are asked for again at once (first in the next
+      // request, so each follow-up makes progress); they show as partial meanwhile.
+      const again=(Array.isArray(r.omitted)?r.omitted:[]).map(String).filter((id)=>ids.includes(id));
+      if(again.length){again.forEach((id)=>s.wanted.add(id));if(!s.timer)s.timer=setTimeout(()=>this.flushRelated(),80);}
     }catch{const at=Date.now();for(const id of ids)s.values.set(id,{at,values:{},error:true});}
     // Only the Connect/Mirror cells on screen are redrawn (AppController.patchRelationCells), not the whole board.
     // Matched by ID, not object: the board object is replaced when the server's copy replaces the saved one while this request is

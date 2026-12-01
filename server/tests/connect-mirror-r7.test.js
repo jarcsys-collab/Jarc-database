@@ -216,6 +216,7 @@ describe("/related byte budget (doc 35 F4, D-35-7)", () => {
     assert.equal(out.values[ids[15]], undefined, "row 15 skipped");
     assert.deepEqual(Object.keys(out.values), ids.filter((_, i) => i !== 15), "rows after it are still returned");
     for (const d of extra) assert.equal(out.linked.client[hex(d._id)], undefined, "none of the skipped row's names");
+    assert.deepEqual(out.omitted, [ids[15]], "continuation: the cut row's ID, so the browser asks for it again");
   });
 
   test("F6 switch off (broken: false): no budget at all — the response is exactly as before", async () => {
@@ -240,6 +241,74 @@ describe("/related byte budget (doc 35 F4, D-35-7)", () => {
     assert.match(model, /if\(hit\.tooLarge\)return "payload-limit";/);
     assert.match(model, /!hit\.cut&&!hit\.tooLarge&&/);
     assert.match(view, /"payload-limit":"Too much linked data in this row to show here"/);
+  });
+
+  // Owner requirement (aggregates, 2026-12-01): each record resolved completely or not at all; two distinct counts.
+  function aggWorld(perRecord) {
+    const target = { _id: new ObjectId(), workspaceId: new ObjectId(), name: "Clients", columns: [{ key: "serial", type: "text" }, { key: "amount", type: "number" }], groups: [] };
+    const host = { _id: new ObjectId(), workspaceId: new ObjectId(), name: "Orders", columns: [{ key: "serial", type: "text" }, { key: "client", type: "connect", multiple: true, link: { boardId: hex(target._id) } }, { key: "total", type: "mirror", mirror: { via: "client", column: "amount", show: "sum" } }, { key: "n", type: "mirror", mirror: { via: "client", column: "amount", show: "count" } }] };
+    const linked = [], hosts = [];
+    perRecord.forEach((count, i) => {
+      const mine = Array.from({ length: count }, () => ({ _id: new ObjectId(), boardId: target._id, values: { serial: "c", amount: 1 }, archived: false }));
+      linked.push(...mine);
+      hosts.push({ _id: new ObjectId(), boardId: host._id, values: { serial: `H${i}`, client: mine.map((d) => hex(d._id)) } });
+    });
+    return { target, host, linked, hosts, docs: [...linked, ...hosts] };
+  }
+
+  test("aggregates: a cell over 100 links is INCOMPLETE for that record (no sum / count shown), other records complete", async () => {
+    const w = aggWorld([101, 2, 3]);
+    const ids = w.hosts.map((h) => hex(h._id));
+    const out = await svc(w.docs).resolve(W.fakeCtx([w.host, w.target]), w.host, ids);
+    assert.deepEqual(out.incomplete, { [ids[0]]: { client: "cell-limit", total: "cell-limit", n: "cell-limit" } });
+    assert.deepEqual(out.values[ids[0]], {}, "no partial sum / count presented");
+    assert.equal(out.values[ids[1]].total, 2);
+    assert.equal(out.values[ids[2]].total, 3);
+    assert.equal(out.partial.total, "cell-limit", "column-level mark kept");
+  });
+
+  test("aggregates: the 10,000-ID bound never splits a record — the record that doesn't fit is incomplete whole, later records still resolve", async () => {
+    const counts = [...Array(100).fill(100), 50, 1]; // 10,000 IDs for the first 100 records; record 100 (50 more) doesn't fit; record 101 (1) doesn't either
+    const w = aggWorld(counts);
+    const ids = w.hosts.map((h) => hex(h._id));
+    const out = await svc(w.docs).resolve(W.fakeCtx([w.host, w.target]), w.host, ids);
+    for (let i = 0; i < 100; i += 1) { assert.equal(out.values[ids[i]].total, 100, `record ${i} complete`); assert.equal(out.incomplete?.[ids[i]], undefined); }
+    for (const i of [100, 101]) { assert.deepEqual(out.values[ids[i]], {}, `record ${i}: no partial aggregate`); assert.equal(out.incomplete[ids[i]].total, "linked-limit"); }
+    // A record whose links are all already requested by earlier records costs nothing and resolves.
+    const shared = aggWorld([...Array(100).fill(100)]);
+    shared.hosts.push({ _id: new ObjectId(), boardId: shared.host._id, values: { serial: "dup", client: shared.hosts[0].values.client } });
+    const sh = await svc([...shared.docs, shared.hosts.at(-1)]).resolve(W.fakeCtx([shared.host, shared.target]), shared.host, shared.hosts.map((h) => hex(h._id)));
+    assert.equal(sh.values[hex(shared.hosts.at(-1)._id)].total, 100);
+  });
+
+  test("aggregates: count Mirrors carry linkedRecords and nonEmptyValues separately (resolving, authorized links only)", async () => {
+    const w = aggWorld([4]);
+    w.linked[0].values.amount = ""; // empty value
+    w.linked[1].archived = true;    // not a resolving link for aggregates
+    w.hosts[0].values.client.push(hex(new ObjectId())); // a deleted record: not a linked record
+    const id = hex(w.hosts[0]._id);
+    const out = await svc(w.docs).resolve(W.fakeCtx([w.host, w.target]), w.host, [id]);
+    assert.deepEqual(out.counts[id], { n: { linkedRecords: 3, nonEmptyValues: 2 } });
+    assert.equal(out.values[id].n, 2, "the stored show: count keeps its meaning (non-empty values)");
+    const hidden = await svc(w.docs).resolve(W.fakeCtx([w.host, w.target], { visible: (b) => b.name === "Orders" }), w.host, [id]);
+    assert.equal(hidden.counts, undefined, "no counts for a reader who can't open the linked board");
+    assert.equal(hidden.incomplete, undefined);
+  });
+
+  test("aggregates: restricted data never sets incomplete marks — a hidden cell over 100 links looks like any hidden cell", async () => {
+    const big = aggWorld([150]), small = aggWorld([1]);
+    const run = (w) => svc(w.docs).resolve(W.fakeCtx([w.host, w.target], { visible: (b) => b.name === "Orders" }), w.host, [hex(w.hosts[0]._id)]);
+    const [a, b] = [await run(big), await run(small)];
+    for (const o of [a, b]) { assert.equal(o.incomplete, undefined); assert.deepEqual(o.partial, {}); assert.deepEqual(o.restricted.sort(), ["client", "n", "total"]); }
+  });
+
+  test("aggregates UI: incomplete keys show the partial mark (never a value as complete); a count names both counts", () => {
+    const model = read(SITE, "BoardModel.js"), view = read(SITE, "AppView.js");
+    assert.match(model, /if\(hit\.incomplete&&Object\.hasOwn\(hit\.incomplete,key\)\)return String\(hit\.incomplete\[key\]\);/);
+    assert.match(model, /!\(hit\.incomplete&&Object\.hasOwn\(hit\.incomplete,key\)\)/);
+    assert.match(model, /relatedCounts\(row,key\)/);
+    assert.match(view, /Non-empty values: \$\{Number\(counts\.nonEmptyValues\)\|\|0\} · Linked records: \$\{Number\(counts\.linkedRecords\)\|\|0\}/);
+    assert.match(model, /Array\.isArray\(r\.omitted\)/, "omitted rows are asked for again");
   });
 
   test("no restricted count leaks: a reader who can't open the linked board gets no payload-limit mark and the same restricted answer, whatever the hidden data's size", async () => {
