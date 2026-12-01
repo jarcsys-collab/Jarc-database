@@ -36,7 +36,7 @@ const enc = (model) => fm.encodeFilterParam(model);
 const silent = () => ({ lines: [], errors: [], error() {}, warn() {}, info() {} });
 
 describe("members-only workspace metadata privacy (Employee Management)", () => {
-  let issuer, P, fake, unlisted, listed, roleBased, W = {}, secretRef;
+  let issuer, P, fake, unlisted, listed, roleBased, roleBasedUnset, W = {}, secretRef;
   const clients = new Map();
   const idOf = (k) => profileId(TEST_ID_KEY, P[k].oid);
 
@@ -51,7 +51,7 @@ describe("members-only workspace metadata privacy (Employee Management)", () => 
     const config = Object.defineProperty({ enabled: true, collection: COLLECTION, dbName: DB_NAME, tenantId: issuer.config.tenantId, viewerObjectIds: [P.viewer.oid], adminObjectIds: [P.emA.oid, P.emM.oid, P.emSys.oid, P.emSam.oid], accessAdmin: true }, "uri", { value: "mongodb://directory.invalid", enumerable: false });
     const employees = createEmployees({ config, createClient: () => new EmployeeFakeClient({ docs }), idKey: TEST_ID_KEY, logger });
     const started = await startApp({ dataLayer, logger, employees, auth: { mode: "entra", entra: issuer.config, verify: createEntraVerifier({ ...issuer.config, keySet: issuer.keySet }) }, accessPolicy: policy, betaOpenEditing: policy === "development_shared", accounts: { mode: "off", superAdmin: { tenantId: issuer.config.tenantId, objectId: P.emSam.oid } }, apiTokens: { key: Buffer.alloc(32, 9), adminObjectIds: [] }, employeeWriteLimiter: () => true, ...(membersOnly ? { membersOnly } : {}) });
-    return { ...started, db: connection.db, repos: dataLayer.repos, close: async () => { await started.close(); await employees.close(); } };
+    return { ...started, db: connection.db, repos: dataLayer.repos, dataLayer, close: async () => { await started.close(); await employees.close(); } };
   }
   const as = async (target, k, method, path, body) => {
     const key = `${target.url}|${k}`;
@@ -100,10 +100,23 @@ describe("members-only workspace metadata privacy (Employee Management)", () => 
     // zed's JARC API keys: one only in the listed workspace, one in the open one (stored directly; never used).
     const zedId = await uid("zed"), later = new Date(Date.now() + 30 * 86400000);
     for (const [name, ws] of [["MOP hidden key", W.secret], ["MOP open key", W.open]]) await unlisted.db.collection("apiTokens").insertOne({ _id: new ObjectId(), publicId: `mop${name.length}${ws.toHexString().slice(-6)}`, digest: "synthetic", name, ownerUserId: zedId, workspaceId: ws, boardIds: [], scopes: ["read"], createdAt: now, expiresAt: later, revokedAt: null, lastUsedAt: null, requestCount: 0, rotatedFromId: null, rotatedToId: null });
+    // Fix 5 (records): a board with a record in the listed workspace, and API keys for it issued (before listing) by the Super
+    // Admin identity (not a member) and by the member.
+    const rb = (await as(unlisted, "emSys", "POST", `/api/v1/workspaces/${W.secret}/boards`, { name: "MOP Records Board", columns: [{ key: "serial", label: "Item", type: "text", required: true }] })).body.board;
+    assert.equal((await as(unlisted, "emSys", "POST", `/api/v1/boards/${rb.id}/records`, { values: { serial: "Hidden record" } })).status, 201);
+    W.recordsBoard = rb.id;
+    unlisted.dataLayer.services.apiTokens.adminObjectIds = Object.freeze([P.emSam.oid.toLowerCase(), P.emM.oid.toLowerCase()]);
+    W.keys = {};
+    for (const k of ["emSam", "emM"]) {
+      const made = await as(unlisted, k, "POST", "/api/v1/me/api-tokens", { name: `MOP records key ${k}`, scopes: ["read"], expiresAt: new Date(Date.now() + 86400000).toISOString(), boardIds: [rb.id] });
+      assert.equal(made.status, 201, JSON.stringify(made.body));
+      W.keys[k] = made.body.secret;
+    }
     listed = await boot({ workspaceIds: [W.secret.toHexString()], tokenIssuance: "off" });
     roleBased = await boot({ workspaceIds: [W.secret.toHexString()], tokenIssuance: "off" }, { policy: "role_based" });
+    roleBasedUnset = await boot(null, { policy: "role_based" });
   });
-  after(async () => { await roleBased?.close(); await listed?.close(); await unlisted?.close(); });
+  after(async () => { await roleBasedUnset?.close(); await roleBased?.close(); await listed?.close(); await unlisted?.close(); });
 
   test("variables unset: every administrator sees the workspace everywhere, as today", async () => {
     for (const k of ["emA", "emM", "emSys", "emSam"]) {
@@ -175,6 +188,30 @@ describe("members-only workspace metadata privacy (Employee Management)", () => 
       assert.deepEqual(leaks(r.body), [], p);
     }
     assert.equal((await as(listed, "viewer", "GET", `${BASE}/all/values?field=jarcWorkspaces`)).status, 403);
+  });
+
+  // Owner MO1 fix 5: seeing workspace METADATA never grants RECORDS. Record access per actor class, configuration active (listed)
+  // and inactive (unset), under shared access and role_based. The Super Admin identity (no JARC.Admin claim, not a member) sees
+  // names but gets records only where everyone does (shared, unset); EM roles never matter; API keys follow their own scope
+  // (the listed workspace here is a ZZ-SYNTH- validation workspace: closed to every key once listed).
+  test("fix 5: metadata visibility never grants record access (every actor class, configuration active and inactive)", async () => {
+    const records = async (app, k) => (await as(app, k, "GET", `/api/v1/boards/${W.recordsBoard}/records`)).status;
+    const expected = {
+      "unset shared": [unlisted, { emSam: 200, emSys: 200, emM: 200, emA: 200, viewer: 200 }],
+      "unset role_based": [roleBasedUnset, { emSam: 404, emSys: 200, emM: 200, emA: 404, viewer: 404 }],
+      "listed shared": [listed, { emSam: 404, emSys: 200, emM: 200, emA: 404, viewer: 404 }],
+      "listed role_based": [roleBased, { emSam: 404, emSys: 200, emM: 200, emA: 404, viewer: 404 }]
+    };
+    for (const [label, [app, want]] of Object.entries(expected)) {
+      const got = {};
+      for (const k of Object.keys(want)) got[k] = await records(app, k);
+      assert.deepEqual(got, want, label);
+    }
+    // The Super Admin sees the name in administration but never the workspace's records in the app.
+    assert.ok(JSON.stringify((await as(listed, "emSam", "GET", `${BASE}/all/records/${idOf("tina")}/jarc-access`)).body).includes(SECRET));
+    const key = async (app, k) => (await fetch(`${app.url}/api/v1/external/boards/${W.recordsBoard}/records`, { headers: { Authorization: `Bearer ${W.keys[k]}` } })).status;
+    assert.deepEqual([await key(unlisted, "emSam"), await key(unlisted, "emM")], [200, 200], "unset: keys read as before");
+    assert.deepEqual([await key(listed, "emSam"), await key(listed, "emM")], [403, 403], "listed validation workspace: closed to every key");
   });
 
   test("listed: app surfaces (workspaces, search, activity) follow access for the unauthorized administrator", async () => {
