@@ -73,6 +73,8 @@ const TOKEN_REVOKE_REASON = "JARC access revoked in Employee Management";
 const TOKEN_LIST_MAX = 5000; // active tokens per owner and product (the issue limit keeps the real number far lower)
 const STATES = Object.freeze(["not_registered", "active", "suspended", "revoked", "disabled"]);
 const HISTORY = Object.freeze({ defaultLimit: 50, maxLimit: 100, maxCursor: 200 });
+// A JARC API key entirely in workspaces this administrator may not see (members-only metadata privacy; Fabric keys have none).
+const keyHidden = (doc, hidden) => { if (!hidden?.size) return false; const spaces = (Array.isArray(doc.workspaceIds) && doc.workspaceIds.length ? doc.workspaceIds : [doc.workspaceId]).filter(Boolean); return spaces.length > 0 && spaces.every((w) => hidden.has(String(w.toHexString ? w.toHexString() : w).toLowerCase())); };
 const HISTORY_FILL_ROUNDS = 5; // members-only privacy: at most this many reads to fill one history page (history())
 // state → action → new users.status
 const TRANSITIONS = Object.freeze({
@@ -298,7 +300,8 @@ class AccessAdminService {
       this.workspaces(hidden),
       user ? this.repos.memberships.listForUser(user._id) : [],
       actor.isSystemAdmin ? [] : this.repos.memberships.listForUser(actor.userId),
-      user ? this.repos.apiTokens.countActive(user._id, now) : 0,
+      // A viewer with hidden workspaces: keys entirely in them are not counted (they are invisible to that viewer everywhere).
+      user ? (hidden?.size ? this.repos.apiTokens.listActiveForOwner(user._id, now, { limit: TOKEN_LIST_MAX }).then((docs) => docs.filter((d) => !keyHidden(d, hidden)).length) : this.repos.apiTokens.countActive(user._id, now)) : 0,
       user ? this.repos.apiTokens.countActive(user._id, now, { product: FABRIC_PRODUCT }) : 0,
       // Read directly (not from the index, which may be up to a minute old): whether the person is signed in right now.
       user && state === "active" ? this.repos.sessions.countLiveForUser(user._id, { tenantId: user.tenantId, objectId: user.entraObjectId }, now) : 0
@@ -330,11 +333,12 @@ class AccessAdminService {
     rows.sort(byName);
     // Workspaces where this person is the only USABLE Workspace admin (P4-0, the same count the writes use): suspending or
     // revoking them is refused (LAST_USABLE_WORKSPACE_ADMIN); the warning names them.
-    // The refusal counts EVERY such workspace (safety); only the ones this administrator may see are named (hidden: none named, the
-    // generic wording instead).
+    // The refusal counts EVERY such workspace (safety). Owner MO1 fix 3: an administrator who can't see every listed workspace
+    // (hidden non-empty) gets the generic wording with NO names and no count, whichever workspaces are involved, so the wording
+    // never tells a hidden workspace apart from a visible one. Unrestricted administrators: named, as before.
     const names = new Map(workspaces.map((w) => [hex(w._id), w.name]));
     const soleIds = await this.soleUsableAdminOf(user, null);
-    const soleAdminOf = soleIds.filter((id) => !hidden?.size || !hidden.has(hex(id).toLowerCase())).map((id) => names.get(hex(id)) ?? "Untitled workspace");
+    const soleAdminOf = hidden?.size ? [] : soleIds.map((id) => names.get(hex(id)) ?? "Untitled workspace");
     soleAdminOf.sort((a, b) => a.localeCompare(b, "en", { sensitivity: "base", numeric: true }));
     const soleAdminWarning = soleIds.length ? { code: "LAST_WORKSPACE_ADMIN_OF", message: soleAdminOf.length ? `This person is the only usable Workspace admin of: ${soleAdminOf.join(", ")}. Suspend and Revoke are refused until someone else is an admin of ${soleAdminOf.length === 1 ? "that workspace" : "those workspaces"}.` : SOLE_ADMIN_UNNAMED_WARNING, workspaces: soleAdminOf } : null;
     const jarcAdmin = user ? await this.jarcAdminKind(user, entry, null) : null;
@@ -438,8 +442,8 @@ class AccessAdminService {
         if (ending && state === "active") {
           const sole = await this.soleUsableAdminOf(user, session, { touch: true });
           if (sole.length) {
-            // Refused whatever this administrator may see; hidden workspaces are not named (soleAdminText).
-            const list = sole.filter((x) => !hidden?.size || !hidden.has(hex(x).toLowerCase())).map((x) => names.get(hex(x)) ?? "Untitled workspace").sort((a, b) => a.localeCompare(b, "en", { sensitivity: "base", numeric: true }));
+            // Refused whatever this administrator may see; a restricted administrator gets no names at all (soleAdminText, fix 3).
+            const list = (hidden?.size ? [] : sole).map((x) => names.get(hex(x)) ?? "Untitled workspace").sort((a, b) => a.localeCompare(b, "en", { sensitivity: "base", numeric: true }));
             throw new ApiError(409, "LAST_USABLE_WORKSPACE_ADMIN", soleAdminText(list), { workspaces: list });
           }
         }
@@ -461,7 +465,7 @@ class AccessAdminService {
           if (!doc) throw p3Error("CONFLICT");
         }
         ctx.targetUserId = doc._id;
-        const tokens = action === "revoke" && user ? await this.revokeTokens(doc._id, actor, now, session) : { jarc: 0, fabric: 0 };
+        const tokens = action === "revoke" && user ? await this.revokeTokens(doc._id, actor, now, session, hidden) : { jarc: 0, fabric: 0 };
         const auditAction = !user && action === "grant" ? "employee.access.provisioned" : AUDIT_ACTION[action];
         await this.repos.accountAudit.append({ action: auditAction, targetUserId: doc._id, actorUserId: actor.userId, actorName: actor.displayName ?? null, changes: [{ field: "status", from: user ? user.status : null, to }], result: "ok", reason, source: SOURCE, targetRef: record.id, at: now }, { session });
         return { userId: doc._id, from: state, to, tokens };
@@ -475,7 +479,7 @@ class AccessAdminService {
       // and audited the same way. Best-effort: the owner is revoked, so such a token is refused on use anyway.
       if (done.to === "revoked" && action === "revoke" && done.from !== "not_registered") {
         try {
-          const late = await this.revokeTokens(done.userId, actor, this.now(), undefined);
+          const late = await this.revokeTokens(done.userId, actor, this.now(), undefined, await this.hiddenFor(actor));
           done.tokens.jarc += late.jarc; done.tokens.fabric += late.fabric;
         } catch (error) { this.logger.error?.(`[employees] couldn't finish revoking tokens after an access change: ${describe(error)}`); }
       }
@@ -523,7 +527,9 @@ class AccessAdminService {
   // The person's active JARC API and Fabric API tokens are revoked in the same transaction, through the token repository's own
   // revoke (revokedAt + revokedByUserId) and audit (token.revoked with a reason), exactly as an API administrator's revoke.
   // Only the active tokens are read (revokedAt null, not expired), each product on its own, in the transaction.
-  async revokeTokens(ownerUserId, actor, now, session) {
+  // hidden (members-only metadata privacy): EVERY key is revoked, hidden ones included; only the count reported to this
+  // administrator leaves out keys entirely in workspaces they may not see.
+  async revokeTokens(ownerUserId, actor, now, session, hidden = null) {
     const counts = { jarc: 0, fabric: 0 };
     for (const product of [undefined, FABRIC_PRODUCT]) {
       const docs = await this.repos.apiTokens.listActiveForOwner(ownerUserId, now, { limit: TOKEN_LIST_MAX, ...(product ? { product } : {}), ...(session ? { session } : {}) });
@@ -532,7 +538,7 @@ class AccessAdminService {
         const revoked = await this.repos.apiTokens.revokeAny(d._id, actor.userId, now, { session, ...(product ? { product } : {}) });
         if (!revoked) continue;
         await this.repos.apiTokens.appendAudit({ action: "token.revoked", tokenId: d._id, ownerUserId, actorUserId: actor.userId, actorName: actor.displayName ?? null, workspaceId: revoked.workspaceId ?? null, workspaceIds: revoked.workspaceIds ?? null, reason: TOKEN_REVOKE_REASON, product: product ?? null, at: now }, { session });
-        counts[product ? "fabric" : "jarc"] += 1;
+        if (product || !keyHidden(d, hidden)) counts[product ? "fabric" : "jarc"] += 1;
       }
     }
     return counts;
