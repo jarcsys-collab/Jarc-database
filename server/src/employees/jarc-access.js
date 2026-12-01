@@ -66,7 +66,9 @@ const SOURCE_LABEL = Object.freeze({ system_admin: "JARC administrator", members
 // Workspace metadata privacy: what a viewer who can't see every workspace is told instead of "None" / "No" (jarcAccessSource,
 // jarcDisabledWithAccess null). Worded the same for everyone it applies to, whether or not hidden access exists.
 const SOURCE_UNKNOWN = "Unknown (not all workspaces are visible to you)";
-const ACCESS_UNKNOWN_NOTE = "This Microsoft account is disabled and the JARC account is still active. Not every JARC workspace is visible to you, so this page can't confirm that the person has no JARC access left. Suspend or Revoke on the Manage access tab ends all of it; a JARC administrator can check it.";
+// Review 55 R-4: the same for an unrestricted viewer when no workspace access is left but the account is still usable somewhere.
+const ACCESS_UNKNOWN_NOTE_ALL_VISIBLE = "This Microsoft account is disabled and the JARC account is not suspended or revoked. The person has no JARC workspace access, but an open JARC session, Fabric Data API keys or Fabric Data reader access may still work, so this page can't confirm that no JARC access is left. Suspend or Revoke on the Manage access tab ends all of it.";
+const ACCESS_UNKNOWN_NOTE ="This Microsoft account is disabled and the JARC account is still active. Not every JARC workspace is visible to you, so this page can't confirm that the person has no JARC access left. Suspend or Revoke on the Manage access tab ends all of it; a JARC administrator can check it.";
 const ADMIN_LABEL =Object.freeze({ yes: "Yes", no: "No", unknown: "Unknown (not signed in)" });
 // users.status → the shown status (P3 contract §5): any value not listed is "disabled" ("Disabled in JARC").
 const STATUS_OF = Object.freeze({ active: "active", suspended: "suspended", revoked: "revoked" });
@@ -294,7 +296,7 @@ class JarcAccessIndex {
       rows.push(row); byId.set(r.id, row);
     }
     // A viewer who can't see every workspace also gets the count of people whose answer is unknown (see disabledWithAccess).
-    const summary = Object.freeze({ registered, notRegistered: snap.records.length - registered, disabledWithAccess, ...(hidden?.size ? { disabledWithAccessAtLeast: true, disabledWithAccessUnknown: disabledAccessUnknown } : {}), ambiguous: state.ambiguous, jarcAccountsWithoutDirectoryMatch: state.entraUsers - registered, truncated: state.truncated });
+    const summary = Object.freeze({ registered, notRegistered: snap.records.length - registered, disabledWithAccess, ...(hidden?.size || disabledAccessUnknown > 0 ? { disabledWithAccessAtLeast: true, disabledWithAccessUnknown: disabledAccessUnknown } : {}), ambiguous: state.ambiguous, jarcAccountsWithoutDirectoryMatch: state.entraUsers - registered, truncated: state.truncated });
     const out = Object.freeze({ rows: Object.freeze(rows), byId, summary });
     if (viewKey === null) memo.set(snap, out); else memo.set(viewKey, out);
     return out;
@@ -317,10 +319,16 @@ class JarcAccessIndex {
   // claim offboarding is complete without checking all access. The answer depends only on what the viewer can see, so it is the
   // same whether or not the person really has hidden access. Only an unrestricted viewer (JARC administrator, Super Admin) or a
   // person-wide status (suspended / revoked / disabled / blocked / pending → not usable → false) gives a definite "No".
-  disabledWithAccess(e, accountEnabled, hidden = null) {
-    if (!(e && accountEnabled === false && e.usable)) return false;
-    if (e.hasAccess) return true;
-    return hidden?.size ? null : false;
+  // Review 55 R-4 (owner rule): a definite "No" ONLY when the account is unusable EVERYWHERE: users.status not active, or the
+  // account blocked (sessions, SSE, JARC keys and Fabric keys all refused; review 55 Part C §2). Otherwise, for EVERY viewer, a
+  // person without visible workspace access is null (Unknown): a live JARC session, Fabric Data API keys or Fabric reader access
+  // may still work (a pending account under ACCOUNT_MANAGEMENT=enforced included: its Fabric keys are not refused). Workspace
+  // access the viewer can see → true.
+  disabledWithAccess(e, accountEnabled, hidden = null) { // eslint-disable-line no-unused-vars -- kept: callers pass the view
+    if (!e || accountEnabled !== false) return false;
+    if (e.status !== "active" || e.blocked) return false;
+    if (e.usable && e.hasAccess) return true;
+    return null;
   }
 
   // P3 (server side only, never serialised as is): the evaluated entry for one directory record, or null (not registered or
@@ -372,7 +380,7 @@ class JarcAccessIndex {
       if (entraDisabledWithAccess) {
         notes.push("This Microsoft account is disabled, but the JARC account is still active: an open JARC session keeps working until it expires.");
         notes.push("API tokens this person owns keep working, because token owners are checked only against the JARC account status.");
-      } else if (entraDisabledWithAccess === null) notes.push(ACCESS_UNKNOWN_NOTE);
+      } else if (entraDisabledWithAccess === null) notes.push(hidden?.size ? ACCESS_UNKNOWN_NOTE : ACCESS_UNKNOWN_NOTE_ALL_VISIBLE);
     }
     if (this.access.overridden.length) notes.push("Account Management is enforced, so shared access and beta open editing are switched off.");
     notes.push("JARC has no board-level permissions: every board follows its workspace's role. Synchronized monday.com boards are read-only whatever the role.");

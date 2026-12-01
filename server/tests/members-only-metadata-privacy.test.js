@@ -234,12 +234,16 @@ describe("members-only workspace metadata privacy (Employee Management)", () => 
     const pick = (body, k) => { const v = rowOf(body, k); return [v.jarcDisabledWithAccess, v.jarcAccessSource, v.jarcMemberships]; };
     assert.deepEqual(pick(restricted, "uma"), pick(restricted, "vic"), "indistinguishable");
     assert.deepEqual(pick(restricted, "uma"), [null, "Unknown (not all workspaces are visible to you)", 0]);
-    assert.deepEqual([pick(full, "uma")[0], pick(full, "vic")[0]], [true, false], "the unrestricted viewer sees the truth");
+    // Review 55 R-4 (owner rule): vic is still usable (a session or Fabric keys may work), so even the unrestricted viewer gets
+    // Unknown, never "No"; uma's workspace access is visible to them: true.
+    assert.deepEqual([pick(full, "uma")[0], pick(full, "vic")[0]], [true, null], "the unrestricted viewer: true where seen, else Unknown");
+    assert.match((await as(roleBased, "emSys", "GET", `${BASE}/all/records/${idOf("vic")}/jarc-access`)).body.notes.join(" "), /open JARC session, Fabric Data API keys or Fabric Data reader access may still work/);
     const filtered = (await as(roleBased, "emA", "GET", `${BASE}/all/records?fields=displayName&filter=${enc(and({ field: "jarcDisabledWithAccess", op: "isFalse" }))}`)).body.items.map((r) => r.id);
     assert.ok(!filtered.includes(idOf("uma")) && !filtered.includes(idOf("vic")), "never listed as 'No'");
     const status = (await as(roleBased, "emA", "GET", `${BASE}/status`)).body.jarcAccess;
     assert.deepEqual([status.disabledWithAccess, status.disabledWithAccessAtLeast, status.disabledWithAccessUnknown], [0, true, 2], "a lower bound plus the unknown count, both from visible data only");
-    assert.equal((await as(roleBased, "emSys", "GET", `${BASE}/status`)).body.jarcAccess.disabledWithAccessUnknown, undefined);
+    const fullStatus = (await as(roleBased, "emSys", "GET", `${BASE}/status`)).body.jarcAccess;
+    assert.deepEqual([fullStatus.disabledWithAccess, fullStatus.disabledWithAccessAtLeast, fullStatus.disabledWithAccessUnknown], [1, true, 1], "R-4: vic is unknown for everyone");
     const a = (await as(roleBased, "emA", "GET", `${BASE}/all/records/${idOf("uma")}/jarc-access`)).body, b = (await as(roleBased, "emA", "GET", `${BASE}/all/records/${idOf("vic")}/jarc-access`)).body;
     assert.equal(a.account.entraDisabledWithAccess, null);
     assert.deepEqual([a.account.entraDisabledWithAccess, a.notes, a.workspaces, a.boards], [b.account.entraDisabledWithAccess, b.notes, b.workspaces, b.boards]);
@@ -285,8 +289,34 @@ describe("members-only workspace metadata privacy (Employee Management)", () => 
     const res = await as(listed, "emA", "POST", `${BASE}/all/records/${idOf("zed")}/access`, { action: "revoke", reason: "Synthetic offboarding", confirm: "REVOKE", expectedState: loaded.account.state, expectedVersion: loaded.version });
     assert.equal(res.status, 200, JSON.stringify(res.body));
     assert.equal(res.body.result.tokensRevoked.jarc, 1, "the hidden key isn't counted for this administrator");
+    assert.equal(res.body.result.tokensRevoked.jarcAtLeast, true, "R-3: the count is marked as a lower bound");
     assert.deepEqual(leaks(res.body), []);
     assert.ok((await zedKeys()).every((k) => k.revokedAt instanceof Date), "both keys, the hidden one included, are revoked");
+  });
+
+  // Review 55 R-3: the lower-bound flag is set for EVERY restricted administrator, whether or not hidden keys exist (vic has none).
+  test("R-3: jarcActiveAtLeast for every restricted administrator, never for an unrestricted one", async () => {
+    assert.equal((await as(listed, "emA", "GET", `${BASE}/all/records/${idOf("vic")}/manage-access`)).body.tokens.jarcActiveAtLeast, true);
+    assert.equal((await as(listed, "emA", "GET", `${BASE}/all/records/${idOf("tina")}/manage-access`)).body.tokens.jarcActiveAtLeast, true);
+    assert.equal((await as(listed, "emSys", "GET", `${BASE}/all/records/${idOf("vic")}/manage-access`)).body.tokens.jarcActiveAtLeast, undefined);
+    assert.equal((await as(unlisted, "emA", "GET", `${BASE}/all/records/${idOf("vic")}/manage-access`)).body.tokens.jarcActiveAtLeast, undefined, "nothing listed: as before");
+  });
+
+  // Review 55 R-1: past the server's fill bound (2,020 entries) a page may be empty WITH a cursor; following it reaches every
+  // later visible entry (the UI then shows Load more: tests/mo1-offboarding-ui.test.js).
+  test("R-1: behind 2,200 hidden entries a short or empty page carries a cursor and the older visible entries stay reachable", async () => {
+    const umaId = (await listed.db.collection("users").findOne({ entraObjectId: P.uma.oid }))._id, base = Date.now() - 2 * 86400000;
+    const entry = (i, ws, name) => ({ _id: new ObjectId(), action: "employee.membership.added", targetUserId: umaId, actorUserId: null, actorName: name, changes: [], workspaceId: ws, result: "ok", source: "employee_management", at: new Date(base + i * 1000) });
+    await listed.db.collection("accountAudit").insertMany([entry(0, W.open, "Synthetic old"), ...Array.from({ length: 2200 }, (_, i) => entry(10 + i, W.secret, "Synthetic hidden"))]);
+    let before = null, seen = [], pages = 0, emptyWithCursor = 0;
+    do {
+      const page = (await as(listed, "emA", "GET", `${BASE}/all/records/${idOf("uma")}/access-history?limit=5${before ? `&before=${before}` : ""}`)).body;
+      if (page.items.length < 5 && page.nextBefore) emptyWithCursor += 1;
+      seen.push(...page.items); before = page.nextBefore; pages += 1;
+    } while (before && pages < 10);
+    assert.ok(seen.some((h) => h.actor === "Synthetic old"), "the old visible entry is reachable");
+    assert.ok(!seen.some((h) => h.actor === "Synthetic hidden"));
+    assert.ok(emptyWithCursor >= 1, "a short (or empty) page came with a cursor: not the end (the UI shows Load more for it)");
   });
 
   test("workspace membership alone never grants API key management", async () => {
