@@ -394,7 +394,8 @@ class ResourceApiAdapter {
     const page = await this.background(`/boards/${board.id}/records?${query}`);
     this.noteRestricted(board.id, page);
     for (const r of page.items) if (!this.records.has(r.id)) this.records.set(r.id, this.recordFrom(r));
-    return { records: page.items.map((r) => this.modelRow(this.records.get(r.id), board)), ids: page.items.map((r) => r.id), nextCursor: page.nextCursor };
+    // restarted: the server's order changed since the cursor's page (a conversion paused or restored a sort): this is page 1 again.
+    return { records: page.items.map((r) => this.modelRow(this.records.get(r.id), board)), ids: page.items.map((r) => r.id), nextCursor: page.nextCursor, restarted: page.restarted === true };
   }
   // → { total, groups: { group name: count } }.
   async countFiltered(boardId, { filter = null, also = null, q = null, archived = false } = {}) {

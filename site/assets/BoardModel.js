@@ -464,6 +464,9 @@ class BoardModel {
     try{
       const page=await this.storage.loadFiltered(boardId,{...view.query,...(group===null?{}:{group}),cursor:entry.cursor,limit});
       if(view.token!==this.serverViewToken)return false;
+      // The server's order changed under this view (a conversion paused or restored a sort, review 34 P5): start the view
+      // again from its first page (count + pages), so its rows are never a mix of two orders. Never shown as an error.
+      if(page.restarted&&entry.cursor){entry.loading=false;this.startServerView(boardId,view.key,view.query,view.flat);return false;}
       this.addServerPage(boardId,page);
       page.ids.forEach((id)=>{if(!view.order.has(String(id)))view.order.set(String(id),view.order.size);});
       entry.cursor=page.nextCursor; entry.done=!page.nextCursor; entry.count+=page.ids.length; entry.loading=false;
@@ -489,7 +492,7 @@ class BoardModel {
     const view=this.serverView; if(!view)return true;
     if(view.total>max)return false;
     const rows=[]; let cursor=null;
-    do{const page=await this.storage.loadFiltered(this.board.id,{...view.query,cursor,limit:200});if(view.token!==this.serverViewToken)return "changed";rows.push(...page.records);page.ids.forEach((id)=>{if(!view.order.has(String(id)))view.order.set(String(id),view.order.size);});cursor=page.nextCursor;}while(cursor);
+    do{const page=await this.storage.loadFiltered(this.board.id,{...view.query,cursor,limit:200});if(view.token!==this.serverViewToken)return "changed";if(page.restarted&&cursor){this.startServerView(this.board.id,view.key,view.query,view.flat);return "changed";}rows.push(...page.records);page.ids.forEach((id)=>{if(!view.order.has(String(id)))view.order.set(String(id),view.order.size);});cursor=page.nextCursor;}while(cursor);
     this.addServerPage(this.board.id,{records:rows});
     for(const name of [...Object.keys(view.groups),"\u0000flat"])view.perGroup.set(name,{cursor:null,done:true,loading:false,count:view.groups[name]||rows.length});
     return true;

@@ -151,7 +151,8 @@ function resourceRoutes({ services, access, features = { personalViews: true, co
     const page = await services.records.list(board._id, req.query, { ...reading(req), restricted });
     // S0-B: the board's Connect / Mirror columns this reader can't open (only when there are any), so the browser applies the same
     // refusal to saved-view conditions on boards it filters itself. Column keys only: the board already lists those columns.
-    send(res, 200, { items: await out(req, board, page.items), nextCursor: page.nextCursor, limit: page.limit, ...(restricted.size ? { restrictedColumns: [...restricted] } : {}) });
+    // restarted (review 34 P5): page 1 of the order in use now, because a conversion paused / restored a sort since the cursor.
+    send(res, 200, { items: await out(req, board, page.items), nextCursor: page.nextCursor, limit: page.limit, ...(page.restarted ? { restarted: true } : {}), ...(restricted.size ? { restrictedColumns: [...restricted] } : {}) });
   });
   router.get("/boards/:boardId/records/count", async (req, res) => {
     const { board } = await access.board(req.actor, boardId(req), "VIEWER");

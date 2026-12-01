@@ -195,7 +195,9 @@ function filteredQuery(query, board) {
     filter: rawFilter === undefined ? null : recordFilter.filterForBoard(rawFilter, board),
     also: rawAlso === undefined ? null : recordFilter.filterForBoard(rawAlso, board),
     q,
-    orderBy: rawOrder === undefined ? [{ key: "position", dir: "asc", path: "position" }] : recordFilter.orderByForBoard(rawOrder, board)
+    orderBy: rawOrder === undefined ? [{ key: "position", dir: "asc", path: "position" }] : recordFilter.orderByForBoard(rawOrder, board),
+    // The order as asked for (cursors carry it, so a page after a conversion paused / restored a sort restarts instead of a 400).
+    requested: rawOrder === undefined ? "position:asc" : recordFilter.orderSignature(recordFilter.cleanOrderBy(rawOrder))
   };
 }
 // GET /boards/:id/records/count
@@ -246,7 +248,7 @@ function recordListQuery(query, board) {
     if (query.sort !== undefined || query.dir !== undefined) fail("Use orderBy, not sort and dir, with a filter.");
     const cursor = queryString(query.cursor, "cursor");
     if (filter.groupId !== undefined) filtered.groupId = filter.groupId;
-    return { limit, filtered: { ...filtered, archived: filter.archived ?? false, after: cursor === undefined ? null : recordFilter.decodeCursor(cursor, filtered.orderBy) } };
+    return { limit, filtered: { ...filtered, archived: filter.archived ?? false, after: cursor === undefined ? null : recordFilter.decodeCursor(cursor, filtered.orderBy, filtered.requested) } };
   }
   const sort = { field: RECORD_SORTS[sortName], name: sortName, dir };
   const cursorText = queryString(query.cursor, "cursor");

@@ -91,7 +91,9 @@ class RecordService {
   }
 
   // Every record of the board is considered, not only those a browser has loaded.
-  async listFiltered(board, { limit, filtered: { filter, also, q, orderBy, archived, after, groupId } }, reading = {}) {
+  async listFiltered(board, { limit, filtered: { filter, also, q, orderBy, archived, after: cursorAfter, groupId, requested = null } }, reading = {}) {
+    // A cursor from before a conversion paused or restored a sort by its column: the first page of the order used now, marked.
+    const restarted = Boolean(cursorAfter?.restart), after = restarted ? null : cursorAfter, mark = restarted ? { restarted: true } : {};
     const parts = await this.filterParts(board, { filter, also, q, archived }, reading);
     if (groupId !== undefined) parts.push({ groupId });
     const byColumn = orderBy.some((s) => s.path.startsWith("values."));
@@ -99,14 +101,14 @@ class RecordService {
       const stages = recordFilter.columnSortStages(orderBy, after ? { values: after.values, oid: new ObjectId(after.id) } : null);
       try {
         const page = await this.repos.records.listByColumn(board._id, { query: { $and: parts }, stages, sortField: recordFilter.SORT_FIELD, collation: recordFilter.COLLATION, limit, maxTimeMS: FILTER_TIME_MS });
-        return { items: page.items, limit, nextCursor: page.hasMore ? recordFilter.encodeCursor(orderBy, page.items.at(-1), page.lastSort) : null };
+        return { items: page.items, limit, nextCursor: page.hasMore ? recordFilter.encodeCursor(orderBy, page.items.at(-1), page.lastSort, requested) : null, ...mark };
       } catch (error) { throw filterTimedOut(error); }
     }
     if (after) parts.push(recordFilter.afterQuery(orderBy, after.values, new ObjectId(after.id)));
     const sort = Object.fromEntries([...orderBy.map((s) => [s.path, s.dir === "desc" ? -1 : 1]), ["_id", orderBy.at(-1).dir === "desc" ? -1 : 1]]);
     try {
       const page = await this.repos.records.listFiltered(board._id, { query: { $and: parts }, sort, limit, maxTimeMS: FILTER_TIME_MS });
-      return { items: page.items, limit, nextCursor: page.hasMore ? recordFilter.encodeCursor(orderBy, page.items.at(-1)) : null };
+      return { items: page.items, limit, nextCursor: page.hasMore ? recordFilter.encodeCursor(orderBy, page.items.at(-1), null, requested) : null, ...mark };
     } catch (error) { throw filterTimedOut(error); }
   }
 
