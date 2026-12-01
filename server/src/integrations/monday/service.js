@@ -18,7 +18,7 @@ const { activityEntry, appendActivity } = require("../../services/shared");
 const { MondayClient, MondayApiError } = require("./client");
 const { mapColumns, mapItem, mapItemChecked } = require("./mapping");
 const { randomToken, encrypt, decrypt, verifyJwt, sameText } = require("./secrets");
-const { assertValuesWritable, countColumnWrites, createdKeys, fenceDeadline, fenced, beforeDeadline } = require("../../conversion/write-guard");
+const { assertValuesWritable, countColumnWrites, createdKeys, fenceDeadline, fenced, beforeDeadline, frozenDefinition, FENCE_MS } = require("../../conversion/write-guard");
 
 const PROVIDER = "monday";
 const STATE_TTL_MS = 10 * 60 * 1000;
@@ -236,11 +236,26 @@ class MondayIntegration {
       // Column write counts of the updates (O9). Synced boards are read-only in JARC and conversions refuse them, so this
       // only keeps the counters honest; it is conditional on no lock like every guarded write.
       if (updates.length) await countColumnWrites(this.connection?.db, board._id, updates.flatMap((u) => Object.keys(u.values)));
+      // Each update carries its OWN fence (review 34 M5): before an update, when more than half the fence has passed since
+      // the board was last read, it is read again — the update's keys must still be unlocked and their definitions unchanged
+      // since the values were mapped (else 409; the sync retries the page) — and the fence restarts from that read. So a
+      // page of 100 updates under a slow database is never refused only because the page as a whole took longer than 5 s.
+      let readAt = startedAt, writeDeadline = deadline;
+      const recheck = async (u) => {
+        if (Date.now() - readAt <= FENCE_MS / 2 || typeof this.repos.boards?.findById !== "function") return;
+        const at = Date.now(), fresh = await this.repos.boards.findById(board._id);
+        if (!fresh) throw fail(404, "NOT_FOUND", "The board doesn't exist.");
+        assertValuesWritable(fresh, [u.values]);
+        const def = (b, k) => frozenDefinition((b.columns || []).find((c) => c.key === k));
+        if (Object.keys(u.values).some((k) => def(fresh, k) !== def(board, k))) throw fail(409, "CONFLICT", "The board changed while syncing. The sync will try again.");
+        readAt = at; writeDeadline = fenceDeadline(at);
+      };
       for (const u of updates) {
         const set = { updatedAt: now, groupId: u.groupId, archived: Boolean(u.archived) };
         for (const [k, v] of Object.entries(u.values)) set[`values.${k}`] = v;
+        await recheck(u);
         touched.push(u.map.targetId);
-        const res = await this.repos.records.collection.updateOne(fenced({ _id: u.map.targetId, boardId: board._id }, deadline), { $set: set, $inc: { version: 1 } });
+        const res = await this.repos.records.collection.updateOne(fenced({ _id: u.map.targetId, boardId: board._id }, writeDeadline), { $set: set, $inc: { version: 1 } });
         if (res && !res.matchedCount && await this.repos.records.collection.countDocuments({ _id: u.map.targetId, boardId: board._id }, { limit: 1 })) throw fail(409, "CONFLICT", "The board changed while syncing. The sync will try again.");
         await this.repos.integrations.updateMapping(u.map._id, { sourceUpdatedAt: u.updatedAt, lastSyncedAt: now });
       }
