@@ -382,6 +382,14 @@ describe("/related byte budget (doc 35 F4, D-35-7)", () => {
     assert.match(ctl, /Mirror columns can't be sorted/);
     assert.match(ctl, /Mirror columns can't be filtered/);
     assert.match(model, /get groupByColumns\(\)\{return this\.board\.columns\.filter\(\(c\)=>\["status","priority","owner","checkbox"\]/, "no group by / facets on Mirror");
+    // m-3 (review 32b): saved views and filter rules on a Mirror get the same safe refusal (no records under the view's name), and a
+    // saved sort on a Mirror isn't applied, while Connect is on.
+    assert.match(model, /if\(this\.connectOn===true\)\{const mirror=\(keys,scope\)=>\{const key=keys\.find\(\(k\)=>rel\.get\(k\)\?\.type==="mirror"\);return key\?\{state:"refused",scope,key,label:String\(rel\.get\(key\)\.label\|\|key\),reason:"mirror"\}:null;\}/);
+    assert.match(model, /this\.sortKey=view\.sortKey&&!this\.mirrorQueryOff\?\.\(/);
+    assert.match(view, /access\.reason==="mirror"\?"a Mirror column, which can't be filtered"/);
+    assert.match(view, /You can't filter by “\$\{label\}”: it's a Mirror column\./);
+    // m-2: shortened linked names are marked in CSV (search / sort use the shortened text, which ends with "…"; doc 25 G-15).
+    assert.match(ctl, /field\.type==="connect"&&m\.connectOn&&\(m\.valueList\?\.\(row\[field\.key\]\)\|\|\[\]\)\.some\(\(id\)=>m\.linkedName\?\.\(id\)\?\.truncated\)\)text=`\$\{text\}\$\{text\?" ":""\}\[shortened\]`/);
   });
 
   // I-1 (review 32b, probe P3): rows that each fit alone but not with the omitted list must never cycle.

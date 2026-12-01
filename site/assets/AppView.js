@@ -275,7 +275,8 @@ class AppView {
   viewRefusal(model,access){
     if(access.state==="checking")return `<div class="records-indicator" role="status">Checking access to this view…</div>`;
     const label=this.escape(access.label),view=access.scope==="view"?model.activeView:null;
-    const text=access.scope==="view"?`${view?"This view":"These conditions"} filter${view?"s":""} on “${label}”, which links to a board you can't open, so ${view?"it":"they"} can't be shown to you.`:`You can't filter by “${label}”: it links to a board you can't open.`;
+    const why=access.reason==="mirror"?"a Mirror column, which can't be filtered":"which links to a board you can't open";
+    const text=access.scope==="view"?`${view?"This view":"These conditions"} filter${view?"s":""} on “${label}”, ${why}, so ${view?"it":"they"} can't be shown to you.`:access.reason==="mirror"?`You can't filter by “${label}”: it's a Mirror column.`:`You can't filter by “${label}”: it links to a board you can't open.`;
     const actions=access.scope==="view"?`<button class="button primary" data-action="main-table">Go to Main Table</button><button class="button secondary" data-action="views-menu" aria-haspopup="menu">Choose another view</button>`:`<button class="button primary" data-action="clear-filters">Clear filters</button>`;
     return `<section class="empty-state view-refused" role="alert" data-refused-column="${this.attr(access.key)}"><span class="empty-symbol">${icon("lock")}</span><h2>${view?`“${this.escape(view.name)}” can't be shown`:"This filter can't be used"}</h2><p>${text}</p><div class="view-refused-actions">${actions}</div></section>`;
   }

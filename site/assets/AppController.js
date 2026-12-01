@@ -1495,7 +1495,9 @@ class AppController {
       if(access==="restricted")return this.csvCell(m.connectOn?"[unavailable]":"[restricted]");
       if(access==="broken"||access==="connect-broken")return this.csvCell("[linked board deleted]");
       let text=field.type==="connect"?m.valueText(field,row[field.key]):(()=>{const v=m.relatedCached?.(row)?.[field.key];return Array.isArray(v)?v.join(", "):v===null||v===undefined?"":String(v);})();
-      const cut=field.type==="mirror"?m.relatedListTruncated?.(row,field.key):null;
+      // m-2 (review 32b): linked names shortened for display (Connect on, > 200 characters) are marked in the export too.
+      if(field.type==="connect"&&m.connectOn&&(m.valueList?.(row[field.key])||[]).some((id)=>m.linkedName?.(id)?.truncated))text=`${text}${text?" ":""}[shortened]`;
+      const cut=field.type==="mirror"&&m.connectOn?m.relatedListTruncated?.(row,field.key):null;
       if(cut)text=`${text}${text?" ":""}${cut.total>cut.shown?`[+${cut.total-cut.shown} more]`:"[shortened]"}`;
       if(m.relatedPartial?.(row,field.key))text=`${text}${text?" ":""}[partial]`;
       return this.csvCell(text);
