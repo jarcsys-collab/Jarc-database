@@ -136,8 +136,8 @@ function prepareNewRecords(board, rawValueSets) {
 // of the work is retries. Running this process's counted transactions for a board one at a time (`concurrency` 1; 2 was
 // measured too: more retries, no throughput gain) removes the retry storms; MongoDB still decides
 // atomicity and ordering (the queue is never relied on for correctness: other instances, the engine and imports aren't in
-// it). A write waits at most maxWaitMs (inside the 5 s write fence: a write that waited longer would be refused by its fence
-// anyway) and then runs regardless, so a slow transaction can't hold others back. Different boards never wait for each other.
+// it). A write waits at most maxWaitMs and then runs regardless, so a slow transaction can't hold others back (the employee
+// paths have no time fence, so a long wait never refuses a write; review 34 I1). Different boards never wait for each other.
 const boardQueues = new Map();
 const QUEUE_MAX_WAIT_MS = 3000, QUEUE_CONCURRENCY = 1;
 // source ("record" | "batch" | "engine"): who waits, for the split metrics queue.waitBy / queue.timeoutsBy (other → "other").

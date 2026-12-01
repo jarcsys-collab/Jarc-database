@@ -1,9 +1,11 @@
 // T0 rollback with the ACTUAL older production code (server + its browser assets), not a simulation. For each rollback
-// release (JARC_T0_ROLLBACK_REFS, default the current production 18df278 and fc9c58a): on ONE fake MongoDB,
+// release (JARC_T0_ROLLBACK_REFS, default production 7f7884a, the R6 release 197f2d9, and the pre-T0 releases 18df278 and
+// fc9c58a): on ONE fake MongoDB,
 //   1. this release (T0) saves a view with a column-header filter (the `columnFilter` view setting) through its real UI;
-//   2. the older release, served from its own files on the same port, opens the view in a headless browser (the column filter
-//      is NOT applied there: every record of the view's own filter shows), then renames the view, changes its sort, hides a
-//      column, changes a filter condition and clicks "Save to this view";
+//   2. the older release, served from its own files on the same port, opens the view in a headless browser (a pre-T0 release
+//      does NOT apply the column filter: every record of the view's own filter shows; a release that already contains T0,
+//      like 197f2d9 and 7f7884a, applies it), then renames the view, changes its sort, hides a column, changes a filter
+//      condition and clicks "Save to this view";
 //   3. the stored view still holds columnFilter, unchanged, next to the older release's edits;
 //   4. this release again opens the view with the column filter applied on top of those edits.
 // The older release's files are read from git (server/src, server/tests/helpers.js + support, site) into
@@ -20,7 +22,7 @@ const { createTokenIssuer } = require("./support/entra-tokens");
 const { findBrowser, launch, sleep, freePort } = require("./support/headless-browser");
 
 const BROWSER = findBrowser();
-const REFS = (process.env.JARC_T0_ROLLBACK_REFS || "18df278,fc9c58a").split(",").map((s) => s.trim()).filter(Boolean);
+const REFS = (process.env.JARC_T0_ROLLBACK_REFS || "7f7884a,197f2d9,18df278,fc9c58a").split(",").map((s) => s.trim()).filter(Boolean);
 const SOURCES = (process.env.JARC_T0_ROLLBACK_SOURCES || "").split(",").map((s) => s.trim()).filter(Boolean);
 const REPO_ROOT = path.resolve(__dirname, "..", "..");
 const NEEDED = ["server/src", "server/package.json", "server/tests/helpers.js", "server/tests/support", "site"];
@@ -104,7 +106,7 @@ describe("T0 rollback on the real older releases (headless browser)", { skip: BR
   REFS.forEach((ref, i) => {
     describe(`rollback to ${ref}`, () => {
       const fake = new FakeMongoClient();
-      let issuer, viewId, boardId, oldDir;
+      let issuer, viewId, boardId, oldDir, hasT0 = null;
       before(async () => { issuer = await createTokenIssuer(); oldDir = path.join(sourceFor(ref, i), "server"); });
 
       test(`1. T0 saves a view with a column-header filter (real UI)`, async () => {
@@ -138,13 +140,17 @@ describe("T0 rollback on the real older releases (headless browser)", { skip: BR
         const s = await serve(oldDir, { fake, issuer, port });
         try {
           const index = await (await fetch(`${base}/assets/BoardModel.js`)).text();
-          assert.equal(index.includes("columnFilterSetting"), false, `${ref} serves its own (pre-T0) browser code`);
+          // Which kind of release this is, from ITS served code compared with its own git tree (never assumed): a release
+          // that already contains T0 (197f2d9, 7f7884a) knows the column filter; an older one (18df278, fc9c58a) doesn't.
+          hasT0 = fs.readFileSync(path.join(oldDir, "..", "site", "assets", "BoardModel.js"), "utf8").includes("columnFilterSetting");
+          assert.equal(index.includes("columnFilterSetting"), hasT0, `${ref} serves its own browser code`);
           await signIn();
           await openBoard(6);
-          assert.equal(await b.evaluate("typeof BoardModel.columnFilterFrom"), "undefined", `the page runs ${ref}'s browser code (not a cached T0 copy)`);
-          // What a person sees on the older release: the view's own conditions apply, the column filter does not (3 rows, not 1).
-          await openView("Yard work", 3);
-          assert.deepEqual((await rowNames()).sort(), ["Job 1", "Job 3", "Job 5"], "the view's own condition (Done), no column filter");
+          assert.equal(await b.evaluate("typeof BoardModel.columnFilterFrom"), hasT0 ? "function" : "undefined", `the page runs ${ref}'s browser code (not a cached copy)`);
+          // What a person sees on the older release: the view's own conditions apply; the column filter only where the release
+          // knows it (pre-T0: 3 rows; T0-aware: 1 row, Done AND north).
+          await openView("Yard work", hasT0 ? 1 : 3);
+          assert.deepEqual((await rowNames()).sort(), hasT0 ? ["Job 1"] : ["Job 1", "Job 3", "Job 5"], hasT0 ? "the view's condition AND its column filter" : "the view's own condition (Done), no column filter");
           assert.equal(await b.evaluate("!!document.querySelector('[data-action=save-active-view]')"), false, "the view does not show as changed on opening");
           // Rename (view menu → Rename view).
           assert.equal(await click(".view-tab.active [data-action=view-menu]"), true, "view menu"); await sleep(150);
@@ -161,7 +167,7 @@ describe("T0 rollback on the real older releases (headless browser)", { skip: BR
           assert.equal(await click("[data-action=view-filter]"), true, "Filter conditions…");
           assert.ok(await b.waitFor("!!document.querySelector('form[data-action=view-filter-form] select[name=values]')", 3000), "condition editor");
           await b.evaluate("(() => { const f = document.querySelector('form[data-action=view-filter-form]'); for (const o of f.querySelector('select[name=values]').options) o.selected = o.value === 'Done' || o.value === 'Open'; f.requestSubmit(); })()");
-          assert.ok(await b.waitFor("document.querySelectorAll('tr[data-record-context]').length === 6", 5000), `Done or Open: 6 rows on ${ref} (column filter still not applied)`);
+          assert.ok(await b.waitFor(`document.querySelectorAll('tr[data-record-context]').length === ${hasT0 ? 2 : 6}`, 5000), hasT0 ? `Done or Open AND north: 2 rows on ${ref}` : `Done or Open: 6 rows on ${ref} (column filter still not applied)`);
           assert.ok(await b.waitFor("!!document.querySelector('[data-action=save-active-view]')", 3000), "changed");
           await click("[data-action=save-active-view]");
           const v = await waitStored(s.db, viewId, (x) => x.state?.sortKey === "notes" && (x.state?.filter?.rules?.[0]?.values || []).length === 2, `${ref} saved the view`);
@@ -170,18 +176,18 @@ describe("T0 rollback on the real older releases (headless browser)", { skip: BR
           assert.deepEqual(v.state.filter.rules[0].values.sort(), ["Done", "Open"]);
           assert.equal(typeof v.state.columnFilter, "string", `${ref} kept columnFilter after "Save to this view"`);
           assert.deepEqual(JSON.parse(v.state.columnFilter), COLUMN_FILTER, "unchanged");
-          // Duplicate on the older release: the original keeps columnFilter; the copy is made without it (that release
+          // Duplicate on the older release: the original keeps columnFilter; a pre-T0 release makes the copy without it (it
           // doesn't know the setting), so the copy shows every record of its conditions on T0 too.
           assert.equal(await click(".view-tab.active [data-action=view-menu]"), true, "view menu"); await sleep(150);
           assert.equal(await click("[data-action=duplicate-view]"), true, "Duplicate view");
           let copy = null;
           for (let n = 0; n < 80 && !copy; n += 1) { copy = (await s.db.collection("boards").findOne({ name: "Rollback board" })).savedViews.find((x) => x.name === "Yard work (old) copy"); if (!copy) await sleep(100); }
           assert.ok(copy, "copy stored");
-          assert.equal("columnFilter" in copy.state, false, "the older release's copy has no column filter");
+          if (!hasT0) assert.equal("columnFilter" in copy.state, false, "the older release's copy has no column filter");
           assert.deepEqual(JSON.parse((await storedView(s.db, viewId)).state.columnFilter), COLUMN_FILTER, "the original keeps it");
-          // A reload on the older release: still opens (without the column filter), nothing lost.
+          // A reload on the older release: still opens (pre-T0: without the column filter), nothing lost.
           await openBoard(6);
-          await openView("Yard work (old)", 6);
+          await openView("Yard work (old)", hasT0 ? 2 : 6);
         } finally { await s.close(); }
       });
 
