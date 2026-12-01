@@ -60,3 +60,44 @@ test("a lock or a redefinition of a synced column mid-page stops the page at the
     assert.ok(h.writes.length > 0 && h.writes.length < 100, `${change}: stopped part-way (${h.writes.length} written before the re-read)`);
   }
 });
+
+// The page's NEW records (one transaction: records + mappings) get their own fence too: listing the mappings first took
+// longer than half the fence, so the board is read again right before the creates and their deadline starts there.
+function createHarness({ listMs, onRead = () => {} }) {
+  const { columns, plan } = mapColumns({ columns: [{ id: "text", title: "Note", type: "text" }] });
+  const board = { _id: new ObjectId(), workspaceId: new ObjectId(), columns: structuredClone(columns) };
+  const inserted = [], fences = [];
+  let reads = 0;
+  const repos = {
+    boards: { findById: async () => { reads += 1; const b = structuredClone(board); return onRead(reads, b) || b; } },
+    integrations: { listMappings: async () => { await pause(listMs); return []; }, insertMappings: async () => {}, updateMapping: async () => {} },
+    records: {
+      insertMany: async (docs) => { inserted.push(...docs); },
+      collection: { findOne: async (q) => { const d = q.$expr?.$lt?.[1]; fences.push({ at: Date.now(), deadline: d instanceof Date ? d.getTime() : null }); return d instanceof Date && Date.now() < d.getTime() ? { _id: q._id } : null; } }
+    }
+  };
+  const service = new MondayIntegration({ repos, connection: { withTransaction: async (fn) => fn(undefined) }, logger: { warn() {}, info() {}, log() {}, error() {} } });
+  const items = Array.from({ length: 20 }, (_, i) => ({ id: String(i + 1), name: `New ${i + 1}`, state: "active", updated_at: "2026-02-01T00:00:00Z", column_values: [{ id: "text", text: `v${i}`, value: null }] }));
+  return { service, board, boardMap: { sourceId: "900", plan, columns }, items, inserted, fences, reads: () => reads };
+}
+
+test("new records of a page get their own fence: a slow mappings read before them (> half the fence) re-reads the board and restarts the deadline", async () => {
+  const h = createHarness({ listMs: FENCE_MS / 2 + 600 });
+  assert.equal(await h.service.upsertItems(h.board, h.boardMap, h.items), 20);
+  assert.equal(h.inserted.length, 20);
+  assert.equal(h.reads(), 2, "read at the page start, and again right before the creates");
+  assert.ok(h.fences[0].deadline - h.fences[0].at >= FENCE_MS - 200, `the creates' fence starts at that re-read (${h.fences[0].deadline - h.fences[0].at} ms left)`);
+});
+
+test("new records: a lock (or redefinition) seen at that re-read refuses them all (409), nothing inserted", async () => {
+  for (const change of ["lock", "redefine"]) {
+    const h = createHarness({ listMs: FENCE_MS / 2 + 600, onRead: (n, b) => {
+      if (n < 2) return b;
+      const key = b.columns[1].key;
+      if (change === "lock") b.columnMeta = { [key]: { lock: { jobId: new ObjectId(), to: "number" } } }; else b.columns[1] = { ...b.columns[1], type: "number" };
+      return b;
+    } });
+    await assert.rejects(h.service.upsertItems(h.board, h.boardMap, h.items), (e) => e.status === 409, change);
+    assert.equal(h.inserted.length, 0, change);
+  }
+});
