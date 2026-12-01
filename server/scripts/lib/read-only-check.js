@@ -50,8 +50,9 @@ function target(argv, env = process.env) {
 }
 
 // A connected client whose every command is checked against READ_COMMANDS and maxTimeMS. onViolation (tests) is told first.
-async function connect({ uri }, { MongoClient = require("mongodb").MongoClient, onViolation = null, exit = (code) => process.exit(code) } = {}) {
-  const client = new MongoClient(uri, { readPreference: "secondaryPreferred", maxPoolSize: 1, retryWrites: false, retryReads: false, appName: "jarc-read-only-check", serverSelectionTimeoutMS: 10000, monitorCommands: true });
+// clientOptions: tighter timeouts for a check that needs them (check 6: 5 s); the read-only settings can't be overridden.
+async function connect({ uri }, { MongoClient = require("mongodb").MongoClient, onViolation = null, exit = (code) => process.exit(code), clientOptions = {} } = {}) {
+  const client = new MongoClient(uri, { serverSelectionTimeoutMS: 10000, ...clientOptions, readPreference: "secondaryPreferred", maxPoolSize: 1, retryWrites: false, retryReads: false, appName: "jarc-read-only-check", monitorCommands: true });
   const seen = [];
   client.on("commandStarted", (event) => {
     const name = event.commandName, cmd = event.command || {};
@@ -85,11 +86,11 @@ const pause = (ms) => (ms > 0 ? new Promise((resolve) => setTimeout(resolve, ms)
 
 // The common main: target → connect → work(db, ctx) → print its summary (JSON). An abort prints where and why, exit code 2.
 // Errors from target() are this file's own messages; anything later is printed as a code only (a driver message can name the host).
-async function runCheck(argv, work, { env = process.env, MongoClient } = {}) {
+async function runCheck(argv, work, { env = process.env, MongoClient, clientOptions } = {}) {
   let where;
   try { where = target(argv, env); } catch (error) { console.error(error.message); process.exitCode = 1; return null; }
   let client;
-  try { ({ client } = await connect(where, MongoClient ? { MongoClient } : {})); }
+  try { ({ client } = await connect(where, { ...(MongoClient ? { MongoClient } : {}), ...(clientOptions ? { clientOptions } : {}) })); }
   catch (error) { console.error(JSON.stringify({ aborted: true, step: "connect", name: error?.name ?? "Error", code: error?.code ?? null })); process.exitCode = 2; return null; }
   try {
     const out = await work(client.db(where.dbName), { pauseMs: where.pauseMs, production: where.production });

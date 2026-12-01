@@ -299,3 +299,20 @@ describe("check 5 (long-value-views.js): hard bounds", () => {
     assert.equal(late.calls.length, 1, "nothing more is read");
   });
 });
+
+// Check 6 (server-version.js): the version only, within 5 s; no data read.
+describe("check 6 (server-version.js)", () => {
+  const { serverVersion, CLIENT_OPTIONS } = require("../scripts/server-version");
+  const { CheckAborted } = require("../scripts/lib/read-only-check");
+  const db = (answer) => ({ admin: () => ({ command: (cmd) => { assert.deepEqual(cmd, { buildInfo: 1 }); return answer(); } }) });
+  test("prints { version } only, from buildInfo; timeouts at most 5 s", async () => {
+    assert.deepEqual(await serverVersion(db(async () => ({ version: "8.0.12", gitVersion: "abc", modules: ["enterprise"], openssl: { running: "x" }, ok: 1 }))), { version: "8.0.12" });
+    assert.ok(Object.values(CLIENT_OPTIONS).every((ms) => ms <= 5000), JSON.stringify(CLIENT_OPTIONS));
+    assert.deepEqual(Object.keys(CLIENT_OPTIONS).sort(), ["connectTimeoutMS", "serverSelectionTimeoutMS", "socketTimeoutMS"]);
+  });
+  test("a slow answer stops at the bound; an error or an answer without a version stops with the code only", async () => {
+    await assert.rejects(serverVersion(db(() => new Promise(() => {})), { timeoutMs: 50 }), (e) => e instanceof CheckAborted && e.detail.reason === "over its bound");
+    await assert.rejects(serverVersion(db(async () => { throw Object.assign(new Error("secret host name"), { code: 13, codeName: "Unauthorized" }); })), (e) => e.detail.code === 13 && !JSON.stringify(e.detail).includes("secret"));
+    await assert.rejects(serverVersion(db(async () => ({ ok: 1 }))), (e) => e.detail.reason === "no version in the answer");
+  });
+});

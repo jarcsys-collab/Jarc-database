@@ -119,14 +119,27 @@ describe("review 12 read-only checks (real local MongoDB)", { timeout: 120000 },
     assert.ok(commands.every((c) => lib.READ_COMMANDS.includes(c.name)));
   });
 
+  // Check 6 (doc 13, pending owner approval): the server version only, with no data read.
+  guarded("server-version: { version } only, one buildInfo command and nothing else (no data read)", async () => {
+    const lib = require("../scripts/lib/read-only-check");
+    const { serverVersion, CLIENT_OPTIONS } = require("../scripts/server-version");
+    const commands = [], problems = [];
+    const { client } = await lib.connect({ uri: setting("JARC_MIGRATION_TEST_MONGODB_URI") }, { onViolation: (x) => problems.push(x), exit: () => problems.push("exit"), clientOptions: CLIENT_OPTIONS });
+    client.on("commandStarted", (e) => commands.push(e.commandName));
+    let r; try { r = await serverVersion(client.db(dbName)); } finally { await client.close(); }
+    assert.match(r.version, /^d+.d+/); assert.deepEqual(Object.keys(r), ["version"]);
+    assert.deepEqual(problems, []);
+    assert.deepEqual(commands.filter((c) => !["hello", "isMaster", "ismaster", "saslStart", "saslContinue", "endSessions", "ping"].includes(c)), ["buildInfo"], "one buildInfo, no read of any collection");
+  });
+
   guarded("the scripts as run: JSON with counts only; exit 0", () => {
     const uri = setting("JARC_MIGRATION_TEST_MONGODB_URI"), env = { ...process.env }; delete env.JARC_READ_ONLY_CHECK_URI;
-    for (const [script, extra] of [["facet-text-lengths.js", ["--min", "0"]], ["people-plain-names.js", []], ["blank-semantics-audit.js", []], ["flex-allow-disk-use-check.js", ["--board", "100020"]], ["long-value-views.js", []]]) {
+    for (const [script, extra] of [["facet-text-lengths.js", ["--min", "0"]], ["people-plain-names.js", []], ["blank-semantics-audit.js", []], ["flex-allow-disk-use-check.js", ["--board", "100020"]], ["long-value-views.js", []], ["server-version.js", []]]) {
       let out;
       try { out = execFileSync(process.execPath, [path.join(__dirname, "../scripts", script), "--uri", uri, "--db", dbName, ...extra], { stdio: "pipe", env, timeout: 60000 }).toString(); }
       catch (e) { assert.fail(`${script} failed: ${String(e.stderr).split(uri).join("<uri>")}`); } // never the local URI in a report
       const body = JSON.parse(out);
-      assert.ok(typeof body.check === "string", script);
+      if (script === "server-version.js") assert.deepEqual(Object.keys(body), ["version"], "check 6 prints the version only"); else assert.ok(typeof body.check === "string", script);
       assert.doesNotMatch(out, /Secret|Alice|example\.com|mongodb:|127\.0\.0\.1/, `${script}: no values, names or connection string`);
     }
   });
@@ -134,7 +147,7 @@ describe("review 12 read-only checks (real local MongoDB)", { timeout: 120000 },
   test("every script refuses a non-loopback MongoDB, and --production-read-only without JARC_READ_ONLY_CHECK_URI or with --uri, before connecting", () => {
     const env = { ...process.env }; delete env.JARC_READ_ONLY_CHECK_URI;
     const refusal = (script, args, e = env) => { try { execFileSync(process.execPath, [path.join(__dirname, "../scripts", script), ...args], { stdio: "pipe", env: e, timeout: 20000 }); return ""; } catch (x) { return String(x.stderr); } };
-    for (const script of ["facet-text-lengths.js", "people-plain-names.js", "blank-semantics-audit.js", "flex-allow-disk-use-check.js", "long-value-views.js"]) {
+    for (const script of ["facet-text-lengths.js", "people-plain-names.js", "blank-semantics-audit.js", "flex-allow-disk-use-check.js", "long-value-views.js", "server-version.js"]) {
       const board = script.startsWith("flex") ? ["--board", "100001"] : [];
       assert.match(refusal(script, ["--uri", "mongodb+srv://cluster.example.net", "--db", "jarc_database", ...board]), /only connects to a loopback MongoDB/, script);
       assert.match(refusal(script, ["--production-read-only", "--db", "jarc_database", ...board]), /needs JARC_READ_ONLY_CHECK_URI/, script);
