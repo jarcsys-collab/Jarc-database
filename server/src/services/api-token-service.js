@@ -132,6 +132,8 @@ class ApiTokenService {
     const hidden = await this.access.hiddenWorkspaceIds(sessionActor || null);
     return new Set(listed.filter((id) => hidden.has(id)));
   }
+  // Whether this viewer can't see every listed workspace (any at all): statuses then never claim "no access" (describe).
+  async restrictedViewer(sessionActor) { return this.access.membersOnlyIds?.size > 0 && (await this.access.hiddenWorkspaceIds(sessionActor || null)).size > 0; }
   // Whether a key is entirely in hidden workspaces (then it isn't shown to this viewer at all).
   static allHidden(doc, hidden) { const spaces = workspacesOf(doc); return Boolean(hidden?.size && spaces.length && spaces.every((w) => hidden.has(hex(w)))); }
   // The same for a scopeContext(): the tokens' workspaces and the workspaces their boards are in now.
@@ -297,7 +299,8 @@ class ApiTokenService {
     // Every workspace and board named by any token, read once for the whole list (names only).
     const context = await this.scopeContext(docs);
     const hidden = await this.hiddenIn(sessionActor, docs, context);
-    return Promise.all(docs.filter((doc) => !ApiTokenService.allHidden(doc, hidden)).map((doc) => this.describe(doc, owners.get(hex(doc.ownerUserId)), new Map(workspacesOf(doc).map((w) => [hex(w), roles.get(`${hex(doc.ownerUserId)}:${hex(w)}`) ?? null])), { viewerUserId: sessionActor.userId, people, context, hidden })));
+    const restricted = await this.restrictedViewer(sessionActor);
+    return Promise.all(docs.filter((doc) => !ApiTokenService.allHidden(doc, hidden)).map((doc) => this.describe(doc, owners.get(hex(doc.ownerUserId)), new Map(workspacesOf(doc).map((w) => [hex(w), roles.get(`${hex(doc.ownerUserId)}:${hex(w)}`) ?? null])), { viewerUserId: sessionActor.userId, people, context, hidden, restricted })));
   }
 
   // The workspaces and boards these tokens name, as they are now: { workspaces: Map(id → doc), boards: Map(id → summary) }.
@@ -323,14 +326,18 @@ class ApiTokenService {
   // hidden: a Set of the listed workspaces (hex) the VIEWER may not see (hiddenFrom); they and the boards stored in them are left
   // out (workspace: the first workspace the viewer may see, or null). Callers that show a token to someone other than its issuer
   // pass it. The key's status stays its real status (whether it works), which names nothing.
-  async describe(doc, actor, knownRoles, { viewerUserId = actor?.userId ?? null, people = null, context = null, hidden = null } = {}) {
+  // restricted: the viewer can't see every listed workspace (restrictedViewer). Then a live key the viewer sees no working access
+  // for is "access_unknown", never "no_access" (it may still read a hidden workspace) and never "active" through a hidden
+  // workspace alone (that would link the key to it): the same answer whether or not hidden access exists.
+  async describe(doc, actor, knownRoles, { viewerUserId = actor?.userId ?? null, people = null, context = null, hidden = null, restricted = false } = {}) {
     const spaces = workspacesOf(doc);
     const roles = knownRoles instanceof Map ? knownRoles : new Map(await Promise.all(spaces.map(async (w) => [hex(w), actor ? await this.roleOf(actor, w) : null])));
     const readable = spaces.filter((w) => roles.get(hex(w)));
     const ctx = context || await this.scopeContext([doc]);
     const named = people || await this.peopleNamed([doc.ownerUserId, doc.revokedByUserId]);
     const now = new Date();
-    const status = doc.revokedAt ? "revoked" : doc.expiresAt <= now ? "expired" : readable.length ? (doc.rotatedToId ? "rotating" : "active") : "no_access";
+    const shownReadable = restricted && hidden?.size ? readable.filter((w) => !hidden.has(hex(w))) : readable;
+    const status = doc.revokedAt ? "revoked" : doc.expiresAt <= now ? "expired" : shownReadable.length ? (doc.rotatedToId ? "rotating" : "active") : restricted ? "access_unknown" : "no_access";
     const mine = Boolean(viewerUserId && doc.ownerUserId?.equals?.(viewerUserId));
     const canRotate = mine && readable.length === spaces.length && spaces.every((w) => Access.atLeast(roles.get(hex(w)), ISSUER_ROLE) && !this.issuanceRefusal(w, roles.get(hex(w)), ctx.workspaces.get(hex(w)) || null));
     const inScope = new Set(spaces.map(hex)), canRead = new Set(readable.map(hex));
@@ -412,7 +419,7 @@ class ApiTokenService {
     const doc = revoked || await this.repos.apiTokens.findById(tokenId);
     if (!doc) throw new ApiError(404, "NOT_FOUND", "This token doesn't exist.");
     const context = await this.scopeContext([doc]);
-    return { token: await this.describe(doc, await this.ownerActor(doc.ownerUserId), undefined, { viewerUserId: sessionActor.userId, context, hidden: await this.hiddenIn(sessionActor, [doc], context) }) };
+    return { token: await this.describe(doc, await this.ownerActor(doc.ownerUserId), undefined, { viewerUserId: sessionActor.userId, context, hidden: await this.hiddenIn(sessionActor, [doc], context), restricted: await this.restrictedViewer(sessionActor) }) };
   }
 
   // API Activity: the newest audit entries (created, rotated, revoked, refused or failed use), with the token's safe label (name and

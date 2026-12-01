@@ -7,7 +7,7 @@
 // A new token exists here only as text in the one dialog that reveals it: it is never put in browser storage or the model, never in
 // an address or an example, and it is gone when that dialog closes. Everything else is read with the person's own session.
 class ApiTokensPanel {
-  static STATUS = { active: ["Active", "ok"], rotating: ["Being replaced", "warn"], expired: ["Expired", "muted"], revoked: ["Revoked", "muted"], no_access: ["No access", "danger"] };
+  static STATUS = { active: ["Active", "ok"], rotating: ["Being replaced", "warn"], expired: ["Expired", "muted"], revoked: ["Revoked", "muted"], no_access: ["No access", "danger"], access_unknown: ["Access not visible to you", "warn"] };
   static GRACE = [[0, "End it immediately"], [1, "Keep working for 1 hour"], [24, "Keep working for 24 hours"], [168, "Keep working for 7 days"]];
   static CODES = { API_ADMIN_REQUIRED: "Only JARC API administrators can manage API tokens.", FORBIDDEN: "You need access to this workspace to create its tokens. Ask a workspace admin to add you to its members.", TOKEN_LIMIT_REACHED: "You've reached the limit of 25 active tokens. Revoke one you no longer need.", TOKEN_ALREADY_ROTATED: "This token was already rotated. Rotate its replacement instead.", TOKEN_NOT_ACTIVE: "This token has ended. Create a new one instead.", TOKEN_NO_BOARDS: "None of this token's boards are available any more. Create a new token instead.", RATE_LIMITED: "Too many new tokens in the last hour. Try again later." };
   static SECTIONS = [["overview", "Overview", "home"], ["tokens", "API Keys", "lock"], ["explorer", "API Explorer", "search"], ["directory", "Boards & Columns", "board"], ["docs", "Documentation", "records"], ["activity", "API Activity", "refresh"]];
@@ -182,7 +182,7 @@ class ApiTokensPanel {
     const f = this.filters, items = this.items;
     const owners = ApiTokensPanel.distinct(items.map((t) => [t.owner?.id, this.ownerName(t)]));
     const spaces = ApiTokensPanel.distinct(items.flatMap((t) => this.keyWorkspaces(t).filter((w) => w.name).map((w) => [w.id, w.name])));
-    const statuses = [["active", "Active"], ["rotating", "Being replaced"], ["expired", "Expired"], ["revoked", "Revoked"], ["no_access", "No access"]];
+    const statuses = [["active", "Active"], ["rotating", "Being replaced"], ["expired", "Expired"], ["revoked", "Revoked"], ["no_access", "No access"], ...(items.some((t) => t.status === "access_unknown") ? [["access_unknown", "Access not visible to you"]] : [])];
     return `<div class="apikey-toolbar" role="search" aria-label="Filter API keys"><label class="apikey-grow">Search<input type="search" data-action="apitok-filter" data-filter="q" value="${this.esc(f.q)}" placeholder="Key name or prefix" autocomplete="off"></label>${this.filterSelect("apitok-filter", "owner", "Owner", owners, f.owner)}${this.filterSelect("apitok-filter", "status", "Status", statuses, f.status)}${this.filterSelect("apitok-filter", "workspace", "Workspace", spaces, f.workspace)}<label>Board<input type="search" data-action="apitok-filter" data-filter="board" value="${this.esc(f.board)}" placeholder="Board name or ID" autocomplete="off"></label></div>`;
   }
   filteredKeys() {
@@ -205,7 +205,7 @@ class ApiTokensPanel {
   card(t) {
     const [label, tone] = ApiTokensPanel.STATUS[t.status] || ["Unknown", "muted"];
     const spaces = this.keyWorkspaces(t), named = spaces.filter((w) => w.name).map((w) => w.name);
-    const live = t.status === "active" || t.status === "rotating" || t.status === "no_access";
+    const live = t.status === "active" || t.status === "rotating" || t.status === "no_access" || t.status === "access_unknown";
     const id = this.esc(t.id), btn = (action, text, extra = "") => `<button type="button" class="button secondary small ${extra}" data-action="${action}" data-id="${id}">${text}</button>`;
     const actions = `${btn("apitok-details", "Connection details")}${btn("apitok-key-explorer", "API Explorer")}${btn("apitok-key-activity", "Activity")}${t.status === "active" && t.canRotate ? btn("apitok-rotate", "Rotate") : ""}${live ? btn("apitok-revoke", "Revoke", "danger-text") : ""}`;
     const revoked = t.status === "revoked" && t.revokedBy?.name ? ` <small>by ${this.esc(t.revokedBy.name)}</small>` : "";

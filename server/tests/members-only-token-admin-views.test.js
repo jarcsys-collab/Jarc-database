@@ -145,4 +145,16 @@ describe("members-only: API administrator views leave listed workspaces out for 
     // The System Admin can still revoke the hidden key (oversight stays with authorized administrators).
     assert.equal((await as(people.sys, "POST", `/api/v1/me/api-tokens/${secretKey}/revoke`)).status, 200);
   });
+
+  // Owner MO1 fix 4: a restricted viewer never gets "no_access" (the key may still read a hidden workspace) and never "active"
+  // through a hidden workspace alone: "access_unknown", the same whether or not hidden access exists.
+  test("key status: 'access_unknown' for a restricted viewer when no visible access works; unrestricted viewers get the truth", async () => {
+    const users = app.db.collection("users"), wade = await users.findOne({ displayName: "Wade Wsadmin" });
+    await users.updateOne({ _id: wade._id }, { $set: { status: "suspended" } });
+    try {
+      const statusOf = async (p) => (await as(p, "GET", "/api/v1/me/api-tokens")).body.items.find((t) => t.id === openKey)?.status;
+      assert.equal(await statusOf(people.nora), "access_unknown");
+      assert.equal(await statusOf(people.sys), "no_access");
+    } finally { await users.updateOne({ _id: wade._id }, { $set: { status: "active" } }); }
+  });
 });
