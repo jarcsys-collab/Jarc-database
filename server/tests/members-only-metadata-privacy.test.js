@@ -201,7 +201,7 @@ describe("members-only workspace metadata privacy (Employee Management)", () => 
     const filtered = (await as(roleBased, "emA", "GET", `${BASE}/all/records?fields=displayName&filter=${enc(and({ field: "jarcDisabledWithAccess", op: "isFalse" }))}`)).body.items.map((r) => r.id);
     assert.ok(!filtered.includes(idOf("uma")) && !filtered.includes(idOf("vic")), "never listed as 'No'");
     const status = (await as(roleBased, "emA", "GET", `${BASE}/status`)).body.jarcAccess;
-    assert.equal(status.disabledWithAccessUnknown, 2);
+    assert.deepEqual([status.disabledWithAccess, status.disabledWithAccessAtLeast, status.disabledWithAccessUnknown], [0, true, 2], "a lower bound plus the unknown count, both from visible data only");
     assert.equal((await as(roleBased, "emSys", "GET", `${BASE}/status`)).body.jarcAccess.disabledWithAccessUnknown, undefined);
     const a = (await as(roleBased, "emA", "GET", `${BASE}/all/records/${idOf("uma")}/jarc-access`)).body, b = (await as(roleBased, "emA", "GET", `${BASE}/all/records/${idOf("vic")}/jarc-access`)).body;
     assert.equal(a.account.entraDisabledWithAccess, null);
@@ -217,8 +217,9 @@ describe("members-only workspace metadata privacy (Employee Management)", () => 
   test("fix 3: the last-admin refusal names nothing for a restricted administrator, and names for an unrestricted one", async () => {
     const restricted = (await as(listed, "emA", "GET", `${BASE}/all/records/${idOf("tina")}/manage-access`)).body;
     const full = (await as(listed, "emSys", "GET", `${BASE}/all/records/${idOf("tina")}/manage-access`)).body;
-    assert.equal(restricted.actions.find((a) => a.action === "suspend").reason, "This person is the only usable Workspace admin of a workspace. Make someone else an admin of it first.");
-    assert.deepEqual(restricted.warnings.find((w) => w.code === "LAST_WORKSPACE_ADMIN_OF").workspaces, []);
+    const GENERIC = "This person is the only usable Workspace admin of a workspace, so Suspend and Revoke are refused here. Ask a JARC administrator to complete it.";
+    assert.equal(restricted.actions.find((a) => a.action === "suspend").reason, GENERIC);
+    assert.deepEqual(restricted.warnings.find((w) => w.code === "LAST_WORKSPACE_ADMIN_OF"), { code: "LAST_WORKSPACE_ADMIN_OF", message: GENERIC, workspaces: [] });
     assert.deepEqual(full.warnings.find((w) => w.code === "LAST_WORKSPACE_ADMIN_OF").workspaces, [SECRET]);
   });
 
@@ -254,5 +255,23 @@ describe("members-only workspace metadata privacy (Employee Management)", () => 
   test("workspace membership alone never grants API key management", async () => {
     assert.equal((await as(listed, "emM", "GET", "/api/v1/me/api-tokens")).status, 403);
     assert.equal((await as(listed, "emM", "GET", "/api/v1/me/api-tokens/activity")).status, 403);
+  });
+
+  // Review I-1: the restricted administrator is pointed to a JARC administrator (never to a screen they can't use), and the JARC
+  // administrator can complete the offboarding: make someone else an admin of the hidden workspace, then Suspend.
+  test("I-1: restricted wording points to a JARC administrator; the JARC administrator completes the offboarding", async () => {
+    const vic = (await as(roleBased, "emA", "GET", `${BASE}/all/records/${idOf("vic")}/manage-access`)).body;
+    const warn = vic.warnings.find((w) => w.code === "ENTRA_DISABLED_WITH_ACCESS").message;
+    assert.match(warn, /ask a JARC administrator/);
+    assert.doesNotMatch(warn, /Developer → API Keys/);
+    assert.doesNotMatch((await as(roleBased, "emSys", "GET", `${BASE}/all/records/${idOf("vic")}/manage-access`)).body.warnings.find((w) => w.code === "ENTRA_DISABLED_WITH_ACCESS").message, /ask a JARC administrator/);
+    const tina = (await as(listed, "emA", "GET", `${BASE}/all/records/${idOf("tina")}/manage-access`)).body;
+    const refused = await as(listed, "emA", "POST", `${BASE}/all/records/${idOf("tina")}/access`, { action: "suspend", reason: "Synthetic offboarding", expectedState: tina.account.state, expectedVersion: tina.version });
+    assert.deepEqual([refused.status, refused.body.error.code, refused.body.error.message], [409, "LAST_USABLE_WORKSPACE_ADMIN", "This person is the only usable Workspace admin of a workspace, so Suspend and Revoke are refused here. Ask a JARC administrator to complete it."]);
+    const ref = (await as(listed, "emSys", "GET", `${BASE}/all/records/${idOf("emM")}/manage-access`)).body.workspaces.find((w) => w.name === SECRET).workspaceRef;
+    assert.equal((await as(listed, "emSys", "PATCH", `${BASE}/all/records/${idOf("emM")}/memberships/${ref}`, { role: "WORKSPACE_ADMIN" })).status, 200);
+    const again = (await as(listed, "emSys", "GET", `${BASE}/all/records/${idOf("tina")}/manage-access`)).body;
+    assert.equal((await as(listed, "emSys", "POST", `${BASE}/all/records/${idOf("tina")}/access`, { action: "suspend", reason: "Synthetic offboarding", expectedState: again.account.state, expectedVersion: again.version })).status, 200);
+    assert.equal((await userOf("tina")).status, "suspended");
   });
 });

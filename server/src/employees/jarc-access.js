@@ -294,7 +294,7 @@ class JarcAccessIndex {
       rows.push(row); byId.set(r.id, row);
     }
     // A viewer who can't see every workspace also gets the count of people whose answer is unknown (see disabledWithAccess).
-    const summary = Object.freeze({ registered, notRegistered: snap.records.length - registered, disabledWithAccess, ...(hidden?.size ? { disabledWithAccessUnknown: disabledAccessUnknown } : {}), ambiguous: state.ambiguous, jarcAccountsWithoutDirectoryMatch: state.entraUsers - registered, truncated: state.truncated });
+    const summary = Object.freeze({ registered, notRegistered: snap.records.length - registered, disabledWithAccess, ...(hidden?.size ? { disabledWithAccessAtLeast: true, disabledWithAccessUnknown: disabledAccessUnknown } : {}), ambiguous: state.ambiguous, jarcAccountsWithoutDirectoryMatch: state.entraUsers - registered, truncated: state.truncated });
     const out = Object.freeze({ rows: Object.freeze(rows), byId, summary });
     if (viewKey === null) memo.set(snap, out); else memo.set(viewKey, out);
     return out;

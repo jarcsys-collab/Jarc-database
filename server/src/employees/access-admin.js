@@ -110,9 +110,14 @@ const STATUS = Object.freeze({ INVALID_TRANSITION: 409, CONFLICT: 409, SELF_LOCK
 // O5: what the End sessions confirmation says (the UI shows the same words).
 const END_SESSIONS_NOTE = "This signs them out of JARC now. It does not suspend the account: if their Microsoft account is still active they can sign in again. API keys are separate: revoke them in Developer → API Keys and Fabric Data → API Management.";
 const soleAdminMessage = (names) => `This person is the only usable Workspace admin of: ${names.join(", ")}. Make someone else an admin of ${names.length === 1 ? "that workspace" : "those workspaces"} first.`;
-// Members-only metadata privacy: when every such workspace is hidden from this administrator, no name (and no count) is given.
-const soleAdminText = (names) => (names.length ? soleAdminMessage(names) : MESSAGES.LAST_USABLE_WORKSPACE_ADMIN);
+// restricted: the administrator can't see every listed workspace (review I-1): one fixed wording, no names or counts, pointing to
+// a JARC administrator (who can see every workspace and add a co-admin first). The same text whichever workspaces are involved.
+const RESTRICTED_SOLE_ADMIN = "This person is the only usable Workspace admin of a workspace, so Suspend and Revoke are refused here. Ask a JARC administrator to complete it.";
+const soleAdminText = (names, restricted = false) => (restricted ? RESTRICTED_SOLE_ADMIN : names.length ? soleAdminMessage(names) : MESSAGES.LAST_USABLE_WORKSPACE_ADMIN);
 const SOLE_ADMIN_UNNAMED_WARNING = "This person is the only usable Workspace admin of a workspace. Suspend and Revoke are refused until someone else is an admin of it.";
+const ENTRA_DISABLED_WARNING = "This Microsoft account is disabled, but the JARC access is still active: an open JARC session (up to 8 hours) and their API tokens keep working until JARC access is suspended, or until an API administrator revokes the tokens in Developer → API Keys. Nothing is changed automatically.";
+// The same warning for an administrator who can't see every listed workspace: some keys may not be visible to them anywhere.
+const ENTRA_DISABLED_WARNING_RESTRICTED = "This Microsoft account is disabled, but the JARC access is still active: an open JARC session (up to 8 hours) and their API tokens keep working until JARC access is suspended or revoked. Nothing is changed automatically. If Suspend or Revoke is refused here, ask a JARC administrator to complete it; End sessions signs them out now.";
 // TARGET_JARC_ADMIN / ADMIN_STATUS_UNKNOWN with the basis in words (auth/accounts.js jarcAdminMessage); details.basis is the kind.
 // account.jarcAdministratorLabel, per jarcAdminStatus kind: worded as what JARC saw, never as Microsoft Entra ID now.
 const JARC_ADMIN_LABEL = Object.freeze({
@@ -340,13 +345,13 @@ class AccessAdminService {
     const soleIds = await this.soleUsableAdminOf(user, null);
     const soleAdminOf = hidden?.size ? [] : soleIds.map((id) => names.get(hex(id)) ?? "Untitled workspace");
     soleAdminOf.sort((a, b) => a.localeCompare(b, "en", { sensitivity: "base", numeric: true }));
-    const soleAdminWarning = soleIds.length ? { code: "LAST_WORKSPACE_ADMIN_OF", message: soleAdminOf.length ? `This person is the only usable Workspace admin of: ${soleAdminOf.join(", ")}. Suspend and Revoke are refused until someone else is an admin of ${soleAdminOf.length === 1 ? "that workspace" : "those workspaces"}.` : SOLE_ADMIN_UNNAMED_WARNING, workspaces: soleAdminOf } : null;
+    const soleAdminWarning = soleIds.length ? { code: "LAST_WORKSPACE_ADMIN_OF", message: soleAdminOf.length ? `This person is the only usable Workspace admin of: ${soleAdminOf.join(", ")}. Suspend and Revoke are refused until someone else is an admin of ${soleAdminOf.length === 1 ? "that workspace" : "those workspaces"}.` : hidden?.size ? RESTRICTED_SOLE_ADMIN : SOLE_ADMIN_UNNAMED_WARNING, workspaces: soleAdminOf } : null;
     const jarcAdmin = user ? await this.jarcAdminKind(user, entry, null) : null;
     const ctx = { state, isSelf, isEmployeeAdmin, othersActive, jarcAdmin, soleAdminOf: soleIds };
     const actions = ACCOUNT_ACTIONS.map((action) => {
       const code = this.refusal(action, ctx);
       const ending = action === "suspend" || action === "revoke";
-      return code ? { action, allowed: false, code, reason: code === "LAST_USABLE_WORKSPACE_ADMIN" ? soleAdminText(soleAdminOf) : code === "TARGET_JARC_ADMIN" || code === "ADMIN_STATUS_UNKNOWN" ? jarcAdminMessage(jarcAdmin) : MESSAGES[code] } : { action, allowed: true, ...(ending ? { reasonRequired: true } : {}), ...(action === "revoke" ? { confirm: CONFIRM_REVOKE } : {}), ...(ending && soleAdminWarning ? { warnings: [soleAdminWarning] } : {}) };
+      return code ? { action, allowed: false, code, reason: code === "LAST_USABLE_WORKSPACE_ADMIN" ? soleAdminText(soleAdminOf, Boolean(hidden?.size)) : code === "TARGET_JARC_ADMIN" || code === "ADMIN_STATUS_UNKNOWN" ? jarcAdminMessage(jarcAdmin) : MESSAGES[code] } : { action, allowed: true, ...(ending ? { reasonRequired: true } : {}), ...(action === "revoke" ? { confirm: CONFIRM_REVOKE } : {}), ...(ending && soleAdminWarning ? { warnings: [soleAdminWarning] } : {}) };
     });
     // O5 End sessions: for a registered person only (someone without a JARC account has no session). Unknown status: allowed.
     if (user) {
@@ -363,7 +368,7 @@ class AccessAdminService {
     if (usable && jarcAdmin === "unknown") warnings.push({ code: "ADMIN_STATUS_UNKNOWN", message: jarcAdminMessage("unknown") });
     if (record.values.accountType === "Guest") warnings.push({ code: "TARGET_GUEST", message: "This is a guest account from another organisation. Check before granting it JARC access." });
     if (snapshot.stale) warnings.push({ code: "SNAPSHOT_STALE", message: "The directory snapshot is out of date. Actions still work, but check the person's Microsoft account details before changing their access." });
-    if (entraEnabled === false && usable) warnings.push({ code: "ENTRA_DISABLED_WITH_ACCESS", message: "This Microsoft account is disabled, but the JARC access is still active: an open JARC session (up to 8 hours) and their API tokens keep working until JARC access is suspended, or until an API administrator revokes the tokens in Developer → API Keys. Nothing is changed automatically." });
+    if (entraEnabled === false && usable) warnings.push({ code: "ENTRA_DISABLED_WITH_ACCESS", message: hidden?.size ? ENTRA_DISABLED_WARNING_RESTRICTED : ENTRA_DISABLED_WARNING });
     if (state === "not_registered" && shared) warnings.push({ code: "SHARED_FIRST_SIGN_IN", message: "Shared access is on: if Microsoft lets this person sign in to JARC, their first sign-in makes them a Workspace admin in every workspace. Revoke blocks that first sign-in." });
     if (state === "suspended") warnings.push({ code: "TOKENS_RETURN_ON_RESTORE", message: "While suspended, this person's API tokens are refused. Restoring access makes unexpired tokens usable again." });
     if (state === "revoked") warnings.push({ code: "MEMBERSHIPS_INERT", message: "Access is revoked. Workspace memberships are kept but grant nothing. Granting access again doesn't bring back revoked API tokens." });
@@ -444,7 +449,7 @@ class AccessAdminService {
           if (sole.length) {
             // Refused whatever this administrator may see; a restricted administrator gets no names at all (soleAdminText, fix 3).
             const list = (hidden?.size ? [] : sole).map((x) => names.get(hex(x)) ?? "Untitled workspace").sort((a, b) => a.localeCompare(b, "en", { sensitivity: "base", numeric: true }));
-            throw new ApiError(409, "LAST_USABLE_WORKSPACE_ADMIN", soleAdminText(list), { workspaces: list });
+            throw new ApiError(409, "LAST_USABLE_WORKSPACE_ADMIN", soleAdminText(list, Boolean(hidden?.size)), { workspaces: list });
           }
         }
         // Two Employee Management administrators acting on each other at once conflict on this write (one transaction is retried,
