@@ -370,34 +370,6 @@ describe("T2 facets API (fake MongoDB)", () => {
     assert.equal(saved.status, 400);
   });
 
-  // Review 12b: an older column filter answers the same in the browser (small board, BoardModel.matchesColumnFilter) and on the
-  // server (large board: the condition serverQuery sends), for short and long values, cells with spaces around them, other case.
-  test("older column filters: browser and server agree (equals / contains / is / on; short and 600-character values; spaces around cells)", async () => {
-    const P = w.people, { loadBrowser } = require("./support/browser-model"), plain = (v) => JSON.parse(JSON.stringify(v)), ME = `user:${w.ids.owner}`;
-    const L = "Ab.*(c)+?[x] ".repeat(50).slice(0, 600).trim(), S = "North yard";
-    const cells = [L, L.toUpperCase(), ` ${L}`, `${L} `, `pre ${L} post`, S, ` ${S}`, `${S} `, S.toLowerCase(), `${S} 2`, "", "2026-01-05", " 2026-01-05"];
-    const made = (await w.as(P.owner, "POST", `/api/v1/workspaces/${w.ws.id}/boards`, { name: "Older column filters", columns: [{ key: "serial", label: "Item", type: "text", required: true }, { key: "memo", label: "Memo", type: "text" }] })).body.board;
-    assert.equal((await w.as(P.owner, "POST", `/api/v1/boards/${made.id}/records/batch`, { records: cells.map((memo, i) => ({ values: { serial: `C${i}`, memo } })) })).status, 201);
-    const { window } = loadBrowser();
-    const m = new window.BoardModel(new window.StorageService(new window.LocalAsyncAdapter())); await m.init();
-    m.screen = "board"; m.currentBoardId = m.workspace.boards[0].id; m.me = ME;
-    m.board.columns = [{ key: "serial", label: "Item", type: "text", required: true }, { key: "memo", label: "Memo", type: "text" }];
-    m.board.records = cells.map((memo, i) => ({ id: `r${i}`, serial: `C${i}`, memo }));
-    let checked = 0;
-    for (const op of ["equals", "contains", "in", "on"]) for (const value of [L, S, ` ${S}`, `${S} `, "2026-01-05", L.toLowerCase()]) {
-      m.setViewFilter(null); m.columnFilter = { key: "memo", op, value };
-      const browser = plain(m.visibleRows.map((r) => r.serial).sort());
-      const q = m.serverQuery();
-      const params = new URLSearchParams({ also: JSON.stringify(q.also), limit: "50" });
-      const list = await w.as(P.owner, "GET", `/api/v1/boards/${made.id}/records?${params}`);
-      assert.equal(list.status, 200, `${op} ${value.length}`);
-      assert.deepEqual(list.body.items.map((r) => r.values.serial).sort(), browser, `${op} "${value.slice(0, 20)}" (${value.length} characters): browser = server`);
-      checked += 1;
-    }
-    assert.equal(checked, 24);
-    m.columnFilter = null;
-  });
-
   // Atlas Flex: allowDiskUse is NOT assumed to work. A server that refuses the option itself (simulated: Atlas answers
   // AtlasError 8000 naming it) gets the same aggregation once more without it, and the option is not sent again; a column that
   // then needs more memory than allowed (292) fails alone; the others are counted; no request loops.

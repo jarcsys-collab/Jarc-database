@@ -418,7 +418,10 @@ class BoardModel {
     const rules=[], cf=this.columnFilter, today=new Date().toISOString().slice(0,10);
     if(this.status!=="All"&&this.statusColumn)rules.push({key:this.statusColumn.key,cmp:"in",values:[this.status]});
     if(this.personFilter&&this.ownerColumn)rules.push({key:this.ownerColumn.key,cmp:"in",values:[this.personFilter]});
-    if(cf&&this.board.columns.some((c)=>c.key===cf.key)){const r=BoardModel.columnFilterServerRule(cf);if(r)rules.push(r);}
+    if(cf&&this.board.columns.some((c)=>c.key===cf.key)){
+      const v=cf.value, one=[String(v??"")], map={in:["in",(Array.isArray(v)?v:[v]).map(String)],checked:["in",["true"]],unchecked:["notIn",["true"]],contains:["contains",one],equals:["equalsText",one],eq:["in",one],gt:["gt",one],lt:["lt",one],on:["in",one],before:["before",one],after:["after",one],empty:["empty"],"not-empty":["notEmpty"]}[cf.op];
+      if(map)rules.push({key:cf.key,cmp:map[0],...(map[1]?{values:map[1]}:{})});
+    }
     if(this.quickFilter==="mine"&&this.ownerColumn){const mine=[this.me,this.profile.initials,this.profile.name,this.profile.email].filter(Boolean).map(String);rules.push({key:this.ownerColumn.key,cmp:"in",values:mine.length?mine:["-"]});}
     if(this.quickFilter==="due"&&this.dueColumn()?.key)rules.push({key:this.dueColumn().key,cmp:"dateRange",values:[today,new Date(Date.now()+7*86400000).toISOString().slice(0,10)]});
     if(this.quickFilter==="recent")rules.push({key:"updatedAt",cmp:"onOrAfter",values:[new Date(Date.now()-7*86400000).toISOString()]});
@@ -1490,17 +1493,8 @@ class BoardModel {
   }
   // A column filter as a view setting, while its column is on the board (a deleted column's filter drops out).
   columnFilterSetting(f){return f&&this.board?.columns.some((c)=>c.key===f.key)?{columnFilter:BoardModel.columnFilterText(f)}:{};}
-  // An older column filter as the condition a large board sends to the server for it (serverQuery), unchanged since T0.
-  static columnFilterServerRule(cf){
-    const v=cf.value, one=[String(v??"")], map={in:["in",(Array.isArray(v)?v:[v]).map(String)],checked:["in",["true"]],unchecked:["notIn",["true"]],contains:["contains",one],equals:["equalsText",one],eq:["in",one],gt:["gt",one],lt:["lt",one],on:["in",one],before:["before",one],after:["after",one],empty:["empty"],"not-empty":["notEmpty"]}[cf.op];
-    return map?{key:cf.key,cmp:map[0],...(map[1]?{values:map[1]}:{})}:null;
-  }
   matchesColumnFilter(row){
     const filter=this.columnFilter, column=filter&&this.board?.columns.find((c)=>c.key===filter.key); if(!column)return true;
-    // Text comparisons (is, contains, equals, on) answer exactly as the server answers the same setting on a large board, and
-    // as every short older column filter has answered since T1 lifted it into a condition: the cell is compared as stored
-    // (not trimmed). One answer for small and large boards (review 12b; doc 11 explains the choice).
-    if(["in","contains","equals","on"].includes(filter.op)){const r=BoardModel.columnFilterServerRule(filter);return r?this.matchesFilterRule(row,r):true;}
     const value=row[column.key], list=this.valueList(value), text=Array.isArray(value)?this.valueText(column,value):String(value??"").trim(), wanted=filter.value;
     switch(filter.op){
       case "in": return (Array.isArray(wanted)?wanted:[wanted]).some((w)=>Array.isArray(value)?list.includes(w):w===text);
