@@ -75,7 +75,7 @@ const STATES = Object.freeze(["not_registered", "active", "suspended", "revoked"
 const HISTORY = Object.freeze({ defaultLimit: 50, maxLimit: 100, maxCursor: 200 });
 // A JARC API key entirely in workspaces this administrator may not see (members-only metadata privacy; Fabric keys have none).
 const keyHidden = (doc, hidden) => { if (!hidden?.size) return false; const spaces = (Array.isArray(doc.workspaceIds) && doc.workspaceIds.length ? doc.workspaceIds : [doc.workspaceId]).filter(Boolean); return spaces.length > 0 && spaces.every((w) => hidden.has(String(w.toHexString ? w.toHexString() : w).toLowerCase())); };
-const HISTORY_FILL_ROUNDS = 5; // members-only privacy: at most this many reads to fill one history page (history())
+const HISTORY_FILL_ROUNDS = 20, HISTORY_FILL_BATCH = 101; // members-only privacy: reads to fill one history page (history())
 // state → action → new users.status
 const TRANSITIONS = Object.freeze({
   not_registered: Object.freeze({ grant: "active", revoke: "revoked" }),
@@ -694,10 +694,12 @@ class AccessAdminService {
     const { record, oid } = await this.target(dsName, id, access);
     const before = q.before !== undefined ? this.decodeCursor(q.before, record.id) : null;
     const user = await this.findUser(oid);
-    const read = (from) => this.repos.accountAudit.listForTarget({ targetUserId: user?._id ?? null, targetRef: record.id, before: from, limit: limit + 1 });
+    const read = (from, size = limit + 1) => this.repos.accountAudit.listForTarget({ targetUserId: user?._id ?? null, targetRef: record.id, before: from, limit: size });
     // Members-only metadata privacy (hiddenFor): entries about a workspace this administrator may not see are left out entirely
-    // (not "Deleted workspace", not counted). The page is filled from older entries (at most HISTORY_FILL_ROUNDS reads) so its
-    // size doesn't point at them; the cursor stays opaque wherever it stops. Nothing hidden: one read, exactly as before.
+    // (not "Deleted workspace", not counted). The page is filled from older entries in batches of HISTORY_FILL_BATCH, at most
+    // HISTORY_FILL_ROUNDS reads (review M-4: ~2,000 entries, far more than one person's access history holds), so a page is short
+    // only at the true end of the history; past that bound (a run of 2,000+ hidden entries) a short page with a cursor is possible
+    // (documented residual). The cursor stays opaque. Nothing hidden: one read, exactly as before.
     const hidden = await this.hiddenFor(actor);
     let shown, more, anchor;
     if (!hidden?.size) {
@@ -708,8 +710,8 @@ class AccessAdminService {
       const visible = [];
       let from = before, exhausted = false, scanned = null;
       for (let round = 0; round < HISTORY_FILL_ROUNDS && visible.length <= limit && !exhausted; round++) {
-        const batch = await read(from);
-        exhausted = batch.length <= limit;
+        const batch = await read(from, HISTORY_FILL_BATCH);
+        exhausted = batch.length < HISTORY_FILL_BATCH;
         for (const r of batch) { scanned = r; if (!hides(r)) visible.push(r); }
         if (scanned) from = { at: scanned.at, id: scanned._id };
       }

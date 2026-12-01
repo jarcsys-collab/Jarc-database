@@ -257,6 +257,19 @@ describe("members-only workspace metadata privacy (Employee Management)", () => 
     assert.equal((await as(listed, "emM", "GET", "/api/v1/me/api-tokens/activity")).status, 403);
   });
 
+  test("M-4: access history pages are full until the real end, even behind 150 hidden entries", async () => {
+    const vicId = (await listed.db.collection("users").findOne({ entraObjectId: P.vic.oid }))._id, base = Date.now() - 86400000;
+    const entry = (i, ws) => ({ _id: new ObjectId(), action: "employee.membership.added", targetUserId: vicId, actorUserId: null, actorName: "Synthetic", changes: [], workspaceId: ws, result: "ok", source: "employee_management", at: new Date(base + i * 1000) });
+    await listed.db.collection("accountAudit").insertMany([...[0, 1, 2].map((i) => entry(i, W.open)), ...Array.from({ length: 150 }, (_, i) => entry(100 + i, W.secret))]);
+    const p1 = (await as(listed, "emA", "GET", `${BASE}/all/records/${idOf("vic")}/access-history?limit=2`)).body;
+    const mine = (items) => items.filter((h) => h.actor === "Synthetic");
+    assert.equal(mine(p1.items).length, 2);
+    assert.ok(p1.nextBefore);
+    const p2 = (await as(listed, "emA", "GET", `${BASE}/all/records/${idOf("vic")}/access-history?limit=2&before=${p1.nextBefore}`)).body;
+    assert.equal(mine([...p1.items, ...p2.items]).length, 3);
+    assert.deepEqual(leaks([p1, p2]), []);
+  });
+
   // Review I-1: the restricted administrator is pointed to a JARC administrator (never to a screen they can't use), and the JARC
   // administrator can complete the offboarding: make someone else an admin of the hidden workspace, then Suspend.
   test("I-1: restricted wording points to a JARC administrator; the JARC administrator completes the offboarding", async () => {
