@@ -216,9 +216,8 @@ describe("Records", () => {
     assert.deepEqual(res.body.record.values, { serial: "P-1", status: "Done", custom_cost: "5", custom_done: false, dueDate: "" });
     assert.equal(res.body.record.version, 2);
     const update = calls.filter((c) => c.op === "findOneAndUpdate").at(-1);
-    // + the column conversion write fence (conversion/write-guard.js): $$NOW before the board-read deadline, checked by the server.
-    assert.deepEqual(Object.keys(update.filter).sort(), ["$expr", "_id", "version"]);
-    assert.equal(update.filter.$expr.$lt[0], "$$NOW");
+    // Exactly as 197f2d9: no time fence on employee writes (review 34 I1); the O9 counter condition guards conversions.
+    assert.deepEqual(Object.keys(update.filter).sort(), ["_id", "version"]);
     assert.equal(update.filter.version, 1);
     assert.deepEqual(update.update.$inc, { version: 1 });
     assert.deepEqual(Object.keys(update.update.$set).sort(), ["pinned", "updatedAt", "updatedBy", "values.status"]);

@@ -18,11 +18,18 @@
 //    never in between. Writes to OTHER columns bump only their own counters and never invalidate a preview. The counter is
 //    a plain number; it is not served by any API. Older releases ignore it.
 //
-// 3. The fence (defence in depth, kept from the prototype). Every guarded write also carries a deadline
+//    The counter update is also conditional on the column's definition generation columnMeta.<key>.rev being the one the
+//    write was validated against (absent until the first published conversion; the engine bumps it in the publishing
+//    transaction): a write validated before a lock that commits after the publish is refused too (409 CONFLICT, "<label>
+//    changed type while saving"). So the employee record paths (record-service.js) need NO time fence: with no lock and no
+//    published conversion they behave exactly like 197f2d9, however long the write takes (review 34 I1).
+//
+// 3. The fence (only for the paths WITHOUT the counter condition: spreadsheet imports and the monday.com sync). Such a
+//    write carries a deadline
 //      deadline = (app clock when the board read started) + FENCE_MS
 //    checked by the server ({ $expr: { $lt: ["$$NOW", deadline] } }), so a write validated against a pre-lock board can't
-//    commit long after the lock even on a path without the counter (imports, monday.com sync). The engine waits
-//    GRACE_MS ≥ FENCE_MS + MAX_CLOCK_SKEW_MS + COMMIT_SLACK_MS after the lock before its first read.
+//    commit long after the lock. The engine waits GRACE_MS ≥ FENCE_MS + MAX_CLOCK_SKEW_MS + COMMIT_SLACK_MS after the lock
+//    before its first read.
 const { AsyncLocalStorage } = require("node:async_hooks");
 const { ObjectId } = require("mongodb");
 const { COLLECTIONS } = require("../db/bootstrap");
@@ -176,9 +183,29 @@ const boardKeyOf = (id) => (id && typeof id.toHexString === "function" ? id.toHe
 function heldScope() { const s = heldBoards.getStore(); return s && s.active ? s : null; }
 const heldBoardIds = () => { const s = heldScope(); return s ? [...s.boards] : []; };
 async function withinScope(keys, fn) {
-  const scope = { boards: new Set(keys), active: true };
+  const scope = { boards: new Set(keys), active: true, sessions: new Map() };
   try { return await heldBoards.run(scope, fn); } finally { scope.active = false; }
 }
+// Rule 4 of the contract (review 34 I3): code inside the gate that opens a transaction on a board it already holds must pass
+// the OUTER session down. A second transaction on the same board document, awaited by the first, can never commit (the
+// first holds the document; the driver retries the WriteConflict for up to 120 s). Enforced for the board-document writes
+// of this module (the O9 counter, countColumnWrites): the first transaction that writes a held board claims it; a write to
+// that board from a DIFFERENT session while the claiming one is still in its transaction throws GateNestingError at once.
+// noteBoardSession(boardId, session) lets other board-document writers (Connect's RecordLinkService) take part.
+class GateNestingError extends Error {
+  constructor(board) { super("A second transaction on a board this operation already writes in a transaction: pass the outer session down."); this.name = "GateNestingError"; this.code = "GATE_NESTED_TRANSACTION"; this.board = board; }
+}
+function assertNotNestedOnHeldBoard(boardId, session) {
+  const scope = heldScope();
+  if (!scope || !session) return;
+  const key = boardKeyOf(boardId);
+  if (!scope.boards.has(key)) return;
+  const owner = scope.sessions.get(key);
+  if (owner && owner !== session && typeof owner.inTransaction === "function" && owner.inTransaction() && !owner.hasEnded) throw new GateNestingError(key);
+  if (!owner || owner === session || !(typeof owner.inTransaction === "function" && owner.inTransaction())) scope.sessions.set(key, session);
+}
+const noteBoardSession = assertNotNestedOnHeldBoard;
+
 // Several boards for one operation: deduplicated, taken in ascending _id, then fn once with all of them held.
 async function onBoards(boardIds, fn, opts = {}) {
   const keys = [...new Set((boardIds || []).map(boardKeyOf))].sort();
@@ -199,18 +226,27 @@ const boardGate = Object.freeze({ onBoard: (boardId, fn, opts) => onBoardQueue(b
 // The counter bump (O9), inside the caller's transaction: one update of the board for every key the write changes,
 // conditional on none of them being locked. Refused → 409 COLUMN_CONVERTING (or 404 when the board is gone). Collections
 // are taken from `db` (repositories in unit tests may be stubs without a database: then nothing is counted).
-async function countColumnWrites(db, boardId, keys, { session } = {}) {
+// validatedOn (the board the write's values were validated against): the counter update also requires each key's
+// columnMeta.<key>.rev to be the one seen then, so a conversion published meanwhile refuses the write (see header, 2.).
+const revOf = (board, key) => Number(board?.columnMeta?.[key]?.rev) || 0;
+async function countColumnWrites(db, boardId, keys, { session, validatedOn = null } = {}) {
   const unique = [...new Set(keys)];
   if (!unique.length || !db?.collection) return;
+  assertNotNestedOnHeldBoard(boardId, session);
   const boards = db.collection(COLLECTIONS.boards);
   const filter = { _id: boardId }, inc = {};
-  for (const k of unique) { filter[`columnMeta.${k}.lock`] = { $exists: false }; inc[`columnMeta.${k}.writes`] = 1; }
+  for (const k of unique) {
+    filter[`columnMeta.${k}.lock`] = { $exists: false }; inc[`columnMeta.${k}.writes`] = 1;
+    if (validatedOn) { const rev = revOf(validatedOn, k); filter[`columnMeta.${k}.rev`] = rev ? rev : { $exists: false }; }
+  }
   const res = await boards.updateOne(filter, { $inc: inc }, { session });
   if (res && res.matchedCount === 0) {
     const fresh = await boards.findOne({ _id: boardId }, { session, projection: { columns: 1, columnMeta: 1 } });
     if (!fresh) throw new ApiError(404, "NOT_FOUND", "The board doesn't exist.");
     assertColumnsWritable(fresh, unique);
     writeMetrics.count("guard.refusals", "CONFLICT");
+    const changed = validatedOn ? unique.find((k) => revOf(fresh, k) !== revOf(validatedOn, k)) : null;
+    if (changed) throw new ApiError(409, "CONFLICT", `${labelOf(fresh, changed)} changed type while saving. Reload and try again.`, { columns: [changed] });
     throw new ApiError(409, "CONFLICT", "The board changed while saving. Reload and try again.");
   }
 }
@@ -306,7 +342,7 @@ class GuardedRecordWriter {
 
 module.exports = {
   FENCE_MS, MAX_CLOCK_SKEW_MS, COMMIT_SLACK_MS, MIN_GRACE_MS, FROZEN_FIELDS, CONVERSION_JOBS, MAX_PENDING_DEFAULTS,
-  onBoardQueue, onBoards, boardGate, GateScopeError, heldBoardIds, QUEUE_MAX_WAIT_MS, QUEUE_CONCURRENCY, lockOf, lockedKeys, columnWrites, keysOf, createdKeys, countedKeys, changedKeys, sameCell, NEVER_CONVERTED_TYPES, defaultFor, typeName, convertingMessage, frozenDefinition,
+  onBoardQueue, onBoards, boardGate, GateScopeError, GateNestingError, noteBoardSession, heldBoardIds, QUEUE_MAX_WAIT_MS, QUEUE_CONCURRENCY, lockOf, lockedKeys, columnWrites, keysOf, createdKeys, countedKeys, changedKeys, sameCell, NEVER_CONVERTED_TYPES, defaultFor, typeName, convertingMessage, frozenDefinition,
   assertColumnsWritable, assertValuesWritable, prepareNewRecords, countColumnWrites, notePendingDefaults, assertBoardUnlocked, assertSchemaWritable,
   fenceDeadline, fenced, beforeDeadline, GuardedRecordWriter
 };

@@ -109,4 +109,23 @@ describe("board gate contract (25 §20.5) on the real per-board queue", () => {
     assert.ok(Date.now() - t0 < 200, "both boards were released after the error");
     await assert.rejects(guard.onBoards([], async () => {}), TypeError);
   });
+  test("rule 4: a guarded board write from a second session while the first is still in its transaction on that held board throws GateNestingError at once", async () => {
+    const a = new ObjectId(), b = new ObjectId(), writes = [];
+    const db = { collection: () => ({ updateOne: async (filter, update, { session }) => { writes.push(session.name); return { matchedCount: 1 }; } }) };
+    const tx = (name) => { let open = true; return { name, inTransaction: () => open, end() { open = false; } }; };
+    const outer = tx("outer"), inner = tx("inner"), other = tx("other");
+    await guard.onBoards([a, b], async () => {
+      await guard.countColumnWrites(db, a, ["x"], { session: outer });
+      await guard.countColumnWrites(db, a, ["y"], { session: outer }); // the outer session passed down: fine
+      await assert.rejects(guard.countColumnWrites(db, a, ["y"], { session: inner }), (e) => e instanceof guard.GateNestingError && e.code === "GATE_NESTED_TRANSACTION");
+      await guard.countColumnWrites(db, b, ["y"], { session: inner }); // another board document: fine
+      outer.end();
+      await guard.countColumnWrites(db, a, ["z"], { session: other }); // the first transaction is over: a new one may write
+    });
+    assert.deepEqual(writes, ["outer", "outer", "inner", "other"]);
+    // Outside the gate nothing is tracked (employee writes, the engine): no false refusals.
+    const loose = tx("loose");
+    await guard.countColumnWrites(db, a, ["x"], { session: tx("first") });
+    await guard.countColumnWrites(db, a, ["x"], { session: loose });
+  });
 });

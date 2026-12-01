@@ -150,7 +150,7 @@ function orderByForBoard(raw, board) {
   // S0-B / C3.0 (plan 17 §2, corrected rather than refused so saved views keep loading): a Connect cell holds record IDs and a
   // Mirror has no stored value, so the server never sorts by them (that would order by hex IDs, or by an always-missing field).
   // The browser sorts the loaded rows by linked name instead. A bounded server sort is M3.4.
-  }).filter((s) => s.type !== "connect" && s.type !== "mirror").map(({ type, ...s }) => s);
+  }).filter((s) => s.type !== "connect" && s.type !== "mirror" && !converting(board, s.key)).map(({ type, ...s }) => s);
   if (!out.length) return [{ key: "position", dir: "asc", path: "position" }];
   // Record IDs are unique: anything sorted after one can't change the order, and _id must stay the last key.
   const id = out.findIndex((s) => s.path === "_id");
@@ -263,10 +263,15 @@ function ruleQuery(rule, byKey, board) {
   }
 }
 // ctx: { me, today } for this reading (see resolveFilter). Without ctx: no reader, today in TIME_ZONE.
+// A column that is being converted (G4 lock, board.columnMeta.<key>.lock) holds old- and new-type cells side by side until the
+// conversion publishes, so a comparison on it would give answers that drift while it runs (review 34 M1). Its conditions are
+// PAUSED: each one matches every record (a deterministic superset, the same from start to publish), and sorts by it are left
+// out (the next sort level, then _id, decide). The browser does the same (BoardModel.isConvertingColumn) and says so.
+const converting = (board, key) => Boolean(board?.columnMeta?.[key]?.lock);
 function filterQuery(filter, board, ctx = {}) {
   const byKey = new Map(board.columns.map((c) => [c.key, c]));
   const node = ({ op, rules = [], groups = [] }) => {
-    const parts = [...rules.map((r) => ruleQuery(r, byKey, board)), ...groups.map(node)];
+    const parts = [...rules.map((r) => (converting(board, r.key) ? {} : ruleQuery(r, byKey, board))), ...groups.map(node)];
     if (parts.length === 1) return parts[0];
     return { [op === "or" ? "$or" : "$and"]: parts };
   };

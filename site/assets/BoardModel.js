@@ -306,9 +306,10 @@ class BoardModel {
   }
   // The server refused a filter on this column for this reader (StorageError.filterDetails): remembered for the board.
   noteRefusedFilter(boardId,key){const id=String(boardId),m=(this.refusedFilterKeys||=new Map());m.set(id,new Set([...(m.get(id)||[]),key]));}
-  get liveOrderBy(){const keys=new Set([...(this.board?.columns||[]).map((c)=>c.key),"createdAt","updatedAt","position"]);const list=(this.viewOrderBy||[]).filter((s)=>keys.has(s.key));return list.length?list:null;}
+  get liveOrderBy(){const keys=new Set([...(this.board?.columns||[]).map((c)=>c.key),"createdAt","updatedAt","position"]);const list=(this.viewOrderBy||[]).filter((s)=>keys.has(s.key)&&!this.isConvertingColumn(s.key));return list.length?list:null;}
   static filterTokens(text){return String(text).split(", ").map((t)=>t.trim());}
   matchesFilterRule(row,rule){
+    if(this.isConvertingColumn(rule.key))return true; // paused while the column converts (mixed old/new cells); the server does the same
     const raw=row[rule.key], list=Array.isArray(raw)?raw.map(String):raw===null||raw===undefined?[]:[String(raw)], text=list.join(", "), values=rule.values||[];
     const has=(v)=>v===""?text==="":list.includes(v);
     const tokens=()=>list.flatMap((t)=>BoardModel.filterTokens(t));
@@ -400,7 +401,7 @@ class BoardModel {
     // Searching for an exact Record ID finds that record, whatever the board's search index holds.
     const text=this.query.trim(), byId=this.serverBacked&&BoardModel.isRecordId(text), sortKey=this.sortKey||this.sortColumn?.key;
     if(byId)rules.push({key:BoardModel.RECORD_ID,cmp:"in",values:[text.toLowerCase()]});
-    const order=this.liveOrderBy||(!this.manualSort&&sortKey&&(this.board.columns.some((c)=>c.key===sortKey)||(sortKey===BoardModel.RECORD_ID&&this.serverBacked))?[{key:sortKey,dir:this.sortDirection==="asc"?"asc":"desc"}]:[{key:"position",dir:"asc"}]);
+    const order=this.liveOrderBy||(!this.manualSort&&sortKey&&!this.isConvertingColumn(sortKey)&&(this.board.columns.some((c)=>c.key===sortKey)||(sortKey===BoardModel.RECORD_ID&&this.serverBacked))?[{key:sortKey,dir:this.sortDirection==="asc"?"asc":"desc"}]:[{key:"position",dir:"asc"}]);
     return {filter:this.liveViewFilter,also:rules.length?{op:"and",rules}:null,q:!byId&&text.length>=2&&this.boardSearchAvailable?text.slice(0,100):null,orderBy:[{key:"pinned",dir:"desc"},...order].slice(0,4),archived:Boolean(this.showArchived)};
   }
   // After the current render, and once for several changes together.
@@ -657,7 +658,7 @@ class BoardModel {
     const compare = BoardModel.COLLATOR.compare, memo = new Map();
     const textOf = (column, row, key) => { let byRow = memo.get(key); if (!byRow) memo.set(key, (byRow = new Map())); let text = byRow.get(row); if (text === undefined) { text = this.sortText(column, this.cellOf(row, key)); byRow.set(row, text); } return text; };
     const order = orderBy ? orderBy.map((s) => ({ ...s, column: this.board.columns.find((c) => c.key === s.key) })) : null;
-    const key = this.sortKey || this.sortColumn?.key, column = key ? this.board.columns.find((c) => c.key === key) : null, desc = this.sortDirection === "desc", manual = this.manualSort;
+    const sorted = this.sortKey || this.sortColumn?.key, key = sorted && !this.isConvertingColumn(sorted) ? sorted : "", column = key ? this.board.columns.find((c) => c.key === key) : null, desc = this.sortDirection === "desc", manual = this.manualSort;
     return (a, b) => {
       if (!server && Boolean(a.pinned) !== Boolean(b.pinned)) return a.pinned ? -1 : 1;
       if (serverOrder) { const x = serverOrder.get(String(a.id)) ?? -1, y = serverOrder.get(String(b.id)) ?? -1; if (x !== y) return x - y; }
