@@ -17,6 +17,14 @@ class ActivityRepository {
 
   findById(id) { return this.collection.findOne({ _id: id }); }
 
+  // Connect deleted-board disclosure (doc 25 §20.8, doc 17 §1.2 row 12): the "board.deleted" entries of these board IDs (ObjectIds),
+  // newest first, { boardId, workspaceId, createdAt } only — the workspace each board was in when it was deleted. Uses the
+  // board_created index ({ boardId, createdAt }); bounded (limit, maxTimeMS).
+  deletedBoards(boardIds, { maxTimeMS = 2000 } = {}) {
+    if (!boardIds.length) return Promise.resolve([]);
+    return this.collection.find({ boardId: { $in: boardIds }, action: "board.deleted" }, { projection: { _id: 0, boardId: 1, workspaceId: 1, createdAt: 1 }, sort: { createdAt: -1 }, limit: boardIds.length * 4, maxTimeMS }).toArray();
+  }
+
   // Oldest first by when entries were written (older entries without loggedAt: by createdAt), for the live update
   // stream and its replay after a reconnect.
   listSince(since, { limit = 500 } = {}) {

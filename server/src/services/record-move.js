@@ -73,7 +73,7 @@ async function moveRecords({ records: recordService, links, related, ctx, source
   if (stale.length) throw new ApiError(409, "CONFLICT", "Some records were changed by someone else. Reload them and try again.", { conflicts: stale.map((i) => ({ id: i.id.toHexString(), currentVersion: byId.get(i.id.toHexString()).version })) });
   const ordered = items.map((i) => byId.get(i.id.toHexString()));
   // Unauthorized / broken Connect columns of the source, for this mover (one context; boards memoised).
-  const states = (await connectStates(ctx, [source])).get(source._id.toHexString()) || { restricted: new Set(), broken: new Set() };
+  const states = (await connectStates(ctx, [source], { broken: true })).get(source._id.toHexString()) || { restricted: new Set(), broken: new Set() };
   const holds = (key) => ordered.some((d) => hasValue(d.values?.[key]));
   if (connectsOf(source).some((c) => states.restricted.has(c.key) && !states.broken.has(c.key) && holds(c.key))) throw new ApiError(403, "FORBIDDEN", "Records with links you can't open can't move between boards.");
   if (repos.comments && await repos.comments.collection.countDocuments({ recordId: { $in: ids }, deletedAt: null }, { limit: 1 })) throw bad("Records with updates can't move between boards yet.", "move-comments");

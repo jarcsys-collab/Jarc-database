@@ -38,7 +38,7 @@ describe("Connect UI (stream D) in the real app: picker, chips, drawer, deletes,
   if (!uri || !(await W.portOpen())) { test("local test instance not running: SKIPPED, nothing proven here", { skip: true }, () => {}); return; }
   assert.match(uri, /^mongodb:\/\/[^@]+@127\.0\.0\.1:27027\//, "never anything but this machine");
 
-  let client, dbName, server, base, b, on, off, current, ids = {}, boards = {};
+  let client, dbName, server, base, b, on, off, current, ids = {}, boards = {}, miaLockBefore = null;
   const requests = [];
   const page = () => ({ evaluate: (e) => b.evaluate(e), send: (m, p) => b.send(m, p) });
   const signIn = (who, isAdmin = false) => b.evaluate(`(async () => {
@@ -293,6 +293,8 @@ describe("Connect UI (stream D) in the real app: picker, chips, drawer, deletes,
     await freshBrowser("mia");
     await openBoard("Projects");
     assert.ok(await b.waitFor(`!!${row("Alpha")}?.querySelector('td[data-column-key=client] .relation-locked')`, 10000), "lock for Mia");
+    miaLockBefore = await b.evaluate(`${row("Alpha")}.querySelector('td[data-column-key=client] .relation-locked').outerHTML`);
+    assert.match(miaLockBefore, /aria-label="Linked board unavailable"/, "owner decision 2026-12-01: the generic text while Connect is on");
     await b.evaluate(`(() => { const btn = document.createElement('button'); btn.dataset.action = 'confirm-move-record'; btn.dataset.id = ${row("Alpha")}.dataset.recordContext; btn.dataset.board = ${JSON.stringify(boards.Archive.id)}; btn.hidden = true; document.querySelector('.board-view-region').append(btn); btn.click(); btn.remove(); })()`);
     assert.ok(await waitToast("/The records weren't moved: they hold links you can't open/", 10000), `refusal toast: ${await toasts()}`);
     assert.ok(await b.waitFor(`!!${row("Alpha")}`, 5000), "Alpha is back on Projects");
@@ -440,6 +442,25 @@ describe("Connect UI (stream D) in the real app: picker, chips, drawer, deletes,
     assert.ok(await b.waitFor("!!document.querySelector('.column-settings-panel .column-link-info.is-broken')", 5000), "settings: linked board section");
     ok(await checkInteractable(page(), ".column-settings-panel .column-link-info.is-broken", { focus: false }), "the explanation is visible");
     assert.match(await b.evaluate("document.querySelector('.column-link-info').textContent"), /The linked board was deleted/);
+    await b.key("Escape");
+    // Owner decision 2026-12-01: Mia (no role in the deleted board's workspace) sees EXACTLY what she saw while the board existed
+    // and she couldn't open it — the generic lock, no broken state, no "deleted" anywhere; /related lists it as restricted.
+    await freshBrowser("mia");
+    await openBoard("Projects");
+    assert.ok(await b.waitFor(`!!${row("Alpha")}?.querySelector('td[data-column-key=client] .relation-locked')`, 10000), "Mia: the generic lock");
+    assert.equal(await b.evaluate(`${row("Alpha")}.querySelector('td[data-column-key=client] .relation-locked').outerHTML`), miaLockBefore, "same cell as for an inaccessible board");
+    assert.equal(await b.evaluate("document.querySelectorAll('.relation-broken').length"), 0, "no broken state for Mia");
+    const rel = (await api("GET", `/boards/${boards.Projects.id}/related?ids=${ids.Alpha}`)).body;
+    assert.equal(rel.broken, undefined);
+    assert.ok(rel.restricted.includes("client"));
+    assert.doesNotMatch(JSON.stringify(rel), /broken|deleted/);
+    const page1 = (await api("GET", `/boards/${boards.Projects.id}/records`)).body;
+    assert.equal(page1.brokenColumns, undefined);
+    assert.ok(page1.restrictedColumns === undefined || page1.restrictedColumns.includes("client"));
+    await clickAction("column-settings", { key: "client" });
+    assert.ok(await b.waitFor("!!document.querySelector('.column-settings-panel .column-link-info')", 5000), "Mia: settings: linked board section");
+    assert.match(await b.evaluate("document.querySelector('.column-link-info').textContent"), /Linked board unavailable/);
+    assert.doesNotMatch(await b.evaluate("document.querySelector('.column-link-info').textContent"), /deleted/);
     await b.key("Escape");
   });
 

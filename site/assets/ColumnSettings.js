@@ -92,7 +92,9 @@ class ColumnSettings {
     let text;
     if (access === "broken") text = "The linked board was deleted, so this column's links can't be shown and no new links can be added. You can delete the column, or keep it for its history.";
     else if (access === "connect-broken") text = "This mirror follows a Connect column whose linked board was deleted, so it has nothing to show.";
-    else if (access === "restricted") text = "This column links a board you can't open.";
+    // Owner decision 2026-12-01 (Connect on): the same generic text for a board this person can't open and a deleted one they
+    // aren't authorized for (the server reports both as restricted).
+    else if (access === "restricted") text = model.connectOn ? "Linked board unavailable. Its links can't be shown or changed here." : "This column links a board you can't open.";
     else if (c.type === "connect") { const b = (model.linkableBoards || []).find((x) => x.id === String(c.link?.boardId)); text = b ? `Links records of ${b.name} (${b.workspace}). Nothing is copied: the records stay on their own board.` : "Links records of another board."; }
     else return "";
     return `<section class="column-settings-section column-link-info${access === "broken" || access === "connect-broken" ? " is-broken" : ""}" aria-labelledby="column-settings-link"><h3 id="column-settings-link">Linked board</h3><p class="field-note">${v.escape(text)}</p></section>`;

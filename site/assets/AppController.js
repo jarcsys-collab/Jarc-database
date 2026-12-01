@@ -1486,10 +1486,14 @@ class AppController {
   // Exports are async-shaped so a future server-generated export can replace them without changing callers.
   csvHeader(){return this.model.board.columns.map((field)=>this.csvCell(field.label)).join(",");}
   // Connect / Mirror: the names / mirrored values already loaded, "[partial]" when the server stopped at one of its bounds, and
-  // "[restricted]" for a column whose linked board this person can't open (never IDs or a count).
+  // "[restricted]" for a column whose linked board this person can't open (never IDs or a count). Connect on (owner decision
+  // 2026-12-01): "[unavailable]" for it (deleted or not: the server reports both as restricted to someone not authorized for the
+  // board), "[linked board deleted]" for a broken column / its Mirrors (only someone authorized for the deleted board sees those).
   csvLine(row){const m=this.model;return m.board.columns.map((field)=>{
     if(field.type==="connect"||field.type==="mirror"){
-      if(m.relatedAccess?.(field.key)==="restricted")return this.csvCell("[restricted]");
+      const access=m.relatedAccess?.(field.key);
+      if(access==="restricted")return this.csvCell(m.connectOn?"[unavailable]":"[restricted]");
+      if(access==="broken"||access==="connect-broken")return this.csvCell("[linked board deleted]");
       let text=field.type==="connect"?m.valueText(field,row[field.key]):(()=>{const v=m.relatedCached?.(row)?.[field.key];return Array.isArray(v)?v.join(", "):v===null||v===undefined?"":String(v);})();
       if(m.relatedPartial?.(row,field.key))text=`${text}${text?" ":""}[partial]`;
       return this.csvCell(text);
@@ -2226,8 +2230,8 @@ class AppController {
     if(!row||!column)return;
     if(column.type==="checkbox"){this.model.updateCell(id,field,!row[field]);this.patchCell(id,field,true);return;}
     if(column.type==="files"){button.scrollIntoView({block:"nearest",inline:"nearest"});this.openFiles(id,field);return;}
-    if(column.type==="mirror"){const a=this.model.relatedAccess(field);this.view.toast(a==="restricted"?"You can't open the board this column mirrors":a==="connect-broken"?"The board this column mirrors was deleted":"Mirrored from a linked board: edit it there");return;}
-    if(column.type==="connect"){if(this.model.relatedAccess(field)==="restricted"){this.view.toast("You can't open the board these records are on");return;}if(this.model.relatedAccess(field)==="broken"){this.view.toast("The linked board was deleted: links can't be added");return;}if(!this.model.relationsAvailable){this.view.toast("Connect columns are switched off for now: links can't be changed");return;}this.openConnectPicker(row,column);return;}
+    if(column.type==="mirror"){const a=this.model.relatedAccess(field);this.view.toast(a==="restricted"?(this.model.connectOn?"Linked board unavailable":"You can't open the board this column mirrors"):a==="connect-broken"?"The board this column mirrors was deleted":"Mirrored from a linked board: edit it there");return;}
+    if(column.type==="connect"){if(this.model.relatedAccess(field)==="restricted"){this.view.toast(this.model.connectOn?"Linked board unavailable: links can't be shown or changed":"You can't open the board these records are on");return;}if(this.model.relatedAccess(field)==="broken"){this.view.toast("The linked board was deleted: links can't be added");return;}if(!this.model.relationsAvailable){this.view.toast("Connect columns are switched off for now: links can't be changed");return;}this.openConnectPicker(row,column);return;}
     if(this.view.isChoiceColumn(column)){
       button.scrollIntoView({block:"nearest",inline:"nearest"});
       const needPeople=column.type==="owner"&&this.model.storage.adapter.loadPeople&&!this.model.peopleLoaded;

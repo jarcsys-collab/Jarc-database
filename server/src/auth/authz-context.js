@@ -188,6 +188,40 @@ class AuthzContext {
     return caps;
   }
   can(cap, board) { this.#loaded(); return isCap(cap) && this.owns(board) && this.capabilities(board).has(cap); }
+  // Connect deleted-board disclosure (owner decision 2026-12-01; doc 25 §20.8, doc 17 §1.2 row 12). Of these board IDs (linked
+  // boards a Connect column names that this reader can't see or that no longer exist), the ones this reader may be TOLD were
+  // deleted: those whose newest "board.deleted" activity entry (the tombstone: the workspace the board was in when it was
+  // deleted) names a workspace where this reader's role AT READ TIME gives board.view — the decision ctx.can(BOARD_VIEW) makes
+  // for a live board of that workspace (P4-0: the board role is implied by the workspace role).
+  //   - SYSTEM_ADMIN, or shared access (development_shared / beta open editing: every board of every workspace is visible):
+  //     every ID, no read.
+  //   - Token mode: none, no read (tokens never get the specific state).
+  //   - Otherwise ONE bounded activities read for ALL the IDs given (callers pass deleted AND inaccessible boards alike, so the
+  //     read never depends on which is which). No tombstone (workspace delete, monday rollback), a failed read, or no view role
+  //     in that workspace now → not disclosed (fails closed to the generic "unavailable").
+  // → Set(boardHex)
+  async formerBoardsViewable(ids) {
+    await this.visibility();
+    const v = this.#vis;
+    const wanted = [...new Set([...ids].map(hex).filter((id) => id && HEX.test(id)))].slice(0, MAX_BOARD_IDS);
+    if (!wanted.length || this.#mode === "token") return new Set();
+    if (v.global) return new Set(wanted);
+    const repo = this.#repos.activities;
+    if (!repo || typeof repo.deletedBoards !== "function") return new Set();
+    let rows;
+    try { rows = await repo.deletedBoards(wanted.map(asId)); } catch { return new Set(); }
+    const former = new Map(); // board hex → workspace hex of its newest tombstone (rows come newest first)
+    for (const r of Array.isArray(rows) ? rows : []) {
+      const id = hex(r?.boardId), ws = hex(r?.workspaceId);
+      if (id && wanted.includes(id) && ws && HEX.test(ws) && !former.has(id)) former.set(id, ws);
+    }
+    const out = new Set();
+    for (const [id, ws] of former) {
+      if (capabilitiesFor({ boardRole: impliedBoardRole(this.workspaceRole(ws)), realRole: this.realRole(ws), readOnly: false, mode: this.#mode }).has(CAP.BOARD_VIEW)) out.add(id);
+    }
+    return out;
+  }
+
   // By ID (the Access.can facade): loads only what authorization needs. An invalid or unknown ID is false.
   async canBoard(cap, boardId) {
     if (boardId && typeof boardId === "object" && !(boardId instanceof ObjectId)) throw new TypeError("canBoard takes a board ID, not a board object.");

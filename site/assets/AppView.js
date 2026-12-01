@@ -620,7 +620,9 @@ class AppView {
   relationDisplay(row,column,model,{drawer=false}={}){
     const access=model.relatedAccess(column.key);
     // S0-B (X2): a lock only, never a count (a count of links is a disclosure too).
-    if(access==="restricted")return `<span class="cell-empty relation-locked" title="You can't open the linked board">${icon("lock")}</span>`;
+    // Owner decision 2026-12-01 (Connect on): one generic text for a board this person can't open AND a deleted board they aren't
+    // authorized for (the server reports both as restricted); switched off, the S0-B text of 197f2d9.
+    if(access==="restricted")return model.connectOn?`<span class="cell-empty relation-locked" title="Linked board unavailable" aria-label="Linked board unavailable">${icon("lock")}${drawer?'<span class="relation-locked-text">Linked board unavailable</span>':""}</span>`:`<span class="cell-empty relation-locked" title="You can't open the linked board">${icon("lock")}</span>`;
     // C3.0-a: the linked board was deleted — empty (the server leaves the cells out), no chips; the column's settings explain why.
     if(access==="broken")return `<span class="cell-empty relation-broken" title="Linked board was deleted" aria-label="Linked board was deleted">${icon("link")}${drawer?'<span class="relation-broken-text">Linked board was deleted</span>':""}</span>`;
     if(access==="connect-broken")return `<span class="cell-empty relation-broken" title="Its Connect column's linked board was deleted" aria-label="Its Connect column's linked board was deleted">—${drawer?'<span class="relation-broken-text">Linked board was deleted</span>':""}</span>`;

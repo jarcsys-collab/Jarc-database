@@ -137,13 +137,18 @@ async function reconcileCli(dbName, argv) {
 
 // Read-side fakes (no database): an AuthzContext with the shape relation-guard / related-service use, and a records repository.
 //   visible(board) → whether the reader has board.view on it (default: every board, i.e. development_shared).
-function fakeCtx(boardList, { visible = () => true } = {}) {
+// former(boardHex) → whether this reader is authorized for a DELETED board's former context (AuthzContext.formerBoardsViewable,
+// owner decision 2026-12-01). Default: yes (shared access, today's production policy). tombstoneReads counts its calls.
+function fakeCtx(boardList, { visible = () => true, former = () => true } = {}) {
   const byId = new Map(boardList.map((b) => [hex(b._id), b]));
-  return {
+  const ctx = {
+    tombstoneReads: 0,
     visibility: async () => {},
     boards: async (ids) => new Map(ids.filter((id) => byId.has(id)).map((id) => [id, byId.get(id)])),
-    can: (_cap, board) => Boolean(board) && visible(board) === true
+    can: (_cap, board) => Boolean(board) && visible(board) === true,
+    formerBoardsViewable: async (ids) => { ctx.tombstoneReads += 1; return new Set(ids.filter((id) => former(id) === true)); }
   };
+  return ctx;
 }
 function fakeRecordsRepo(docs) {
   return { findByIds: async (boardId, ids) => { const want = new Set(ids.map(hex)); return docs.filter((d) => hex(d.boardId) === hex(boardId) && want.has(hex(d._id))); } };

@@ -10,7 +10,7 @@
 const { ObjectId } = require("mongodb");
 const { ApiError } = require("../middleware/errors");
 const { CAP } = require("../auth/capabilities");
-const { targetOf, connectsOf, columnVisible } = require("./relation-guard");
+const { targetOf, connectsOf, columnVisible, disclosedDeleted } = require("./relation-guard");
 const { archivedAmong, archivedLinkError } = require("../relations/record-links");
 const { MAX_BOARD_IDS } = require("../auth/authz-context");
 
@@ -112,6 +112,14 @@ class RelatedService {
 
   get frozen() { const s = this.relations?.status?.(); return Boolean(s) && s.ok === false; }
 
+  // Owner decision 2026-12-01: of these linked-board IDs, the deleted ones this reader may be told were deleted (the one tombstone
+  // read covers every unavailable board, deleted or inaccessible alike: relation-guard.disclosedDeleted). → Set(board hex)
+  async disclosed(ctx, ids, loaded, viewable) {
+    const candidates = new Set(), missing = new Set();
+    for (const t of ids) { if (!t || !HEX.test(t)) continue; if (!loaded.get(t)) missing.add(t); if (!viewable(t)) candidates.add(t); }
+    return disclosedDeleted(ctx, candidates, missing);
+  }
+
   // Linked boards by ID, through the context (one $in), with the fields asked for; → { loaded, viewable(hex) → board | null }.
   async targets(ctx, ids, projection) {
     await ctx.visibility();
@@ -167,9 +175,12 @@ class RelatedService {
     const needs = touched.filter((c) => mode === "update" || writes.some((w) => has(w.values, c.key) && present(w.values[c.key])));
     if (!needs.length) return result;
     const { viewable, loaded } = await this.targets(ctx, needs.map(targetOf), null);
-    // C3.0-a: a column whose linked board was deleted (broken, the same for every reader) takes no new links (400, reason
-    // connect-broken); clearing it is allowed (there is no board left whose links need protecting). Every other column: 403 first.
-    const isBroken = (c) => { const t = targetOf(c); return this.brokenState && Boolean(t) && !loaded.get(t); };
+    // C3.0-a + owner decision 2026-12-01: a column whose linked board was deleted, for a writer authorized for that board's former
+    // context (relation-guard.disclosedDeleted), takes no new links (400, reason connect-broken); clearing it is allowed (there is no
+    // board left whose links need protecting). Every other writer gets the 403 of an inaccessible board, with the same message —
+    // deleted and inaccessible can't be told apart. Every other column: 403 first.
+    const disclosed = this.brokenState ? await this.disclosed(ctx, needs.map(targetOf), loaded, viewable) : new Set();
+    const isBroken = (c) => { const t = targetOf(c); return Boolean(t) && !loaded.get(t) && disclosed.has(t); };
     for (const c of needs) {
       if (isBroken(c)) {
         if (writes.some((w) => has(w.values, c.key) && present(w.values[c.key]))) throw new ApiError(400, "VALIDATION_ERROR", `"${label(c)}" can't take links: the board it links to was deleted.`, { reason: "connect-broken", column: c.key });
@@ -219,8 +230,9 @@ class RelatedService {
   //     restricted: [Connect keys whose linked board this reader can't see, and the Mirrors that follow them],
   //     unavailable: [mirror keys that can't be shown], unavailableReasons: { [key]: reason }, partial: { [key]: reason } }
   // Reasons: connect-missing (orphan Mirror: its Connect column is gone), source-missing, source-type, relations-unavailable,
-  // broken (C3.0-a: a Connect column whose linked board was deleted; also listed in `broken: [keys]`, only when there are some) and
-  // connect-broken (a Mirror following such a column, doc 24). A broken column is not `restricted` (not a lock).
+  // broken (C3.0-a: a Connect column whose linked board was deleted, reported only to a reader authorized for that board's former
+  // context — owner decision 2026-12-01; anyone else gets `restricted`, as for an inaccessible board; also listed in `broken: [keys]`,
+  // only when there are some) and connect-broken (a Mirror following such a column, doc 24). A broken column is not `restricted`.
   // Partial: rows, cell-limit, linked-limit, target-boards, mirror-limit, time-budget.
   // Reads: host records (Connect keys only), memberships (memo; 0 for SYSTEM_ADMIN), ONE boards $in (projected), then ONE
   // records findByIds per distinct visible linked board (≤ LIMITS.parallel at a time): 3 + B.
@@ -240,6 +252,7 @@ class RelatedService {
     for (const r of records) out.values[r._id.toHexString()] = {};
     // One boards $in for every linked board, with what the mirrors need (columns, groups) merged into the authorization fields.
     const { viewable, loaded } = await this.targets(ctx, connects.map(targetOf), { columns: 1, groups: 1, ...(this.archivedState ? { archived: 1 } : {}) });
+    const disclosed = this.brokenState ? await this.disclosed(ctx, connects.map(targetOf), loaded, viewable) : new Set();
     const live = mirrors.filter((m) => connectKeys.has(m.mirror?.via));
     const computed = new Set(live.slice(0, LIMITS.mirrors).map((m) => m.key));
     for (const m of live.slice(LIMITS.mirrors)) out.partial[m.key] = "mirror-limit";
@@ -248,9 +261,10 @@ class RelatedService {
     for (const c of connects) {
       const via = live.filter((m) => m.mirror.via === c.key);
       const t = targetOf(c), target = viewable(t);
-      // C3.0-a broken: the linked board no longer exists (a well-formed ID the context finds no board for). Not a lock — the same
-      // answer for every reader (nobody can open a deleted board): no IDs, no names; its Mirrors are unavailable (connect-broken).
-      if (this.brokenState && t && !loaded.get(t)) {
+      // C3.0-a broken: the linked board no longer exists (a well-formed ID the context finds no board for) AND this reader is
+      // authorized for its former context (owner decision 2026-12-01). Not a lock: no IDs, no names; its Mirrors are unavailable
+      // (connect-broken). Any other reader falls through to `restricted` below, exactly like an inaccessible board.
+      if (t && !loaded.get(t) && disclosed.has(t)) {
         (out.broken ||= []).push(c.key);
         unavailable(c.key, "broken");
         for (const m of via) unavailable(m.key, "connect-broken");

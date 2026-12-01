@@ -1,7 +1,8 @@
 // Connect deletion cleanup PERFORMANCE on the local test MongoDB (doc 25 §19.7, §22). SKIPPED unless JARC_CONNECT_CLEANUP_PERF=1, so
 // it never runs in the suite and never competes with another benchmark on the same instance (run it alone, on an idle machine).
 // 127.0.0.1:27027 only; throwaway databases; never server/.env. Limits come from the implementation's CLEANUP_LIMITS (or the
-// prototype's BOUNDS until it exists): 2,000 links inside the deleting transaction, 500 rows per sweep batch.
+// prototype's BOUNDS until it exists). 2026-12-01: D4 / runCleanups / maxRecordIds are implemented (C3.1-4), so these three are no
+// longer todo; they stay opt-in benchmarks (gate "performance validation", doc 25 §20.7): 2,000 links inside the deleting transaction, 500 rows per sweep batch.
 // Targets (local first, then staging): + ≤ 800 ms p95 for a delete with 2,000 inbound links, + ≤ 20 ms for 0 inbound (one probe),
 // sweep ≥ 1,000 rows/s with the 200 ms pause, ≤ 5,000 IDs held per job.
 const { test, describe, before, after } = require("node:test");
@@ -58,13 +59,13 @@ describe("Connect cleanup performance (local test MongoDB, opt-in)", { concurren
     assert.ok(m.cascade > 0);
   });
 
-  test(`${L.immediate} inbound links in ONE transaction: + ≤ 800 ms p95 (1 read + 1 bulkWrite + 1 deleteMany + 1 appendMany)`, { skip: SKIP, todo: "D4: grouped bulkWrite (the prototype's per-row updateOne loop is expected to miss this)" }, async (t) => {
+  test(`${L.immediate} inbound links in ONE transaction: + ≤ 800 ms p95 (1 read + 1 bulkWrite + 1 deleteMany + 1 appendMany)`, { skip: SKIP }, async (t) => {
     const m = await measure(L.immediate);
     t.diagnostic(`${L.immediate} inbound: ${JSON.stringify(m)}`);
     assert.ok(m.extra <= 800, JSON.stringify(m));
   });
 
-  test("sweep: 20,000 inbound links via a job at ≥ 1,000 rows/s with the configured pause; transactions stay well under 60 s", { skip: SKIP, todo: "C3.1-4: runCleanups" }, async (t) => {
+  test("sweep: 20,000 inbound links via a job at ≥ 1,000 rows/s with the configured pause; transactions stay well under 60 s", { skip: SKIP }, async (t) => {
     const { db, connection } = await world.fresh({ cleanups: true });
     const { host, target } = boards();
     const victim = rec(target);
@@ -81,7 +82,7 @@ describe("Connect cleanup performance (local test MongoDB, opt-in)", { concurren
     assert.equal(await cellsPointingAt(db, [victim._id]), 0);
   });
 
-  test("bounded memory: a records job never holds more than maxRecordIds IDs (bigger bulk deletes split into several jobs)", { skip: SKIP, todo: "C3.1-4: CLEANUP_LIMITS.maxRecordIds" }, async () => {
+  test("bounded memory: a records job never holds more than maxRecordIds IDs (bigger bulk deletes split into several jobs)", { skip: SKIP }, async () => {
     const { db, connection } = await world.fresh({ cleanups: true });
     const { host, target } = boards();
     const ts = Array.from({ length: L.maxRecordIds + 1 }, () => rec(target));

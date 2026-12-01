@@ -1297,6 +1297,9 @@ class BoardModel {
   get relationsReadable(){return Boolean(this.serverBacked&&typeof this.storage?.related==="function");}
   get relationsAvailable(){return this.relationsReadable&&this.features?.connectBoards===true&&this.features?.connectStatus!=="unavailable";}
   // Connect on: record moves between boards go through the server's move route (links kept, ResourceApiAdapter.moveRecords).
+  // JARC_FEATURE_CONNECT_BOARDS on (whatever the link index's readiness): the Connect-on texts (owner decision 2026-12-01: one generic
+  // "Linked board unavailable" for restricted columns, deleted or not); off: the S0-B texts of 197f2d9.
+  get connectOn(){return this.features?.connectBoards===true;}
   get serverMoves(){return this.relationsAvailable&&this.storage?.adapter?.serverMove===true;}
   static RELATED_TTL=30000;
   relatedState(){return (this.relatedStore||={values:new Map(),names:new Map(),access:new Map(),wanted:new Set(),pending:new Set(),timer:null});}

@@ -102,10 +102,10 @@ describe("Connect deletion: what readers see", () => {
     assert.ok(!out.restricted.includes("client"), "broken is not 'restricted' (no oracle: same answer for every reader)");
   });
 
-  test("C3.0-a: broken is the same for every reader (role_based / I1 non-member / shared), its Mirrors are connect-broken, not locked", async () => {
+  test("C3.0-a: broken for every reader AUTHORIZED for the deleted board's former context (whatever else they see), its Mirrors are connect-broken, not locked", async () => {
     for (const visible of [() => true, (b) => b.name !== "Clients", (b) => b.name === "Orders"]) {
       const w = world();
-      const out = await related([w.h]).resolve(fakeCtx([w.host], { visible }), w.host, [hex(w.h._id)]);
+      const out = await related([w.h]).resolve(fakeCtx([w.host], { visible, former: () => true }), w.host, [hex(w.h._id)]);
       assert.deepEqual(out.broken, ["client"]);
       assert.deepEqual(out.restricted, []);
       for (const m of ["clientCount", "clientNames", "total"]) assert.equal(out.unavailableReasons[m], "connect-broken");
@@ -151,7 +151,7 @@ describe("Connect deletion: what readers see", () => {
     const [out] = await RG.activityOut(ctx, [cascadeEntry(w, [hex(w.live._id), hex(w.deletedId)], [hex(w.live._id)])]);
     assert.deepEqual(out.changes, [{ field: "values.client", from: null, to: null, restricted: true }]);
     assert.doesNotMatch(JSON.stringify(out), new RegExp(`${hex(w.live._id)}|${hex(w.deletedId)}`));
-    assert.equal(out.summary, "Linked record deleted", "fixed text: no record names");
+    assert.equal(out.summary, "Linked records removed", "owner decision 2026-12-01: a reader without the board gets the generic fixed text (no record names, no deleted/moved/board distinction)");
   });
 
   test("cascade activity for a reader WITH the target board: IDs only (no names, no cell values of the deleted record)", async () => {
@@ -165,6 +165,10 @@ describe("Connect deletion: what readers see", () => {
     const w = world();
     const goneBoard = await RG.activityOut(fakeCtx([w.host]), [cascadeEntry(w, [hex(w.deletedId)], [], "Linked board deleted")]);
     assert.equal(goneBoard[0].changes[0].restricted, true);
+    assert.equal(goneBoard[0].summary, "Linked board deleted", "authorized for the deleted board's former context: the specific text");
+    const unauthorized = await RG.activityOut(fakeCtx([w.host], { former: () => false }), [cascadeEntry(w, [hex(w.deletedId)], [], "Linked board deleted")]);
+    assert.equal(unauthorized[0].summary, "Linked records removed", "owner decision 2026-12-01: anyone else gets the generic text");
+    assert.deepEqual(unauthorized[0].changes, goneBoard[0].changes);
     const retiredHost = { ...w.host, columns: w.host.columns.filter((c) => c.key === "serial"), retiredColumns: [{ key: "client", type: "connect", at: new Date() }] };
     const retired = await RG.activityOut(fakeCtx([retiredHost, w.target]), [cascadeEntry(w, [hex(w.deletedId)], [])]);
     assert.equal(retired[0].changes[0].restricted, true);

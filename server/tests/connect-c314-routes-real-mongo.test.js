@@ -136,4 +136,21 @@ describe("C3.0-a broken + C3.1-4 move through the app: on vs off", { concurrency
     const unknown = await as(on, people.owner, "POST", `/api/v1/boards/${w.H.id}/records/move`, { targetBoardId: w.D.id, records: [{ id: w.hs[1].id, expectedVersion: w.hs[1].version }], extra: 1 });
     assert.equal(unknown.status, 400, "unknown body fields are refused");
   });
+
+  test("owner decision 2026-12-01: the tombstone read (ActivityRepository.deletedBoards) on real MongoDB — board.deleted entries only, newest first, bounded", async () => {
+    const { ActivityRepository } = require("../src/repositories/mongo/activity-repository");
+    const repo = new ActivityRepository(db());
+    const gone = new ObjectId(), other = new ObjectId(), ws1 = new ObjectId(), ws2 = new ObjectId();
+    await db().collection("activities").insertMany([
+      { boardId: gone, workspaceId: ws1, action: "board.deleted", entityType: "board", createdAt: new Date(Date.now() - 60000) },
+      { boardId: gone, workspaceId: ws2, action: "board.deleted", entityType: "board", createdAt: new Date() },
+      { boardId: gone, workspaceId: ws1, action: "board.updated", entityType: "board", createdAt: new Date() },
+      { boardId: other, workspaceId: ws1, action: "board.created", entityType: "board", createdAt: new Date() }
+    ]);
+    const rows = await repo.deletedBoards([gone, other]);
+    assert.equal(rows.length, 2);
+    assert.ok(rows.every((r) => String(r.boardId) === String(gone) && !("_id" in r) && !("action" in r)));
+    assert.equal(String(rows[0].workspaceId), String(ws2), "newest first");
+    assert.deepEqual(await repo.deletedBoards([]), []);
+  });
 });
