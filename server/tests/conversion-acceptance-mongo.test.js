@@ -123,8 +123,41 @@ describe("G4 acceptance on the local test MongoDB (production services)", { conc
       }
       for (const r of after.values()) assert.ok(Array.isArray(r.values.kind) || r.values.kind === undefined);
     }
-    assert.ok(starts > 0, "some starts won the race"); assert.ok(stale > 0, "some edits won the race");
+    // Which side wins a timed race depends on the machine (review 34 M7: one run had all 20 rounds end PREVIEW_STALE), so
+    // the 20 rounds above only assert safety. Both orderings are then forced, so this test never passes or fails on timing:
     assert.equal(starts + stale, 20);
+    const records = dl.services.records, realCheck = records.checkPeople.bind(records);
+    // (1) edit first: an edit of the column commits, then the start with the earlier preview → PREVIEW_STALE, no job.
+    {
+      const b = await newBoard(10), [r] = await rows(b), p = await previewOf(svc, b);
+      await records.update(r._id, { expectedVersion: r.version, values: { kind: "b" } }, actor);
+      await assert.rejects(startOf(svc, b, p.previewToken), (e) => e.code === "PREVIEW_STALE");
+      assert.equal(await db.collection(CC.jobs).countDocuments({ boardId: b._id }), 0);
+      stale += 1;
+    }
+    // (2) lock first, with an edit IN FLIGHT: the edit read the board before the lock (validated unlocked), the start then
+    // sets the lock, and the edit commits after it — refused by the O9 counter condition in its own transaction (there is no
+    // time fence any more, review 34 I1). The conversion then finishes with no edit lost.
+    {
+      const b = await newBoard(10), [r] = await rows(b), p = await previewOf(svc, b);
+      let release, reached;
+      const atGate = new Promise((res) => { reached = res; }), gate = new Promise((res) => { release = res; });
+      records.checkPeople = async (...args) => { reached(); await gate; return realCheck(...args); };
+      let inFlight;
+      try {
+        inFlight = records.update(r._id, { expectedVersion: r.version, values: { kind: "c" } }, actor).then(() => ({ ok: true }), (e) => ({ ok: false, code: e.code }));
+        await atGate;
+        records.checkPeople = realCheck;
+        const started = await startOf(svc, b, p.previewToken);
+        release();
+        assert.deepEqual(await inFlight, { ok: false, code: "COLUMN_CONVERTING" }, "validated before the lock, committed after it: refused");
+        const end = await runToEnd(svc, started.id);
+        assert.equal(end.state, "done");
+        assert.deepEqual((await rows(b))[0].values.kind, [r.values.kind], "the refused edit wrote nothing; the cell was converted");
+        starts += 1;
+      } finally { records.checkPeople = realCheck; release?.(); }
+    }
+    assert.ok(starts > 0, "a start won (forced above)"); assert.ok(stale > 0, "an edit won (forced above)");
   });
 
   test("STEP 4: concurrent starts on two different columns of one board → exactly one active job (10 rounds)", async () => {
