@@ -142,6 +142,90 @@ describe("Sign-in", () => {
   });
 });
 
+describe("Opened from OneJarc (?sso=1)", () => {
+  const where = (p) => `${p.location.pathname}${p.location.search}${p.location.hash}`;
+  const lastLogin = (p) => p.msal.calls().filter((c) => c.call === "loginRedirect").at(-1);
+
+  test("no session: sign-in starts by itself, without the account picker; the parameters leave the address bar", async () => {
+    const p = page(browser(), "/?storage=resource&sso=1&login_hint=ana%40jarc.example");
+    const out = await p.prepare();
+    same([out.state, out.autoSignIn], ["signed-out", { loginHint: "ana@jarc.example" }]);
+    assert.equal(where(p), "/?storage=resource");
+    loginAs(p, "ana");
+    await out.entra.signIn({ auto: true, ...out.autoSignIn });
+    const login = lastLogin(p);
+    same([login.scopes, login.prompt, login.loginHint, login.hasNonce], [["openid", "profile", "email"], undefined, "ana@jarc.example", true]);
+    assert.equal(p.window.sessionStorage.getItem("jarc-auth-return"), "/?storage=resource", "the return address never brings ?sso back");
+  });
+
+  test("the round trip ends signed in, and the next open from OneJarc in the same tab may start again", async () => {
+    const b = browser();
+    const first = page(b, "/?storage=resource&sso=1");
+    const out = await first.prepare();
+    same(out.autoSignIn, {}, "no hint: Microsoft uses the account it already knows");
+    loginAs(first, "ana");
+    await out.entra.signIn({ auto: true, ...out.autoSignIn });
+    const back = page(b, first.navigations[0]);
+    const result = await back.prepare();
+    assert.equal(result.state, "signed-in");
+    assert.equal(where(back), "/?storage=resource");
+    assert.equal(b.session.getItem("jarc-auth-auto-tried"), null);
+  });
+
+  test("ONE attempt per tab: after a cancelled or failed Microsoft sign-in, ?sso=1 shows the normal sign-in page", async () => {
+    const b = browser();
+    const first = page(b, "/?storage=resource&sso=1");
+    const out = await first.prepare();
+    loginAs(first, "ana");
+    first.msal.setFailure("error");
+    await out.entra.signIn({ auto: true });
+    const back = page(b, first.navigations[0]);
+    assert.equal((await back.prepare()).state, "error");
+    back.msal.setFailure("none");
+    const again = page(b, "/?storage=resource&sso=1");
+    const second = await again.prepare();
+    same([second.state, second.autoSignIn], ["signed-out", undefined]);
+    assert.equal(where(again), "/?storage=resource");
+  });
+
+  test("a valid session: no Microsoft at all, the parameters are still removed", async () => {
+    const { b } = await signedIn("ana");
+    const p = page(b, "/?storage=resource&sso=1&login_hint=ana%40jarc.example");
+    const out = await p.prepare();
+    same([out.state, out.autoSignIn], ["signed-in", undefined]);
+    assert.equal(where(p), "/?storage=resource");
+    assert.equal(p.navigations.length, 0);
+  });
+
+  test("only ?sso=1 starts sign-in; a bad login_hint is dropped, never passed to Microsoft", async () => {
+    for (const url of ["/?storage=resource&sso=0", "/?storage=resource&sso=true", "/?storage=resource&login_hint=ana%40jarc.example"]) {
+      const p = page(browser(), url);
+      const out = await p.prepare();
+      assert.equal(out.autoSignIn, undefined, url);
+      assert.equal(where(p), "/?storage=resource", url);
+    }
+    const p = page(browser(), "/?storage=resource&sso=1&login_hint=not%20an%20email");
+    same((await p.prepare()).autoSignIn, {});
+  });
+
+  test("SIGN-OUT: coming back from Microsoft sign-out never signs in again by itself", async () => {
+    const { b, back } = await signedIn("ana");
+    const out = await back.prepare();
+    await out.entra.signOut();
+    const returned = page(b, "/");
+    const after = await returned.prepare();
+    same([after.state, after.autoSignIn], ["signed-out", undefined]);
+  });
+
+  test("the \"Sign in with Microsoft\" button still offers the account picker", async () => {
+    const p = page(browser(), "/?storage=resource&sso=1");
+    const out = await p.prepare();
+    loginAs(p, "ana");
+    await out.entra.signIn();
+    same([lastLogin(p).prompt, lastLogin(p).loginHint], ["select_account", undefined]);
+  });
+});
+
 describe("Requests, errors and sessions", () => {
   test("the CSRF token is never sent to another origin", async () => {
     const { back } = await signedIn("ana");

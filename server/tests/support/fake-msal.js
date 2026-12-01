@@ -31,7 +31,7 @@
     }
     async loginRedirect(request) {
       const person = read("fake-msal-next-login", null);
-      log({ call: "loginRedirect", scopes: request.scopes, prompt: request.prompt, hasNonce: typeof request.nonce === "string" && request.nonce.length >= 32 });
+      log({ call: "loginRedirect", scopes: request.scopes, prompt: request.prompt, loginHint: request.loginHint, hasNonce: typeof request.nonce === "string" && request.nonce.length >= 32 });
       if (person) write("fake-msal-pending", { person, nonce: request.nonce });
       window.location.assign(`${this.config.auth.redirectUri}#code=fake-code&state=fake-state`);
     }
