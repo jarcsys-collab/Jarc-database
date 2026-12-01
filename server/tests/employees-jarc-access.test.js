@@ -102,10 +102,32 @@ describe("matching (contract §2)", () => {
   test("registered vs not registered; another tenant and a duplicate object ID never match", async () => {
     const w = await world();
     assert.equal((await w.rowOf(0)).jarcAccount, "Registered");
-    for (const i of [2, 3, 7, 8, 9]) {
+    for (const i of [2, 7, 8, 9]) {
       const v = await w.rowOf(i);
       assert.deepEqual([v.jarcAccount, v.jarcStatus, v.jarcAdmin, v.jarcAccessSource, v.jarcMemberships, v.jarcWorkspaces, v.jarcSignedInNow, v.jarcDisabledWithAccess], ["Not registered", null, null, "None", null, null, false, false], `p${i + 1}`);
     }
+    // Owner decision B (review 55 §2): the duplicate object ID (p4) never matches, and is Unknown, not "Not registered".
+    const p4 = await w.rowOf(3);
+    assert.deepEqual([p4.jarcAccount, p4.jarcStatus, p4.jarcAdmin, p4.jarcAccessSource, p4.jarcMemberships, p4.jarcWorkspaces, p4.jarcSignedInNow, p4.jarcDisabledWithAccess], ["JARC account match is ambiguous or incomplete", null, null, "Unknown", null, null, null, false], "p4 (enabled in Entra: not 'disabled with access')");
+    const d4 = await w.detailOf(3);
+    assert.deepEqual([d4.account.matchUnknown, d4.account.registered, d4.account.entraDisabledWithAccess], [true, null, false]);
+    assert.ok(d4.notes.some((n) => /can't tell which JARC account belongs to this person/.test(n)));
+    assert.ok(!d4.notes.some((n) => /never signed in/.test(n)));
+  });
+
+  test("decision B: an ambiguous match disabled in Entra, and any unmatched record while the users read is capped, are Unknown (never 'No')", async () => {
+    const amb = await world();
+    // A second JARC user with p6's object ID (p6 is disabled in Entra): ambiguous.
+    amb.data.users.push({ ...amb.data.users.find((u) => u.entraObjectId === amb.people[5].user_id.toLowerCase()), _id: new ObjectId() });
+    const p6 = await amb.rowOf(5);
+    assert.deepEqual([p6.jarcAccount, p6.jarcDisabledWithAccess], ["JARC account match is ambiguous or incomplete", null]);
+    assert.equal((await amb.detailOf(5)).account.entraDisabledWithAccess, null);
+    const capped = await world();
+    for (let i = 0; i < 5000; i += 1) capped.data.users.push({ _id: new ObjectId(), source: "entra", tenantId: TENANT, entraObjectId: `00000000-0000-4000-8000-${String(i).padStart(12, "0")}`, status: "active", createdAt: new Date() });
+    const unmatched = await capped.rowOf(7);
+    assert.equal(unmatched.jarcAccount, "JARC account match is ambiguous or incomplete", "users read capped: matching is incomplete");
+    assert.equal((await capped.rowOf(0)).jarcAccount, "Registered", "a match found is still a match");
+    const w = await world(); // the original test's remaining checks below use an unmodified world
     const summary = w.index.joined(w.snap, await w.index.current()).summary;
     // Registered: p1, p2, p5, p6, p7. Without a match: the other-tenant user, both duplicates and the orphan (the dev user isn't Entra).
     assert.deepEqual(summary, { registered: 5, notRegistered: 7, disabledWithAccess: 1, ambiguous: 1, jarcAccountsWithoutDirectoryMatch: 4, truncated: false });
@@ -353,7 +375,7 @@ describe("the P2 fields in the service", () => {
     const values = await w.service.values("all", { field: "jarcWorkspaces" }, ADMIN, w.index);
     assert.deepEqual(values.values, [{ value: null, count: 9, blank: true }, { value: "Alpha WS", count: 2 }, { value: "Beta WS", count: 1 }, { value: "Gamma WS", count: 1 }], "each element counted");
     const src = await w.service.values("all", { field: "jarcAccessSource" }, ADMIN, w.index);
-    assert.deepEqual(src.values.map((x) => [x.value, x.count]), [["JARC administrator", 1], ["Membership", 2], ["None", 9]]);
+    assert.deepEqual(src.values.map((x) => [x.value, x.count]), [["JARC administrator", 1], ["Membership", 2], ["None", 8], ["Unknown", 1]], "decision B: the ambiguous p4 is Unknown");
     const status = await w.service.status({}, ADMIN, w.index);
     assert.deepEqual(Object.keys(status.jarcAccess).sort(), ["ambiguous", "disabledWithAccess", "generatedAt", "jarcAccountsWithoutDirectoryMatch", "notRegistered", "registered", "stale", "truncated"]);
     // orderBy on a JARC field pages correctly with signed cursors.

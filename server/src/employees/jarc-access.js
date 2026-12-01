@@ -67,7 +67,9 @@ const SOURCE_LABEL = Object.freeze({ system_admin: "JARC administrator", members
 // jarcDisabledWithAccess null). Worded the same for everyone it applies to, whether or not hidden access exists.
 const SOURCE_UNKNOWN = "Unknown (not all workspaces are visible to you)";
 // Review 55 R-4: the same for an unrestricted viewer when no workspace access is left but the account is still usable somewhere.
-const ACCESS_UNKNOWN_NOTE_ALL_VISIBLE = "This Microsoft account is disabled and the JARC account is not suspended or revoked. The person has no JARC workspace access, but an open JARC session, Fabric Data API keys or Fabric Data reader access may still work, so this page can't confirm that no JARC access is left. Suspend or Revoke on the Manage access tab ends all of it.";
+const MATCH_UNKNOWN = "JARC account match is ambiguous or incomplete";
+const MATCH_UNKNOWN_NOTE = "JARC can't tell which JARC account belongs to this person (the match is ambiguous, or JARC holds more accounts than this view reads), so it can't confirm whether they have JARC access. A JARC administrator can check it.";
+const ACCESS_UNKNOWN_NOTE_ALL_VISIBLE ="This Microsoft account is disabled and the JARC account is not suspended or revoked. The person has no JARC workspace access, but an open JARC session, Fabric Data API keys or Fabric Data reader access may still work, so this page can't confirm that no JARC access is left. Suspend or Revoke on the Manage access tab ends all of it.";
 const ACCESS_UNKNOWN_NOTE ="This Microsoft account is disabled and the JARC account is still active. Not every JARC workspace is visible to you, so this page can't confirm that the person has no JARC access left. Suspend or Revoke on the Manage access tab ends all of it; a JARC administrator can check it.";
 const ADMIN_LABEL =Object.freeze({ yes: "Yes", no: "No", unknown: "Unknown (not signed in)" });
 // users.status → the shown status (P3 contract §5): any value not listed is "disabled" ("Disabled in JARC").
@@ -183,7 +185,9 @@ class JarcAccessIndex {
     const capped = Object.freeze({ users: users.length >= READ_CAP, memberships: memberships.length >= READ_CAP, boards: boards.length >= READ_CAP, sessions: sessions.length >= READ_CAP, workspaces: workspaces.length >= WORKSPACE_CAP });
     const truncated = Object.values(capped).some(Boolean);
     this.logger.info?.(`[employees] JARC access index: ${byOid.size} matchable accounts, ${ambiguous.size} ambiguous${truncated ? "; a read reached its cap (truncated)" : ""}`);
-    return { generatedAt, policy, workspaceById, boardsByWorkspace, byOid: evaluated, ambiguous: ambiguous.size, entraUsers, truncated, capped, joined: new WeakMap() };
+    // ambiguousOids (internal, never serialised): object IDs matched by two or more JARC users (review 55 §2 / owner decision B:
+    // their answers are Unknown, never "Not registered" / "No").
+    return { generatedAt, policy, workspaceById, boardsByWorkspace, byOid: evaluated, ambiguous: ambiguous.size, ambiguousOids: ambiguous, entraUsers, truncated, capped, joined: new WeakMap() };
   }
 
   // One JARC user's effective access (never holds the user's _id or object ID).
@@ -288,7 +292,7 @@ class JarcAccessIndex {
     let registered = 0, disabledWithAccess = 0, disabledAccessUnknown = 0;
     for (const r of snap.records) {
       const e = this.visibleEntry(state.byOid.get(snap.oidById.get(r.id)) || null, hidden);
-      const values = Object.freeze({ ...r.values, ...this.valuesOf(e, r.values.accountEnabled, hidden) });
+      const values = Object.freeze({ ...r.values, ...this.valuesOf(e, r.values.accountEnabled, hidden, !e && this.matchUnknown(state, snap.oidById.get(r.id))) });
       if (e) registered += 1;
       if (values.jarcDisabledWithAccess === true) disabledWithAccess += 1;
       else if (values.jarcDisabledWithAccess === null) disabledAccessUnknown += 1;
@@ -304,7 +308,11 @@ class JarcAccessIndex {
 
   // The P2 directory fields (fields.js JARC_FIELDS) for one account.
   // hidden (forViewer): a usable person with no access the viewer can see has an UNKNOWN access source, not "None".
-  valuesOf(e, accountEnabled, hidden = null) {
+  // Owner decision B (review 55 §2): a record WITHOUT an entry because its match is ambiguous (two JARC users with that object ID)
+  // or incomplete (the users read hit its cap) is not "Not registered", and never "No": Unknown.
+  matchUnknown(state, oid) { return Boolean(state.capped?.users || (oid && state.ambiguousOids?.has?.(String(oid).toLowerCase()))); }
+  valuesOf(e, accountEnabled, hidden = null, unknownMatch = false) {
+    if (!e && unknownMatch) return { jarcAccount: MATCH_UNKNOWN, jarcStatus: null, jarcAdmin: null, jarcAccessSource: "Unknown", jarcWorkspaceRole: null, jarcMemberships: null, jarcWorkspaces: null, jarcDisabledWithAccess: accountEnabled === false ? null : false, jarcSignedInNow: null, jarcRegistered: null, jarcLastSignIn: null };
     if (!e) return { jarcAccount: "Not registered", jarcStatus: null, jarcAdmin: null, jarcAccessSource: "None", jarcWorkspaceRole: null, jarcMemberships: null, jarcWorkspaces: null, jarcDisabledWithAccess: false, jarcSignedInNow: false, jarcRegistered: null, jarcLastSignIn: null };
     return {
       jarcAccount: e.provisioned ? "Provisioned (not signed in yet)" : "Registered", jarcStatus: STATUS_LABEL[e.status], jarcAdmin: ADMIN_LABEL[e.jarcAdmin],
@@ -341,10 +349,12 @@ class JarcAccessIndex {
     const oid = snap.oidById.get(record.id);
     const e = this.visibleEntry(state.byOid.get(oid) || null, hidden);
     const accountEnabled = record.values.accountEnabled;
-    const entraDisabledWithAccess = this.disabledWithAccess(e, accountEnabled, hidden);
+    const unknownMatch = !e && this.matchUnknown(state, oid);
+    const entraDisabledWithAccess = unknownMatch ? (accountEnabled === false ? null : false) : this.disabledWithAccess(e, accountEnabled, hidden);
     const notes = [];
     const account = {
-      registered: Boolean(e), status: e ? e.status : null, ...(e && e.provisioned ? { provisioned: true } : {}), registeredAt: e ? isoOf(e.registeredAt) : null, lastSignInAt: e ? isoOf(e.lastSignInAt) : null,
+      ...(unknownMatch ? { matchUnknown: true } : {}),
+      registered: unknownMatch ? null : Boolean(e), status: e ? e.status : null, ...(e && e.provisioned ? { provisioned: true } : {}), registeredAt: e ? isoOf(e.registeredAt) : null, lastSignInAt: e ? isoOf(e.lastSignInAt) : null,
       lastSignInPrecisionMinutes: LAST_SIGN_IN_PRECISION_MINUTES, signedInNow: e ? e.signedInNow : false, lastSeenAt: e ? isoOf(e.lastSeenAt) : null,
       jarcAdmin: e ? e.jarcAdmin : null,
       accountRole: e && e.account ? { status: e.account.legacy ? "legacy" : e.account.status, role: e.account.role } : null,
@@ -361,7 +371,8 @@ class JarcAccessIndex {
       for (const b of list) if (items.length < BOARD_ITEMS_MAX) items.push({ name: b.name, workspace: w.name, publicId: b.publicId, archived: b.archived, readOnly: b.readOnly, effectiveRole: w.effectiveRole, source: w.source });
     }
     // Notes: plain-language caveats.
-    if (!e) {
+    if (unknownMatch) notes.push(MATCH_UNKNOWN_NOTE);
+    else if (!e) {
       notes.push("This person has never signed in to JARC, so they have no JARC access. An enabled Microsoft account alone grants nothing.");
       if (state.policy.shared) notes.push("Shared access is on: if Microsoft lets this person sign in to JARC, their first sign-in immediately makes them a Workspace admin in every workspace.");
     } else {

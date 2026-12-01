@@ -89,7 +89,9 @@ class EmployeeAccess {
       parts.push(`<div class="fx-status fx-status--warn emp-p__banner emp-a__stale" role="status"><span class="fx-status__msg">The JARC access details may be out of date: the latest check failed.${t ? ` What you see was checked ${t}.` : ""}</span></div>`);
     }
     if (acc.registered !== true) {
-      parts.push(`<div class="emp-a__empty" role="status"><strong class="emp-a__empty-title">${EmployeeAccess.NOT_REGISTERED}</strong><span class="emp-a__empty-text">JARC access starts at the first JARC sign-in. An enabled Microsoft Entra account doesn't give JARC access by itself.</span></div>`);
+      // Owner decision B: an ambiguous or incomplete match is Unknown, never "No JARC account".
+      if (acc.matchUnknown === true) parts.push(`<div class="emp-a__empty" role="status"><strong class="emp-a__empty-title">JARC account match is ambiguous or incomplete</strong><span class="emp-a__empty-text">JARC can't tell which JARC account belongs to this person, so it can't confirm whether they have JARC access. Review it with a JARC administrator.</span></div>`);
+      else parts.push(`<div class="emp-a__empty" role="status"><strong class="emp-a__empty-title">${EmployeeAccess.NOT_REGISTERED}</strong><span class="emp-a__empty-text">JARC access starts at the first JARC sign-in. An enabled Microsoft Entra account doesn't give JARC access by itself.</span></div>`);
       parts.push(`<div class="emp-p__sections emp-a__sections">${EmployeeAccess.section(ds, "policy", "How JARC access works", EmployeeAccess.policyHtml(explorer, policy, d.notes))}</div>`);
       parts.push(EmployeeAccess.footerHtml(explorer, d));
       return `<div class="emp-access" data-registered="false">${parts.join("")}</div>`;
