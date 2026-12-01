@@ -155,6 +155,14 @@ describe("release preflight: the commit check ignores comments and strings; comm
     assert.equal(gen({ check: (s) => s.replace(/async function assertMembersOnlyEnforced\(/, "/* async function assertMembersOnlyEnforced( */ async function unused(") }), 0, "assertion definition commented out");
   });
 
+  test("MO1 includes workspace metadata privacy: without the central filter or its self-check the build is below the boundary", () => {
+    assert.equal(gen({ access: (s) => s.replace("async hiddenWorkspaceIds(", "async unusedHidden(") }), 0, "no central filter");
+    assert.equal(gen({ check: (s) => s.split('"METADATA_OPEN"').join('/* "METADATA_OPEN" */ "X"') }), 0, "self-check 4 removed");
+    assert.equal(gen({ check: (s) => s.split('"METADATA_MEMBER_HIDDEN"').join("'unused'") }), 0, "self-check 4 incomplete");
+    // The undeployed a58c429 (members-only without metadata privacy) must never pass as MO1.
+    assert.equal(commitGeneration("a58c429", { git }), 0);
+  });
+
   test("stripComments keeps code, strings and regular expressions, and blanks only what it should", () => {
     const src = String.raw`const a = "x // y"; // gone` + "\n" + String.raw`const r = /\/\*[/]*/g; /* gone */ const b = ` + "`t`;";
     const out = stripComments(src);

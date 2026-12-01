@@ -81,7 +81,9 @@ function stripComments(src, { blankStrings = false } = {}) {
 //   access.js                declares const MEMBERS_ONLY_ENFORCEMENT = "MO<n>" (the release marker) AND exports it;
 //   members-only-check.js    imports the marker from ./access, defines membersOnlySelfCheck and assertMembersOnlyEnforced and
 //                            exports both;
-//   server.js                imports assertMembersOnlyEnforced from ./auth/members-only-check and awaits it with (app, config).
+//   server.js                imports assertMembersOnlyEnforced from ./auth/members-only-check and awaits it with (app, config);
+//   metadata privacy         access.js defines async hiddenWorkspaceIds( and the self-check uses "METADATA_OPEN" and
+//                            "METADATA_MEMBER_HIDDEN" in code (comments stripped).
 // The calls and definitions are matched with string contents blanked, so text inside a string doesn't count either.
 // boundaryCommit (release-boundary.json, once MO1's commit is recorded): the commit must also contain it
 // (git merge-base --is-ancestor); otherwise, or when git can't tell, generation 0.
@@ -92,7 +94,10 @@ function commitGeneration(commit, { git = defaultGit, boundaryCommit = null } = 
   const files = ["server/src/auth/access.js", "server/src/auth/members-only-check.js", "server/src/server.js"].map(show);
   if (files.some((f) => typeof f !== "string")) return 0;
   const [access, check, server] = files.map((f) => stripComments(f));
-  const [, checkCode, serverCode] = files.map((f) => stripComments(f, { blankStrings: true }));
+  const [accessCode, checkCode, serverCode] = files.map((f) => stripComments(f, { blankStrings: true }));
+  // MO1 includes workspace metadata privacy (owner decision 2026-12-01, EM plan 53 §12.6): the central filter is defined in
+  // Access and the start-up self-check proves it (check 4). The undeployed a58c429 enforces members-only without it: generation 0.
+  if (!/\basync\s+hiddenWorkspaceIds\s*\(/.test(accessCode) || !/"METADATA_OPEN"/.test(check) || !/"METADATA_MEMBER_HIDDEN"/.test(check)) return 0;
   const exportsOf = (code) => { const m = /module\.exports\s*=\s*\{([^}]*)\}/.exec(code); return m ? m[1].split(",").map((x) => x.trim().split(":")[0].trim()) : []; };
   const m = /(?:^|[\s;])const\s+MEMBERS_ONLY_ENFORCEMENT\s*=\s*"(MO[1-9]\d{0,3})"\s*;/.exec(access);
   if (!m || !exportsOf(access).includes("MEMBERS_ONLY_ENFORCEMENT")) return 0;
