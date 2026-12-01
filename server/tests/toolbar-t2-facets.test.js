@@ -235,6 +235,23 @@ describe("T2 facets API (fake MongoDB)", () => {
     } finally { repo.facets = original; }
   });
 
+  test("review 12b-2: the column-by-column retry shares the request's 8 s budget (it never starts a new one)", async () => {
+    const repo = w.app.dataLayer.repos.records, original = repo.facets, budgets = [];
+    repo.facets = async (boardId, pipeline, opts) => {
+      budgets.push(opts.maxTimeMS);
+      if (budgets.length === 1) { await new Promise((r) => setTimeout(r, 700)); throw Object.assign(new Error("BSONObjectTooLarge"), { code: 10334, codeName: "BSONObjectTooLarge" }); }
+      return original.call(repo, boardId, pipeline, opts);
+    };
+    try {
+      const r = await w.facets(w.people.owner, { keys: "state,kind,qty", filter: { op: "and", rules: [{ key: "serial", cmp: "contains", values: ["Job 3"] }] } });
+      assert.equal(r.status, 200);
+      assert.equal(budgets[0], 8000);
+      assert.equal(budgets.length, 4, "one whole attempt, then 3 columns");
+      assert.ok(budgets.slice(1).every((ms) => ms <= 8000 - 700), `each retry gets only what is left: ${budgets.join(", ")}`);
+      assert.ok(budgets.slice(1).every((ms, i, a) => i === 0 || ms <= a[i - 1]), "never more than the previous one");
+    } finally { repo.facets = original; }
+  });
+
   test("I2: values longer than 500 characters come back as their first 500 with truncated: true, one count per distinct value", async () => {
     const P = w.people;
     const big = (await w.as(P.owner, "POST", `/api/v1/workspaces/${w.ws.id}/boards`, { name: "Long notes", columns: [{ key: "serial", label: "Item", type: "text", required: true }, { key: "memo", label: "Memo", type: "text" }] })).body.board;

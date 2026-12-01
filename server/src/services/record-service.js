@@ -126,7 +126,9 @@ class RecordService {
     if (cached) return cached; // the answer never says it was cached: that would tell that someone with the same rights asked
     const searchParts = (await this.filterParts(board, { filter: null, also: null, q, archived }, reading)).slice(1);
     const run = (cols, maxTimeMS) => this.repos.records.facets(board._id, recordFacets.facetPipeline(board, cols, { filter, also, searchParts, archived }, { ctx, search, limit }), { maxTimeMS });
+    // One budget for the whole request (review 12b-2): the first attempt and any column-by-column retry share FACET_TIME_MS.
     let doc, failed = [];
+    const started = Date.now();
     try { doc = await run(columns, FACET_TIME_MS); }
     catch (error) {
       // A time-out is the whole request's (asking again column by column would only cost more). Any other database error (for
@@ -134,7 +136,7 @@ class RecordService {
       // budget: a column that still fails is marked failed, and the others keep their counts (review 12 I2).
       if (isTimeout(error) || columns.length === 1 || !isDatabaseError(error)) throw facetError(error);
       this.logger?.warn?.("[facets] retrying column by column", { code: error.code ?? null, codeName: error.codeName ?? null, columns: columns.length });
-      const started = Date.now(); doc = {};
+      doc = {};
       for (const column of columns) {
         const left = FACET_TIME_MS - (Date.now() - started);
         if (left < 250) { failed.push(column.key); continue; }
