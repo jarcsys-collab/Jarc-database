@@ -264,7 +264,18 @@ function resourceRoutes({ services, access, features = { personalViews: true, co
       allowOnly(req.query, ["dryRun"], "the query");
       const key = columnKey(req);
       if (!board.columns.some((c) => c.key === key)) throw new ApiError(404, "NOT_FOUND", "This column doesn't exist on the board.");
-      return send(res, 202, { conversion: await engine.start(req.adminFreshUntil !== undefined ? Object.freeze({ ...req.actor, adminFreshUntil: req.adminFreshUntil }) : req.actor, board, key, req.body) });
+      try {
+        return send(res, 202, { conversion: await engine.start(req.adminFreshUntil !== undefined ? Object.freeze({ ...req.actor, adminFreshUntil: req.adminFreshUntil }) : req.actor, board, key, req.body) });
+      } catch (error) {
+        // Review 34 M3: a browser still running pre-engine code sends S0-A's dry-run token here, which the engine can never
+        // accept, so every attempt said "refresh the preview". If the token is exactly S0-A's dry-run token for this column
+        // and target, say what really helps: reload the page (the new code uses the conversion panel). Only after a stale
+        // refusal, so the extra dry run (one column scan, no write) is never on the normal path.
+        if (error?.code !== "PREVIEW_STALE" || typeof req.body?.previewToken !== "string" || typeof req.body?.type !== "string") throw error;
+        const dry = await services.schema.changeType(board._id, key, { expectedVersion: board.version, type: req.body.type, multiple: req.body.multiple === true }, { dryRun: "true" }, req.actor).catch(() => null);
+        if (dry?.previewToken !== req.body.previewToken) throw error;
+        throw new ApiError(409, "RELOAD_REQUIRED", "Column types are now changed with a progress bar that keeps working while you edit. Reload the page, then change the type again.");
+      }
     }
     await schemaResult(res, await services.schema.changeType(board._id, columnKey(req), req.body, req.query, req.actor));
   });

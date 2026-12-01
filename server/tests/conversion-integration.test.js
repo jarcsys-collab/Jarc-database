@@ -352,6 +352,8 @@ describe("conversion routes, write guard and kill switch (development API, fake 
     const before = await app.db.collection("boards").findOne({ _id: new ObjectId(b.id) });
     await app.db.collection("boards").updateOne({ _id: before._id }, { $set: { "columnMeta.kind.lock": { jobId: new ObjectId(), kind: "convert", since: new Date(), to: "text" } } });
     assert.equal((await call("PATCH", `/records/${(await records(b))[0]._id}`, { expectedVersion: 1, values: { kind: "a" } })).status, 409);
+    // Start-up: a new process begins with a fresh rolling sweep (review 34 M4: later runs read one page of boards each).
+    svc.engine.recoverySweep = null;
     const { repaired } = await svc.engine.recover();
     assert.ok(repaired.some((r) => r.boardId === b.id && r.columnKey === "kind"));
     const after = await app.db.collection("boards").findOne({ _id: before._id });
@@ -366,7 +368,13 @@ describe("conversion routes, write guard and kill switch (development API, fake 
     const dry = await call("POST", `/boards/${b.id}/columns/kind/type?dryRun=true`, { expectedVersion: b.version, type: "dropdown", multiple: true });
     assert.equal(dry.status, 200);
     const s0a = await call("POST", `/boards/${b.id}/columns/kind/type`, { expectedVersion: b.version, type: "dropdown", multiple: true, previewToken: dry.body.previewToken });
-    assert.equal(s0a.status, 409, "S0-A's dry-run token is not an engine token"); assert.equal(s0a.body.error.code, "PREVIEW_STALE");
+    // Review 34 M3: that is what a browser still running pre-engine code sends: it now hears "reload the page", not "refresh
+    // the preview" (which it can't do). Nothing started, nothing changed.
+    assert.equal(s0a.status, 409, "S0-A's dry-run token is not an engine token"); assert.equal(s0a.body.error.code, "RELOAD_REQUIRED");
+    assert.match(s0a.body.error.message, /Reload the page/);
+    assert.equal((await board(b.id)).columnMeta?.kind?.lock, undefined);
+    const stale = await call("POST", `/boards/${b.id}/columns/kind/type`, { expectedVersion: b.version, type: "dropdown", multiple: true, previewToken: "0".repeat(32) });
+    assert.equal(stale.body.error.code, "PREVIEW_STALE", "any other unknown token: still a stale preview");
     const engine = await call("POST", `/boards/${b.id}/columns/kind/conversions/preview`, { type: "dropdown", multiple: true });
     const started = await call("POST", `/boards/${b.id}/columns/kind/type`, { expectedVersion: b.version, type: "dropdown", multiple: true, previewToken: engine.body.preview.previewToken });
     assert.equal(started.status, 202, JSON.stringify(started.body)); assert.equal(started.body.conversion.state, "grace");
