@@ -347,3 +347,72 @@ describe("live-auth-fix: access epochs (unit)", () => {
   });
 });
 
+
+// Session ends by itself or by sign-out (owner: the 30 s residual is not accepted). Production intervals (30 s session check).
+describe("live-auth-fix: the stream ends when its session ends (expiry timer, sign-out signal)", () => {
+  let A, B, issuer, admin, ws, board;
+  const clientOf = (app) => new SessionClient(app.url, app.entra.appOrigin);
+  const listen = (app, c) => openStream(`${app.url}/api/v1/events`, { headers: { Cookie: cookieOf(c) } });
+  before(async () => {
+    issuer = await createTokenIssuer();
+    A = await startEntraApp({ issuer, live: MANUAL });
+    B = await startEntraApp({ issuer, live: MANUAL, fake: A.fake });
+    admin = clientOf(A); await admin.signIn(issuer.person("Synthetic End Admin", { admin: true }));
+    ws = (await admin.request("POST", "/api/v1/workspaces", { name: "Synthetic End WS" })).body.workspace;
+    board = (await admin.request("POST", `/api/v1/workspaces/${ws.id}/boards`, { name: "Synthetic End", columns: COLUMNS })).body.board;
+  });
+  after(async () => { for (const x of [A, B]) { x?.app?.locals?.realtime?.closeAll(); await x?.close(); } });
+  const person = async (name) => { const c = clientOf(A); const p = issuer.person(name); await c.signIn(p); const user = await A.db.collection("users").findOne({ entraObjectId: p.oid }); await admin.request("POST", `/api/v1/workspaces/${ws.id}/members`, { userId: user._id.toHexString(), role: "MEMBER" }); return { c, user }; };
+
+  for (const field of ["idleExpiresAt", "expiresAt"]) {
+    test(`${field}: the stream ends AT the stored expiry (not up to 30 s later), with no query before it`, async () => {
+      const { c, user } = await person(`Synthetic End ${field}`);
+      const endsAt = new Date(Date.now() + 1200);
+      await A.db.collection("sessions").updateOne({ userId: user._id }, { $set: { [field]: endsAt } });
+      const s = await listen(B, c); assert.ok(await s.waitFor((m) => m.event === "ready"));
+      assert.equal(await waitEnded(s, 4000), true, "ended");
+      const lateBy = Date.now() - endsAt.getTime();
+      assert.ok(s.messages.some((m) => m.event === "session-ended"));
+      assert.ok(lateBy < 400, `ended ${lateBy} ms after the stored expiry`);
+      console.log(`[live-auth-fix] ${field}: stream ended ${lateBy} ms after the stored expiry`);
+    });
+  }
+
+  test("idle time extended by other requests meanwhile: the stream stays open and re-arms for the new moment", async () => {
+    const { c, user } = await person("Synthetic End Extended");
+    await A.db.collection("sessions").updateOne({ userId: user._id }, { $set: { idleExpiresAt: new Date(Date.now() + 800) } });
+    const s = await listen(B, c); assert.ok(await s.waitFor((m) => m.event === "ready"));
+    await A.db.collection("sessions").updateOne({ userId: user._id }, { $set: { idleExpiresAt: new Date(Date.now() + 60000) } });
+    await sleep(1500);
+    assert.equal(s.ended, false, "still open");
+    await s.close();
+  });
+
+  test("sign-out in another tab, through another instance: the stream ends within about a second, and nothing after it is delivered", async () => {
+    const { c } = await person("Synthetic End Sign-out");
+    const s = await listen(B, c); assert.ok(await s.waitFor((m) => m.event === "ready"));
+    await sleep(1100);
+    const otherTab = new SessionClient(A.url, A.entra.appOrigin); otherTab.cookies = new Map(c.cookies); otherTab.csrf = c.csrf; // the same browser (cookie and CSRF token)
+    assert.equal((await otherTab.request("POST", "/api/v1/auth/sign-out")).status, 200);
+    const t0 = Date.now();
+    const after = (await admin.request("POST", `/api/v1/boards/${board.id}/records`, { values: { serial: "Synthetic after sign-out" } })).body.record;
+    await B.app.locals.realtime.poll(); // the batch reads the epochs first → the session check ends the stream before judging it
+    assert.equal(await waitEnded(s, 3000), true, "ended");
+    assert.ok(s.messages.some((m) => m.event === "session-ended"));
+    assert.ok(!changes(s).some((e) => e.recordId === after.id), "not delivered");
+    console.log(`[live-auth-fix] sign-out on another instance: stream ended after ${Date.now() - t0} ms`);
+  });
+
+  test("a sign-out does not end anyone else's stream", async () => {
+    const { c: stay } = await person("Synthetic End Stays");
+    const { c: leave } = await person("Synthetic End Leaves");
+    const s = await listen(B, stay); assert.ok(await s.waitFor((m) => m.event === "ready"));
+    await leave.request("POST", "/api/v1/auth/sign-out");
+    await sleep(1500);
+    assert.equal(s.ended, false);
+    const rec = (await admin.request("POST", `/api/v1/boards/${board.id}/records`, { values: { serial: "Synthetic still delivered" } })).body.record;
+    await B.app.locals.realtime.poll(); await sleep(60);
+    assert.ok(changes(s).some((e) => e.recordId === rec.id));
+    await s.close();
+  });
+});

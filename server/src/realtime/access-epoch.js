@@ -27,4 +27,14 @@ async function readEpochs(db) {
   return { access: get(ACCESS_EPOCH), account: get(ACCOUNT_EPOCH) };
 }
 
-module.exports = { ACCESS_EPOCH, ACCOUNT_EPOCH, REVOKING_ACTIVITIES, QUIET_AUDIT, bump, readEpochs };
+// A session was deleted by sign-out (or replaced by a new sign-in in the same browser): liveAccountEpoch +1 AFTER the deletion, so
+// every live stream re-checks its session (that one ends with "session-ended"; the others continue). Not a transaction (the
+// deletion is one write); a failed increment is logged by error class only and the sign-out still succeeds: that session's
+// streams then end at their next 30 s session check (the documented residual for this failure only).
+async function sessionEnded(repos, logger = console) {
+  const db = repos?.activities?.db;
+  if (!db) return;
+  try { await bump(db, ACCOUNT_EPOCH); } catch (error) { logger?.error?.(`[live] session end not signalled to live streams: ${error?.name || "Error"}`); }
+}
+
+module.exports = { ACCESS_EPOCH, ACCOUNT_EPOCH, REVOKING_ACTIVITIES, QUIET_AUDIT, bump, readEpochs, sessionEnded };

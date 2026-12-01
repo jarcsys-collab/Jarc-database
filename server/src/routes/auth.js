@@ -22,6 +22,7 @@ const { InvalidTokenError, AuthUnavailableError } = require("../auth/entra-token
 const { readCookie, cookieHeader, clearCookie, csrfTokenFor, originAllowed, randomSecret, adminFreshUntil, adminReauthMs, SESSION_COOKIE, SIGN_IN_COOKIE } = require("../auth/session");
 const { sendError } = require("../middleware/errors");
 const { accountOf, isActiveSuperAdmin } = require("../auth/accounts");
+const { sessionEnded } = require("../realtime/access-epoch");
 
 const SIGN_IN_ATTEMPT_MS = 10 * 60 * 1000;
 const SCOPES = Object.freeze(["openid", "profile", "email"]);
@@ -92,7 +93,7 @@ function signInRoutes({ entra, verify, repos, access, accounts = null, logger = 
     if (account && !account.legacy && account.status === "blocked") return sendError(res, 403, "ACCOUNT_DISABLED", "Your JARC account is blocked. Contact a JARC administrator.");
     // A new session every time (never reuse an earlier cookie's session).
     const previous = readCookie(req, SESSION_COOKIE);
-    if (previous) await repos.sessions.removeBySecret(previous);
+    if (previous) { await repos.sessions.removeBySecret(previous); await sessionEnded(repos, logger); } // live-auth-fix: its streams end
     const sessionSecret = randomSecret();
     const session = await repos.sessions.create({ sessionSecret, userId: user._id, tenantId: identity.tenantId, objectId: identity.objectId, isSystemAdmin: identity.isSystemAdmin, now, idleMs, maxMs: sessionLifetimeMs });
     await accounts?.onSignIn(user, created, now);
@@ -110,7 +111,7 @@ function signInRoutes({ entra, verify, repos, access, accounts = null, logger = 
 }
 
 // Mounted after session authentication.
-function sessionRoutes({ repos, access, accounts = null }) {
+function sessionRoutes({ repos, access, accounts = null, logger = console }) {
   const router = express.Router();
   router.get("/auth/session", async (req, res) => {
     allowOnly(req.query, [], "the query");
@@ -120,6 +121,7 @@ function sessionRoutes({ repos, access, accounts = null }) {
   router.post("/auth/sign-out", async (req, res) => {
     allowOnly(req.query, [], "the query");
     await repos.sessions.remove(req.actor.sessionId);
+    await sessionEnded(repos, logger); // live-auth-fix: live streams of this session (any tab, any instance) end now
     res.append("Set-Cookie", clearCookie(SESSION_COOKIE));
     res.set("Cache-Control", "no-store").json({ signedOut: true });
   });

@@ -109,11 +109,13 @@ function eventRoutes({ stream, access, repos, sessionCheck = null, timings = {},
     const write = (text) => { if (!closed) res.write(text); };
     const send = (event, data, id) => write(`${id ? `id: ${id}\n` : ""}event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
     const timers = [];
+    let expiryTimer = null; // the session's own expiry (scheduleExpiry below)
     const close = (reason) => {
       if (closed) return;
       if (reason === "session") send("session-ended", { reason: "Your session has ended. Sign in again." });
       closed = true;
       timers.forEach(clearInterval);
+      clearTimeout(expiryTimer);
       if (recheck) { const set = checksByUser.get(userKey); set?.delete(recheck); if (set && !set.size) checksByUser.delete(userKey); }
       unsubscribe?.();
       connections.delete(connection);
@@ -187,6 +189,15 @@ function eventRoutes({ stream, access, repos, sessionCheck = null, timings = {},
 
     req.on("close", () => close("client"));
     write(`retry: 3000\n\n`);
+    // Expiry timer (live-auth-fix, session ends by itself): the session check runs AT the moment the session's absolute or idle
+    // expiry is due (known from the sign-in check of this request, then from each session check), not up to 30 s later. No query
+    // until then; if other requests extended the idle time meanwhile, the check simply schedules the new moment.
+    const scheduleExpiry = () => {
+      clearTimeout(expiryTimer); expiryTimer = null;
+      const at = req.sessionEndsAt instanceof Date ? req.sessionEndsAt.getTime() : NaN;
+      if (closed || !checkNow || !Number.isFinite(at)) return;
+      expiryTimer = setTimeout(() => checkNow(), Math.min(Math.max(0, at - Date.now()) + 5, 2147483647)); expiryTimer.unref?.();
+    };
     // "refresh": the person's account role or status changed — the stream ends without "session-ended" and the browser
     // reconnects, with the new permissions.
     // P4-0 (D-H6): a check that throws ends the stream too (fail closed), logging the error class only.
@@ -195,7 +206,7 @@ function eventRoutes({ stream, access, repos, sessionCheck = null, timings = {},
         if (closed) return;
         let ok;
         try { ok = await sessionCheck(req); } catch (error) { logger?.error?.(`[events] session check failed; live stream closed: ${error?.name || "Error"}`); close("refresh"); return; }
-        if (!ok) close("session"); else if (ok === "refresh") close("refresh");
+        if (!ok) close("session"); else if (ok === "refresh") close("refresh"); else scheduleExpiry();
       };
     }
     // O5 End sessions and the account change feed (live-auth-fix): the session check now, then a fresh access copy; until that
@@ -209,6 +220,7 @@ function eventRoutes({ stream, access, repos, sessionCheck = null, timings = {},
       if (changed.access) stale = true;
     };
     connections.add(connection);
+    scheduleExpiry();
     if (!checksByUser.has(userKey)) checksByUser.set(userKey, new Set());
     checksByUser.get(userKey).add(recheck);
     // Subscribe first, then replay: nothing saved in between can slip through the gap.
@@ -253,6 +265,8 @@ function entraSessionCheck({ sessions, users }) {
     const session = await sessions.findBySecret(req.sessionSecret);
     const now = new Date();
     if (!session || session.expiresAt <= now || session.idleExpiresAt <= now) return false;
+    // live-auth-fix: when this session ends by itself (absolute or idle expiry, as stored now), for the stream's expiry timer.
+    req.sessionEndsAt = new Date(Math.min(session.expiresAt.getTime(), session.idleExpiresAt.getTime()));
     const user = await users.findById(session.userId);
     if (!user || user.status !== "active") return false;
     if (req.actor && typeof req.actor.hasAdminAppRole === "boolean" && Boolean(session.isSystemAdmin) !== req.actor.hasAdminAppRole) return "refresh";
