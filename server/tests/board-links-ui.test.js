@@ -184,16 +184,23 @@ describe("Direct board links (real app)", { skip: BROWSER ? false : "no Chrome o
     assert.equal(await t.workspaceName(), "Beta Space");
   });
 
+  // Without a saved copy of the board in this browser (earlier tests open Alpha Stock; when its copy was written in time, a failed
+  // load rightly shows that copy with "Couldn't check for changes" instead — board-cache-ui covers that). The cache is switched
+  // off for this test only (BoardCache.OFF_KEY, read at sign-in), so the result never depends on how fast earlier tests ran.
   test("records that fail to load (network) show Try again, which recovers in place", async () => {
     await t.openPath("/");
-    await t.switchWorkspace(spaces.alpha);
-    await t.holdRecords(boards.b.id, "fail");
-    await t.sidebarBoard("Alpha Stock");
-    assert.ok(await t.wait(`!!document.querySelector('[data-action="retry-board-load"]')`), "Try again");
-    assert.equal(await t.path(), `/boards/${boards.b.publicId}`);
-    await t.release();
-    await t.click('[data-action="retry-board-load"]');
-    await t.showsBoard(boards.b);
+    await b.evaluate(`localStorage.setItem("jarc-board-cache", "off")`);
+    try {
+      await t.openPath("/");
+      await t.switchWorkspace(spaces.alpha);
+      await t.holdRecords(boards.b.id, "fail");
+      await t.sidebarBoard("Alpha Stock");
+      assert.ok(await t.wait(`!!document.querySelector('[data-action="retry-board-load"]')`), `Try again (shown: ${await b.evaluate(`(document.querySelector("main")?.textContent || "").replace(/\\s+/g, " ").slice(0, 300)`)})`);
+      assert.equal(await t.path(), `/boards/${boards.b.publicId}`);
+      await t.release();
+      await t.click('[data-action="retry-board-load"]');
+      await t.showsBoard(boards.b);
+    } finally { await b.evaluate(`localStorage.removeItem("jarc-board-cache")`); }
   });
 
   test("Copy board link (header and board menu): the absolute link of the right board, with feedback; a refused clipboard shows the link", async () => {
