@@ -90,9 +90,38 @@ describe("review 12 read-only checks (real local MongoDB)", { timeout: 120000 },
     assert.deepEqual(await sizes(), before, "nothing written");
   });
 
+  // Check 5 (doc 13, pending owner approval): long values in saved views, counts and lengths only; reads only, bounded.
+  guarded("long-value-views: counts views with a value over 500 characters (filter, status, person, T0 column filter), shared and personal; reads only", async () => {
+    const lib = require("../scripts/lib/read-only-check");
+    const { longValueViews } = require("../scripts/long-value-views");
+    const v = (n, c = "v") => c.repeat(n);
+    await db.collection("boards").insertOne({ _id: new ObjectId(), publicId: 100030, name: "Secret views board", columns: [], savedViews: [
+      { id: "a", name: "Secret short", state: { filter: { op: "and", rules: [{ key: "x", cmp: "in", values: [v(500)] }] } } },
+      { id: "b", name: "Secret nested", state: { filter: { op: "and", rules: [], groups: [{ op: "or", rules: [{ key: "x", cmp: "contains", values: ["Alice Example", v(700, "w")] }] }] } } },
+      { id: "c", name: "Secret status", state: { status: v(900, "s"), personFilter: "Bob" } },
+      { id: "d", name: "Secret column", state: { columnFilter: JSON.stringify({ key: "x", op: "contains", value: v(980, "c") }) } }
+    ] });
+    await db.collection("personalViews").insertOne({ _id: new ObjectId(), userId: new ObjectId(), boardId: new ObjectId(), views: [{ id: "p", name: "Secret personal", state: { personFilter: v(1200, "p") } }, { id: "q", state: { view: "table" } }] });
+    const uri = setting("JARC_MIGRATION_TEST_MONGODB_URI"), problems = [], commands = [];
+    const { client: watched } = await lib.connect({ uri }, { onViolation: (x) => problems.push(x), exit: () => problems.push("exit") });
+    watched.on("commandStarted", (e) => commands.push({ name: e.commandName, maxTimeMS: e.command.maxTimeMS, projection: e.command.projection }));
+    let r;
+    try { r = await longValueViews(watched.db(dbName)); } finally { await watched.close(); }
+    assert.deepEqual(problems, []);
+    assert.deepEqual(r.viewsOver500, { shared: 3, personal: 1 }, JSON.stringify(r));
+    assert.deepEqual(r.bySetting, { filter: 1, status: 1, personFilter: 1, columnFilter: 1 });
+    assert.equal(r.maxLength, 1200); assert.equal(r.over1000, 2, "the 1,200-character person setting, and the T0 column filter text (its 980-character value plus key and op)"); assert.equal(r.over6000, 0);
+    assert.ok(r.views.shared >= 4 && r.views.personal >= 2);
+    assert.doesNotMatch(JSON.stringify(r), /Secret|Alice|Bob|vvv|"a"|"p"/, "counts and lengths only");
+    const finds = commands.filter((c) => c.name === "find");
+    assert.equal(finds.length, 2); assert.ok(finds.every((c) => c.maxTimeMS === 10000));
+    assert.deepEqual(finds.map((c) => c.projection), [{ _id: 0, "savedViews.state": 1 }, { _id: 0, "views.state": 1 }], "never userId or boardId");
+    assert.ok(commands.every((c) => lib.READ_COMMANDS.includes(c.name)));
+  });
+
   guarded("the scripts as run: JSON with counts only; exit 0", () => {
     const uri = setting("JARC_MIGRATION_TEST_MONGODB_URI"), env = { ...process.env }; delete env.JARC_READ_ONLY_CHECK_URI;
-    for (const [script, extra] of [["facet-text-lengths.js", ["--min", "0"]], ["people-plain-names.js", []], ["blank-semantics-audit.js", []], ["flex-allow-disk-use-check.js", ["--board", "100020"]]]) {
+    for (const [script, extra] of [["facet-text-lengths.js", ["--min", "0"]], ["people-plain-names.js", []], ["blank-semantics-audit.js", []], ["flex-allow-disk-use-check.js", ["--board", "100020"]], ["long-value-views.js", []]]) {
       let out;
       try { out = execFileSync(process.execPath, [path.join(__dirname, "../scripts", script), "--uri", uri, "--db", dbName, ...extra], { stdio: "pipe", env, timeout: 60000 }).toString(); }
       catch (e) { assert.fail(`${script} failed: ${String(e.stderr).split(uri).join("<uri>")}`); } // never the local URI in a report
@@ -105,7 +134,7 @@ describe("review 12 read-only checks (real local MongoDB)", { timeout: 120000 },
   test("every script refuses a non-loopback MongoDB, and --production-read-only without JARC_READ_ONLY_CHECK_URI or with --uri, before connecting", () => {
     const env = { ...process.env }; delete env.JARC_READ_ONLY_CHECK_URI;
     const refusal = (script, args, e = env) => { try { execFileSync(process.execPath, [path.join(__dirname, "../scripts", script), ...args], { stdio: "pipe", env: e, timeout: 20000 }); return ""; } catch (x) { return String(x.stderr); } };
-    for (const script of ["facet-text-lengths.js", "people-plain-names.js", "blank-semantics-audit.js", "flex-allow-disk-use-check.js"]) {
+    for (const script of ["facet-text-lengths.js", "people-plain-names.js", "blank-semantics-audit.js", "flex-allow-disk-use-check.js", "long-value-views.js"]) {
       const board = script.startsWith("flex") ? ["--board", "100001"] : [];
       assert.match(refusal(script, ["--uri", "mongodb+srv://cluster.example.net", "--db", "jarc_database", ...board]), /only connects to a loopback MongoDB/, script);
       assert.match(refusal(script, ["--production-read-only", "--db", "jarc_database", ...board]), /needs JARC_READ_ONLY_CHECK_URI/, script);
