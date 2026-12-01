@@ -4,6 +4,7 @@
 //                                  nosniff, Permissions-Policy (camera, microphone, geolocation off), Strict-Transport-Security
 //                                  (production over HTTPS only; no includeSubDomains/preload: the host is a Railway domain).
 //   Enforced CSP, pages:           frame-ancestors 'none'; base-uri 'self'; object-src 'none' (nothing the app does can break).
+//                                  With FRAME_ANCESTORS set (OneJarc): frame-ancestors 'self' <those origins>, and no X-Frame-Options.
 //   Enforced CSP, /api:            frame-ancestors 'none' only. Not default-src 'none': a page opened on a JSON URL (as the
 //                                  browser tests do with /api/v1/health) could then no longer fetch, and JSON is never rendered.
 //   Report-only CSP, pages:        the full policy below, derived from what site/ loads. Enforcement comes after review.
@@ -50,6 +51,15 @@ function contentSecurityPolicy({ entra = null, reportUri = null } = {}) {
 
 const ENFORCED_PAGE_CSP = "frame-ancestors 'none'; base-uri 'self'; object-src 'none'";
 const ENFORCED_API_CSP = "frame-ancestors 'none'";
+
+// Pages may be shown in a frame only by the sites in FRAME_ANCESTORS (config: entra.frameAncestors, already validated as exact
+// https origins) and then also by JARC itself (MSAL's hidden sign-in frame lands on /auth/blank.html). Without the setting:
+// nobody, as before. X-Frame-Options can't name another site, so a page that allows those sites leaves it out (browsers
+// that understand CSP use frame-ancestors anyway). The JSON API is never framable.
+function frameAncestorsOf(entra) {
+  const list = Array.isArray(entra?.frameAncestors) ? entra.frameAncestors : [];
+  return list.length ? `frame-ancestors 'self' ${list.join(" ")}` : "frame-ancestors 'none'";
+}
 const HSTS = "max-age=31536000";
 const PERMISSIONS = "camera=(), microphone=(), geolocation=()";
 
@@ -63,7 +73,8 @@ const overHttps = (req) => req.secure || String(req.get?.("x-forwarded-proto") |
 function securityHeaders({ environment = "development", entra = null, reportUri = null, hsts = null, enforce = false, apiPrefix = "/api" } = {}) {
   if (reportUri !== null && !/^\/[A-Za-z0-9/_-]{1,200}$/.test(reportUri)) throw new Error("securityHeaders reportUri must be a same-origin path.");
   const fullPolicy = contentSecurityPolicy({ entra, reportUri });
-  const pagePolicy = enforce ? `${fullPolicy}; frame-ancestors 'none'` : ENFORCED_PAGE_CSP;
+  const frameAncestors = frameAncestorsOf(entra), framable = frameAncestors !== "frame-ancestors 'none'";
+  const pagePolicy = enforce ? `${fullPolicy}; ${frameAncestors}` : `${frameAncestors}; base-uri 'self'; object-src 'none'`;
   const hstsOn = typeof hsts === "boolean" ? () => hsts : (req) => environment === "production" && overHttps(req);
   const isApi = (req) => req.path === apiPrefix || req.path.startsWith(`${apiPrefix}/`);
 
@@ -75,7 +86,7 @@ function securityHeaders({ environment = "development", entra = null, reportUri 
       const add = (name, value) => { if (res.getHeader(name) === undefined) res.setHeader(name, value); };
       const ownPolicy = res.getHeader("Content-Security-Policy") !== undefined;
       add("X-Content-Type-Options", "nosniff");
-      add("X-Frame-Options", "DENY");
+      if (api || !framable) add("X-Frame-Options", "DENY");
       add("Referrer-Policy", "strict-origin-when-cross-origin");
       add("Permissions-Policy", PERMISSIONS);
       if (https) add("Strict-Transport-Security", HSTS);
@@ -151,4 +162,4 @@ function cspReportHandler({ logger = console, perMinute = 60, now = () => Date.n
   return router;
 }
 
-module.exports = { securityHeaders, cspReportHandler, contentSecurityPolicy, violationsOf, blockedOrigin, ENFORCED_PAGE_CSP, ENFORCED_API_CSP };
+module.exports = { securityHeaders, cspReportHandler, contentSecurityPolicy, frameAncestorsOf, violationsOf, blockedOrigin, ENFORCED_PAGE_CSP, ENFORCED_API_CSP };

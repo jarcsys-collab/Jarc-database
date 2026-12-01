@@ -22,7 +22,8 @@ const { sessionAuthentication, stillAllowed } = require("./auth/session");
 const { canManageDrive, actorCanManageDrive } = require("./integrations/google-drive/access");
 const { Access } = require("./auth/access");
 const { apiNotFound, errorHandler, sendError } = require("./middleware/errors");
-const { securityHeaders, cspReportHandler } = require("./middleware/security-headers");
+const { securityHeaders, cspReportHandler, frameAncestorsOf } = require("./middleware/security-headers");
+const BLANK_SIGN_IN_PAGE = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Signing in…</title></head><body></body></html>";
 const { employeeRoutes, JarcAccessIndex, AccessAdminService } = require("./employees");
 const { ActivityStream } = require("./realtime/activity-stream");
 const { eventRoutes, entraSessionCheck } = require("./routes/events");
@@ -354,6 +355,15 @@ function createApp({ securityHeadersOptions = {}, employees: employeesOption = n
   });
   if (shell) app.use(assetCacheHeaders(shell.hashes, shell.msal));
   app.get("/vendor/msal-browser.min.js", (req, res) => { if (!res.get("Cache-Control")) res.set("Cache-Control", "public, max-age=3600"); res.type("text/javascript").sendFile(MSAL_BUNDLE); });
+  // Where Microsoft returns a sign-in made inside OneJarc's frame (MSAL pop-up or hidden frame; EntraAuth.signInInFrame): an
+  // empty page with no script, so the response waits in its address for the JARC page that opened it to read. Register it as an
+  // extra SPA redirect URI in the Entra app registration. Framable only as the pages are (FRAME_ANCESTORS).
+  if (auth?.entra) {
+    app.get("/auth/blank.html", (req, res) => res.set({
+      "Cache-Control": "no-store",
+      "Content-Security-Policy": `default-src 'none'; base-uri 'none'; form-action 'none'; ${frameAncestorsOf(auth.entra)}`
+    }).type("html").send(BLANK_SIGN_IN_PAGE));
+  }
   app.use(express.static(siteDir, { index: "index.html", dotfiles: "ignore" }));
   app.use((req, res) => sendError(res, 404, "NOT_FOUND", "Not found."));
   app.use(errorHandler(logger));

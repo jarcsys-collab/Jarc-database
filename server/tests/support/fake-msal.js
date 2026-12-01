@@ -37,11 +37,34 @@
     }
     async clearCache() { store.removeItem("fake-msal-cache"); log({ call: "clearCache" }); }
     async acquireTokenSilent() { log({ call: "acquireTokenSilent" }); throw new BrowserAuthError("not_used_by_jarc"); }
+    // Inside OneJarc's frame (EntraAuth.signInInFrame): no page change. ssoSilent fails while setSilent("fail") (the browser kept
+    // Microsoft's cookie out of the hidden frame); loginPopup follows setPopup("ok" | "cancel" | "blocked").
+    async ssoSilent(request) {
+      log({ call: "ssoSilent", ...this.requestShape(request) });
+      if (read("fake-msal-silent", "ok") !== "ok") throw new BrowserAuthError("interaction_required");
+      return this.tokenResult(request);
+    }
+    async loginPopup(request) {
+      log({ call: "loginPopup", ...this.requestShape(request) });
+      const mode = read("fake-msal-popup", "ok");
+      if (mode === "cancel") throw new BrowserAuthError("user_cancelled");
+      if (mode === "blocked") throw new BrowserAuthError("popup_window_error");
+      return this.tokenResult(request);
+    }
+    requestShape(request) { return { scopes: request.scopes, prompt: request.prompt, loginHint: request.loginHint, redirectUri: request.redirectUri, hasNonce: typeof request.nonce === "string" && request.nonce.length >= 32 }; }
+    async tokenResult(request) {
+      const person = read("fake-msal-next-login", null);
+      if (!person) throw new BrowserAuthError("no_account");
+      const idToken = await window.__fakeMsal.idTokenSource({ person, nonce: request.nonce });
+      return { account: { homeAccountId: `${person.oid}.tenant`, username: person.email, name: person.name }, idToken, accessToken: "fake-graph-access-token-must-never-be-sent" };
+    }
   }
 
   window.__fakeMsal = {
     setNextLogin: (person) => write("fake-msal-next-login", person),
     setFailure: (mode) => write("fake-msal-failure", mode),
+    setSilent: (mode) => write("fake-msal-silent", mode),
+    setPopup: (mode) => write("fake-msal-popup", mode),
     calls: () => read("fake-msal-calls", []),
     // Default for browser tests: the TEST-ONLY server mints an ID token for this nonce, signed with its local test key.
     idTokenSource: async ({ person, nonce }) => {

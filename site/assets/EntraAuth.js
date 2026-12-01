@@ -21,13 +21,21 @@ class EntraAuth {
   static AUTO_SIGN_IN_PARAM = "sso";               // ?sso=1: opened from OneJarc, start Microsoft sign-in by itself
   static AUTO_TRIED_KEY = "jarc-auth-auto-tried";  // this tab already made its automatic attempt
   static LOGIN_HINT = /^[^\s@]{1,64}@[^\s@]{1,189}$/;
+  // Inside OneJarc's frame Microsoft's pages can't be shown (they refuse frames), so sign-in happens in a hidden frame or a
+  // pop-up that returns here: an empty page served by JARC (server/src/app.js), registered as an extra SPA redirect URI.
+  static FRAME_REDIRECT_PATH = "/auth/blank.html";
 
-  constructor(config, adapter, { location = window.location, history = window.history, session = window.sessionStorage } = {}) {
+  // True when this page is shown inside another page's frame (OneJarc). A cross-origin parent can make the check throw: framed.
+  static isFramed(win = window) { try { return win.self !== win.top; } catch { return true; } }
+
+  constructor(config, adapter, { location = window.location, history = window.history, session = window.sessionStorage, framed = EntraAuth.isFramed() } = {}) {
     this.config = config;
     this.adapter = adapter;
     this.location = location;
     this.history = history;
     this.session = session;
+    this.framed = framed;
+    this.loginHint = null; // from OneJarc (?login_hint=…): kept for the pop-up if the silent sign-in needs the person
   }
 
   // The storage mode for a page that is the landing point of a Microsoft redirect (sign-in response at the redirect
@@ -126,8 +134,10 @@ class EntraAuth {
 
   // Microsoft's sign-in page (organizational accounts of the configured tenant only), with a server-issued nonce.
   // "Sign in with Microsoft" lets the person pick an account; an automatic sign-in from OneJarc doesn't ask.
+  // Inside OneJarc's frame see signInInFrame: it returns { outcome } instead of leaving the page.
   async signIn({ auto = false, loginHint } = {}) {
     const { nonce } = await this.adapter.http.request("POST", "/auth/sign-in/start");
+    if (this.framed) return this.signInInFrame({ auto, loginHint, nonce });
     this.rememberReturnUrl();
     const app = await this.msalApp();
     await app.handleRedirectPromise(); // clears any interaction left over from an earlier attempt
@@ -151,10 +161,40 @@ class EntraAuth {
     return session;
   }
 
+  // Sign-in inside OneJarc's frame, with the same server-issued nonce and the same one-time ID token check as the redirect:
+  //   automatic (opened from OneJarc): MSAL ssoSilent in a hidden frame. It works when the browser lets Microsoft's sign-in
+  //               cookie into that frame; otherwise { outcome: "needs-click" } and the sign-in screen offers its button.
+  //   the button: MSAL loginPopup, a pop-up window (a click lets the browser open it) that closes on its own when the person
+  //               is already signed in to Microsoft. Cancelled → { outcome: "cancelled" }; a blocked pop-up throws.
+  // Both return to FRAME_REDIRECT_PATH. With a session the page reloads in place (JARC's normal startup, signed in).
+  async signInInFrame({ auto, loginHint, nonce }) {
+    if (loginHint) this.loginHint = loginHint;
+    const app = await this.msalApp();
+    const request = { scopes: [...EntraAuth.SCOPES], nonce, redirectUri: new URL(EntraAuth.FRAME_REDIRECT_PATH, this.config.redirectUri).href };
+    if (this.loginHint) request.loginHint = this.loginHint;
+    else if (!auto) request.prompt = "select_account";
+    let result;
+    try { result = auto ? await app.ssoSilent(request) : await app.loginPopup(request); }
+    catch (error) {
+      if (auto) return { outcome: "needs-click" };
+      if (error?.errorCode === "user_cancelled") return { outcome: "cancelled" };
+      throw error;
+    }
+    try { await app.clearCache?.(); } catch { /* best effort: the session cookie is what JARC uses from now on */ }
+    if (!result?.idToken) return { outcome: auto ? "needs-click" : "cancelled" };
+    await this.adapter.http.request("POST", "/auth/session", JSON.stringify({ idToken: result.idToken }));
+    try { this.session.removeItem(EntraAuth.AUTO_TRIED_KEY); } catch { /* best effort */ }
+    this.location.reload();
+    return { outcome: "signed-in" };
+  }
+
   // Ends the JARC session, then signs out of Microsoft and returns to JARC's sign-in page in the same storage mode.
+  // Inside OneJarc's frame only JARC's session ends (Microsoft's sign-out page can't be framed, and OneJarc owns the
+  // Microsoft sign-in there): the page reloads to JARC's sign-in screen.
   async signOut() {
     try { await this.adapter.http.request("POST", "/auth/sign-out"); } catch { /* already signed out or expired */ }
     this.adapter.useCsrfToken(null);
+    if (this.framed) { this.location.reload(); return; }
     this.rememberReturnUrl();
     try { this.session.setItem(EntraAuth.SIGNED_OUT_KEY, "1"); } catch { /* best effort */ }
     this.location.assign(`${this.config.authority}/oauth2/v2.0/logout?post_logout_redirect_uri=${encodeURIComponent(this.config.redirectUri)}`);

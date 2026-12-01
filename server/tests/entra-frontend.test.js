@@ -27,10 +27,11 @@ after(async () => { await app.close(); });
 
 // One browser (cookie jar + storage) that can load several pages (redirects, refresh).
 function browser() { return { cookies: new Map(), session: memoryStorage(), local: memoryStorage() }; }
-function page(b, url = "/?storage=resource") {
+// framed: the page is shown inside another page's frame (OneJarc): window.top isn't the page's own window.
+function page(b, url = "/?storage=resource", { framed = false } = {}) {
   const at = new URL(url, ORIGIN);
   const events = [], navigations = [], requests = [];
-  const location = { origin: ORIGIN, pathname: at.pathname, search: at.search, hash: at.hash, assign(target) { navigations.push(String(target)); } };
+  const location = { origin: ORIGIN, pathname: at.pathname, search: at.search, hash: at.hash, assign(target) { navigations.push(String(target)); }, reload() { navigations.push("reload"); } };
   const history = { replaceState(_s, _t, target) { const next = new URL(target, ORIGIN); Object.assign(location, { pathname: next.pathname, search: next.search, hash: next.hash }); } };
   const fetchImpl = async (target, init = {}) => {
     const u = new URL(target, ORIGIN);
@@ -44,6 +45,8 @@ function page(b, url = "/?storage=resource") {
     return res;
   };
   const window = { location, history, sessionStorage: b.session, localStorage: b.local, dispatchEvent: (e) => events.push(e.type), addEventListener() {}, fetch: fetchImpl };
+  window.self = window;
+  window.top = framed ? { framedBy: "OneJarc" } : window;
   const quiet = { log: (...a) => consoleLines.push(a.join(" ")), warn: (...a) => consoleLines.push(a.join(" ")), error: (...a) => consoleLines.push(a.join(" ")), info() {}, debug() {} };
   const context = vm.createContext({ window, console: quiet, URL, URLSearchParams, AbortController, setTimeout, clearTimeout, structuredClone, crypto: globalThis.crypto, document: {}, CustomEvent: class { constructor(type) { this.type = type; } } });
   vm.runInContext(FAKE_MSAL, context, { filename: "fake-msal.js" });
@@ -318,5 +321,95 @@ describe("Requests, errors and sessions", () => {
       const adapter = new window.ResourceApiAdapter({ baseUrl: `${dev.url}/api/v1`, fetch: (...a) => fetch(...a) });
       same(await window.EntraAuth.prepare(adapter), { mode: "dev" });
     } finally { await dev.close(); }
+  });
+});
+
+describe("Inside OneJarc's frame", () => {
+  const BLANK = `${ORIGIN}/auth/blank.html`;
+  const calls = (p, name) => p.msal.calls().filter((c) => c.call === name);
+  const framedPage = (b, url = "/?storage=resource") => page(b, url, { framed: true });
+
+  test("opened from OneJarc: a silent Microsoft sign-in in a hidden frame (no redirect), then a reload signs the page in", async () => {
+    const b = browser();
+    const p = framedPage(b, "/?storage=resource&sso=1&login_hint=ana%40jarc.example");
+    const out = await p.prepare();
+    assert.equal(out.entra.framed, true);
+    loginAs(p, "ana");
+    same(await out.entra.signIn({ auto: true, ...out.autoSignIn }), { outcome: "signed-in" });
+    const [silent] = calls(p, "ssoSilent");
+    same([silent.scopes, silent.prompt, silent.loginHint, silent.redirectUri, silent.hasNonce], [["openid", "profile", "email"], undefined, "ana@jarc.example", BLANK, true]);
+    assert.equal(calls(p, "loginRedirect").length, 0, "Microsoft's page is never loaded in the frame");
+    same(p.navigations, ["reload"]);
+    assert.ok(b.cookies.has("__Host-jarc_session"));
+    assert.equal(p.requests.filter((r) => r.bodyHasToken).length, 1, "the ID token travels exactly once");
+    assert.ok(![...b.session.store.values(), ...b.local.store.values()].some((v) => /eyJ/.test(v)), "no token is kept in browser storage");
+    const reloaded = framedPage(b);
+    assert.equal((await reloaded.prepare()).state, "signed-in");
+  });
+
+  test("the browser keeps Microsoft out of the hidden frame: the sign-in screen stays; its button opens a pop-up with the same account", async () => {
+    const b = browser();
+    const p = framedPage(b, "/?storage=resource&sso=1&login_hint=ana%40jarc.example");
+    const out = await p.prepare();
+    loginAs(p, "ana");
+    p.msal.setSilent("fail");
+    same(await out.entra.signIn({ auto: true, ...out.autoSignIn }), { outcome: "needs-click" });
+    assert.ok(!b.cookies.has("__Host-jarc_session"));
+    same(p.navigations, []);
+    same(await out.entra.signIn(), { outcome: "signed-in" });
+    const [popup] = calls(p, "loginPopup");
+    same([popup.prompt, popup.loginHint, popup.redirectUri, popup.hasNonce], [undefined, "ana@jarc.example", BLANK, true]);
+    assert.ok(b.cookies.has("__Host-jarc_session"));
+    same(p.navigations, ["reload"]);
+    p.msal.setSilent("ok");
+  });
+
+  test("no hint from OneJarc: the pop-up lets the person pick an account", async () => {
+    const b = browser();
+    const p = framedPage(b);
+    const out = await p.prepare();
+    loginAs(p, "ben");
+    same(await out.entra.signIn(), { outcome: "signed-in" });
+    same(calls(p, "loginPopup")[0].prompt, "select_account");
+  });
+
+  test("a closed pop-up changes nothing; a blocked pop-up is an error (the screen says to allow pop-ups)", async () => {
+    const b = browser();
+    const p = framedPage(b);
+    const out = await p.prepare();
+    loginAs(p, "ana");
+    p.msal.setPopup("cancel");
+    same(await out.entra.signIn(), { outcome: "cancelled" });
+    p.msal.setPopup("blocked");
+    await assert.rejects(out.entra.signIn(), (error) => error.errorCode === "popup_window_error");
+    assert.ok(!b.cookies.has("__Host-jarc_session"));
+    same(p.navigations, []);
+    p.msal.setPopup("ok");
+  });
+
+  test("SIGN-OUT inside the frame ends JARC's session only: no Microsoft sign-out page, the frame reloads to the sign-in screen", async () => {
+    const b = browser();
+    const p = framedPage(b);
+    const out = await p.prepare();
+    loginAs(p, "ana");
+    await out.entra.signIn();
+    assert.ok(b.cookies.has("__Host-jarc_session"));
+    const signedInPage = framedPage(b);
+    const signedInOut = await signedInPage.prepare();
+    await signedInOut.entra.signOut();
+    assert.ok(!b.cookies.has("__Host-jarc_session"));
+    same(signedInPage.navigations, ["reload"]);
+    assert.equal(b.session.getItem("jarc-auth-signed-out"), null);
+    assert.equal((await framedPage(b).prepare()).state, "signed-out");
+  });
+
+  test("not in a frame: sign-in still goes to Microsoft's page by redirect", async () => {
+    const p = page(browser());
+    const out = await p.prepare();
+    assert.equal(out.entra.framed, false);
+    loginAs(p, "ana");
+    await out.entra.signIn();
+    assert.equal(calls(p, "ssoSilent").length + calls(p, "loginPopup").length, 0);
+    assert.equal(calls(p, "loginRedirect").length, 1);
   });
 });

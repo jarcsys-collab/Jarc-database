@@ -653,9 +653,17 @@ class AppController {
   // A gate means the person's session ended: search results, recents and filters of the Command Center are dropped
   // before the gate shows, so the next person at this computer can't open them.
   showEntraGate(state, options = {}) { this.entraGate = state; this.command?.reset(); this.fabric?.forget(); this.employees?.forget(); this.clearModuleReturn?.(); this.navOpen = false; this.applyNav(); this.view.renderEntraGate(state, this.model, options); }
+  // Inside OneJarc's frame signIn resolves with an outcome instead of leaving the page (EntraAuth.signInInFrame): Microsoft needs
+  // the person, or they closed the pop-up → back to where they were (the sign-in screen, or the app for an administrator's
+  // "Sign in again"). A signed-in outcome reloads the page.
   entraSignIn(options) {
     this.view.renderEntraGate(this.entraGate || "signed-out", this.model, { busy: true });
-    this.entra.signIn(options).catch(() => this.showEntraGate("error", { message: "Microsoft sign-in couldn't start. Check your connection, then try again." }));
+    this.entra.signIn(options).then((result) => {
+      if (result?.outcome !== "needs-click" && result?.outcome !== "cancelled") return;
+      if (this.signedIn) this.update(); else this.showEntraGate(this.entraGate || "signed-out");
+    }).catch(() => this.showEntraGate("error", { message: this.entra.framed
+      ? "Microsoft sign-in didn't finish. If your browser blocked a pop-up, allow pop-ups for this site, then try again."
+      : "Microsoft sign-in couldn't start. Check your connection, then try again." }));
   }
   // P4-0: a sensitive administrator write answered 403 REAUTH_REQUIRED (the JARC.Admin sign-in is too old). The session stays
   // valid, so nothing is closed: one toast at a time offers "Sign in again" (the usual Microsoft sign-in, which comes back to this

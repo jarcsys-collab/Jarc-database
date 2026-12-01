@@ -361,9 +361,34 @@ function loadAuthConfig(env, nodeEnv, dataStore) {
       // Requests that change data must come from this origin (checked with the CSRF token).
       appOrigin: redirect.origin, adminRole,
       sessionIdleMinutes: wholeNumberSetting(env, "SESSION_IDLE_MINUTES", 30, 5, 480),
-      sessionMaxHours: wholeNumberSetting(env, "SESSION_MAX_HOURS", 8, 1, 24)
+      sessionMaxHours: wholeNumberSetting(env, "SESSION_MAX_HOURS", 8, 1, 24),
+      frameAncestors: loadFrameAncestors(env, production)
     })
   };
+}
+
+// FRAME_ANCESTORS: the sites allowed to show JARC inside a frame (OneJarc), e.g. "https://onejarc.jarcgroup.ph". Comma- or
+// space-separated exact origins: https only (http only for localhost outside production), no path, query, wildcard or user info.
+// Empty (the default) keeps framing refused everywhere. For signing in inside the frame JARC's session cookie must reach it,
+// which browsers allow only when both sites share a registrable domain (e.g. *.jarcgroup.ph; *.up.railway.app doesn't count).
+const MAX_FRAME_ANCESTORS = 5;
+function loadFrameAncestors(env, production) {
+  const raw = String(env.FRAME_ANCESTORS || "").trim();
+  if (!raw) return Object.freeze([]);
+  const origins = [];
+  for (const entry of raw.split(/[\s,]+/).filter(Boolean)) {
+    let url;
+    try { url = new URL(entry); } catch { throw new ConfigError(`FRAME_ANCESTORS: "${entry}" isn't a full address such as https://onejarc.example.com.`); }
+    const local = url.hostname === "localhost";
+    const okProtocol = url.protocol === "https:" || (url.protocol === "http:" && local && !production);
+    if (!okProtocol) throw new ConfigError("FRAME_ANCESTORS addresses must use https (plain http only for localhost outside production).");
+    if (entry.includes("*") || url.username || url.password || url.search || url.hash || (url.pathname !== "/" && url.pathname !== "")) {
+      throw new ConfigError(`FRAME_ANCESTORS: "${entry}" must be just an origin (scheme and host, optional port), with no path, query or wildcard.`);
+    }
+    if (!origins.includes(url.origin)) origins.push(url.origin);
+  }
+  if (origins.length > MAX_FRAME_ANCESTORS) throw new ConfigError(`FRAME_ANCESTORS allows at most ${MAX_FRAME_ANCESTORS} addresses.`);
+  return Object.freeze(origins);
 }
 
 // ACCESS_POLICY selects how workspace permissions are decided (auth/access.js):

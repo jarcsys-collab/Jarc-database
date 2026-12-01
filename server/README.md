@@ -317,6 +317,21 @@ puts `email` in a member's ID token when the `email` optional claim is added und
 it JARC shows `preferred_username` (usually the work address) instead.
 Local mode (`/`) and `?storage=api` keep the temporary sign-in.
 
+**Opened from OneJarc.** With `?sso=1` (and optionally `&login_hint=<work email>`, which OneJarc adds) and no JARC
+session, sign-in starts by itself, without the account picker; both parameters leave the address bar at once and a tab
+tries at most once until a sign-in succeeds.
+
+**Inside OneJarc's frame** (`FRAME_ANCESTORS=https://onejarc.jarcgroup.ph`). Pages then allow only JARC itself and those
+sites to frame them (`frame-ancestors`, no `X-Frame-Options`); the JSON API stays unframable. Microsoft's pages refuse
+frames, so inside the frame sign-in uses MSAL `ssoSilent` (a hidden frame, automatic when opened from OneJarc) or, when the
+browser keeps Microsoft's cookie out of it, **Sign in with Microsoft** opens a pop-up (`loginPopup`) that closes on its
+own when the person is already signed in. Both return to `/auth/blank.html`, an empty page with no script: add
+`https://<this site>/auth/blank.html` as an extra **Single-page application** redirect URI. The ID token goes through the
+same one-time check; then the frame reloads, signed in. Sign-out inside the frame ends the JARC session only (OneJarc
+owns the Microsoft sign-out). JARC's session cookie is `SameSite=Strict`, so it reaches the frame only when OneJarc and
+JARC share a registrable domain (`onejarc.jarcgroup.ph` and `database.jarcgroup.ph` do; two `*.up.railway.app` addresses
+don't), and the browser must allow pop-ups for this site the first time.
+
 ## Temporary parts
 
 - `MemoryStateRepository` keeps the state **in server memory only**. Restarting the server clears it.
