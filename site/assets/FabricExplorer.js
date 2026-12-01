@@ -723,6 +723,8 @@ class FabricExplorer {
   // to be cut off (cells are one line, at most 360px wide): 200 rows × 85 columns stay a light page.
   static TITLE_MIN = 40;
   gridCell(value, type, name) {
+    // People directory (review 55 R-2): "still has JARC access" null means it can't be confirmed, never "No": an explicit marker.
+    if (value === null && name === "jarcDisabledWithAccess") return { html: "Unknown", cls: "fx-unknown", title: "Can't be confirmed from what you can see" };
     if (value === null || value === undefined || value === "") return { html: FabricExplorer.NULL_MARK, cls: "", title: "" };
     const long = (t) => (typeof t === "string" && t.length > FabricExplorer.TITLE_MIN ? t : "");
     const m = FabricExplorer.global("FabricFieldMeta");

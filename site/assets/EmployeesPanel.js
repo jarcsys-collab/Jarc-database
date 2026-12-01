@@ -30,6 +30,10 @@ class EmployeesPanel {
   static TAB_PATHS = { access: "/access", manage: "/manage" };
   // The administrators' "Disabled with JARC access" list: the Disabled accounts list with this one condition.
   static JARC_DISABLED_FILTER = { v: 1, op: "and", items: [{ field: "jarcDisabledWithAccess", op: "isTrue" }] };
+  // Review 55 R-2: when /status says the count is a lower bound or some answers are unknown, the worklist also lists the Unknown
+  // (null) people, so it never looks complete when it isn't. Decided from the summary flags only (the same for every viewer
+  // who can't see every workspace, whether or not hidden access exists).
+  static JARC_DISABLED_OR_UNKNOWN_FILTER = { v: 1, op: "or", items: [{ field: "jarcDisabledWithAccess", op: "isTrue" }, { field: "jarcDisabledWithAccess", op: "isNull" }] };
   static ROOT = "#employees-root";
   // Actions handed to the explorer named by data-ds: its list (x), filter builder (f), column menus (c), record page (r).
   static EXPLORER_PREFIXES = ["fabric-x-", "fabric-f-", "fabric-c-", "fabric-r-"];
@@ -248,7 +252,11 @@ class EmployeesPanel {
   }
   sectionLabel() {
     if (this.route.view === "group") return `Group by ${EmployeesPanel.groupLabel(this.route.group).toLowerCase()}`;
-    if (this.isJarcDisabledView()) return "Disabled with JARC access";
+    if (this.isJarcDisabledView()) {
+      if (!this.jarcDisabledInclusive()) return "Disabled with JARC access";
+      const n = Number.isInteger(this.status?.jarcAccess?.disabledWithAccessUnknown) ? this.status.jarcAccess.disabledWithAccessUnknown : null;
+      return `Disabled: JARC access remaining or unknown${n !== null ? ` (${n} unknown)` : ""}`;
+    }
     return EmployeesPanel.DATASETS[this.route.ds] || "";
   }
   html() {
@@ -436,8 +444,9 @@ class EmployeesPanel {
   // P2 (employee administrators with jarcAccess): "Disabled with JARC access" = the Disabled accounts list filtered on
   // jarcDisabledWithAccess is true, through the explorer's ordinary filter (so chips, Clear filters, saved filters and the
   // address work as for any filter). Its query, address and whether it is the list shown now:
+  jarcDisabledInclusive() { const j = this.status?.jarcAccess; return Boolean(j && (j.disabledWithAccessAtLeast === true || (Number.isInteger(j.disabledWithAccessUnknown) && j.disabledWithAccessUnknown > 0))); }
   jarcDisabledQuery() {
-    const M = typeof FabricFilterModel === "function" ? FabricFilterModel : null, model = JSON.parse(JSON.stringify(EmployeesPanel.JARC_DISABLED_FILTER));
+    const M = typeof FabricFilterModel === "function" ? FabricFilterModel : null, model = JSON.parse(JSON.stringify(this.jarcDisabledInclusive() ? EmployeesPanel.JARC_DISABLED_OR_UNKNOWN_FILTER : EmployeesPanel.JARC_DISABLED_FILTER));
     return { ...FabricExplorer.emptyQuery(), filter: M ? M.canonical(model) : model };
   }
   jarcDisabledAvailable() { return this.jarcAccess && this.datasetAllowed("disabled"); }
@@ -452,6 +461,8 @@ class EmployeesPanel {
     const x = this.explorers.disabled;
     try { if (typeof FabricSavedFilters === "function") FabricSavedFilters.clearCurrent(x); } catch { /* not loaded */ }
     x.applyQuery({ ...this.jarcDisabledQuery(), limit: x.query.limit, orderBy: x.query.orderBy });
+    // With Unknown people in the list, show the column that marks them ("Unknown").
+    if (this.jarcDisabledInclusive()) { try { x.toggleColumn?.("jarcDisabledWithAccess", true); } catch { /* columns not loaded yet */ } }
     x.openRecord("");
     this.forbiddenView = false; this.route = { view: "list", ds: "disabled", group: "" };
     this.c.update();
