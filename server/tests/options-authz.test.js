@@ -174,3 +174,21 @@ describe("development_shared: everyone is a workspace admin → removal via PATC
     assert.equal(res.status, 200, JSON.stringify(res.body));
   });
 });
+
+describe("default deny: a caller that doesn't pass canRemoveOptions can't remove options", () => {
+  const w = world();
+  before(async () => { await w.setup(); });
+  after(async () => { await w.app?.close(); });
+  test("BoardService.update without the flag refuses a removal (403, nothing written); with the trusted flag it succeeds", async () => {
+    const { board } = await w.fresh("Default");
+    const service = w.app.dataLayer.services.boards, actor = { userId: null }, id = new (require("mongodb").ObjectId)(board.id);
+    const stored = await service.get(id);
+    const columns = stored.columns.map((c) => (c.key === "state" ? { ...c, options: ["Open"] } : c));
+    await assert.rejects(service.update(id, { expectedVersion: stored.version, columns }, actor), (e) => (e.status ?? e.statusCode) === 403);
+    const same = await w.board(board.id);
+    assert.equal(same.version, stored.version);
+    assert.deepEqual(same.columns.find((c) => c.key === "state").options, ["Open", "Doing", "Done"]);
+    const ok = await service.update(id, { expectedVersion: stored.version, columns }, actor, { canRemoveOptions: true });
+    assert.deepEqual(ok.columns.find((c) => c.key === "state").options, ["Open"]);
+  });
+});

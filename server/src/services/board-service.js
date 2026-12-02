@@ -58,7 +58,7 @@ class BoardService {
   // and never in the board document. A change to personal views alone doesn't touch the board (no new version, no activity).
   //   canEditShared: false for a workspace Viewer (personal views only)   allowPersonal: the personal views switch, for new ones
   //   canRemoveOptions: false below WORKSPACE_ADMIN (CAP column.destructive, as PUT …/columns/:key/options): see writeBoard
-  async update(id, raw, actor, { canEditShared = true, allowPersonal = true, canRemoveOptions = true } = {}) {
+  async update(id, raw, actor, { canEditShared = true, allowPersonal = true, canRemoveOptions = false } = {}) {
     const board = await this.get(id);
     const now = new Date();
     let body = raw, personal = null;
@@ -80,7 +80,7 @@ class BoardService {
     }
     return after;
   }
-  async writeBoard(board, raw, actor, now, canEditShared, canRemoveOptions = true) {
+  async writeBoard(board, raw, actor, now, canEditShared, canRemoveOptions = false) {
     const id = board._id;
     const { expectedVersion, set, removedGroupIds } = validate.boardPatch(raw, board, { actorId: actor.userId, now, canEditShared });
     if (board.version !== expectedVersion) throw conflict("board", board);
