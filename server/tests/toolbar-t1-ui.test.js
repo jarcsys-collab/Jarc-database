@@ -107,7 +107,7 @@ describe("T1 toolbar (real app, headless browser)", { timeout: 240000, skip: BRO
     await openView("Work", 6);
     // Quick panel: Status Done.
     await press('.board-tools [data-menu="filter"]', "Filter");
-    assert.match(await b.evaluate("document.querySelector('.quick-filter-panel .quick-filter-count').textContent"), /Showing 6 of 6 records/);
+    assert.match(await b.evaluate("document.querySelector('.quick-filter-panel .quick-filter-count').textContent"), /Showing all of 6 records/);
     await press('.quick-filter-panel [data-action=qf-value][data-key="state"][data-value="Done"]', "Status Done"); // T2: the Quick filters panel
     await waitRows(3, "State is Done");
     assert.equal(await badge('.board-tools [data-menu="filter"]'), "1");

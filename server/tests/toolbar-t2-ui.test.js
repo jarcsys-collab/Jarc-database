@@ -80,7 +80,7 @@ describe("T2 Quick filters panel (real app, headless browser)", { timeout: 30000
       const c = await b.evaluate("(() => { const s = getComputedStyle(document.querySelector('.quick-filter-panel')); return { bg: s.backgroundColor, fg: s.color }; })()");
       const lum = (rgb) => { const [r, g, bl] = rgb.match(/[\d.]+/g).map(Number); return 0.2126 * r + 0.7152 * g + 0.0722 * bl; };
       assert.equal(lum(c.bg) < 100, theme === "dark", `${theme}: surface ${c.bg}`); assert.ok(Math.abs(lum(c.bg) - lum(c.fg)) > 100, `${theme}: readable`);
-      assert.match(await b.evaluate("document.querySelector('.quick-filter-panel .quick-filter-count').textContent"), /Showing 6 of 6 records/);
+      assert.match(await b.evaluate("document.querySelector('.quick-filter-panel .quick-filter-count').textContent"), /Showing all of 6 records/);
       for (const sel of [value("state", "Done"), value("owner", "@me"), value("ok", "true"), value("due", "today"), value("notes", ""), ".quick-filter-panel [data-action=qf-columns]", ".quick-filter-panel [data-action=view-filter]"]) { const r = await checkInteractable(b, sel); assert.equal(r.ok, true, `${theme}: ${sel} ${JSON.stringify(summary(r))}`); }
       await realKey(b, "Escape"); assert.ok(await b.waitFor("!document.querySelector('.quick-filter-panel')", 3000));
     }
