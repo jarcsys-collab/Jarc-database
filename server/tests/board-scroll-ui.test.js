@@ -58,6 +58,12 @@ describe("Board scrolling (real app, headless browser)", { timeout: 300000, skip
   // First, while this browser has never opened the board (no saved copy yet): it is loaded in pages.
   test("1280×720: more pages load as the list is scrolled; no duplicate rows; the last row is reachable", async () => {
     await openBoard(1280, 720);
+    // A board loaded in pages shows the server's total above the list ("360 records"); a board this tab already holds in full
+    // (as the later tests reopen it) shows no such line — that is the existing loading rule, not the layout.
+    assert.match(await b.evaluate("document.querySelector('.records-indicator')?.textContent || ''"), /360\s*records/);
+    const m0 = await measure();
+    assert.ok(m0.docScroll <= 1 && m0.wrap.bottom <= m0.inner + 1, "with the total line too, no page scroll");
+    await shot("scroll-1280-top-paged.png");
     await b.evaluate("window.__pages = 0; const f = window.fetch; window.fetch = (u, o) => { if (/\\/records\\?/.test(String(u))) window.__pages += 1; return f(u, o); }");
     for (let i = 0; i < 40; i += 1) { await b.evaluate("(() => { const w = document.querySelector('.board-view-region .table-wrap'); w.scrollTop = w.scrollHeight; })()"); await sleep(150); }
     await sleep(600);
@@ -113,6 +119,10 @@ describe("Board scrolling (real app, headless browser)", { timeout: 300000, skip
     await b.evaluate(`[...document.querySelectorAll('#sidebar .tree-item')].find((el) => el.textContent.includes("Small board"))?.click()`);
     assert.ok(await b.waitFor("!!document.querySelector('.board-tools')", 10000)); await sleep(300);
     assert.ok(await b.evaluate("document.documentElement.scrollHeight - innerHeight") <= 1);
+    // Leaving the boards: their measurements are cleared, so no other screen's table is sized by them.
+    await b.evaluate(`document.querySelector('[data-action="nav"][data-screen="home"]')?.click()`);
+    assert.ok(await b.waitFor("!document.querySelector('.board-tools')", 5000), "left the board");
+    assert.deepEqual(await b.evaluate("['--table-top', '--table-below'].map((v) => document.documentElement.style.getPropertyValue(v))"), ["", ""]);
   });
 
   for (const [label, width, height] of [["phone", 390, 740], ["200% zoom of a 1280 laptop", 640, 360]]) {

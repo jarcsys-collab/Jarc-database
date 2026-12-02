@@ -77,6 +77,20 @@ describe("Board controls: no duplicate hover labels (real app, headless browser)
     await realKey(b, "Escape"); await sleep(150);
   });
 
+  test("icon-only buttons named only by aria-label keep exactly one hint (e.g. remove condition)", async () => {
+    const r = await checkInteractable(b, '.board-tools [data-action="view-filter"]'); await realClick(b, r.center.x, r.center.y);
+    assert.ok(await b.waitFor("!!document.querySelector('form.view-filter-panel')", 3000));
+    const add = await checkInteractable(b, "form.view-filter-panel [data-action=view-filter-add][data-path=r]"); await realClick(b, add.center.x, add.center.y); await sleep(200);
+    const sel = "form.view-filter-panel [data-action=view-filter-remove]";
+    assert.deepEqual(await b.evaluate(`(() => { const x = document.querySelector(${JSON.stringify(sel)}); return [x.getAttribute('title'), x.getAttribute('aria-label'), /[\\p{L}\\p{N}]/u.test(x.innerText)]; })()`), [null, "Remove this condition", false], "icon-only, aria-label only");
+    await hover(sel);
+    assert.deepEqual(await b.evaluate("[...document.querySelectorAll('.ui-tooltip')].map((t) => t.textContent)"), ["Remove this condition"], "one hint");
+    await away();
+    await realKey(b, "Escape"); await sleep(150);
+    // And the labelled controls still show none (checked again after the panel closed).
+    await hover('.board-tools [data-menu="groupby"]'); assert.equal(await tooltips(), 0, "Group by: no bubble"); await away();
+  });
+
   test("an icon whose text isn't visible (data-tooltip, as the collapsed sidebar's) still gets its one bubble", async () => {
     // A probe in the app's root, shaped as a collapsed sidebar item: an icon, its text hidden, a data-tooltip, no title.
     await b.evaluate("(() => { const x = document.createElement('button'); x.id = 'probe-tip'; x.type = 'button'; x.dataset.tooltip = 'Home'; x.setAttribute('aria-label', 'Home'); x.style.cssText = 'position:fixed;left:600px;top:400px;width:40px;height:40px;z-index:9999'; x.innerHTML = '<span style=\"display:none\">Home</span>'; document.querySelector('#app').append(x); })()");

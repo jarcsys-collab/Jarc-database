@@ -926,8 +926,10 @@ class AppView {
   // the table's own height or on anything stretched to the window; the table's height leaves room for it, so the page
   // doesn't scroll as well as the list (it used to by that amount).
   fitBoard(){
-    const wrap=this.root?.querySelector?.(".board-view-region .table-wrap");if(!wrap)return;
-    const r=wrap.getBoundingClientRect(),top=Math.round(r.top+window.scrollY),style=document.documentElement.style;
+    const wrap=this.root?.querySelector?.(".board-view-region .table-wrap"),style=document.documentElement?.style;
+    // Off a board (or a layout without the table): a board's measurements never size another screen's table.
+    if(!wrap){style?.removeProperty?.("--table-top");style?.removeProperty?.("--table-below");return;}
+    const r=wrap.getBoundingClientRect(),top=Math.round(r.top+window.scrollY);
     if(top>0)style.setProperty("--table-top",`${top}px`);
     const surface=wrap.closest(".board-surface");if(!surface||typeof getComputedStyle!=="function")return;
     let below=surface.getBoundingClientRect().bottom-r.bottom;

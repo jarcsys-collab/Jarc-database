@@ -73,15 +73,16 @@ class AppController {
     // not only the rows drawn near the viewport: the board is drawn in full for the print, then as before.
     window.addEventListener("beforeprint",()=>{if(this.signedIn&&this.model.screen==="board"&&this.view.virtual&&!this.view.printAll){this.view.printAll=true;this.update();this.watchPrintEnd();}});
     window.addEventListener("afterprint",()=>this.endPrintAll());
-    // The app's own hover text appears only where it adds something: a button with an explicit data-tooltip whose text isn't
-    // visible (the collapsed sidebar's icons) or is cut short (a long workspace or board name), and no native title (which the
-    // browser already shows). It no longer repeats a button's aria-label or title: on labelled actions such as Group by that
-    // drew a second bubble over the browser's own.
+    // The app's own hover text: exactly one hint, only where it adds something. Never on a button with a native title (the
+    // browser shows that one). A button with no visible words (an icon, ×, ⋯) shows its data-tooltip or aria-label; a button with
+    // visible words shows nothing, unless its data-tooltip names something cut short (a long workspace or board name). It no
+    // longer repeats the name of a labelled action such as Group by (that drew a second bubble over the browser's own).
     root.addEventListener("pointerover",e=>{
-      const target=e.target.closest('button');if(!target)return;
-      const label=target.dataset.tooltip;
-      if(!label||target.hasAttribute("title"))return;
-      if((target.innerText||"").trim()&&![target,...target.querySelectorAll("*")].some((el)=>el.scrollWidth>el.clientWidth+1))return;
+      const target=e.target.closest('button');if(!target||target.hasAttribute("title"))return;
+      const words=/[\p{L}\p{N}]/u.test(target.innerText||"");
+      const label=words?target.dataset.tooltip:(target.dataset.tooltip||target.getAttribute("aria-label"));
+      if(!label)return;
+      if(words&&![target,...target.querySelectorAll("*")].some((el)=>el.scrollWidth>el.clientWidth+1))return;
       clearTimeout(this.tooltipTimer);document.querySelector('.ui-tooltip')?.remove();
       this.tooltipTimer=setTimeout(()=>{if(!target.isConnected)return;const r=target.getBoundingClientRect();const tip=document.createElement('div');tip.className='ui-tooltip';tip.textContent=label;tip.setAttribute('role','tooltip');document.body.append(tip);tip.style.left=Math.max(8,Math.min(r.left,innerWidth-tip.offsetWidth-8))+'px';tip.style.top=Math.min(innerHeight-tip.offsetHeight-8,r.bottom+7)+'px';},450);
     });
