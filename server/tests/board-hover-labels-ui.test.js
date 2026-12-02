@@ -34,7 +34,7 @@ describe("Board controls: no duplicate hover labels (real app, headless browser)
     board = (await api("POST", `/workspaces/${ws.id}/boards`, { name: "Hover board", columns: COLUMNS })).body.board;
     await api("POST", `/boards/${board.id}/records/batch`, { records: [{ values: { serial: "Job 1", state: "Open" } }] });
     board = (await api("GET", `/boards/${board.id}`)).body.board;
-    await api("PATCH", `/boards/${board.id}`, { expectedVersion: board.version, savedViews: [{ name: "Mine", personal: true, state: { view: "table" } }, { name: "Narrow", state: { view: "table", hiddenColumns: ["who"] } }] });
+    await api("PATCH", `/boards/${board.id}`, { expectedVersion: board.version, savedViews: [{ name: "Mine", personal: true, state: { view: "table" } }, { name: "Narrow", state: { view: "table", hiddenColumns: ["who"] } }, { name: "Sorted", state: { view: "table", orderBy: [{ key: "state", dir: "asc" }] } }] });
   });
   after(async () => { await b?.close(); server?.kill(); });
 
@@ -91,14 +91,10 @@ describe("Board controls: no duplicate hover labels (real app, headless browser)
     await hover('.board-tools [data-menu="groupby"]'); assert.equal(await tooltips(), 0, "Group by: no bubble"); await away();
   });
 
-  test("a visible count is not a name: Sort with its label collapsed and a badge, and the bell with unread, get one hint", async () => {
-    // The narrow-toolbar state (label hidden by the container query, a count badge shown) and an unread count on the bell,
-    // set on the real buttons. (Hide is an ordinary action with no hover text at all: see the next test.)
-    await b.evaluate(`(() => {
-      for (const s of ['.board-tools [data-action="sort"]']) { const el = document.querySelector(s); el.querySelector('.tool-label').style.display = 'none'; if (!el.querySelector('.tool-count')) { const c = document.createElement('small'); c.className = 'tool-count'; c.textContent = '2'; el.append(c); } }
-      const bell = document.querySelector('[data-action="notifications"]'); if (!bell.querySelector('b')) { const n = document.createElement('b'); n.textContent = '3'; bell.append(n); }
-    })()`);
-    for (const [sel, name] of [['.board-tools [data-action="sort"]', /^Sort/], ['[data-action="notifications"]', /^Notifications/]]) {
+  test("a visible count is not a name: the bell with unread (an icon-only button) gets one hint", async () => {
+    // An unread count on the real bell. (Toolbar actions such as Sort and Hide get no hover text at all: see the next test.)
+    await b.evaluate(`(() => { const bell = document.querySelector('[data-action="notifications"]'); if (!bell.querySelector('b')) { const n = document.createElement('b'); n.textContent = '3'; bell.append(n); } })()`);
+    for (const [sel, name] of [['[data-action="notifications"]', /^Notifications/]]) {
       assert.match(await b.evaluate(`document.querySelector(${JSON.stringify(sel)}).innerText.trim()`), /^\d+$/, `${sel}: only a count is visible`);
       await hover(sel);
       const tips = await b.evaluate("[...document.querySelectorAll('.ui-tooltip')].map((t) => t.textContent)");
@@ -107,34 +103,54 @@ describe("Board controls: no duplicate hover labels (real app, headless browser)
     }
   });
 
-  test("Hide as the app draws it, expanded and collapsed, with 0 and with hidden columns: icon, badge, exact name, no hover text", async () => {
-    const sel = '.board-tools [data-action="column-picker"]';
-    const state = () => b.evaluate(`(() => { const el = document.querySelector(${JSON.stringify(sel)}), seen = (x) => !!x && getComputedStyle(x).display !== 'none' && x.getBoundingClientRect().width > 0;
-      return { label: seen(el.querySelector('.tool-label')), icon: seen(el.querySelector('svg')), badge: seen(el.querySelector('.tool-count')) ? el.querySelector('.tool-count').textContent : null, name: el.getAttribute('aria-label'), title: el.getAttribute('title') }; })()`);
-    const view = async (name) => { await b.evaluate(`[...document.querySelectorAll('.view-tabs [role=tab]')].find((x) => x.textContent.includes(${JSON.stringify(name)}))?.click()`); await sleep(400); };
-    // Collapsed: the narrowest window that still shows Hide in the toolbar with its label hidden by the toolbar's container query.
-    let collapsedWidth = null;
-    for (const w of [1000, 960, 920, 880, 840, 800, 760, 700, 660]) {
-      await b.viewport({ width: w, height: 860 }); await sleep(250);
-      const s = await state(); if (s.icon && !s.label) { collapsedWidth = w; break; }
-    }
-    assert.ok(collapsedWidth, "a width where the Hide label collapses");
-    for (const [width, collapsed] of [[1440, false], [collapsedWidth, true]]) {
-      await b.viewport({ width, height: 860 }); await sleep(250);
-      for (const [viewName, n] of [["Main Table", 0], ["Narrow", 1]]) {
-        await view(viewName);
-        const s = await state();
-        const at = `${collapsed ? "collapsed" : "expanded"}, ${n} hidden`;
-        assert.equal(s.label, !collapsed, `${at}: label ${collapsed ? "collapsed" : "shown"}`);
-        assert.equal(s.icon, true, `${at}: the Hide icon is visible`);
-        assert.equal(s.badge, n ? String(n) : null, `${at}: badge only with hidden columns`);
-        assert.equal(s.name, n ? `Hide columns, ${n} hidden` : "Hide columns", `${at}: exact accessible name`);
-        assert.equal(s.title, null, `${at}: no title`);
-        await hover(sel); assert.equal(await tooltips(), 0, `${at}: no hover text`); await away();
-        if (collapsed && n && process.env.JARC_TEST_SHOTS_DIR) { const r = await b.evaluate(`(() => { const x = document.querySelector('.board-tools').getBoundingClientRect(); return { x: x.left, y: x.top, width: x.width, height: x.height }; })()`); const shot = await b.send("Page.captureScreenshot", { format: "png", clip: { ...r, scale: 1 } }); require("fs").writeFileSync(path.join(process.env.JARC_TEST_SHOTS_DIR, "11-hide-collapsed-count.png"), Buffer.from(shot.result.data, "base64")); }
+  // Hide and Sort as the app draws them, expanded and collapsed (the toolbar's container query), with 0 and with N: the icon,
+  // a badge only with N, the exact accessible name, no title and no hover text (owner: ordinary actions get none).
+  for (const c of [
+    { what: "Hide", sel: '.board-tools [data-action="column-picker"]', none: "Main Table", some: "Narrow", name: (n) => (n ? `Hide columns, ${n} hidden` : "Hide columns"), shot: "11-hide-collapsed-count.png" },
+    { what: "Sort", sel: '.board-tools [data-action="sort"]', none: "Main Table", some: "Sorted", name: (n) => (n ? `Sort, ${n} active` : "Sort"), shot: "12-sort-collapsed-count.png" }
+  ]) {
+    test(`${c.what} as the app draws it, expanded and collapsed, with 0 and N: icon, badge, exact name, no title, no hover text`, async () => {
+      const sel = c.sel;
+      const state = () => b.evaluate(`(() => { const el = document.querySelector(${JSON.stringify(sel)}), seen = (x) => !!x && getComputedStyle(x).display !== 'none' && x.getBoundingClientRect().width > 0;
+        return { label: seen(el.querySelector('.tool-label')), icon: seen(el.querySelector('svg')), badge: seen(el.querySelector('.tool-count')) ? el.querySelector('.tool-count').textContent : null, name: el.getAttribute('aria-label'), title: el.getAttribute('title') }; })()`);
+      const view = async (name) => { await b.evaluate(`[...document.querySelectorAll('.view-tabs [role=tab]')].find((x) => x.textContent.includes(${JSON.stringify(name)}))?.click()`); await sleep(400); };
+      await b.viewport({ width: 1440, height: 860 }); await view(c.none);
+      // Collapsed: a window where the control is in the toolbar with its label hidden by the toolbar's container query.
+      let collapsedWidth = null;
+      for (const w of [1000, 960, 920, 880, 840, 800, 760, 740, 720, 700, 680, 660, 640]) {
+        await b.viewport({ width: w, height: 860 }); await sleep(250);
+        const s = await state(); if (s.icon && !s.label) { collapsedWidth = w; break; }
       }
+      assert.ok(collapsedWidth, `a width where the ${c.what} label collapses`);
+      for (const [width, collapsed] of [[1440, false], [collapsedWidth, true]]) {
+        await b.viewport({ width, height: 860 }); await sleep(250);
+        for (const [viewName, n] of [[c.none, 0], [c.some, 1]]) {
+          await view(viewName);
+          const s = await state();
+          const at = `${c.what} ${collapsed ? "collapsed" : "expanded"}, N=${n}`;
+          assert.equal(s.label, !collapsed, `${at}: label ${collapsed ? "collapsed" : "shown"}`);
+          assert.equal(s.icon, true, `${at}: its icon is visible`);
+          assert.equal(s.badge, n ? String(n) : null, `${at}: badge only with N > 0`);
+          assert.equal(s.name, c.name(n), `${at}: exact accessible name`);
+          assert.equal(s.title, null, `${at}: no title`);
+          await hover(sel); assert.equal(await tooltips(), 0, `${at}: no hover text`); await away();
+          if (collapsed && n && process.env.JARC_TEST_SHOTS_DIR) { const r = await b.evaluate(`(() => { const x = document.querySelector('.board-tools').getBoundingClientRect(); return { x: x.left, y: x.top, width: x.width, height: x.height }; })()`); const shot = await b.send("Page.captureScreenshot", { format: "png", clip: { ...r, scale: 1 } }); require("fs").writeFileSync(path.join(process.env.JARC_TEST_SHOTS_DIR, c.shot), Buffer.from(shot.result.data, "base64")); }
+        }
+      }
+      await b.viewport({ width: 1440, height: 860 }); await view("Main Table");
+    });
+  }
+
+  test("collapsed Person and Group by (icon only) get no hover text either", async () => {
+    let done = false;
+    for (const w of [760, 740, 720, 700, 680, 660, 640]) {
+      await b.viewport({ width: w, height: 860 }); await sleep(250);
+      const s = await b.evaluate(`(() => { const p = document.querySelector('.board-tools [data-menu="people"]'), g = document.querySelector('.board-tools [data-menu="groupby"]'); const vis = (el) => !!el && getComputedStyle(el).display !== 'none' && el.getBoundingClientRect().width > 0; return { p: vis(p) && !/\\p{L}/u.test(p.innerText), g: vis(g) && !/\\p{L}/u.test(g.innerText) }; })()`);
+      if (s.p && s.g) { done = true; break; }
     }
-    await b.viewport({ width: 1440, height: 860 }); await view("Main Table");
+    assert.ok(done, "a width where both show only their icons");
+    for (const sel of ['.board-tools [data-menu="people"]', '.board-tools [data-menu="groupby"]']) { await hover(sel); assert.equal(await tooltips(), 0, `${sel}: no hover text`); await away(); }
+    await b.viewport({ width: 1440, height: 860 });
   });
 
   test("an icon whose text isn't visible (data-tooltip, as the collapsed sidebar's) still gets its one bubble", async () => {
