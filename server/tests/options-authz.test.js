@@ -56,6 +56,11 @@ describe("removal definition (optionsRemovedByUpdate = PUT …/options's options
     assert.deepEqual([...optionsRemovedByUpdate(p, { ...p, options: [] })], [], "built-in list kept");
     assert.deepEqual([...optionsRemovedByUpdate(p, { ...p, options: ["Low", "High"] })].sort(), ["Critical", "Medium"]);
     assert.deepEqual([...optionsRemovedByUpdate({ key: "t", type: "text", options: [] }, { key: "t", type: "text", options: ["x"] })], []);
+    // Blank / whitespace-only stored names aren't options (optionsPlan drops them): never "removed".
+    const blank = { key: "b", type: "status", options: ["A", "", "  ", "B"] };
+    assert.deepEqual([...optionsRemovedByUpdate(blank, { ...blank })], []);
+    assert.deepEqual([...optionsRemovedByUpdate(blank, { ...blank, options: ["A", "B"] })], []);
+    assert.deepEqual([...optionsRemovedByUpdate(blank, { ...blank, options: ["A", ""] })], ["B"]);
   });
 });
 
@@ -109,6 +114,32 @@ describe("role_based: PATCH /boards/:id and PUT …/options", () => {
     assert.deepEqual(await w.snapshot(board.id), was);
     assert.equal((await put(w.P.admin, [{ from: "Open", to: "Open" }, { from: "Doing", to: "Doing" }])).status, 200);
     assert.equal((await w.records(board.id)).find((r) => r.id === record.id).values.state, "", "removal clears the value");
+  });
+
+  test("a stale tab gets the usual 409 (not 403) and nothing is written; after refreshing, the same removal is 403", async () => {
+    const { board } = await w.fresh("Stale tab");
+    const stale = await w.board(board.id); // the MEMBER's tab
+    const added = await w.as(w.P.admin, "PUT", `/api/v1/boards/${board.id}/columns/state/options`, { expectedVersion: stale.version, items: [{ from: "Open", to: "Open" }, { from: "Doing", to: "Doing" }, { from: "Done", to: "Done" }, { from: null, to: "Extra" }] });
+    assert.equal(added.status, 200, JSON.stringify(added.body));
+    const was = await w.snapshot(board.id);
+    const old = await w.as(w.P.member, "PATCH", `/api/v1/boards/${board.id}`, { expectedVersion: stale.version, columns: stale.columns }); // its list lacks Extra
+    assert.equal(old.status, 409, JSON.stringify(old.body));
+    assert.deepEqual(await w.snapshot(board.id), was, "nothing written");
+    const now = await w.board(board.id);
+    const current = await w.as(w.P.member, "PATCH", `/api/v1/boards/${board.id}`, { expectedVersion: now.version, columns: now.columns.map((c) => (c.key === "state" ? { ...c, options: c.options.filter((o) => o !== "Extra") } : c)) });
+    assert.equal(current.status, 403, JSON.stringify(current.body));
+    assert.deepEqual(await w.snapshot(board.id), was);
+  });
+
+  test("a stored blank option name doesn't turn every MEMBER column-list PATCH into a 403", async () => {
+    const { board } = await w.fresh("Blank option");
+    const { ObjectId } = require("mongodb");
+    const doc = await w.app.db.collection("boards").findOne({ _id: new ObjectId(board.id) });
+    await w.app.db.collection("boards").updateOne({ _id: doc._id }, { $set: { columns: doc.columns.map((c) => (c.key === "state" ? { ...c, options: ["Open", "", "Doing", "Done"] } : c)) } });
+    const res = await w.patchColumns(w.P.member, board.id, (c) => (c.key === "serial" ? { ...c, label: "Task name" } : null));
+    assert.equal(res.status, 200, JSON.stringify(res.body));
+    const removing = await w.patchColumns(w.P.member, board.id, with_("state", (c) => ({ ...c, options: c.options.filter((o) => o !== "Done") })));
+    assert.equal(removing.status, 403, "a real removal is still refused");
   });
 });
 

@@ -154,7 +154,9 @@ function resourceRoutes({ services, access, features = { personalViews: true, co
     noQuery(req);
     // Removing options is destructive: workspace admins only, as on PUT …/columns/:key/options (CAP
     // column.destructive). A board update with the full column list must not bypass that: checked before anything is read or written.
-    if (isObject(req.body) && Array.isArray(req.body.columns) && !Access.atLeast(role, "WORKSPACE_ADMIN")) {
+    // Only against the version the request was made from: a stale request (another version) gets the usual 409 from the update,
+    // so an out-of-date tab reloads and recovers instead of being refused for a difference it never saw.
+    if (isObject(req.body) && Array.isArray(req.body.columns) && req.body.expectedVersion === board.version && !Access.atLeast(role, "WORKSPACE_ADMIN")) {
       const next = new Map(req.body.columns.filter(isObject).map((c) => [c.key, c]));
       if (board.columns.some((c) => optionsRemovedByUpdate(c, next.get(c.key)).size)) throw forbidden("Only workspace admins can remove options.");
     }

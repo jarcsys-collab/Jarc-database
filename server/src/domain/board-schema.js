@@ -394,13 +394,15 @@ function optionsPlan(column, items) {
 // same definition as PUT …/columns/:key/options (optionsPlan: an existing option left out is removed; reordering, colours and new
 // options are not). A board update can't express a rename, so an option whose text changes there counts as removed (renames go
 // through PUT …/options, which also maps the values). Only a submitted column of the same option type is compared; anything else
-// (removed / retyped column, malformed options) is refused by the board update's own validation. → Set of removed options.
+// (removed / retyped column, malformed options) is refused by the board update's own validation. Blank / whitespace-only stored
+// names aren't real options (optionsPlan drops them on every edit), so they never count as removed. → Set of removed options.
 function optionsRemovedByUpdate(stored, submitted) {
   if (!OPTION_TYPES.includes(stored?.type) || !submitted || submitted.type !== stored.type) return new Set();
   const next = submitted.options === undefined ? [] : submitted.options;
   if (!Array.isArray(next) || !next.every((o) => typeof o === "string")) return new Set();
   const previous = new Set(effectiveOptions(stored));
-  return optionsPlan(stored, effectiveOptions({ type: stored.type, options: next }).map((o) => ({ from: previous.has(o) ? o : null, to: o }))).removed;
+  const removed = optionsPlan(stored, effectiveOptions({ type: stored.type, options: next }).map((o) => ({ from: previous.has(o) ? o : null, to: o }))).removed;
+  return new Set([...removed].filter((o) => String(o).trim()));
 }
 
 module.exports = {
