@@ -297,4 +297,47 @@ describe("Saved view conditions (real app, headless browser)", { skip: BROWSER ?
     const seenByAdmin = (await api(admin, "GET", `/boards/${board.id}`)).body.board.savedViews.map((v) => v.name);
     assert.ok(!seenByAdmin.includes("Cara only"), "colleagues never receive it");
   });
+  // The words between rows (Where, And / Or) are TEXT from each group's own operator, updated when its all / any choice changes:
+  // read through textContent, so the result doesn't depend on CSS :has().
+  test("Advanced filters: Where / And / Or follow each group's own all / any, nested groups included; a saved 'any' view reads Or; Cancel saves nothing", async () => {
+    const words = (b, nodePath) => b.evaluate(`[...(document.querySelector('form.view-filter-panel .view-filter-node[data-path="${nodePath}"]')?.querySelectorAll(':scope > .view-filter-rules > .view-filter-rule > .view-filter-join') || [])].map((e) => e.textContent.trim())`);
+    const setOp = (b, selector, op) => b.evaluate(`(() => { const s = document.querySelector(${JSON.stringify(selector)}); s.value = ${JSON.stringify(op)}; s.dispatchEvent(new Event('change', { bubbles: true })); })()`);
+    const TOP_OP = "form.view-filter-panel .view-filter-node[data-path='r'] > .field [name=op]", GROUP_OP = "form.view-filter-panel .view-filter-node[data-path='r.0'] > .view-filter-group-head [name=op]";
+    const viewsBefore = JSON.stringify((await api(admin, "GET", `/boards/${board.id}`)).body.board.savedViews);
+    await openApp(admin); await openBoard(admin);
+    await admin.evaluate("document.querySelector('.board-tools [data-action=view-filter]').click()");
+    assert.ok(await admin.waitFor("!!document.querySelector('form.view-filter-panel')", 5000), "Advanced filters open");
+    // Two conditions at the top, then a group with two of its own (each add redraws the panel).
+    for (const sel of ["[data-action=view-filter-add][data-path=r]", "[data-action=view-filter-add][data-path=r]", "[data-action=view-filter-add-group][data-path=r]", "[data-action=view-filter-add][data-path='r.0']"]) {
+      await admin.evaluate(`document.querySelector("form.view-filter-panel ${sel}").click()`); await sleep(120);
+    }
+    assert.equal(await admin.evaluate("document.querySelectorAll('form.view-filter-panel .view-filter-group .view-filter-rule').length"), 2);
+    assert.deepEqual(await words(admin, "r"), ["Where", "And"]);
+    assert.deepEqual(await words(admin, "r.0"), ["Where", "And"]);
+    // Top level → any of these: its words become Or; the group keeps its own (all of these → And).
+    await setOp(admin, TOP_OP, "or"); await sleep(120);
+    assert.deepEqual(await words(admin, "r"), ["Where", "Or"]);
+    assert.deepEqual(await words(admin, "r.0"), ["Where", "And"]);
+    // The group → any of these: its words become Or; the top level stays Or.
+    await setOp(admin, GROUP_OP, "or"); await sleep(120);
+    assert.deepEqual(await words(admin, "r.0"), ["Where", "Or"]);
+    assert.deepEqual(await words(admin, "r"), ["Where", "Or"]);
+    // Cancel: nothing applied, nothing saved.
+    await admin.evaluate("document.querySelector('form.view-filter-panel .view-filter-footer [data-action=close-overlay]').click()");
+    assert.ok(await admin.waitFor("!document.querySelector('form.view-filter-panel')", 3000), "closed");
+    assert.equal(JSON.stringify((await api(admin, "GET", `/boards/${board.id}`)).body.board.savedViews), viewsBefore, "nothing saved");
+    assert.equal(await admin.evaluate("!!document.querySelector('.view-filter-note')"), false, "nothing applied to Main Table");
+    // A saved view stored with "any of these": opened in Advanced filters, its rows read Or.
+    const now = (await api(admin, "GET", `/boards/${board.id}`)).body.board;
+    const views = now.savedViews.map(({ id, name, state }) => ({ id, name, state })).concat({ name: "Any of two", state: { view: "table", filter: { op: "or", rules: [{ key: "eng", cmp: "in", values: ["Zed"] }, { key: "eng", cmp: "in", values: ["Other"] }] } } });
+    assert.equal((await api(admin, "PATCH", `/boards/${board.id}`, { expectedVersion: now.version, savedViews: views })).status, 200);
+    await openApp(admin); await openBoard(admin); await openView(admin, "Any of two");
+    await admin.evaluate("document.querySelector('.view-filter-note [data-action=view-filter]').click()");
+    assert.ok(await admin.waitFor("!!document.querySelector('form.view-filter-panel .view-filter-rule')", 5000));
+    assert.deepEqual(await words(admin, "r"), ["Where", "Or"]);
+    const savedState = JSON.stringify((await api(admin, "GET", `/boards/${board.id}`)).body.board.savedViews);
+    await admin.evaluate("document.querySelector('form.view-filter-panel .view-filter-footer [data-action=close-overlay]').click()");
+    assert.ok(await admin.waitFor("!document.querySelector('form.view-filter-panel')", 3000));
+    assert.equal(JSON.stringify((await api(admin, "GET", `/boards/${board.id}`)).body.board.savedViews), savedState, "Cancel saved nothing");
+  });
 });
