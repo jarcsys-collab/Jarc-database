@@ -330,6 +330,27 @@ describe("Account Management (ACCOUNT_MANAGEMENT=enforced, with ACCESS_POLICY=de
     assert.ok(adminAccount.workspaces.length >= 1);
   });
 
+  test("live-auth (plan 56 §13): workspace removal / assignment and its audit entry (+ account epoch) are ONE transaction: a failed epoch write leaves no committed change behind a 500", async () => {
+    const viewer = await account(P.viewer);
+    const members = () => app.db.collection("workspaceMembers").find({ workspaceId: new ObjectId(ws1.id), userId: new ObjectId(viewer.id), status: "active" }).toArray();
+    assert.equal((await members()).length, 1, "assigned (previous test)");
+    const audits = async () => (await app.db.collection("accountAudit").find({ targetUserId: new ObjectId(viewer.id) }).toArray()).length;
+    const before = await audits();
+    const failCounter = () => app.fake.failNext({ collection: "counters", op: "updateOne", error: Object.assign(new Error("simulated counter write failure"), { name: "MongoServerError" }) });
+    failCounter();
+    assert.equal((await as(P.root, "DELETE", `/accounts/${viewer.id}/workspaces/${ws1.id}`)).status, 500);
+    assert.equal((await members()).length, 1, "removal rolled back with the failed epoch write (no committed change behind the 500)");
+    assert.equal(await audits(), before, "no audit entry either");
+    failCounter();
+    assert.equal((await as(P.root, "PUT", `/accounts/${viewer.id}/workspaces/${ws1.id}`, { role: "MEMBER" })).status, 500);
+    assert.equal((await members())[0].role, "VIEWER", "role change rolled back too");
+    ok(await as(P.root, "DELETE", `/accounts/${viewer.id}/workspaces/${ws1.id}`), "succeeds once the counter is writable");
+    assert.equal((await members()).length, 0);
+    assert.equal(await audits(), before + 1);
+    ok(await as(P.root, "PUT", `/accounts/${viewer.id}/workspaces/${ws1.id}`, { role: "VIEWER" }), "re-assign");
+    assert.equal(await audits(), before + 2);
+  });
+
   test("audit trail: every change with administrator, time and previous/new values — and no tokens", async () => {
     const editorId = new ObjectId(await idOf(P.editor));
     const detail = (await as(P.root, "GET", `/accounts/${editorId.toHexString()}`)).body;
