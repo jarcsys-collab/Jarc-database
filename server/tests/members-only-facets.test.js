@@ -168,6 +168,30 @@ describe("Members-only workspaces: Quick filter counts (facets), counts and the 
     } finally { await strict.close(); }
   });
 
+  test("a board that becomes hidden (membership removed): every Quick panel request, per column or batched, gets the same bare 404; the member's cached answer is never served", async () => {
+    const hana = issuer.person("Hana Hidden");
+    const hanaId = await userId(hana, app);
+    assert.equal((await as(people.sys, "POST", `/api/v1/workspaces/${listed.id}/members`, { userId: hanaId, role: "MEMBER" })).status, 201);
+    const cache = cacheOf(app);
+    cache.clear();
+    const asked = [{ keys: "state,notes" }, { keys: "state" }, { keys: "notes", search: "ZZ" }];
+    for (const q of asked) assert.equal((await facets(hana, gBoard, q)).status, 200, "a member: counts (and cache entries)");
+    assert.ok(cache.entries.size >= 3);
+    const row = (await as(people.sys, "GET", `/api/v1/workspaces/${listed.id}/members`)).body.items.find((m) => (m.user?.id || m.userId) === hanaId);
+    assert.ok(row, "hana's membership row");
+    assert.ok((await as(people.sys, "DELETE", `/api/v1/workspaces/${listed.id}/members/${row.id}`)).status < 300);
+    const missing = await facets(hana, { id: new ObjectId().toHexString() }, { keys: "state" });
+    const hits = cache.stats.hits;
+    // The Quick panel's per-column retry (each key alone), batches, value search, an unknown key: one answer, the missing-board 404.
+    for (const q of [...asked, { keys: "nokey" }, { keys: "state", limit: "999" }]) {
+      const r = await facets(hana, gBoard, q);
+      assert.equal(r.status, 404, JSON.stringify(q)); assert.deepEqual(r.body, missing.body, JSON.stringify(q));
+      assert.equal("total" in (r.body || {}) || "facets" in (r.body || {}), false); assert.ok(!JSON.stringify(r.body).includes(SECRET));
+    }
+    for (const r of [await count(hana, gBoard), await list(hana, gBoard)]) { assert.equal(r.status, 404); assert.equal(r.body?.total, undefined); assert.equal(r.body?.items, undefined); }
+    assert.equal(cache.stats.hits, hits, "no cache read after access was lost");
+  });
+
   test("unset (bcffd41 behaviour): shared access reads the board, every reader gets the same answer and shares ONE cache entry", async () => {
     const scopes = spyScopes(seed), cache = cacheOf(seed);
     cache.clear();
