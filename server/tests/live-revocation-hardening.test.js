@@ -67,7 +67,7 @@ describe("bounded change processing (unit): the activity feed pages forward thro
       const workspaceId = new ObjectId();
       const burst = Array.from({ length: 1300 }, (_, i) => ({ _id: new ObjectId(), action: "record.created", workspaceId, recordId: new ObjectId(), createdAt: new Date(), summary: `Synthetic ${i}` }));
       for (let i = 0; i < burst.length; i += 650) await repo.appendMany(burst.slice(i, i + 650)); // two calls: two loggedAt values, 650 each
-      await stream.poll(); await sleep(50); // the first tick reads 4 pages; the rest follows at once (setImmediate), forward only
+      await stream.poll(); await sleep(50); // the first tick reads 4 pages; the rest follows (100 ms gap), forward only
       assert.equal(got.size, 1300, `all delivered (${got.size})`);
       assert.ok([...got.values()].every((n) => n === 1), "each exactly once");
       const settled = reads;
@@ -80,6 +80,29 @@ describe("bounded change processing (unit): the activity feed pages forward thro
       await repo.append(one); await stream.poll(); await sleep(20);
       assert.equal(got.get(one._id.toHexString()), 1, "a later entry is still delivered");
       assert.equal(got.size, 1301);
+    } finally { unsubscribe(); }
+  });
+
+  test("D2: a backlog larger than one tick continues at most every 100 ms (bounded batches, hence bounded epoch reads), never in a tight loop", async () => {
+    const db = new FakeMongoClient().db("jarc_database");
+    const repo = new ActivityRepository(db);
+    // No sweep during the test (a sweep tick reads one page and leaves the rest to the next timer tick, 1 s in production).
+    const stream = new ActivityStream({ activities: repo, logger: { error() {} }, pollMs: 3600000, overlapMs: 5000, sweepEveryMs: 3600000 });
+    const batches = []; let total = 0;
+    const unsubscribe = stream.subscribe({ deliver: async (events) => { batches.push(Date.now()); total += events.length; }, close() {} });
+    try {
+      await sleep(5);
+      const workspaceId = new ObjectId();
+      const at = new Date(); // one loggedAt for all, as appendMany writes them; inserted directly (in-memory database)
+      const coll = db.collection("activities"); coll.docs = [...coll.docs, ...Array.from({ length: 9000 }, () => ({ _id: new ObjectId(), action: "record.created", workspaceId, recordId: new ObjectId(), createdAt: at, loggedAt: at }))];
+      await stream.poll(); // 2,000 per tick; the rest continues by itself
+      const until = Date.now() + 15000;
+      while (Date.now() < until && total < 9000) await sleep(20);
+      assert.equal(total, 9000, "the whole backlog is delivered");
+      const gaps = batches.slice(1).map((t, i) => t - batches[i]);
+      console.log(`[D2] backlog of 9,000: ${batches.length} batches, gaps ${JSON.stringify(gaps)} ms`);
+      assert.equal(batches.length, 5, "9,000 / 2,000 per tick = 5 batches");
+      assert.ok(gaps.every((g) => g >= 90), "continuations spaced by the 100 ms gap");
     } finally { unsubscribe(); }
   });
 });

@@ -20,6 +20,9 @@ const SWEEP_WINDOW_MS = 120000;
 const BATCH_LIMIT = 500;
 // Keyset paging (plan 56 §12.2): at most this many pages of BATCH_LIMIT per tick; a longer backlog resumes on the next read.
 const MAX_PAGES_PER_TICK = 4;
+// A backlog is read on at least this gap (plan 56 §14, D2): each delivered batch costs one epoch read per instance, so the reads stay
+// bounded (≤ 1 + 1000 / CONTINUE_MS batches a second) however large the backlog. Backlog throughput: ≤ 2,000 entries per 100 ms.
+const CONTINUE_MS = 100;
 
 const logTime = (doc) => (doc.loggedAt instanceof Date ? doc.loggedAt : doc.createdAt).getTime();
 // entityId (live-auth-fix): kept on the event for the server's own authorization (which membership a member.* entry is about) but
@@ -104,7 +107,7 @@ class ActivityStream {
         await Promise.all([...this.subscribers].map((s) => s.deliver(events).catch(() => s.close("error"))));
       }
       // More are waiting beyond the pages read: read again straight away, from where this read stopped (always forward).
-      if (!sweep && full) setImmediate(() => this.poll());
+      if (!sweep && full) { const t = setTimeout(() => this.poll(), CONTINUE_MS); t.unref?.(); }
     } catch (error) {
       this.logger.error(`[live] could not read activity: ${error?.name || "Error"}`);
     } finally { this.polling = false; }
