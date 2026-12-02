@@ -93,6 +93,21 @@ describe("Advanced filters: the Value control for each column type and compariso
     assert.deepEqual(hidden(valueCell(html)), [evil]);
   });
 
+  test("date \"is not\" (a saved or older condition) gets the date control and date checks, as \"is\" does", async () => {
+    const { ctx, render } = await setup();
+    assert.match(valueCell(render([{ key: "due", cmp: "notIn", values: ["2026-01-02"] }])), /name="value" type="date" value="2026-01-02"/);
+    assert.match(valueCell(render([{ key: "due", cmp: "notIn", values: [] }])), /type="date"/);
+    const several = valueCell(render([{ key: "due", cmp: "notIn", values: ["2026-01-02", "2026-02-03"] }]));
+    assert.match(several, /data-fvp="date"/, "several saved dates stay as chips (none dropped)");
+    assert.deepEqual(hidden(several), ["2026-01-02", "2026-02-03"]);
+    assert.match(valueCell(render([{ key: "due", cmp: "in", values: [""] }])), /data-fvp="date"/, "a saved \"is (empty)\" keeps its chip");
+    const commit = (text) => { const self = { source: "date", values: [], input: { value: text }, text() { return this.input.value; }, has: () => false, save() {}, drawChips() {} }; return ctx.FilterValuePicker.prototype.commitTyped.call(self); };
+    assert.equal(commit("2026-02-30").ok, false, "not a real date");
+    assert.equal(commit("next week").ok, false);
+    assert.equal(commit("2026-02-28").ok, true);
+    assert.deepEqual({ ...commit("   ") }, { ok: false, error: "Only spaces typed: clear the box or enter a value." });
+  });
+
   test("sourceFor: which suggestions each column type gets", async () => {
     const { ctx } = await setup();
     const P = ctx.FilterValuePicker;

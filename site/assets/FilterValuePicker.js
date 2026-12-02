@@ -45,7 +45,8 @@ class FilterValuePicker {
       case "status": case "priority": case "dropdown": return "options";
       case "group": return "group";
       case "owner": return "people";
-      case "date": case "checkbox": case "files": case "connect": case "mirror": return "typed";
+      case "date": return "date"; // a saved list of dates (e.g. an older "is not"): chips, typed dates checked as dates
+      case "checkbox": case "files": case "connect": case "mirror": return "typed";
       case undefined: case null: return "typed";
       default: return "values";
     }
@@ -80,7 +81,7 @@ class FilterValuePicker {
     this.id = `fvp-${(FilterValuePicker.ids += 1)}`; this.list.id = `${this.id}-list`;
     this.input.setAttribute("aria-controls", this.list.id);
     this.items = []; this.active = -1; this.seq = 0; this.timer = null; this.controller = null; this.state = "idle"; this.more = false; this.note = "";
-    this.on(this.input, "focus", () => this.open());
+    this.on(this.input, "focus", () => { if (!this.quiet) this.open(); });
     this.on(this.input, "click", () => this.open());
     this.on(this.input, "input", () => { this.showError(""); this.updateHint(); this.searchSoon(); });
     this.on(this.input, "keydown", (e) => this.keydown(e));
@@ -93,6 +94,9 @@ class FilterValuePicker {
     FilterValuePicker.live.add(this);
   }
   on(el, type, fn) { el?.addEventListener(type, fn); }
+  // Focus for a refused Apply: the box gets the focus but the list stays closed, so the row's reason stays in view. Typing,
+  // ↓ or a click opens the list as usual.
+  focusQuietly() { this.close(); this.quiet = true; try { this.input.focus(); } finally { this.quiet = false; } }
   destroy() { this.close(); clearTimeout(this.timer); this.controller?.abort(); FilterValuePicker.live.delete(this); if (this.root) this.root.fvp = null; }
 
   // ---- Values -----------------------------------------------------------------------------------------------------------
@@ -108,12 +112,19 @@ class FilterValuePicker {
   //   options / group one label (or stored value) it names exactly, ignoring case; anything else is refused
   //   people          exactly one person whose name or email it names exactly, or "me" (never a guessed ID); a search text is
   //                   never turned into a legacy-name condition
+  //   date            a real date as YYYY-MM-DD
+  // Only spaces typed is refused (never a filter on spaces by accident, never silently ignored); a saved value with spaces is a
+  // chip and is never touched here.
   // A refusal leaves the text in the box and returns the reason, so Apply stops with the row marked.
   commitTyped() {
-    const text = this.text(); if (!text.trim()) return { ok: true };
+    const text = this.text(); if (!text) return { ok: true };
+    if (!text.trim()) return { ok: false, error: "Only spaces typed: clear the box or enter a value." };
     let value = null, error = "";
     if (["values", "typed"].includes(this.source)) value = text;
-    else {
+    else if (this.source === "date") {
+      const t = text.trim(), d = /^\d{4}-\d{2}-\d{2}$/.test(t) ? new Date(`${t}T00:00:00Z`) : null;
+      if (d && !Number.isNaN(d.getTime()) && d.toISOString().slice(0, 10) === t) value = t; else error = `“${t}” isn't a date: enter it as YYYY-MM-DD (for example 2026-12-31).`;
+    } else {
       const t = text.trim().toLowerCase(), all = this.localItems("").filter((x) => x.value !== "" && !x.typed);
       const hits = all.filter((x) => x.label.toLowerCase() === t || x.value.toLowerCase() === t || String(x.hint || "").toLowerCase() === t || (x.value === "@me" && t === "me"));
       if (hits.length === 1) value = hits[0].value;
@@ -149,7 +160,7 @@ class FilterValuePicker {
       x.addEventListener("click", (e) => { e.preventDefault(); e.stopPropagation(); this.values = this.values.filter((_, j) => j !== i); this.save(); this.drawChips(); if (this.isOpen()) this.drawList(); this.input.focus(); this.say(`Removed ${this.label(v)}. ${this.values.length} chosen.`); });
       chip.append(text, x); box.append(chip);
     });
-    this.input.placeholder = this.values.length ? "Add more…" : this.source === "typed" ? "Type a value, then Enter" : "Search or choose values";
+    this.input.placeholder = this.values.length ? "Add more…" : this.source === "typed" ? "Type a value, then Enter" : this.source === "date" ? "Type a date (YYYY-MM-DD), then Enter" : "Search or choose values";
     this.updateHint();
   }
   // Nothing chosen (and nothing typed): said on the row, so leaving the condition out on Apply is never a surprise, and never
@@ -228,7 +239,8 @@ class FilterValuePicker {
   }
   // The text typed, offered as an exact value when the list doesn't hold it (a value the first page doesn't show, or a new one).
   withTyped(items, text) {
-    if (!["values", "typed"].includes(this.source) || !text || items.some((x) => x.value === text && !x.disabled)) return items;
+    if (this.source === "date" && /^\d{4}-\d{2}-\d{2}$/.test(text.trim()) && !items.some((x) => x.value === text.trim())) return [{ value: text.trim(), label: `Use “${text.trim()}”`, typed: true }, ...items];
+    if (!["values", "typed"].includes(this.source) || !text.trim() || items.some((x) => x.value === text && !x.disabled)) return items;
     if (text.length > FilterValuePicker.VALUE_MAX) return items;
     return [{ value: text, label: `Use “${text}”`, typed: true }, ...items];
   }

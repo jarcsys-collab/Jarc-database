@@ -251,7 +251,14 @@ describe("Advanced filters value picker (real app, headless browser)", { timeout
     assert.match(await b.evaluate(`document.querySelector(${JSON.stringify(r3)} + ' .view-filter-row-error')?.textContent || ''`), /Enter a number/);
     assert.equal(await b.evaluate("JSON.stringify(window.__m.viewFilter ?? null)"), was, "nothing applied");
     assert.deepEqual(await stored(r1), ["Waiting"], "a label typed exactly is its choice");
+    // The refused row has the focus, its list stays closed, and its reason is on top (nothing covers it).
+    const seen = await b.evaluate(`(() => { const e = document.querySelector(${JSON.stringify(r2)} + ' .fvp-error-text'), x = e.getBoundingClientRect(), at = document.elementFromPoint(x.left + x.width / 2, x.top + x.height / 2); return { focused: document.activeElement === document.querySelector(${JSON.stringify(r2)} + ' .fvp-search'), lists: document.querySelectorAll('.fvp-list:not([hidden])').length, visible: x.width > 0 && x.height > 0, onTop: !!at && e.contains(at) }; })()`);
+    assert.deepEqual(seen, { focused: true, lists: 0, visible: true, onTop: true }, "the reason is visible, not covered");
     await shot("08-validation-state.png");
+    // Correcting the number clears its message at once (before the next Apply).
+    await b.evaluate(`(() => { const i = document.querySelector(${JSON.stringify(r3)} + ' input[name=value]'); i.value = '12'; i.dispatchEvent(new Event('input', { bubbles: true })); })()`);
+    assert.equal(await b.evaluate(`(() => { const n = document.querySelector(${JSON.stringify(r3)} + ' .view-filter-row-error'); return !n || n.hidden; })()`), true, "the number's message is gone once it's valid");
+    assert.equal(await b.evaluate(`document.querySelector(${JSON.stringify(r3)} + ' input[name=value]').hasAttribute('aria-invalid')`), false);
     // Fixed: the person named exactly (stable ID stored), a real number.
     await b.evaluate(`(() => { const i = document.querySelector(${JSON.stringify(r2)} + ' .fvp-search'); i.value = ''; i.dispatchEvent(new Event('input', { bubbles: true })); })()`);
     await focusSearch(r2); await type("ana"); await realKey(b, "Escape");
@@ -289,6 +296,22 @@ describe("Advanced filters value picker (real app, headless browser)", { timeout
     const list = await options();
     assert.ok(list.length > 1 && list.slice(1).every((x) => x.includes("Unit 15")), `the latest search's answer: ${JSON.stringify(list)}`);
     assert.ok(await b.evaluate("window.__sent.length") < 8, `obsolete searches not all sent: ${await b.evaluate("window.__sent.length")}`);
+    await press("form.view-filter-panel .view-filter-footer [data-action=close-overlay]", "Cancel");
+  });
+
+  test("only spaces typed in Name → is: Apply is blocked with a reason (no filter on spaces, nothing silently dropped)", async () => {
+    await openBoard();
+    await openAdvanced();
+    await press("form.view-filter-panel [data-action=view-filter-add][data-path=r]", "New filter");
+    const row = rowSel(0);
+    await focusSearch(row); await type("   "); await realKey(b, "Escape");
+    await b.evaluate("window.__m = document.querySelector('.fvp').fvp.model");
+    const was = await b.evaluate("JSON.stringify(window.__m.viewFilter ?? null)");
+    await press("form.view-filter-panel button[type=submit]", "Apply");
+    assert.ok(await b.evaluate("!!document.querySelector('form.view-filter-panel')"), "blocked");
+    assert.equal(await b.evaluate(`document.querySelector(${JSON.stringify(row)} + ' .fvp-error-text')?.textContent`), "Only spaces typed: clear the box or enter a value.");
+    assert.deepEqual(await stored(row), [], "no value made of spaces");
+    assert.equal(await b.evaluate("JSON.stringify(window.__m.viewFilter ?? null)"), was, "nothing applied");
     await press("form.view-filter-panel .view-filter-footer [data-action=close-overlay]", "Cancel");
   });
 

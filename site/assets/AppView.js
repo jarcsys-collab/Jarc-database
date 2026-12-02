@@ -310,7 +310,7 @@ class AppView {
   static filterValueSource(column,cmp){
     if(typeof FilterValuePicker==="function")return FilterValuePicker.sourceFor(column,cmp);
     if(!["in","notIn","anyToken","noToken"].includes(cmp))return null;
-    const t=column?.type;return ["status","priority","dropdown"].includes(t)?"options":t==="group"?"group":t==="owner"?"people":!t||["date","checkbox","files","connect","mirror"].includes(t)?"typed":"values";
+    const t=column?.type;return ["status","priority","dropdown"].includes(t)?"options":t==="group"?"group":t==="owner"?"people":t==="date"?"date":!t||["checkbox","files","connect","mirror"].includes(t)?"typed":"values";
   }
   // The Value control of a list condition: chosen values kept exactly in a hidden input; chips and list drawn on mount.
   static filterValuePicker(r,c,view){
@@ -344,7 +344,10 @@ class AppView {
       if(r.cmp==="between")return `<input name="from" type="number" step="any" value="${this.attr(v[0]??"")}" aria-label="From"><input name="to" type="number" step="any" value="${this.attr(v[1]??"")}" aria-label="To">`;
       if(r.cmp==="dateRange")return `<input name="from" type="date" value="${this.attr(v[0]??"")}" aria-label="From"><input name="to" type="date" value="${this.attr(v[1]??v[0]??"")}" aria-label="To">`;
       if(["eq","ne","gt","lt","gte","lte"].includes(r.cmp))return `<input name="value" type="number" step="any" value="${this.attr(v[0]??"")}" aria-label="Number">`;
-      if(type==="date"&&["in","before","after","onOrAfter"].includes(r.cmp))return `<input name="value" type="date" value="${this.attr(v[0]??"")}" aria-label="Date">`;
+      // A date: one date control, for "is" and a saved "is not" alike (checked as a date on Apply). A saved list of several dates
+      // or "(empty)" keeps every value as a chip (FilterValuePicker, "date": typed dates checked) instead of showing only the first.
+      const oneDate=!["in","notIn"].includes(r.cmp)||!v.length||(v.length===1&&v[0]!=="");
+      if(type==="date"&&["in","notIn","before","after","onOrAfter"].includes(r.cmp)&&oneDate)return `<input name="value" type="date" value="${this.attr(v[0]??"")}" aria-label="Date">`;
       if(["equalsText","notEqualsText","startsWith","endsWith"].includes(r.cmp))return `<input name="value" type="text" maxlength="500" value="${this.attr(v[0]??"")}" aria-label="Text">`;
       // "contains" / "doesn't contain": typed text on one line (a saved condition with several texts keeps them as chips).
       if(["contains","notContains"].includes(r.cmp)&&v.length<=1)return `<input name="value" type="text" maxlength="500" value="${this.attr(v[0]??"")}" aria-label="Text">`;

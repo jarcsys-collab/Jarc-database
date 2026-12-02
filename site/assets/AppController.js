@@ -1258,7 +1258,10 @@ class AppController {
       // Text that can't be committed (not a choice / person) stays in the draft as `pending`, drawn back into the box on a redraw;
       // checkFilterRows stops Apply on it, and finishFilterDraft never sends it.
       const json=q("values-json"); if(json){const p=row.querySelector(".fvp")?.fvp,typed=p?.commitTyped?.();let list=[];try{list=JSON.parse(json.value);}catch{list=[];}const values=Array.isArray(list)?list.filter((x)=>typeof x==="string"):[];return typed&&!typed.ok?{key,cmp,values,pending:p.text()}:{key,cmp,values};}
-      const one=q("value"); if(one)return {key,cmp,values:[String(one.value).trim()]};
+      const one=q("value");
+      // An empty date box on "is" / "is not" is nothing chosen (left out on Apply), never "is (empty)" by accident.
+      if(one&&one.type==="date"&&!one.value&&["in","notIn"].includes(cmp))return {key,cmp,values:[]};
+      if(one)return {key,cmp,values:[String(one.value).trim()]};
       return {key,cmp,values:[""]};
     };
     const nodeOf=(el)=>{
@@ -1273,22 +1276,27 @@ class AppController {
   checkFilterRows(){
     const form=document.querySelector(".view-filter-form"); if(!form)return true;
     let first=null;
-    for(const row of form.querySelectorAll(".view-filter-rule")){
-      let bad="",at=null;
-      const p=row.querySelector(".fvp")?.fvp;
-      if(p){const r=p.commitTyped();p.showError(r.ok?"":r.error);if(!r.ok){bad=r.error;at=p.input;}}
-      for(const input of row.querySelectorAll('input[type="number"],input[type="date"]')){
-        const wrong=input.validity?.badInput||(input.type==="number"&&input.value!==""&&!Number.isFinite(Number(input.value)));
-        input.toggleAttribute("aria-invalid",Boolean(wrong));
-        if(wrong&&!bad){bad=input.type==="number"?"Enter a number here (digits, an optional decimal point and minus sign).":"Enter a complete date here, or clear it.";at=input;}
-      }
-      let note=row.querySelector(":scope > .view-filter-row-error");
-      if(!p){if(bad&&!note){note=document.createElement("p");note.className="view-filter-row-error field-error";note.setAttribute("role","alert");row.append(note);}if(note){note.textContent=bad;note.hidden=!bad;}}
-      row.classList.toggle("is-invalid",Boolean(bad));
-      if(bad&&!first)first=at;
-    }
-    if(first){first.focus();return false;}
+    for(const row of form.querySelectorAll(".view-filter-rule")){const at=this.checkFilterRow(row,{commit:true});if(at&&!first)first=at;}
+    // The first refused value gets the focus WITHOUT opening its suggestion list, so the row's reason stays in view.
+    if(first){const p=first.closest?.(".fvp")?.fvp;if(p)p.focusQuietly();else first.focus();return false;}
     return true;
+  }
+  // One row's check (Apply, and again as a marked number / date is corrected, so a fixed value loses its message at once).
+  // → the element to focus when something can't be used, else null.
+  checkFilterRow(row,{commit=false}={}){
+    let bad="",at=null;
+    const p=row.querySelector(".fvp")?.fvp;
+    if(p&&commit){const r=p.commitTyped();p.showError(r.ok?"":r.error);if(!r.ok){bad=r.error;at=p.input;}}
+    for(const input of row.querySelectorAll('input[type="number"],input[type="date"]')){
+      const wrong=input.validity?.badInput||(input.type==="number"&&input.value!==""&&!Number.isFinite(Number(input.value)));
+      input.toggleAttribute("aria-invalid",Boolean(wrong));
+      if(wrong&&!bad){bad=input.type==="number"?"Enter a number here (digits, an optional decimal point and minus sign).":"Enter a complete date here, or clear it.";at=input;}
+      if(wrong&&!input.dataset.recheck){input.dataset.recheck="1";const again=()=>this.checkFilterRow(row);input.addEventListener("input",again);input.addEventListener("change",again);}
+    }
+    let note=row.querySelector(":scope > .view-filter-row-error");
+    if(!p){if(bad&&!note){note=document.createElement("p");note.className="view-filter-row-error field-error";note.setAttribute("role","alert");row.append(note);}if(note){note.textContent=bad;note.hidden=!bad;}}
+    row.classList.toggle("is-invalid",Boolean(bad)||Boolean(p?.root.classList.contains("is-invalid")));
+    return at;
   }
   // The draft cleaned for saving: rules without a value dropped (as before), empty groups dropped. Returns { filter } or
   // { error } with the first problem a person can fix (the server checks the same and refuses anything else).
