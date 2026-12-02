@@ -57,6 +57,7 @@ const { ObjectId } = require("mongodb");
 const { ApiError } = require("../middleware/errors");
 const { accountOf, usableWorkspaceAdmin, jarcAdminStatus, jarcAdminMessage, jarcAdminRefusal, JARC_ADMIN_MESSAGES, RECOGNISED_ADMIN, WORKSPACE_CAP, WORKSPACE_RANK, adminRoleHeld } = require("../auth/accounts");
 const { listedIdentity } = require("../auth/admin-policy");
+const { accessTransaction } = require("../auth/access-change");
 const ADMIN_STATUS_UNKNOWN_MESSAGE = JARC_ADMIN_MESSAGES.unknown;
 const { ROLES } = require("../repositories/mongo/membership-repository");
 const { FABRIC_PRODUCT } = require("../repositories/mongo/api-token-repository");
@@ -428,7 +429,7 @@ class AccessAdminService {
       const { entry } = ending ? await this.indexEntry(snap, record) : { entry: null };
       const hidden = ending ? await this.hiddenFor(actor) : null;
       const names = ending ? new Map((await this.workspaces(hidden)).map((w) => [hex(w._id), w.name])) : new Map();
-      const done = await this.connection.withTransaction(async (session) => {
+      const done = await accessTransaction(this.connection, this.logger, "employee access change", async (session) => {
         const me = await this.repos.users.findByIdIn(actor.userId, { session });
         if (!me || me.status !== "active") throw employeeError("EMPLOYEES_FORBIDDEN");
         const user = await this.findUser(oid, session);
@@ -503,7 +504,7 @@ class AccessAdminService {
       // Live JARC.Admin sessions known to the access index (read before the transaction, as changeAccess does).
       const { entry } = await this.indexEntry(snap, record);
       const now = this.now();
-      const done = await this.connection.withTransaction(async (session) => {
+      const done = await accessTransaction(this.connection, this.logger, "end sessions", async (session) => {
         const me = await this.repos.users.findByIdIn(actor.userId, { session });
         if (!me || me.status !== "active") throw employeeError("EMPLOYEES_FORBIDDEN");
         const user = await this.findUser(oid, session);
@@ -577,7 +578,7 @@ class AccessAdminService {
   // The MembershipService change and its accountAudit entry in ONE transaction (the service runs in the outer session), so an
   // audit failure rolls the membership change back.
   async membershipChange(action, actor, user, record, workspace, changes, apply) {
-    await this.connection.withTransaction(async (session) => {
+    await accessTransaction(this.connection, this.logger, "employee membership change", async (session) => {
       await apply(session);
       await this.repos.accountAudit.append({ action, targetUserId: user._id, actorUserId: actor.userId, actorName: actor.displayName ?? null, changes, workspaceId: workspace._id, result: "ok", source: SOURCE, targetRef: record.id, at: this.now() }, { session });
     });

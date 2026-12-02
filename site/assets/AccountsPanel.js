@@ -134,7 +134,11 @@ class AccountsPanel {
       if (a && error?.code === "CONFLICT") { this.items = null; this.load(); }
     }
   }
+  // live-auth D3: an access change that could not be saved (server ACCESS_CHANGE_NOT_SAVED / ACCESS_CHANGE_UNKNOWN, any status).
+  static ACCESS_CHANGE = { ACCESS_CHANGE_NOT_SAVED: "Access was NOT changed: nothing was saved. Try again; if it keeps failing, follow the access-escalation procedure.", ACCESS_CHANGE_UNKNOWN: "It isn't known whether this access change was saved. Reload and check the current access before trying again; if it is still unclear, follow the access-escalation procedure." };
   message(error) {
+    const server = error?.cause?.serverCode;
+    if (AccountsPanel.ACCESS_CHANGE[server]) return AccountsPanel.ACCESS_CHANGE[server];
     const code = error?.code;
     if (code === "CONFLICT") return "Someone else changed this account meanwhile. Reload it and try again.";
     if (code === "VALIDATION_ERROR") return "That change isn't allowed. For example: a workspace role above what the account role allows, removing a workspace's last admin, a missing confirmation, or a change to the last Super Admin.";

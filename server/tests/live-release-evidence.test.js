@@ -57,10 +57,9 @@ describe("live release evidence (role_based, one fake database)", () => {
     fail();
     const version = (await admin.request("GET", `/api/v1/boards/${board.id}`)).body.board.version;
     const move = await admin.request("POST", `/api/v1/boards/${board.id}/move`, { workspaceId: ws2.id, expectedVersion: version });
-    for (const [label, res] of [["removal", removal], ["role change", role], ["board move", move]]) {
-      assert.equal(res.status, 500, `${label}: refused ${JSON.stringify(res.body)}`);
-      assert.deepEqual(res.body.error, { code: "INTERNAL_ERROR", message: "Something went wrong on the server." }, `${label}: what the admin sees`);
-    }
+    // What the admin sees (D3): the access paths say plainly that access was NOT changed; a board move keeps the generic error.
+    for (const [label, res] of [["removal", removal], ["role change", role]]) assert.deepEqual([res.status, res.body.error], [503, { code: "ACCESS_CHANGE_NOT_SAVED", message: "Access was NOT changed: nothing was saved. Try again; if it keeps failing, follow the access-escalation procedure." }], label);
+    assert.deepEqual([move.status, move.body.error], [500, { code: "INTERNAL_ERROR", message: "Something went wrong on the server." }], "board move");
     const m = await A.db.collection("workspaceMembers").findOne({ _id: new ObjectId(benMember.id) });
     assert.deepEqual([m.status, m.role], ["active", "MEMBER"], "membership and role unchanged");
     assert.equal((await A.db.collection("boards").findOne({ _id: new ObjectId(board.id) })).workspaceId.toHexString(), ws.id, "board not moved");
@@ -247,8 +246,8 @@ describe("e. Account Management assign when the activity entry can't be written 
     const audits = async () => (await app.db.collection("accountAudit").find({ targetUserId: uid, action: "account.workspace_assigned" }).toArray()).length;
     app.fake.failNext({ collection: "activities", op: "insertOne", error: simulated("activity write") });
     const res = await root.request("PUT", `/api/v1/accounts/${uid.toHexString()}/workspaces/${ws.id}`, { role: "VIEWER" });
-    assert.equal(res.status, 500, JSON.stringify(res.body));
-    assert.equal(res.body.error.code, "INTERNAL_ERROR");
+    assert.equal(res.status, 503, JSON.stringify(res.body));
+    assert.equal(res.body.error.code, "ACCESS_CHANGE_NOT_SAVED", "D3: access NOT changed");
     assert.equal((await app.db.collection("workspaceMembers").find({ userId: uid, workspaceId: new ObjectId(ws.id), status: "active" }).toArray()).length, 0, "not added");
     assert.equal(await audits(), 0, "no audit entry");
     assert.equal((await root.request("PUT", `/api/v1/accounts/${uid.toHexString()}/workspaces/${ws.id}`, { role: "VIEWER" })).status, 200, "retry succeeds");

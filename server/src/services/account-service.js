@@ -26,6 +26,7 @@ const { requireBody, allowOnly, parseId, fail } = require("../validation/common"
 const { ROLES: WORKSPACE_ROLES } = require("../repositories/mongo/membership-repository");
 const { ACCOUNT_ROLES, WORKSPACE_CAP, WORKSPACE_RANK, accountOf, isActiveSuperAdmin, capWorkspaceRole, superAdminEligibility, usableWorkspaceAdmin, jarcAdminStatus, jarcAdminRefusal, jarcAdminMessage, CONFIRM } = require("../auth/accounts");
 const { adminFlags, listedIdentity } = require("../auth/admin-policy");
+const { accessTransaction } = require("../auth/access-change");
 
 const forbidden = (message) => new ApiError(403, "FORBIDDEN", message);
 const notFound = () => new ApiError(404, "NOT_FOUND", "This account doesn't exist.");
@@ -163,7 +164,7 @@ class AccountService {
     const id = userId instanceof ObjectId ? userId : parseId(userId, "userId");
     if (id.equals(actor.userId)) throw forbidden("You can't change your own account. Another Super Admin has to do it.");
     const now = new Date();
-    const updated = await this.connection.withTransaction(async (session) => {
+    const updated = await accessTransaction(this.connection, this.logger, "account change", async (session) => {
       const me = await this.repos.users.findByIdIn(actor.userId, { session });
       if (!me || me.status !== "active" || !isActiveSuperAdmin(accountOf(me))) throw forbidden("Only the JARC Super Admin can manage accounts.");
       await this.repos.users.touchAccountActor(actor.userId, now, { session });
@@ -229,7 +230,7 @@ class AccountService {
     if (current && current.role === body.role) return this.detail(user._id);
     // live-auth (plan 56 §13): the membership change and its audit entry (which increments the account epoch) commit together, so a
     // failed audit/epoch write can no longer answer 500 after the access change was already saved: both happen, or neither.
-    await this.connection.withTransaction(async (session) => {
+    await accessTransaction(this.connection, this.logger, "workspace access assignment", async (session) => {
       if (current) {
         await members.changeRole(workspace._id, current._id, { role: body.role }, actor, { session });
         await this.repos.accountAudit.append({ action: "account.workspace_role_changed", targetUserId: user._id, actorUserId: actor.userId, actorName: actor.displayName ?? null, workspaceId: workspace._id, changes: [{ field: "workspaceRole", from: current.role, to: body.role }], at: now }, { session });
@@ -247,7 +248,7 @@ class AccountService {
     const current = await this.repos.memberships.findActive(workspace._id, user._id);
     if (!current) throw new ApiError(404, "NOT_FOUND", "This person has no access to that workspace.");
     // live-auth (plan 56 §13): removal + audit entry (+ account epoch) in ONE transaction: no 500 after a committed removal.
-    await this.connection.withTransaction(async (session) => {
+    await accessTransaction(this.connection, this.logger, "workspace access removal", async (session) => {
       await members.remove(workspace._id, current._id, actor, { session }); // refuses removing a workspace's last admin
       await this.repos.accountAudit.append({ action: "account.workspace_removed", targetUserId: user._id, actorUserId: actor.userId, actorName: actor.displayName ?? null, workspaceId: workspace._id, changes: [{ field: "workspaceRole", from: current.role, to: null }], at: new Date() }, { session });
     });
