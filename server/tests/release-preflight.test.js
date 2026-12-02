@@ -233,7 +233,7 @@ describe("release preflight: the commit check ignores comments and strings; comm
   test("the committed file sets the boundary; a missing or invalid file fails closed; --boundary only raises it", () => {
     const b = loadBoundary();
     assert.deepEqual([b.boundary, b.boundaryCommit], [1, null]);
-    assert.ok(b.denied.includes("a58c4293aaacd1eb09f57560f90e63f2eae27cd2") && b.denied.length === 49, "a58c429 plus the 48 other undeployed MO1 commits");
+    assert.ok(b.denied.includes("a58c4293aaacd1eb09f57560f90e63f2eae27cd2") && b.denied.length === 80, "a58c429 plus the 48 other undeployed MO1 commits and the 31 rebased onto bcffd41");
     for (const c of ["9ae3273", "c7cb58b", "b5c8f45", "6d377b5"]) assert.ok(b.denied.includes(git(["rev-parse", c]).trim()), `decision C: ${c} denied`);
     assert.throws(() => loadBoundary(() => '{"boundary":"MO1","boundaryCommit":null,"deniedCommits":[{"commit":"a58c429"}]}'), /invalid/, "a short hash on the denylist fails closed");
     const quiet = { git, log: () => {}, exec: railwayWith({ [VARIABLE]: SECRET_LIST }) };
