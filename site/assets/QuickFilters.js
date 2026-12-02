@@ -231,6 +231,8 @@ class QuickFilters {
   // result: this panel's counts (null from Advanced filters: then the board's own total).
   static showingText(m, result = null, server = Boolean(m.serverView)) {
     const src = result?.source, loadTotal = m.boardLoadState?.()?.total;
+    // The board is still arriving and nothing counts it on the server: its total isn't known yet (never "all of 0").
+    if (!server && (m.boardLoadState?.()?.state || "full") !== "full") return "Loading records…";
     const all = server ? (Number.isFinite(loadTotal) ? loadTotal : null) : m.rows.filter((r) => (m.showArchived ? r.archived : !r.archived)).length;
     const shown = server ? (Number.isFinite(result?.total) && src === "server" ? result.total : Number.isFinite(m.serverView?.total) ? m.serverView.total : null) : (m.visibleRows?.length ?? 0);
     if (shown === null) return "Counting records…";

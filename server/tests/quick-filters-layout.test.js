@@ -91,6 +91,22 @@ describe("Quick filters layout", () => {
     assert.match(css, /\.quick-filter-panel \.quick-col \{ flex: 0 0 156px; width: 156px;/);
     assert.match(css, /\.quick-filter-panel \.quick-values \{ flex: 0 1 auto; max-height: 216px;/);
   });
+
+  test("while the board is still loading the header says Loading records…, never \"all of 0\" (Quick and Advanced)", async () => {
+    const { m, qf, view } = await setup();
+    m.board.records = [];
+    m.boardLoadState = () => ({ state: "loading" });
+    qf.result = { sig: "x", source: "pending", total: null, facets: {}, today: null };
+    const quick = qf.html();
+    assert.match(quick, /<small class="quick-filter-count"[^>]*>Loading records…<\/small>/);
+    assert.doesNotMatch(quick, /of 0 records/);
+    let advanced = ""; view.overlay = (h) => { advanced = h; }; view.placeFilterPanel = () => {};
+    view.showViewFilter(m, { op: "and", rules: [] });
+    assert.match(advanced, /<small class="quick-filter-count" role="status">Loading records…<\/small>/);
+    // Loaded: the real count again.
+    m.boardLoadState = () => ({ state: "full" });
+    assert.match(qf.html(), /Showing all of 0 records|Showing all of/);
+  });
 });
 
 describe("Advanced filters layout", () => {
