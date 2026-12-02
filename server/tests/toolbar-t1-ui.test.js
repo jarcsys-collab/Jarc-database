@@ -10,7 +10,7 @@
 //   - keyboard: the ▾ opens with Enter, Tab stays inside, Escape closes and nothing changes; limits: 25 conditions disable
 //     "Add condition";
 //   - a legacy view (status / personFilter / quickFilter / T0 columnFilter) opens with the same records, unchanged;
-//   - a 390 px phone, light and dark: Person, Filter and ▾ reachable, the advanced panel is a bottom sheet inside the
+//   - a 390 px phone, light and dark: Person, Filter and ▾ reachable, the advanced panel (full width minus 12 px, at the bottom) inside the
 //     viewport with Apply reachable, no sideways scroll.
 // Skipped when no Chrome or Edge is installed. One headless browser for the whole file.
 const { test, describe, before, after } = require("node:test");
@@ -202,7 +202,7 @@ describe("T1 toolbar (real app, headless browser)", { timeout: 240000, skip: BRO
     assert.equal(await b.evaluate("!!document.querySelector('[data-action=save-active-view]')"), false, "unchanged");
   });
 
-  test("a 390 px phone, light and dark: Person, Filter and ▾ reachable; the advanced panel is a bottom sheet with Apply reachable", async () => {
+  test("a 390 px phone, light and dark: Person, Filter and ▾ reachable; the advanced panel sits at the bottom, full width minus 12 px, with Apply and the switch link reachable", async () => {
     await openBoard(390, 760);
     for (const theme of ["light", "dark"]) {
       await b.evaluate(`document.documentElement.dataset.theme = ${JSON.stringify(theme)}`); await sleep(120);
@@ -214,9 +214,12 @@ describe("T1 toolbar (real app, headless browser)", { timeout: 240000, skip: BRO
       await press('.board-tools [data-action="view-filter"]', `${theme}: ▾`, { touch: true });
       assert.ok(await b.waitFor("!!document.querySelector('form.view-filter-panel.is-sheet')", 3000), "a bottom sheet");
       const sheet = await b.evaluate("(() => { const r = document.querySelector('form.view-filter-panel').getBoundingClientRect(); return { left: Math.round(r.left), right: Math.round(r.right), bottom: Math.round(r.bottom), top: r.top >= 0, w: innerWidth, h: innerHeight }; })()");
-      assert.equal(sheet.left, 0); assert.equal(sheet.right, sheet.w); assert.ok(Math.abs(sheet.bottom - sheet.h) <= 1, JSON.stringify(sheet)); assert.equal(sheet.top, true);
+      // The compact layout: 12 px margins, kept inside the viewport (bottom-anchored), its body scrolling inside.
+      assert.equal(sheet.left, 12, JSON.stringify(sheet)); assert.equal(sheet.right, sheet.w - 12, JSON.stringify(sheet)); assert.ok(sheet.bottom <= sheet.h && sheet.bottom >= sheet.h - 13, JSON.stringify(sheet)); assert.equal(sheet.top, true);
       const apply = await checkInteractable(b, "form.view-filter-panel button[type=submit]");
       assert.equal(apply.ok, true, `${theme}: Apply ${JSON.stringify(summary(apply))}`);
+      const toQuick = await checkInteractable(b, "form.view-filter-panel [data-action=view-filter-quick]");
+      assert.equal(toQuick.ok, true, `${theme}: Switch to quick filters ${JSON.stringify(summary(toQuick))}`);
       await realKey(b, "Escape"); assert.ok(await b.waitFor("!document.querySelector('form.view-filter-panel')", 3000));
     }
     await b.evaluate(`document.documentElement.dataset.theme = "light"`);
