@@ -339,14 +339,16 @@ class AppView {
       if(pick)return `<select name="values" multiple size="${Math.min(6,pick.length+1)}" aria-label="Values">${[["","(empty)"],...pick].map(([val,t])=>`<option value="${this.attr(val)}" ${v.includes(val)?"selected":""}>${this.escape(t)}</option>`).join("")}${v.filter((x)=>x!==""&&!pick.some(([val])=>val===x)).map((x)=>`<option value="${this.attr(x)}" selected>${this.escape(x)}</option>`).join("")}</select>`;
       return `<textarea name="values" rows="2" aria-label="Values, one per line" placeholder="One value per line">${this.escape(v.join("\n"))}</textarea>`;
     };
-    const rule=(r,i,path)=>{
+    const rule=(r,i,path,op)=>{
       const c=byKey.get(r.key),cmps=AppView.filterCmpsFor(c?.type);if(!cmps.includes(r.cmp))cmps.unshift(r.cmp); // a saved comparison is never silently changed
-      const join=i===0?`<span class="view-filter-join">Where</span>`:`<span class="view-filter-join"><span class="join-and">And</span><span class="join-or">Or</span></span>`;
+      // The connector is the row's OWN group operator, written as text (the first row: "Where"); syncFilterJoins keeps it in step
+      // when that group's all / any choice changes. No CSS is needed for its meaning.
+      const join=i===0?`<span class="view-filter-join">Where</span>`:`<span class="view-filter-join" data-join="1">${AppView.filterJoinWord(op)}</span>`;
       return `<div class="view-filter-rule" data-path="${path}" data-index="${i}">${join}${sel("key","Column",cols.map((x)=>[x.key,x.label||x.key]),r.key)}${sel("cmp","Comparison",cmps.map((k)=>[k,words[k]||k]),r.cmp)}<span class="view-filter-value">${valueInput(r,c)}</span><button type="button" class="icon-button" data-action="view-filter-remove" data-path="${path}" data-index="${i}" aria-label="Remove this condition">${icon("close")}</button></div>`;
     };
     const node=(n,path,depth)=>{
       const top=depth===0,opSel=`<select name="op" aria-label="${top?"Records must match":"This group matches"}"><option value="and" ${n.op!=="or"?"selected":""}>all of these</option><option value="or" ${n.op==="or"?"selected":""}>any of these</option></select>`;
-      const rules=(n.rules||[]).map((r,i)=>rule(r,i,path)).join(""),groups=(n.groups||[]).map((g,i)=>node(g,`${path}.${i}`,depth+1)).join("");
+      const rules=(n.rules||[]).map((r,i)=>rule(r,i,path,n.op)).join(""),groups=(n.groups||[]).map((g,i)=>node(g,`${path}.${i}`,depth+1)).join("");
       return `<div class="view-filter-node${top?"":" view-filter-group"}" data-path="${path}">
         ${top?`<label class="field view-filter-match">Records must match${opSel}</label>`:`<div class="view-filter-group-head"><label>Group: ${opSel}</label><button type="button" class="icon-button" data-action="view-filter-remove-group" data-path="${path}" aria-label="Remove this group">${icon("close")}</button></div>`}
         <div class="view-filter-rules">${rules||(top&&!groups?'<p class="menu-note">No conditions: this view shows every record.</p>':"")}</div>
@@ -368,9 +370,26 @@ class AppView {
       <p class="menu-note">Periods such as "this week" are counted from today (Philippine time) whenever the view is opened. Weeks start on Monday.</p></div>
       <div class="modal-actions view-filter-footer"><button type="button" class="button secondary" data-action="close-overlay">Cancel</button><button class="button primary" type="submit">Apply</button><span class="modal-spacer"></span><button type="button" class="link-button quick-switch" data-action="view-filter-quick" ${quickOk?"":'disabled title="Conditions joined by “any of these” can only be edited here"'}>Switch to quick filters</button></div>`;
     const open=document.querySelector("#overlay-root .view-filter-form");
-    if(open){open.innerHTML=body;this.placeFilterPanel(open,anchor);return;}
+    if(open){open.innerHTML=body;this.placeFilterPanel(open,anchor);AppView.watchFilterJoins(open);return;}
     this.overlay(`<form class="modal view-filter-form view-filter-panel" data-action="view-filter-form" aria-label="Advanced filters">${body}</form>`,"filter-overlay");
     this.placeFilterPanel(document.querySelector("#overlay-root .view-filter-form"),anchor);
+    AppView.watchFilterJoins(document.querySelector("#overlay-root .view-filter-form"));
+  }
+  // Advanced filters: the word between a group's rows, from that group's operator ("and" → And, "or" → Or).
+  static filterJoinWord(op){return op==="or"?"Or":"And";}
+  // Each group's rows (not its sub-groups') take the word of the group's own all / any choice, as it is now in the form.
+  static syncFilterJoins(form){
+    if(!form)return;
+    for(const node of form.querySelectorAll(".view-filter-node")){
+      const word=AppView.filterJoinWord(node.querySelector(":scope > .field [name='op'], :scope > .view-filter-group-head [name='op']")?.value);
+      for(const el of node.querySelectorAll(":scope > .view-filter-rules > .view-filter-rule > .view-filter-join[data-join]"))el.textContent=word;
+    }
+  }
+  // Once per form (a redraw keeps the form): an all / any change updates the words at once, before anything is applied.
+  static watchFilterJoins(form){
+    if(!form||form.dataset?.joins)return;
+    form.dataset.joins="1";
+    form.addEventListener?.("change",(event)=>{if(event.target?.name==="op")AppView.syncFilterJoins(form);});
   }
   // Under its button (Popover.js placement: flips above when there is more room there, stays inside the viewport); a
   // bottom sheet under 640 px. Follows the window's size while open.

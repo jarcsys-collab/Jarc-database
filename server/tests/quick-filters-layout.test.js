@@ -122,7 +122,7 @@ describe("Advanced filters layout", () => {
     assert.match(html, /<strong>Advanced filters<\/strong><small class="quick-filter-count" role="status">Showing all of 3 records<\/small>/);
     assert.match(html, /data-action="view-filter-clear"/);
     assert.match(html, /<div class="view-filter-rule" data-path="r" data-index="0"><span class="view-filter-join">Where<\/span><select name="key"/);
-    assert.match(html, /<div class="view-filter-rule" data-path="r" data-index="1"><span class="view-filter-join"><span class="join-and">And<\/span><span class="join-or">Or<\/span><\/span>/);
+    assert.match(html, /<div class="view-filter-rule" data-path="r" data-index="1"><span class="view-filter-join" data-join="1">And<\/span>/, "the connector is the group operator, as text");
     assert.match(html, /class="field view-filter-match">Records must match<select name="op"/, "the all / any choice is where readFilterDraft reads it");
     assert.match(html, /class="view-filter-node view-filter-group" data-path="r.0"/);
     assert.match(html, /data-action="view-filter-add" data-path="r"[^>]*><svg[\s\S]*?<\/svg> New filter<\/button>|data-action="view-filter-add" data-path="r"[^>]*>[^<]*New filter/);

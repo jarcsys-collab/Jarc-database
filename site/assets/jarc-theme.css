@@ -699,11 +699,6 @@ td.cell-rejected .cell-display { animation: jarc-cell-reject 700ms var(--ease-ou
 .view-filter-panel .view-filter-rule { display: grid; grid-template-columns: 56px minmax(120px, 1fr) minmax(110px, .8fr) minmax(140px, 1.4fr) 28px; gap: 8px; align-items: start; margin: 6px 0; }
 .view-filter-panel .view-filter-rule > select { min-width: 0; width: 100%; }
 .view-filter-panel .view-filter-join { padding-top: 7px; color: var(--muted); font-size: var(--fs-sm, 13px); }
-.view-filter-panel .join-or { display: none; }
-.view-filter-panel .view-filter-node:has(> .field [name=op] option[value=or]:checked) > .view-filter-rules > .view-filter-rule > .view-filter-join .join-and,
-.view-filter-panel .view-filter-node:has(> .view-filter-group-head [name=op] option[value=or]:checked) > .view-filter-rules > .view-filter-rule > .view-filter-join .join-and { display: none; }
-.view-filter-panel .view-filter-node:has(> .field [name=op] option[value=or]:checked) > .view-filter-rules > .view-filter-rule > .view-filter-join .join-or,
-.view-filter-panel .view-filter-node:has(> .view-filter-group-head [name=op] option[value=or]:checked) > .view-filter-rules > .view-filter-rule > .view-filter-join .join-or { display: inline; }
 .view-filter-panel .view-filter-value { display: flex; flex-wrap: wrap; gap: 6px; min-width: 0; }
 .view-filter-panel .view-filter-value > * { flex: 1 1 120px; min-width: 0; }
 .view-filter-panel .view-filter-group { margin: 8px 0 8px 64px; padding: 8px 10px; border: 1px solid var(--line); border-radius: var(--radius-md, 8px); background: color-mix(in srgb, var(--text) 3%, transparent); }
