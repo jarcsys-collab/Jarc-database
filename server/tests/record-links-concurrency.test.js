@@ -103,8 +103,13 @@ describe("recordLinks concurrency on the local test MongoDB", { concurrency: fal
     assert.ok(archivedAt >= linkedAt - 50_000_000n, "the archive didn't finish before the link committed");
     // Delete (with its cascade, one transaction) during the window: WriteConflict → retried after the link commits → the cascade
     // sees the committed row and pulls the ID from the cell.
-    let del;
-    const d = new RecordLinkService({ db, connection, pause: async (step) => { if (step === "before-write" && !del) { del = new RecordLinkService({ db, connection }).deleteRecord(target._id, td._id); await sleep(300); } } });
+    // The delete is a separate, concurrent request: it is started from a chain created OUTSIDE the link's transaction (a .then
+    // registered here, released from the pause), not from inside the transaction's callback. Started inside, it would be that
+    // transaction's child for the R4 gate's nesting rule (db/tx-context.js: a transaction begun in another's async context is
+    // nested and fails fast on conflict), which is not what this race models: two independent requests.
+    let del, go;
+    const deleted = new Promise((resolve) => { go = resolve; }).then(() => new RecordLinkService({ db, connection }).deleteRecord(target._id, td._id));
+    const d = new RecordLinkService({ db, connection, pause: async (step) => { if (step === "before-write" && !del) { del = deleted; go(); await sleep(300); } } });
     await d.setLinks(host, h._id, "client", [ta._id.toHexString(), td._id.toHexString()], 2);
     assert.deepEqual(await del, { own: 0, pulled: 1, more: false });
     assert.deepEqual(await cellOf(db, h._id), [ta._id.toHexString()], "deleted record pulled from the cell");
