@@ -157,7 +157,8 @@ function resourceRoutes({ services, access, features = { personalViews: true, co
     const { board, role } = await access.board(req.actor, boardId(req), viewsOnly ? "VIEWER" : "MEMBER");
     if (board.source?.readOnly && isObject(req.body) && Object.keys(req.body).some((k) => !["expectedVersion", "archived", "savedViews", "position"].includes(k))) throw readOnly(); // only archiving, views and order
     noQuery(req);
-    await related.checkColumns(ctxOf(req), columnsIn(req.body), board.columns, { allowNew: features.connectBoards });
+    // final: columns is a full replacement (the stored list when it is absent or not a list, which validation then refuses).
+    await related.checkColumns(ctxOf(req), columnsIn(req.body), board.columns, { allowNew: features.connectBoards, final: isObject(req.body) && Array.isArray(req.body.columns) ? req.body.columns : board.columns });
     if (isObject(req.body) && req.body.archived !== undefined && !Access.atLeast(role, "WORKSPACE_ADMIN")) throw forbidden("Only workspace admins can archive or restore boards.");
     // canRemoveOptions: removing options through the full column list is for workspace admins, as on PUT …/options. Checked by
     // board-service after its version check, against the exact stored board the write replaces (no race with a concurrent change).
@@ -275,7 +276,8 @@ function resourceRoutes({ services, access, features = { personalViews: true, co
     const { board } = await access.board(req.actor, boardId(req), "MEMBER");
     writable(board);
     noQuery(req);
-    await related.checkColumns(ctxOf(req), columnsIn(req.body), board.columns, { allowNew: features.connectBoards });
+    // final: stored + the new column (a duplicate and an Undo re-add send the full column in body.column).
+    await related.checkColumns(ctxOf(req), columnsIn(req.body), board.columns, { allowNew: features.connectBoards, final: [...(board.columns || []), ...(isObject(req.body) && isObject(req.body.column) ? [req.body.column] : [])] });
     const result = await services.schema.addColumn(board._id, req.body, req.actor);
     send(res, 201, { board: await boardOut(req, result.board), recordsChanged: result.recordsChanged });
   });

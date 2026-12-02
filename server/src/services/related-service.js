@@ -44,6 +44,20 @@ const NOT_MIRRORABLE = new Set(["mirror", "connect", "files"]);
 // as before (197f2d9), so this constant changes nothing there.
 const MIRROR_CONFIG_ENABLED = false;
 const mirrorRefused = (c) => new ApiError(400, "VALIDATION_ERROR", `"${label(c)}": Mirror columns can't be added or changed yet. Existing Mirror columns keep working.`, { reason: "mirror-not-available", column: String(c?.key ?? "").slice(0, 64) });
+// R7 retarget gap: a STORED Mirror that stays unchanged in the final column list but whose Connect column now resolves to another
+// board (its link.boardId changed or was added, the Connect column was removed or retyped, or a Connect column appeared under the
+// key an orphan Mirror names) → that Mirror, else null. Mirrors deleted in the same request are skipped (deleting stays allowed).
+// The API's own validation already refuses most of these on PATCH; this covers stored shapes it no longer accepts. No read.
+function redirectedMirror(final, before) {
+  const isObj = (c) => Boolean(c) && typeof c === "object" && !Array.isArray(c);
+  const prev = new Map(before.filter(isObj).map((c) => [c.key, c])), next = new Map(final.filter(isObj).map((c) => [c.key, c]));
+  const target = (cols, m) => { const c = cols.get(m.mirror?.via); return c?.type === "connect" ? String(c.link?.boardId ?? "") : null; };
+  for (const p of prev.values()) {
+    const n = next.get(p.key);
+    if (p.type === "mirror" && n?.type === "mirror" && target(prev, p) !== target(next, n)) return n;
+  }
+  return null;
+}
 const unavailableError = () => new ApiError(503, "RELATIONS_UNAVAILABLE", "Connect and Mirror columns are temporarily read-only: their link index isn't ready. Everything else works as usual.");
 
 class RelatedService {
@@ -147,7 +161,10 @@ class RelatedService {
   }
 
   // New or changed Connect columns may only link to a board the person can see.
-  async checkColumns(ctx, columns = [], before = [], { allowNew = true } = {}) {
+  // final: the proposed final column list when the route knows it (PATCH /boards/:id: the submitted list, a full replacement, or the
+  // stored one when columns is absent; POST /boards/:id/columns: stored + the new column). Missing → the stored columns with the
+  // submitted ones replacing / added by key (removals then can't be seen).
+  async checkColumns(ctx, columns = [], before = [], { allowNew = true, final = null } = {}) {
     // Switched off (JARC_FEATURE_CONNECT_BOARDS=false), or the link index isn't ready: no new Connect/Mirror column, and existing
     // ones keep their settings.
     const prev = new Map(before.map((c) => [c.key, c]));
@@ -156,6 +173,12 @@ class RelatedService {
     if (!allowNew && touches) throw new ApiError(400, "VALIDATION_ERROR", "Connect and Mirror columns are switched off: they can't be added or changed.");
     // D-35-1 (switch on): no new or changed Mirror column in R7 (before any other check: no read).
     if (!this.mirrorConfig) { const m = columns.find((c) => (c?.type === "mirror" || prev.get(c?.key)?.type === "mirror") && changed(c)); if (m) throw mirrorRefused(m); }
+    // ... nor a Connect change that makes an unchanged stored Mirror follow another board (switch on only: with the switch off the
+    // answers stay exactly as before). Same refusal, before any read: the answer never depends on the target.
+    if (!this.mirrorConfig && allowNew) {
+      const r = redirectedMirror(Array.isArray(final) ? final : [...new Map([...before, ...columns].filter((c) => c && typeof c === "object").map((c) => [c.key, c])).values()], before);
+      if (r) throw mirrorRefused(r);
+    }
     if (this.frozen && touches) throw unavailableError();
     const was = new Map(before.filter((c) => c.type === "connect").map((c) => [c.key, c.link?.boardId]));
     const fresh = columns.filter((c) => c?.type === "connect" && c.link?.boardId && was.get(c.key) !== c.link.boardId);
