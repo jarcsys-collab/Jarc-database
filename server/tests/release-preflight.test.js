@@ -169,7 +169,7 @@ describe("release preflight: the commit check ignores comments and strings; comm
     for (const c of ["00bbdbd", "baa55ba", "2308096", "f69fdbc"]) { assert.equal(at(c), 1, c); assert.match(lines.join(" "), /DENIED_COMMIT/, c); }
     // MO1 rebased onto bcffd41 (T1-T3): the intermediate commits, including the cherry-picked 8bbffa8 (020fef9) without the facets
     // cache scope, are denied too.
-    for (const c of ["6aac437", "92802c3", "020fef9"]) { assert.equal(at(c), 1, c); assert.match(lines.join(" "), /DENIED_COMMIT/, c); }
+    for (const c of ["6aac437", "92802c3", "020fef9", "50bd932", "8bbffa8", "4595334", "6cd8047", "98a4bc1", "e6eeb8e"]) { assert.equal(at(c), 1, c); assert.match(lines.join(" "), /DENIED_COMMIT/, c); }
     assert.equal(at("HEAD"), 1, "decision C: listed and boundaryCommit unrecorded");
     assert.match(lines.join(" "), /BOUNDARY_NOT_RECORDED/, "the new head is not denied, only unrecorded");
     const full = (c) => git(["rev-parse", c]).trim();
@@ -233,7 +233,7 @@ describe("release preflight: the commit check ignores comments and strings; comm
   test("the committed file sets the boundary; a missing or invalid file fails closed; --boundary only raises it", () => {
     const b = loadBoundary();
     assert.deepEqual([b.boundary, b.boundaryCommit], [1, null]);
-    assert.ok(b.denied.includes("a58c4293aaacd1eb09f57560f90e63f2eae27cd2") && b.denied.length === 80, "a58c429 plus the 48 other undeployed MO1 commits and the 31 rebased onto bcffd41");
+    assert.ok(b.denied.includes("a58c4293aaacd1eb09f57560f90e63f2eae27cd2") && b.denied.length === 118, "a58c429, the 48 other undeployed MO1 commits, the 33 on bcffd41, 3 final ffd-line builds and the 33 rebased onto 6f2b232");
     for (const c of ["9ae3273", "c7cb58b", "b5c8f45", "6d377b5"]) assert.ok(b.denied.includes(git(["rev-parse", c]).trim()), `decision C: ${c} denied`);
     assert.throws(() => loadBoundary(() => '{"boundary":"MO1","boundaryCommit":null,"deniedCommits":[{"commit":"a58c429"}]}'), /invalid/, "a short hash on the denylist fails closed");
     const quiet = { git, log: () => {}, exec: railwayWith({ [VARIABLE]: SECRET_LIST }) };
