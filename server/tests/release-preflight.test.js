@@ -15,6 +15,11 @@ const R6 = "197f2d9";
 // Owner decision C: while listed, a deploy needs a recorded boundaryCommit. Tests of the listed + capable path record ffd2887 (an
 // ancestor of this branch) as the boundary, without the committed denylist (synthetic boundary file).
 const RECORDED = { readBoundary: () => JSON.stringify({ boundary: "MO1", boundaryCommit: git(["rev-parse", "ffd2887"]).trim() }) };
+// MO1 8482f90 is deployed and recorded in the committed release-boundary.json. UNRECORDED: the committed file (denylist included)
+// with boundaryCommit null, so the pre-recording paths (BOUNDARY_NOT_RECORDED) stay tested.
+const MO1_DEPLOYED = "8482f901410da5244201d45d2ec22c743b4c75da";
+const COMMITTED_FILE = require("fs").readFileSync(path.join(__dirname, "..", "scripts", "release-boundary.json"), "utf8");
+const UNRECORDED = { readBoundary: () => JSON.stringify({ ...JSON.parse(COMMITTED_FILE), boundaryCommit: null }) };
 
 describe("release preflight (members-only rollback boundary)", () => {
   test("decision table", () => {
@@ -51,7 +56,8 @@ describe("release preflight (members-only rollback boundary)", () => {
     assert.equal(run(["--commit", R6], { ...quiet, exec: railwayWith({ [VARIABLE]: SECRET_LIST }) }), 1);
     assert.equal(run(["--commit", R6], { ...quiet, exec: railwayWith({}) }), 0);
     assert.equal(run(["--commit", "HEAD"], { ...quiet, ...RECORDED, exec: railwayWith({ [VARIABLE]: SECRET_LIST }) }), 0);
-    assert.equal(run(["--commit", "HEAD"], { ...quiet, exec: railwayWith({ [VARIABLE]: SECRET_LIST }) }), 1, "decision C: listed while boundaryCommit is unrecorded");
+    assert.equal(run(["--commit", "HEAD"], { ...quiet, ...UNRECORDED, exec: railwayWith({ [VARIABLE]: SECRET_LIST }) }), 1, "decision C: listed while boundaryCommit is unrecorded");
+    assert.equal(run(["--commit", "HEAD"], { ...quiet, exec: railwayWith({ [VARIABLE]: SECRET_LIST }) }), 0, "committed file: HEAD contains the recorded MO1 commit");
     assert.equal(run(["--commit", R6], { ...quiet, exec: () => { throw new Error("not logged in"); } }), 2);
     assert.equal(run(["--commit", R6, "--listed=no"], { ...quiet, exec: () => { throw new Error("must not be called"); } }), 0);
     assert.equal(run(["--commit", R6, "--listed=yes"], quiet), 1);
@@ -170,8 +176,16 @@ describe("release preflight: the commit check ignores comments and strings; comm
     // MO1 rebased onto bcffd41 (T1-T3): the intermediate commits, including the cherry-picked 8bbffa8 (020fef9) without the facets
     // cache scope, are denied too.
     for (const c of ["6aac437", "92802c3", "020fef9", "50bd932", "8bbffa8", "4595334", "6cd8047", "98a4bc1", "e6eeb8e"]) { assert.equal(at(c), 1, c); assert.match(lines.join(" "), /DENIED_COMMIT/, c); }
-    assert.equal(at("HEAD"), 1, "decision C: listed and boundaryCommit unrecorded");
+    assert.equal(at("HEAD", UNRECORDED), 1, "decision C: listed and boundaryCommit unrecorded");
     assert.match(lines.join(" "), /BOUNDARY_NOT_RECORDED/, "the new head is not denied, only unrecorded");
+    // The committed file (boundaryCommit = deployed MO1 8482f90): MO1 and its descendants pass, production before it is below the
+    // boundary, and a capable commit outside its history (not denylisted) is NOT_DESCENDANT_OF_BOUNDARY.
+    assert.equal(at(MO1_DEPLOYED), 0); assert.match(lines.join(" "), /AT_OR_ABOVE_BOUNDARY/);
+    assert.equal(at("HEAD"), 0); assert.match(lines.join(" "), /AT_OR_ABOVE_BOUNDARY/);
+    assert.equal(at("6f2b232"), 1); assert.match(lines.join(" "), /BELOW_BOUNDARY/);
+    const recordedNoDeny = { readBoundary: () => JSON.stringify({ boundary: "MO1", boundaryCommit: MO1_DEPLOYED }) };
+    assert.equal(at("9cd0299", recordedNoDeny), 1, "capable MO1 build on bcffd41, not a descendant of 8482f90"); assert.match(lines.join(" "), /NOT_DESCENDANT_OF_BOUNDARY/);
+    assert.equal(at("9cd0299"), 1); assert.match(lines.join(" "), /DENIED_COMMIT/, "with the committed denylist it is denied first");
     const full = (c) => git(["rev-parse", c]).trim();
     const boundaryAt = (c) => ({ readBoundary: () => JSON.stringify({ boundary: "MO1", boundaryCommit: full(c) }) });
     assert.equal(at("HEAD", boundaryAt("2308096")), 1);
@@ -191,7 +205,10 @@ describe("release preflight: the commit check ignores comments and strings; comm
     assert.equal(at("no", R6), 0); assert.match(lines.join(" "), /NOTHING_LISTED/);
     assert.equal(at("yes", R6), 1); assert.match(lines.join(" "), /BELOW_BOUNDARY.*has no members-only enforcement/);
     assert.equal(at("no", "HEAD"), 0);
-    assert.equal(at("yes", "HEAD"), 1, "decision C: listed, boundaryCommit unrecorded");
+    assert.equal(at("yes", "HEAD"), 0, "listed: HEAD contains the recorded boundary");
+    lines.length = 0;
+    assert.equal(run(["--commit", "HEAD", "--listed=yes"], { git, log: (l) => lines.push(l), ...UNRECORDED }), 1, "decision C: listed, boundaryCommit unrecorded");
+    assert.match(lines.join(" "), /BOUNDARY_NOT_RECORDED/);
     // Without the denylist, the capability rule alone refuses a58c429 (and any other partial build) whatever is listed.
     const noDeny = { readBoundary: () => '{"boundary":"MO1","boundaryCommit":null}' };
     lines.length = 0;
@@ -232,7 +249,8 @@ describe("release preflight: the commit check ignores comments and strings; comm
 
   test("the committed file sets the boundary; a missing or invalid file fails closed; --boundary only raises it", () => {
     const b = loadBoundary();
-    assert.deepEqual([b.boundary, b.boundaryCommit], [1, null]);
+    assert.deepEqual([b.boundary, b.boundaryCommit], [1, MO1_DEPLOYED], "the deployed MO1 commit is recorded (full hash)");
+    assert.equal(loadBoundary(UNRECORDED.readBoundary).boundaryCommit, null);
     assert.ok(b.denied.includes("a58c4293aaacd1eb09f57560f90e63f2eae27cd2") && b.denied.length === 118, "a58c429, the 48 other undeployed MO1 commits, the 33 on bcffd41, 3 final ffd-line builds and the 33 rebased onto 6f2b232");
     for (const c of ["9ae3273", "c7cb58b", "b5c8f45", "6d377b5"]) assert.ok(b.denied.includes(git(["rev-parse", c]).trim()), `decision C: ${c} denied`);
     assert.throws(() => loadBoundary(() => '{"boundary":"MO1","boundaryCommit":null,"deniedCommits":[{"commit":"a58c429"}]}'), /invalid/, "a short hash on the denylist fails closed");

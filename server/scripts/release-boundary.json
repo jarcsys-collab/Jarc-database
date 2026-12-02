@@ -1,7 +1,7 @@
 {
   "_comment": "Members-only rollback boundary for scripts/release-preflight.js (EM plan 53 §10/§12, review 54 M-1). boundary: the least enforcement generation a deployed build needs while JARC_MEMBERS_ONLY_WORKSPACE_IDS is set. boundaryCommit: null until the MO1 commit is deployed and approved; then record its full hash here (a reviewed commit) and every deployed commit must contain it (git merge-base --is-ancestor). Never a Railway variable.",
   "boundary": "MO1",
-  "boundaryCommit": null,
+  "boundaryCommit": "8482f901410da5244201d45d2ec22c743b4c75da",
   "_boundaryCommitProcedure": "Record boundaryCommit (the full hash) in the reviewed change that deploys MO1, at deploy time and before anything is listed (EM plan 53 §12.6/§12.7). Until then deniedCommits keeps every undeployed MO1 candidate out; a capable commit that does not descend from the recorded boundary is refused NOT_DESCENDANT_OF_BOUNDARY.",
   "deniedCommits": [
     { "commit": "a58c4293aaacd1eb09f57560f90e63f2eae27cd2", "reason": "MO1 candidate before workspace metadata privacy (EM plan 53 §12.6): never deploy, whatever production lists." },
