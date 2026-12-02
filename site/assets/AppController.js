@@ -78,8 +78,12 @@ class AppController {
     // visible words shows nothing, unless its data-tooltip names something cut short (a long workspace or board name). It no
     // longer repeats the name of a labelled action such as Group by (that drew a second bubble over the browser's own).
     root.addEventListener("pointerover",e=>{
-      const target=e.target.closest('button');if(!target||target.hasAttribute("title"))return;
-      const words=/\p{L}/u.test(target.innerText||""); // letters only: a count badge (2, 9+) or a symbol doesn't name the action
+      // data-no-hint: an ordinary action that never gets hover text, whatever its label shows (Hide).
+      const target=e.target.closest('button');if(!target||target.hasAttribute("title")||target.hasAttribute("data-no-hint"))return;
+      // Letters only (a count badge or a symbol doesn't name the action), and only what is seen: text for screen readers
+      // (.sr-only, .visually-hidden) is left out here; the button's accessible name is unchanged.
+      let seen=target.innerText||"";for(const h of target.querySelectorAll(".sr-only,.visually-hidden"))seen=seen.replace(h.innerText||h.textContent||"","");
+      const words=/\p{L}/u.test(seen);
       const label=words?target.dataset.tooltip:(target.dataset.tooltip||target.getAttribute("aria-label"));
       if(!label)return;
       if(words&&![target,...target.querySelectorAll("*")].some((el)=>el.scrollWidth>el.clientWidth+1))return;
