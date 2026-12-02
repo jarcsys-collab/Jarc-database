@@ -3,6 +3,7 @@
 // values. Entries are never updated or deleted by JARC. They hold IDs, role and status names and a display-name
 // snapshot of the administrator; never tokens, cookies, session IDs, IP addresses or device details.
 const { COLLECTIONS } = require("../../db/bootstrap");
+const { ACCOUNT_EPOCH, QUIET_AUDIT, bump } = require("../../realtime/access-epoch");
 
 const ACCOUNT_ACTIONS = ["account.created", "account.signed_in", "account.approved", "account.role_changed", "account.blocked", "account.reactivated", "account.workspace_assigned", "account.workspace_role_changed", "account.workspace_removed", "account.super_admin_bootstrapped"];
 // Employee Management P3 (Access Administration, employees/access-admin.js): the owner's account and membership actions, and
@@ -35,7 +36,7 @@ const P3_FIELDS = Object.freeze({
 });
 
 class AccountAuditRepository {
-  constructor(db) { this.collection = db.collection(COLLECTIONS.accountAudit); }
+  constructor(db) { this.db = db; this.collection = db.collection(COLLECTIONS.accountAudit); }
 
   // changes: [{ field, from, to }]; actorUserId null for the person's own sign-in. extra: the P3 fields above (an invalid value
   // is a programming error and throws; nothing else is stored).
@@ -49,6 +50,9 @@ class AccountAuditRepository {
     }
     const doc = { action, targetUserId, actorUserId, actorName, changes, ...(workspaceId ? { workspaceId } : {}), ...fields, at };
     await this.collection.insertOne(doc, { session });
+    // live-auth-fix: an account change (anything but a sign-in, a creation or a refused attempt) increments liveAccountEpoch in the
+    // SAME session/transaction (realtime/access-epoch.js): live streams then re-check their sessions, without timestamps.
+    if (!QUIET_AUDIT.includes(action)) await bump(this.db, ACCOUNT_EPOCH, session);
     return doc;
   }
 

@@ -229,7 +229,9 @@ function createApp({ securityHeadersOptions = {}, employees: employeesOption = n
     // full check runs once per request and later mounts reuse its verified result (req.actor).
     const identify = (req, res, next) => (req.actor ? next() : authenticate(req, res, next));
     // Everything after `identify` requires a caller (in Entra mode, a valid session — including unknown paths).
-    if (auth) api.use(identify, sessionRoutes({ repos: dataLayer.repos, access, accounts: accountService }));
+    // live-auth-fix: sign-out re-checks that person's live streams on this instance at once (liveEvents is assigned below, before
+    // any request is served).
+    if (auth) api.use(identify, sessionRoutes({ repos: dataLayer.repos, access, accounts: accountService, logger, onSignedOut: (userId) => liveEvents?.recheckUser?.(userId) }));
     // API tokens: managed with a session (and CSRF) here; used only under /external, which never reads a session. Managing them is
     // for the JARC API administrators only (apiTokens.adminObjectIds, JARC_API_ADMIN_OIDS in this tenant), never decided by
     // open access, workspace roles or JARC.Admin.

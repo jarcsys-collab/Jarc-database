@@ -11,7 +11,8 @@ const PROFILE_REFRESH_MS = 15 * 60 * 1000; // lastLoginAt / profile are refreshe
 class UserRepository {
   constructor(db) { this.collection = db.collection(COLLECTIONS.users); }
 
-  findById(id) { return this.collection.findOne({ _id: id }); }
+  // readPreference (optional): the live stream's session check pins "primary" (routes/events.js, plan 56 §12).
+  findById(id, { readPreference } = {}) { return this.collection.findOne({ _id: id }, readPreference ? { readPreference } : {}); }
   // Personal preferences (Phase 9C): only the preferences field of the person's own document changes.
   // Each part (appearance, navigation) is replaced on its own, so saving one never erases the other.
   async setPreferences(id, preferences) {

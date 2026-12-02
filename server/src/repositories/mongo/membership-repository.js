@@ -23,7 +23,8 @@ class MembershipRepository {
   // The caller's active membership of one workspace, or null.
   findActive(workspaceId, userId) { return this.collection.findOne({ workspaceId, userId, status: "active" }); }
 
-  listForUser(userId) { return this.collection.find({ userId, status: "active" }, { limit: 5000 }).toArray(); }
+  // readPreference (optional): the live stream's access re-read pins "primary" (routes/events.js, plan 56 §12).
+  listForUser(userId, { readPreference } = {}) { return this.collection.find({ userId, status: "active" }, { limit: 5000, ...(readPreference ? { readPreference } : {}) }).toArray(); }
 
   listByWorkspace(workspaceId) { return this.collection.find({ workspaceId }, { sort: { createdAt: 1 }, limit: 1000 }).toArray(); }
 

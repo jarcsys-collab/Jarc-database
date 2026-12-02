@@ -226,14 +226,18 @@ class AccountService {
     if (!account.legacy && WORKSPACE_RANK[body.role] > WORKSPACE_RANK[WORKSPACE_CAP[account.role]]) fail(`A ${account.role} account can be at most ${WORKSPACE_CAP[account.role]} in a workspace.`);
     const current = await this.repos.memberships.findActive(workspace._id, user._id);
     const now = new Date();
-    if (current) {
-      if (current.role === body.role) return this.detail(user._id);
-      await members.changeRole(workspace._id, current._id, { role: body.role }, actor);
-      await this.repos.accountAudit.append({ action: "account.workspace_role_changed", targetUserId: user._id, actorUserId: actor.userId, actorName: actor.displayName ?? null, workspaceId: workspace._id, changes: [{ field: "workspaceRole", from: current.role, to: body.role }], at: now });
-    } else {
-      await members.add(workspace._id, { userId: user._id.toHexString(), role: body.role }, actor);
-      await this.repos.accountAudit.append({ action: "account.workspace_assigned", targetUserId: user._id, actorUserId: actor.userId, actorName: actor.displayName ?? null, workspaceId: workspace._id, changes: [{ field: "workspaceRole", from: null, to: body.role }], at: now });
-    }
+    if (current && current.role === body.role) return this.detail(user._id);
+    // live-auth (plan 56 §13): the membership change and its audit entry (which increments the account epoch) commit together, so a
+    // failed audit/epoch write can no longer answer 500 after the access change was already saved: both happen, or neither.
+    await this.connection.withTransaction(async (session) => {
+      if (current) {
+        await members.changeRole(workspace._id, current._id, { role: body.role }, actor, { session });
+        await this.repos.accountAudit.append({ action: "account.workspace_role_changed", targetUserId: user._id, actorUserId: actor.userId, actorName: actor.displayName ?? null, workspaceId: workspace._id, changes: [{ field: "workspaceRole", from: current.role, to: body.role }], at: now }, { session });
+      } else {
+        await members.add(workspace._id, { userId: user._id.toHexString(), role: body.role }, actor, { session });
+        await this.repos.accountAudit.append({ action: "account.workspace_assigned", targetUserId: user._id, actorUserId: actor.userId, actorName: actor.displayName ?? null, workspaceId: workspace._id, changes: [{ field: "workspaceRole", from: null, to: body.role }], at: now }, { session });
+      }
+    });
     return this.detail(user._id);
   }
 
@@ -242,8 +246,11 @@ class AccountService {
     const { user, workspace } = await this.workspaceTarget(userId, workspaceId);
     const current = await this.repos.memberships.findActive(workspace._id, user._id);
     if (!current) throw new ApiError(404, "NOT_FOUND", "This person has no access to that workspace.");
-    await members.remove(workspace._id, current._id, actor); // refuses removing a workspace's last admin
-    await this.repos.accountAudit.append({ action: "account.workspace_removed", targetUserId: user._id, actorUserId: actor.userId, actorName: actor.displayName ?? null, workspaceId: workspace._id, changes: [{ field: "workspaceRole", from: current.role, to: null }], at: new Date() });
+    // live-auth (plan 56 §13): removal + audit entry (+ account epoch) in ONE transaction: no 500 after a committed removal.
+    await this.connection.withTransaction(async (session) => {
+      await members.remove(workspace._id, current._id, actor, { session }); // refuses removing a workspace's last admin
+      await this.repos.accountAudit.append({ action: "account.workspace_removed", targetUserId: user._id, actorUserId: actor.userId, actorName: actor.displayName ?? null, workspaceId: workspace._id, changes: [{ field: "workspaceRole", from: current.role, to: null }], at: new Date() }, { session });
+    });
     return this.detail(user._id);
   }
 

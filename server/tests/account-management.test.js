@@ -330,6 +330,29 @@ describe("Account Management (ACCOUNT_MANAGEMENT=enforced, with ACCESS_POLICY=de
     assert.ok(adminAccount.workspaces.length >= 1);
   });
 
+  test("live-auth (plan 56 §13): workspace removal / assignment and its audit entry (+ account epoch) are ONE transaction: a failed epoch write leaves no committed change behind a 500", async () => {
+    const viewer = await account(P.viewer);
+    const members = () => app.db.collection("workspaceMembers").find({ workspaceId: new ObjectId(ws1.id), userId: new ObjectId(viewer.id), status: "active" }).toArray();
+    assert.equal((await members()).length, 1, "assigned (previous test)");
+    const audits = async () => (await app.db.collection("accountAudit").find({ targetUserId: new ObjectId(viewer.id) }).toArray()).length;
+    const before = await audits();
+    // skip: the removal itself bumps liveAccessEpoch first (its own entry); the ACCOUNT epoch write after it is the one that fails.
+    const failCounter = (skip = 0) => app.fake.failNext({ collection: "counters", op: "updateOne", skip, error: Object.assign(new Error("simulated counter write failure"), { name: "MongoServerError" }) });
+    failCounter(1);
+    { const r = await as(P.root, "DELETE", `/accounts/${viewer.id}/workspaces/${ws1.id}`); assert.equal(r.status, 500, JSON.stringify(r.body)); }
+    assert.equal((await members()).length, 1, "removal rolled back with the failed epoch write (no committed change behind the 500)");
+    assert.equal(await audits(), before, "no audit entry either");
+    ok(await as(P.root, "DELETE", `/accounts/${viewer.id}/workspaces/${ws1.id}`), "succeeds once the counter is writable");
+    assert.equal((await members()).length, 0);
+    assert.equal(await audits(), before + 1);
+    failCounter();
+    { const r = await as(P.root, "PUT", `/accounts/${viewer.id}/workspaces/${ws1.id}`, { role: "VIEWER" }); assert.equal(r.status, 500, JSON.stringify(r.body)); }
+    assert.equal((await members()).length, 0, "assignment rolled back too");
+    assert.equal(await audits(), before + 1);
+    ok(await as(P.root, "PUT", `/accounts/${viewer.id}/workspaces/${ws1.id}`, { role: "VIEWER" }), "re-assign");
+    assert.equal(await audits(), before + 2);
+  });
+
   test("audit trail: every change with administrator, time and previous/new values — and no tokens", async () => {
     const editorId = new ObjectId(await idOf(P.editor));
     const detail = (await as(P.root, "GET", `/accounts/${editorId.toHexString()}`)).body;
