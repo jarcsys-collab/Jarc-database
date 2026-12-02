@@ -35,8 +35,9 @@
 //              workspaceId: no code path writes one (every activityEntry names its workspace; see EM doc 53 §8), so the only ones
 //              are old or hand-made activity documents. They are delivered unchanged while nothing is listed (today). With a
 //              members-only list, one that names a board or record is withheld from everyone but system admins (it can't be
-//              attributed to a workspace, so it might belong to a listed one); one that names neither (a genuinely global
-//              notice) is still delivered. An access re-read caused by an event never sends anything by itself.
+//              attributed to a workspace, so it might belong to a listed one). live-release: it must ALSO pass the live-auth rule
+//              (global subscribers only, or the named board's current workspace), so for restricted people even a notice naming
+//              neither is withheld (the stricter rule wins; plan 56 §13). An access re-read caused by an event never sends anything by itself.
 //
 // Messages: "ready" (connected), "change" (one activity: IDs only), "resync", "session-ended"; ": ping" comments keep
 // proxies from closing an idle connection.
