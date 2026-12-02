@@ -1,5 +1,8 @@
-// T2 Quick filters panel: the toolbar's Filter (main part). Anchored under Filter (a bottom sheet under 640 px). Columns side by
-// side (horizontal scroll), each a list of its values with counts (vertical scroll; a search box past 15 values, always for text):
+// T2 Quick filters panel: the toolbar's Filter (main part). Anchored under Filter, kept inside the viewport (full width minus margins
+// on narrow screens). Layout: a header (title, "Showing X of Y", the Show choice as a compact segmented control, Clear all, the
+// saved-view action), "All columns" with the column chooser, compact columns side by side (horizontal scroll with ‹ › step
+// buttons), each a bounded list of its values with counts (its own scroll; a search box past 15 values, always for text), and a
+// footer link to Advanced filters (the same conditions). Values:
 // coloured labels for status / dropdown / priority, avatars and names for people with "Me" first, Checked / Unchecked, date
 // periods, the most frequent text and number values (numbers: "Range…" opens Advanced filters), Blank everywhere. Several values
 // in a column match any of them; columns combine (all of them). Choices apply at once and write the board's ONE filter
@@ -133,11 +136,12 @@ class QuickFilters {
     const m = this.model, v = this.view, facet = this.result?.facets?.[column.key], chosen = FilterValues.selection(m, column.key);
     const seen = new Set(), list = [];
     const add = (value, label, text, truncated = false, hash = null) => { const id = truncated ? `\u0001${hash ?? ""}\u0001${value}` : value; if (seen.has(id)) return; seen.add(id); list.push({ value, label, text: String(text ?? value), truncated, hash }); };
-    const blank = () => add("", `<span class="quick-blank">Blank</span>`, "Blank");
+    const dot = (tone = "", color = "") => `<span class="quick-dot${tone ? "" : " is-neutral"}"${tone ? ` data-tone="${this.attr(tone)}"` : ""}${color ? ` style="--tone:${this.attr(color)}"` : ""} aria-hidden="true"></span>`;
+    const blank = () => add("", `${dot()}<span class="quick-blank">Blank</span>`, "Blank");
     const facetValues = (facet?.values || []).map((x) => x.value);
     switch (column.type) {
       case "status": case "priority": case "dropdown":
-        for (const o of [...m.effectiveOptions(column), ...facetValues.filter((x) => x !== ""), ...chosen.filter((x) => x !== "")]) add(o, v.pill(o, m.optionColor?.(column, o)), o);
+        for (const o of [...m.effectiveOptions(column), ...facetValues.filter((x) => x !== ""), ...chosen.filter((x) => x !== "")]) { const color = m.optionColor?.(column, o) || ""; add(o, `${dot(v.tone?.(o) || "gray", /^#[0-9a-f]{3,8}$/i.test(color) ? color : "")}<span class="quick-text">${this.esc(o)}</span>`, o); }
         blank(); break;
       case "owner": {
         const me = m.me, person = (id) => (id === "@me" ? "Me" : m.personLabel(id));
@@ -149,7 +153,7 @@ class QuickFilters {
         blank(); break;
       }
       case "checkbox": add("true", `<span class="quick-box is-checked" aria-hidden="true">&#10003;</span> Checked`, "Checked"); add("false", `<span class="quick-box" aria-hidden="true"></span> Unchecked`, "Unchecked"); break;
-      case "date": for (const p of FilterValues.DATE_BUCKETS) add(p, this.esc(FilterValues.BUCKET_LABELS[p]), FilterValues.BUCKET_LABELS[p]); blank(); break;
+      case "date": for (const p of FilterValues.DATE_BUCKETS) add(p, `${dot()}<span class="quick-text">${this.esc(FilterValues.BUCKET_LABELS[p])}</span>`, FilterValues.BUCKET_LABELS[p]); blank(); break;
       case "group": for (const g of m.board.groups || []) add(g, `<span class="group-dot" style="background:${v.cssColor(m.groupColor?.(g))}" aria-hidden="true"></span> ${this.esc(g)}`, g); add("", `<span class="quick-blank">No group</span>`, "No group"); break;
       default: {
         // A value longer than the server returns whole (truncated: over 500 characters, more than any filter can name) is shown
@@ -157,7 +161,7 @@ class QuickFilters {
         const searched = this.searched[column.key];
         const source = searched && searched.text === (this.searches[column.key] || "") ? searched.values : facet?.values || [];
         const top = this.searches[column.key] ? source : source.filter((x) => x.value !== "").slice(0, QuickFilters.TOP);
-        for (const x of [...top, ...chosen.map((value) => ({ value }))]) if (x.value !== "") add(x.value, `${this.esc(this.shortLabel(x.value))}${x.truncated ? '<small class="menu-hint"> (long text)</small>' : ""}`, x.value, Boolean(x.truncated), x.truncated ? x.hash ?? null : null);
+        for (const x of [...top, ...chosen.map((value) => ({ value }))]) if (x.value !== "") add(x.value, `${dot()}<span class="quick-text">${this.esc(this.shortLabel(x.value))}</span>${x.truncated ? '<small class="menu-hint"> (long text)</small>' : ""}`, x.value, Boolean(x.truncated), x.truncated ? x.hash ?? null : null);
         blank();
       }
     }
@@ -181,7 +185,7 @@ class QuickFilters {
     const facet = this.result?.facets?.[column.key], more = facet?.more && !text;
     const items = list.map((x, j) => {
       const on = !x.truncated && (chosen.includes(x.value) || (x.value === "@me" && chosen.includes("@me"))), n = this.countText(column.key, x.value, x.truncated, x.hash), zero = n === "0" && !on;
-      const long = x.text.length > QuickFilters.LABEL_MAX || x.truncated ? ` title="${this.attr(x.truncated ? `${this.shortLabel(x.text)} — too long to choose here: use Advanced filters (contains)` : x.text)}"` : "";
+      const long = ` title="${this.attr(x.truncated ? `${this.shortLabel(x.text)} — too long to choose here: use Advanced filters (contains)` : x.text)}"`;
       const off = !editable || x.truncated;
       return `<button type="button" role="checkbox" aria-checked="${on}" class="quick-value${on ? " is-on" : ""}${zero ? " is-zero" : ""}${x.truncated ? " is-truncated" : ""}"${first && !j && !x.truncated && !editable ? " autofocus" : ""}${long} data-action="qf-value" data-key="${this.attr(column.key)}" data-value="${this.attr(x.value)}"${off ? ' disabled aria-disabled="true"' : ""}><span class="quick-value-label">${x.label}</span><span class="quick-count" aria-label="${n ? `${n} records` : ""}">${this.esc(n)}</span></button>`;
     }).join("");
@@ -190,24 +194,33 @@ class QuickFilters {
       <header class="quick-col-head"><strong>${label}</strong>${chosen.length && editable ? `<button type="button" class="icon-button quick-col-clear" data-action="qf-clear" data-key="${this.attr(column.key)}" aria-label="Clear ${this.attr(column.label || column.key)}" title="Clear">${icon("close")}</button>` : ""}</header>
       ${searchable ? `<input type="search" class="quick-search" data-action="qf-search" data-key="${this.attr(column.key)}" value="${this.attr(this.searches[column.key] || "")}" placeholder="Search ${this.attr(column.label || column.key)}" aria-label="Search ${this.attr(column.label || column.key)} values" maxlength="100">` : ""}
       <div class="quick-values" role="group" aria-label="${this.attr(column.label || column.key)} values">${items || '<p class="menu-note">No values.</p>'}</div>
-      ${facet?.failed ? `<p class="menu-note quick-failed" role="note">Counts didn't load · <button type="button" class="link-button" data-action="qf-retry-col" data-key="${this.attr(column.key)}">Try again</button></p>` : ""}
+      ${facet?.failed ? `<p class="menu-note quick-failed" role="note">Couldn't load · <button type="button" class="link-button" data-action="qf-retry-col" data-key="${this.attr(column.key)}">Try again</button></p>` : ""}
       ${more ? `<p class="menu-note quick-more">More values: search to find one.</p>` : ""}
       ${column.type === "number" ? `<button type="button" class="button secondary small quick-range" data-action="qf-range" data-key="${this.attr(column.key)}">Range…</button>` : ""}
     </section>`;
   }
+  // The Show choice (All / My records / Due soon / Recently updated): a compact segmented control in the header. Not a column: no
+  // data-key, never among the columns asked for counts. (quick-col-show is kept as a hook for existing checks.)
   showHtml(editable) {
     const m = this.model, show = m.quickShow ?? m.quickFilter;
     const opts = [["all", "All records"], ["mine", "My records"], ["due", "Due soon"], ["recent", "Recently updated"]].filter(([v]) => v === "all" || v === "recent" || (v === "mine" ? m.ownerColumn : m.dueColumn?.()));
     // Focus starts here, on the chosen Show option (the panel's first column), as it started in the Filter menu before T2: the arrow
     // keys then move through the choices (review 12: phase8-ui no longer moves focus itself).
-    return `<section class="quick-col quick-col-show" data-key="" aria-label="Show"><header class="quick-col-head"><strong>Show</strong></header><div class="quick-values" role="radiogroup" aria-label="Show">${opts.map(([v, t]) => `<button type="button" role="radio" aria-checked="${show === v}" class="quick-value${show === v ? " is-on" : ""}"${show === v && editable ? " autofocus" : ""} data-action="qf-show" data-value="${v}"${editable ? "" : ' disabled aria-disabled="true"'}><span class="quick-value-label">${t}</span></button>`).join("")}</div></section>`;
+    return `<div class="quick-show quick-col-show" role="radiogroup" aria-label="Show">${opts.map(([v, t]) => `<button type="button" role="radio" aria-checked="${show === v}" class="quick-show-option${show === v ? " is-on" : ""}"${show === v && editable ? " autofocus" : ""} data-action="qf-show" data-value="${v}"${editable ? "" : ' disabled aria-disabled="true"'}>${t}</button>`).join("")}</div>`;
+  }
+  // "Showing X of Y records" ("Showing all of Y records" when nothing narrows them): the panel header here and in Advanced filters.
+  // result: this panel's counts (null from Advanced filters: then the board's own total).
+  static showingText(m, result = null, server = Boolean(m.serverView)) {
+    const src = result?.source, loadTotal = m.boardLoadState?.()?.total;
+    const all = server ? (Number.isFinite(loadTotal) ? loadTotal : null) : m.rows.filter((r) => (m.showArchived ? r.archived : !r.archived)).length;
+    const shown = server ? (Number.isFinite(result?.total) && src === "server" ? result.total : Number.isFinite(m.serverView?.total) ? m.serverView.total : null) : (m.visibleRows?.length ?? 0);
+    if (shown === null) return "Counting records…";
+    if (all === null) return `${shown.toLocaleString()} record${shown === 1 ? "" : "s"} match`;
+    return shown === all ? `Showing all of ${all.toLocaleString()} record${all === 1 ? "" : "s"}` : `Showing ${shown.toLocaleString()} of ${all.toLocaleString()} records`;
   }
   headHtml() {
     const m = this.model, src = this.result?.source, server = src === "server" || src === "search" || (src === "pending" && m.serverView);
-    const loadTotal = m.boardLoadState?.()?.total;
-    const all = server ? (Number.isFinite(loadTotal) ? loadTotal : null) : m.rows.filter((r) => (m.showArchived ? r.archived : !r.archived)).length;
-    const shown = server ? (Number.isFinite(this.result?.total) && src === "server" ? this.result.total : Number.isFinite(m.serverView?.total) ? m.serverView.total : null) : (m.visibleRows?.length ?? 0);
-    let count = shown === null ? "Counting records…" : all === null ? `${shown.toLocaleString()} record${shown === 1 ? "" : "s"} match` : `Showing ${shown.toLocaleString()} of ${all.toLocaleString()} records`;
+    let count = QuickFilters.showingText(m, this.result, Boolean(server));
     if (src === "refused") count = "Counts aren't shown: this view uses a column you can't open.";
     const notes = [];
     if (src === "pending") notes.push("Counts appear once the board has loaded.");
@@ -216,14 +229,14 @@ class QuickFilters {
     const q = m.quickProjection || { advanced: 0, readOnly: false }, adv = Math.max(0, q.readOnly ? q.advanced : FilterValues.advancedCount(m));
     const more = adv ? `<button type="button" class="quick-chip quick-chip-advanced" data-action="view-filter">${q.readOnly ? `${adv} condition${adv === 1 ? "" : "s"} joined by “any of these”` : `+ ${adv} advanced condition${adv === 1 ? "" : "s"}`} · Edit in advanced</button>` : "";
     const any = (m.filterConditionCount ?? 0) > 0 || m.status !== "All" || m.quickFilter !== "all" || Boolean(m.personFilter);
-    const canSave = Boolean(m.activeView && m.viewChanged && m.canManageView?.(m.activeView));
+    // The saved-view action: offered on a view this person may change, usable once there is something to save.
+    const canManage = Boolean(m.activeView && m.canManageView?.(m.activeView)), canSave = canManage && Boolean(m.viewChanged);
     return `<div class="quick-filter-head">
       <div class="quick-filter-title"><strong>Quick filters</strong><small class="quick-filter-count" role="status" aria-live="polite">${this.esc(count)}</small></div>
       <div class="quick-filter-actions">
-        <button type="button" class="button secondary small" data-action="qf-columns" aria-expanded="${this.columnsOpen}">${icon("columns")} All columns</button>
-        ${any ? `<button type="button" class="button secondary small" data-action="qf-clear-all">Clear all</button>` : ""}
-        ${canSave ? `<button type="button" class="button secondary small" data-action="save-active-view">Save to this view</button>` : ""}
-        <button type="button" class="button secondary small" data-action="view-filter">${icon("filter")} Advanced filters</button>
+        ${this.showHtml(m.quickEditable !== false)}
+        <button type="button" class="link-button quick-head-action" data-action="qf-clear-all"${any ? "" : ' disabled aria-disabled="true"'}>Clear all</button>
+        ${canManage ? `<button type="button" class="button secondary small" data-action="save-active-view"${canSave ? "" : ' disabled aria-disabled="true" title="Nothing to save"'}>Save to this view</button>` : ""}
         <button type="button" class="icon-button" data-action="close-overlay" aria-label="Close">${icon("close")}</button>
       </div></div>
       ${more ? `<div class="quick-chips">${more}</div>` : ""}
@@ -239,12 +252,16 @@ class QuickFilters {
     const m = this.model, editable = m.quickEditable !== false;
     const cols = this.columns();
     // Focus starts on the chosen Show option (enhanceOverlay focuses [autofocus]); read-only, on the first column's first value.
-    return `${this.headHtml()}${this.chooserHtml()}<div class="quick-cols">${this.showHtml(editable)}${cols.map((c, i) => this.columnHtml(c, editable, i === 0)).join("")}</div>`;
+    return `${this.headHtml()}<div class="quick-section-head"><strong>All columns</strong><button type="button" class="link-button" data-action="qf-columns" aria-expanded="${this.columnsOpen}">${icon("columns")} Choose columns</button></div>${this.chooserHtml()}
+      <div class="quick-cols-wrap"><button type="button" class="quick-step" data-action="qf-step" data-dir="-1" aria-label="Scroll columns left" title="Scroll left">‹</button><div class="quick-cols">${cols.map((c, i) => this.columnHtml(c, editable, i === 0)).join("") || '<p class="menu-note">No columns to filter here.</p>'}</div><button type="button" class="quick-step" data-action="qf-step" data-dir="1" aria-label="Scroll columns right" title="Scroll right">›</button></div>
+      <div class="quick-filter-foot"><button type="button" class="link-button quick-switch" data-action="view-filter">Switch to advanced filters</button></div>`;
   }
   open() {
     if (this.result?.source === "server") this.result = null; // each opening asks the server again (its cache keeps that cheap)
     this.ensureCounts();
     document.querySelector("#overlay-root").innerHTML = `<div class="popover toolbar-menu-popover quick-filter-panel" role="dialog" aria-label="Quick filters">${this.html()}</div>`;
+    this.place(this.panel());
+    if (typeof window !== "undefined" && !this.onResize) { this.onResize = () => { if (this.isOpen()) this.place(this.panel()); else { window.removeEventListener("resize", this.onResize); this.onResize = null; } }; window.addEventListener("resize", this.onResize); }
     if (this.result?.source === "server") this.schedule();
   }
   // Where the person is in the panel: horizontal and per-column scroll, and the focused control.
@@ -255,10 +272,15 @@ class QuickFilters {
   }
   anchor() { return this.c.root?.querySelector?.('.board-tools [data-action="toolbar-menu"][data-menu="filter"]') || null; }
   // Under the Filter button (as every toolbar menu is placed); a bottom sheet on phones (CSS).
+  // Left-aligned to the button, shifted to stay on screen; never past the bottom (the panel's height is bounded by CSS and its
+  // parts scroll inside). Up to 600 px wide: the full width minus 12 px margins.
+  static NARROW = 600;
   place(panel) {
-    const a = this.anchor(); if (!a || !panel) return;
-    const r = a.getBoundingClientRect();
-    panel.style.left = Math.max(8, Math.min(r.left, innerWidth - panel.offsetWidth - 12)) + "px"; panel.style.top = Math.max(8, Math.min(r.bottom + 6, innerHeight - panel.offsetHeight - 12)) + "px"; panel.style.right = "auto";
+    if (!panel || typeof innerWidth === "undefined") return;
+    const a = this.anchor(), r = a?.getBoundingClientRect?.() || { left: 12, bottom: 12 };
+    if (innerWidth <= QuickFilters.NARROW) { panel.style.left = "12px"; panel.style.right = "12px"; panel.style.width = "auto"; }
+    else { panel.style.width = ""; panel.style.right = "auto"; panel.style.left = Math.max(12, Math.min(r.left, innerWidth - panel.offsetWidth - 12)) + "px"; }
+    panel.style.top = Math.max(12, Math.min(r.bottom + 6, innerHeight - panel.offsetHeight - 12)) + "px";
   }
   // Re-draws the open panel in place: scroll positions and the focused control stay. A board redraw that replaced the overlay
   // (after a choice) opens it again where it was.
@@ -273,14 +295,21 @@ class QuickFilters {
     this.ensureCounts();
     const state = saved || this.snapshot(), x = state.x, ys = state.ys, focus = state.focus;
     panel.innerHTML = this.html();
-    if (saved) this.place(panel);
+    this.place(panel);
     const next = panel.querySelector(".quick-cols"); if (next) next.scrollLeft = x;
     panel.querySelectorAll(".quick-col").forEach((el) => { const v = el.querySelector(".quick-values"); if (v && ys[el.dataset.key]) v.scrollTop = ys[el.dataset.key]; });
     if (focus?.action) {
       const sel = `[data-action="${focus.action}"]${focus.key !== undefined ? `[data-key="${CSS.escape(focus.key)}"]` : ""}${focus.value !== undefined ? `[data-value="${CSS.escape(focus.value)}"]` : ""}`;
       const el = panel.querySelector(sel); if (el) { el.focus(); if (focus.caret !== null && focus.caret !== undefined && el.setSelectionRange) try { el.setSelectionRange(focus.caret, focus.caret); } catch { /* not a text field */ } }
     }
-    if (next && !next.dataset.watch) { next.dataset.watch = "1"; next.addEventListener("scroll", () => { if (this.result?.source === "server" && this.wanted().length) this.schedule(); }, { passive: true }); }
+    if (next && !next.dataset.watch) { next.dataset.watch = "1"; next.addEventListener("scroll", () => { this.steps(); if (this.result?.source === "server" && this.wanted().length) this.schedule(); }, { passive: true }); }
+    this.steps();
+  }
+  // ‹ › are usable only when there is more to see that way.
+  steps() {
+    const strip = this.panel()?.querySelector(".quick-cols"); if (!strip) return;
+    const [back, forward] = this.panel().querySelectorAll(".quick-step"), max = strip.scrollWidth - strip.clientWidth;
+    if (back) back.disabled = strip.scrollLeft <= 1; if (forward) forward.disabled = strip.scrollLeft >= max - 1;
   }
   changed(error) {
     if (error) { this.view.toast(error); return; }
@@ -301,6 +330,7 @@ class QuickFilters {
       // One column asked again (by hand: not counted against the automatic retry). Never while it is already being asked.
       case "qf-retry-col": { if (!this.result?.facets?.[key]?.failed || this.pending.has(key)) return; delete this.result.facets[key]; this.refresh(); this.schedule(); return; }
       case "qf-columns": this.columnsOpen = !this.columnsOpen; this.refresh(); return;
+      case "qf-step": { const strip = this.panel()?.querySelector(".quick-cols"); if (strip) strip.scrollBy({ left: Number(target.dataset.dir || 1) * Math.max(160, strip.clientWidth - 80), behavior: "smooth" }); return; }
       case "qf-column-toggle": this.setHidden(key, !target.checked); this.refresh(); return;
       case "qf-range": {
         // Advanced filters with a "between" condition on this number column to fill in (the draft applies with Apply).

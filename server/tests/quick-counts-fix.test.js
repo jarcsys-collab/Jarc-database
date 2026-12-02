@@ -73,7 +73,7 @@ describe("Quick filter counts: failures stay with their columns", () => {
     assert.equal(qf.result.total, 5); assert.equal(qf.failed, false, "the total loaded: no panel-level failure");
     assert.doesNotMatch(qf.headHtml(), /Counts didn&#39;t load|Counts didn't load/);
     const html = qf.columnHtml(qf.columns().find((c) => c.key === keys[1]), true);
-    assert.match(html, /Counts didn't load · <button type="button" class="link-button" data-action="qf-retry-col" data-key="[^"]+">Try again<\/button>/);
+    assert.match(html, /Couldn't load · <button type="button" class="link-button" data-action="qf-retry-col" data-key="[^"]+">Try again<\/button>/);
     // The rest of the columns are still asked for (scheduling didn't stop), never the failed ones.
     assert.deepEqual(plain(qf.wanted()), keys.slice(3));
     await qf.fetch(); assert.ok(scheduled() >= before);

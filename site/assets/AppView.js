@@ -341,16 +341,17 @@ class AppView {
     };
     const rule=(r,i,path)=>{
       const c=byKey.get(r.key),cmps=AppView.filterCmpsFor(c?.type);if(!cmps.includes(r.cmp))cmps.unshift(r.cmp); // a saved comparison is never silently changed
-      return `<div class="view-filter-rule" data-path="${path}" data-index="${i}">${sel("key","Column",cols.map((x)=>[x.key,x.label||x.key]),r.key)}${sel("cmp","Comparison",cmps.map((k)=>[k,words[k]||k]),r.cmp)}<span class="view-filter-value">${valueInput(r,c)}</span><button type="button" class="icon-button" data-action="view-filter-remove" data-path="${path}" data-index="${i}" aria-label="Remove this condition">${icon("close")}</button></div>`;
+      const join=i===0?`<span class="view-filter-join">Where</span>`:`<span class="view-filter-join"><span class="join-and">And</span><span class="join-or">Or</span></span>`;
+      return `<div class="view-filter-rule" data-path="${path}" data-index="${i}">${join}${sel("key","Column",cols.map((x)=>[x.key,x.label||x.key]),r.key)}${sel("cmp","Comparison",cmps.map((k)=>[k,words[k]||k]),r.cmp)}<span class="view-filter-value">${valueInput(r,c)}</span><button type="button" class="icon-button" data-action="view-filter-remove" data-path="${path}" data-index="${i}" aria-label="Remove this condition">${icon("close")}</button></div>`;
     };
     const node=(n,path,depth)=>{
       const top=depth===0,opSel=`<select name="op" aria-label="${top?"Records must match":"This group matches"}"><option value="and" ${n.op!=="or"?"selected":""}>all of these</option><option value="or" ${n.op==="or"?"selected":""}>any of these</option></select>`;
       const rules=(n.rules||[]).map((r,i)=>rule(r,i,path)).join(""),groups=(n.groups||[]).map((g,i)=>node(g,`${path}.${i}`,depth+1)).join("");
       return `<div class="view-filter-node${top?"":" view-filter-group"}" data-path="${path}">
-        ${top?`<label class="field">Records must match${opSel}</label>`:`<div class="view-filter-group-head"><label>Group: ${opSel}</label><button type="button" class="icon-button" data-action="view-filter-remove-group" data-path="${path}" aria-label="Remove this group">${icon("close")}</button></div>`}
+        ${top?`<label class="field view-filter-match">Records must match${opSel}</label>`:`<div class="view-filter-group-head"><label>Group: ${opSel}</label><button type="button" class="icon-button" data-action="view-filter-remove-group" data-path="${path}" aria-label="Remove this group">${icon("close")}</button></div>`}
         <div class="view-filter-rules">${rules||(top&&!groups?'<p class="menu-note">No conditions: this view shows every record.</p>':"")}</div>
         <div class="view-filter-groups">${groups}</div>
-        <div class="view-filter-actions"><button type="button" class="button secondary small" data-action="view-filter-add" data-path="${path}"${full.rules?' disabled title="A filter can have at most 25 conditions"':""}>${icon("plus")} Add condition</button>${depth<AppView.FILTER_DEPTH?`<button type="button" class="button secondary small" data-action="view-filter-add-group" data-path="${path}"${full.groups||full.rules?' disabled title="A filter can have at most 10 groups and 25 conditions"':""}>${icon("plus")} Add group</button>`:""}</div>
+        <div class="view-filter-actions"><button type="button" class="link-button view-filter-new" data-action="view-filter-add" data-path="${path}"${full.rules?' disabled title="A filter can have at most 25 conditions"':""}>${icon("plus")} New filter</button>${depth<AppView.FILTER_DEPTH?`<button type="button" class="link-button view-filter-new" data-action="view-filter-add-group" data-path="${path}"${full.groups||full.rules?' disabled title="A filter can have at most 10 groups and 25 conditions"':""}>${icon("plus")} New group</button>`:""}</div>
       </div>`;
     };
     // T1: an anchored panel under the Filter ▾ (a bottom sheet on phones), not a centred window. The draft applies with Apply;
@@ -358,12 +359,14 @@ class AppView {
     const L=BoardModel.FILTER_LIMITS,stats={rules:BoardModel.filterLeafCount(draft),groups:0},countGroups=(n)=>{for(const g of n.groups||[]){stats.groups+=1;countGroups(g);}};countGroups(draft);
     const full={rules:stats.rules>=L.rules,groups:stats.groups>=L.groups};
     const quickOk=draft.op!=="or"||((draft.rules||[]).length+(draft.groups||[]).length)<=1, canSave=Boolean(model.activeView&&model.canManageView(model.activeView));
-    const body=`<div class="modal-head"><div><div class="eyebrow">${this.escape(model.activeView?.name||"Main Table")}</div><h2>Advanced filters</h2></div>${this.closeButton()}</div>
-      ${node(draft,"r",0)}
+    const showing=typeof QuickFilters==="function"&&QuickFilters.showingText?QuickFilters.showingText(model):"";
+    const body=`<div class="quick-filter-head view-filter-head"><div class="quick-filter-title"><strong>Advanced filters</strong>${showing?`<small class="quick-filter-count" role="status">${this.escape(showing)}</small>`:""}</div>
+      <div class="quick-filter-actions"><button type="button" class="link-button quick-head-action" data-action="view-filter-clear" ${stats.rules?"":'disabled aria-disabled="true"'}>Clear all</button>${canSave?`<button type="button" class="button secondary small" data-action="view-filter-save">Save to this view</button>`:""}${this.closeButton()}</div></div>
+      <div class="view-filter-body">${node(draft,"r",0)}
       <p class="view-filter-limits menu-note" aria-live="polite">${stats.rules} of ${L.rules} conditions · ${stats.groups} of ${L.groups} groups</p>
       ${error?`<p class="field-error" role="alert">${this.escape(error)}</p>`:""}
-      <p class="menu-note">Periods such as "this week" are counted from today (Philippine time) whenever the view is opened. Weeks start on Monday.</p>
-      <div class="modal-actions view-filter-footer"><button type="button" class="button secondary small" data-action="view-filter-quick" ${quickOk?"":'disabled title="Conditions joined by “any of these” can only be edited here"'}>${icon("filter")} Quick filters</button><button type="button" class="button secondary small" data-action="view-filter-clear" ${stats.rules?"":"disabled"}>Clear all</button>${canSave?`<button type="button" class="button secondary small" data-action="view-filter-save">Save to this view</button>`:""}<span class="modal-spacer"></span><button type="button" class="button secondary" data-action="close-overlay">Cancel</button><button class="button primary" type="submit">Apply</button></div>`;
+      <p class="menu-note">Periods such as "this week" are counted from today (Philippine time) whenever the view is opened. Weeks start on Monday.</p></div>
+      <div class="modal-actions view-filter-footer"><button type="button" class="button secondary" data-action="close-overlay">Cancel</button><button class="button primary" type="submit">Apply</button><span class="modal-spacer"></span><button type="button" class="link-button quick-switch" data-action="view-filter-quick" ${quickOk?"":'disabled title="Conditions joined by “any of these” can only be edited here"'}>Switch to quick filters</button></div>`;
     const open=document.querySelector("#overlay-root .view-filter-form");
     if(open){open.innerHTML=body;this.placeFilterPanel(open,anchor);return;}
     this.overlay(`<form class="modal view-filter-form view-filter-panel" data-action="view-filter-form" aria-label="Advanced filters">${body}</form>`,"filter-overlay");

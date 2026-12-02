@@ -580,11 +580,12 @@ td.cell-rejected .cell-display { animation: jarc-cell-reject 700ms var(--ease-ou
 .view-filter-panel .view-filter-footer { flex-wrap: wrap; gap: 6px; }
 .view-filter-panel .view-filter-limits { margin: 4px 0 0; }
 @media (max-width: 640px) {
-  .view-filter-form.view-filter-panel, .view-filter-form.view-filter-panel.is-sheet { left: 0 !important; right: 0; bottom: 0; top: auto !important; width: 100%; max-width: 100%; max-height: 85vh; border-radius: 14px 14px 0 0; }
+  /* Narrow screens: full width minus 12 px margins, kept on screen (bottom-anchored), its body scrolling inside. */
+  .view-filter-form.view-filter-panel, .view-filter-form.view-filter-panel.is-sheet { left: 12px !important; right: 12px !important; bottom: 12px; top: auto !important; width: auto; max-width: none; max-height: calc(100vh - 24px); border-radius: var(--radius-lg, 12px); }
   #overlay-root .overlay.filter-overlay { background: color-mix(in srgb, #080d16 44%, transparent); }
-  /* T2: the Quick filters panel is a bottom sheet on phones. */
-  .toolbar-menu-popover.quick-filter-panel { left: 0 !important; right: 0 !important; bottom: 0 !important; top: auto !important; width: 100%; max-width: 100%; max-height: 82vh; border-radius: 14px 14px 0 0; }
-  .quick-filter-panel .quick-col { flex-basis: 72vw; }
+  /* Quick filters on narrow screens: still under Filter (QuickFilters.place), full width minus 12 px margins; columns keep their
+     compact width and scroll sideways. */
+  .toolbar-menu-popover.quick-filter-panel { left: 12px !important; right: 12px !important; width: auto !important; max-width: none; }
 }
 @media (max-width: 620px) {
   .board-tools .person-filter-button > span:last-child { display: none; }
@@ -639,4 +640,83 @@ td.cell-rejected .cell-display { animation: jarc-cell-reject 700ms var(--ease-ou
   .sort-panel .sort-level-label { grid-column: 1 / -1; }
   /* The toolbar's other menus and panels are bottom sheets too. */
   #overlay-root > .toolbar-menu-popover:not(.quick-filter-panel), #overlay-root > .popover.view-overflow, #overlay-root > .popover.column-picker[aria-label="Display columns"] { position: fixed; left: 0 !important; right: 0 !important; top: auto !important; bottom: 0 !important; width: 100%; max-width: 100%; max-height: 82vh; overflow: auto; border-radius: 14px 14px 0 0; }
+}
+
+/* ---- Quick / Advanced filter panels: compact layout (one header: title, "Showing X of Y", actions; a bounded body that scrolls
+   inside; a footer link to the other panel). Theme variables only, so light and dark both follow. */
+.toolbar-menu-popover.quick-filter-panel { width: min(860px, calc(100vw - 24px)); max-width: calc(100vw - 24px); max-height: min(560px, calc(100vh - 24px)); border-radius: var(--radius-lg, 12px); }
+.quick-filter-panel .quick-filter-head { flex: none; flex-direction: row; flex-wrap: wrap; align-items: center; gap: 8px 12px; padding: 12px 16px 8px; border-bottom: 0; }
+.quick-filter-panel .quick-filter-title { flex-direction: row; align-items: baseline; flex-wrap: wrap; gap: 4px 10px; }
+.quick-filter-panel .quick-filter-title strong { font-size: var(--fs-md, 15px); color: var(--text); }
+.quick-filter-panel .quick-filter-actions, .view-filter-panel .quick-filter-actions { margin-left: auto; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.quick-filter-panel .quick-show { display: inline-flex; flex-wrap: wrap; border: 1px solid var(--line); border-radius: var(--radius-md, 8px); overflow: hidden; }
+.toolbar-menu-popover.quick-filter-panel .quick-show-option { width: auto; min-height: 28px; padding: 3px 10px; border: 0; border-radius: 0; background: transparent; color: var(--muted); font-size: var(--fs-sm, 12px); white-space: nowrap; }
+.toolbar-menu-popover.quick-filter-panel .quick-show-option + .quick-show-option { border-left: 1px solid var(--line); }
+.toolbar-menu-popover.quick-filter-panel .quick-show-option:hover:not(:disabled) { background: var(--hover); color: var(--text); }
+.toolbar-menu-popover.quick-filter-panel .quick-show-option.is-on { background: var(--accent-soft); color: var(--text); font-weight: 600; }
+.quick-filter-panel .link-button.quick-head-action, .view-filter-panel .link-button.quick-head-action, .quick-filter-panel .link-button.quick-switch, .view-filter-panel .link-button.quick-switch { width: auto; color: var(--text); text-decoration: none; font-weight: 500; background: transparent; border: 0; padding: 4px 2px; min-height: 0; cursor: pointer; }
+.quick-filter-panel .link-button:disabled, .view-filter-panel .link-button:disabled { color: var(--muted); cursor: not-allowed; opacity: .6; }
+.quick-filter-panel .link-button:hover:not(:disabled), .view-filter-panel .link-button:hover:not(:disabled) { text-decoration: underline; }
+.quick-filter-panel .quick-section-head { flex: none; display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 2px 16px 6px; }
+.quick-filter-panel .quick-section-head strong { font-size: var(--fs-sm, 13px); color: var(--text); }
+.toolbar-menu-popover.quick-filter-panel .quick-section-head .link-button { width: auto; display: inline-flex; align-items: center; gap: 4px; color: var(--muted); text-decoration: none; font-size: var(--fs-sm, 12px); }
+.quick-filter-panel .quick-section-head .link-button .icon { width: 14px; height: 14px; }
+.quick-filter-panel .quick-cols-wrap { display: flex; align-items: stretch; flex: 1 1 auto; min-height: 0; padding: 0 4px; }
+.quick-filter-panel .quick-cols { flex: 1 1 auto; gap: 12px; padding: 0 4px 10px; overflow-x: auto; overflow-y: hidden; scrollbar-width: thin; scrollbar-color: var(--line-strong, var(--line)) transparent; }
+.quick-filter-panel .quick-cols::-webkit-scrollbar { height: 8px; }
+.quick-filter-panel .quick-cols::-webkit-scrollbar-thumb { background: var(--line-strong, var(--line)); border-radius: 8px; }
+.toolbar-menu-popover.quick-filter-panel .quick-step { flex: 0 0 28px; width: 28px; height: 40px; min-height: 0; align-self: center; padding: 0; justify-content: center; border: 0; border-radius: var(--radius-md, 8px); background: transparent; color: var(--muted); font-size: 20px; line-height: 1; }
+.toolbar-menu-popover.quick-filter-panel .quick-step:hover:not(:disabled) { background: var(--hover); color: var(--text); }
+.toolbar-menu-popover.quick-filter-panel .quick-step:disabled { visibility: hidden; }
+.quick-filter-panel .quick-col { flex: 0 0 156px; width: 156px; padding: 2px 0; border-right: 0; }
+.quick-filter-panel .quick-col-head { padding: 0 2px 6px; }
+.quick-filter-panel .quick-col-head strong { color: var(--muted); font-weight: 500; font-size: var(--fs-sm, 12px); }
+.quick-filter-panel .quick-search { min-height: 26px; padding: 3px 8px; font-size: var(--fs-sm, 12px); }
+.quick-filter-panel .quick-values { flex: 0 1 auto; max-height: 216px; gap: 4px; padding-right: 4px; overflow-y: auto; scrollbar-width: thin; }
+.toolbar-menu-popover.quick-filter-panel .quick-value { min-height: 32px; padding: 4px 8px; gap: 6px; border: 1px solid transparent; border-radius: var(--radius-md, 8px); background: color-mix(in srgb, var(--text) 5%, transparent); }
+.toolbar-menu-popover.quick-filter-panel .quick-value:hover:not(:disabled) { background: var(--hover); }
+.toolbar-menu-popover.quick-filter-panel .quick-value.is-on { background: var(--accent-soft); border-color: var(--accent, var(--line-strong)); }
+.quick-filter-panel .quick-value-label { gap: 6px; min-width: 0; overflow: hidden; }
+.quick-filter-panel .quick-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.quick-filter-panel .quick-dot { flex: 0 0 8px; width: 8px; height: 8px; border-radius: 50%; background: var(--tone, #8b8d98); }
+.quick-filter-panel .quick-dot.is-neutral { background: var(--line-strong, #8b8d98); }
+.quick-dot[data-tone=blue] { --tone: #3b82f6; } .quick-dot[data-tone=green] { --tone: #1f9d61; } .quick-dot[data-tone=amber] { --tone: #c7900f; }
+.quick-dot[data-tone=red] { --tone: #e5484d; } .quick-dot[data-tone=orange] { --tone: #ea6c1b; } .quick-dot[data-tone=purple] { --tone: #8e4ec6; }
+.quick-dot[data-tone=pink] { --tone: #d6409f; } .quick-dot[data-tone=teal] { --tone: #12a594; } .quick-dot[data-tone=slate] { --tone: #64748b; } .quick-dot[data-tone=gray] { --tone: #8b8d98; }
+.quick-filter-panel .quick-count { font-size: 11px; }
+.quick-filter-panel .quick-failed { margin: 4px 2px 0; font-size: 11px; }
+.quick-filter-panel .quick-filter-foot { flex: none; display: flex; justify-content: flex-end; padding: 10px 16px; border-top: 1px solid var(--line); }
+.quick-filter-panel :focus-visible, .view-filter-panel :focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; }
+/* Advanced filters: the same header; rows Where / And|Or, Column, Condition, Value, remove; groups lightly bordered and indented. */
+.view-filter-form.view-filter-panel { width: min(860px, calc(100vw - 24px)); max-width: calc(100vw - 24px); max-height: min(640px, calc(100vh - 24px)); padding: 0; display: flex; flex-direction: column; overflow: hidden; border-radius: var(--radius-lg, 12px); }
+.view-filter-panel .view-filter-head { flex: none; flex-direction: row; flex-wrap: wrap; align-items: center; gap: 8px 12px; padding: 12px 16px 8px; }
+.view-filter-panel .view-filter-head .quick-filter-title { display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 10px; }
+.view-filter-panel .view-filter-head .quick-filter-title strong { font-size: var(--fs-md, 15px); }
+.view-filter-panel .view-filter-head .quick-filter-count { color: var(--muted); font-size: var(--fs-sm, 12px); }
+.view-filter-panel .view-filter-body { flex: 1 1 auto; min-height: 0; overflow: auto; padding: 4px 16px 8px; }
+.view-filter-panel .view-filter-match { display: flex; flex-direction: row; align-items: center; gap: 8px; margin: 0 0 6px; font-size: var(--fs-sm, 13px); color: var(--muted); }
+.view-filter-panel .view-filter-match select { width: auto; }
+.view-filter-panel .view-filter-rule { display: grid; grid-template-columns: 56px minmax(120px, 1fr) minmax(110px, .8fr) minmax(140px, 1.4fr) 28px; gap: 8px; align-items: start; margin: 6px 0; }
+.view-filter-panel .view-filter-rule > select { min-width: 0; width: 100%; }
+.view-filter-panel .view-filter-join { padding-top: 7px; color: var(--muted); font-size: var(--fs-sm, 13px); }
+.view-filter-panel .join-or { display: none; }
+.view-filter-panel .view-filter-node:has(> .field [name=op] option[value=or]:checked) > .view-filter-rules > .view-filter-rule > .view-filter-join .join-and,
+.view-filter-panel .view-filter-node:has(> .view-filter-group-head [name=op] option[value=or]:checked) > .view-filter-rules > .view-filter-rule > .view-filter-join .join-and { display: none; }
+.view-filter-panel .view-filter-node:has(> .field [name=op] option[value=or]:checked) > .view-filter-rules > .view-filter-rule > .view-filter-join .join-or,
+.view-filter-panel .view-filter-node:has(> .view-filter-group-head [name=op] option[value=or]:checked) > .view-filter-rules > .view-filter-rule > .view-filter-join .join-or { display: inline; }
+.view-filter-panel .view-filter-value { display: flex; flex-wrap: wrap; gap: 6px; min-width: 0; }
+.view-filter-panel .view-filter-value > * { flex: 1 1 120px; min-width: 0; }
+.view-filter-panel .view-filter-group { margin: 8px 0 8px 64px; padding: 8px 10px; border: 1px solid var(--line); border-radius: var(--radius-md, 8px); background: color-mix(in srgb, var(--text) 3%, transparent); }
+.view-filter-panel .view-filter-group-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: var(--fs-sm, 13px); color: var(--muted); }
+.view-filter-panel .view-filter-actions { display: flex; flex-wrap: wrap; gap: 4px 16px; padding: 6px 0 2px; }
+.view-filter-panel .link-button.view-filter-new { width: auto; display: inline-flex; align-items: center; gap: 4px; background: transparent; border: 0; padding: 4px 2px; min-height: 0; color: var(--text); text-decoration: none; font-weight: 500; cursor: pointer; }
+.view-filter-panel .link-button.view-filter-new .icon { width: 14px; height: 14px; }
+.view-filter-panel .view-filter-footer { flex: none; display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin: 0; padding: 10px 16px; border-top: 1px solid var(--line); }
+@media (max-width: 600px) {
+  .view-filter-panel .view-filter-rule { grid-template-columns: 1fr 28px; }
+  .view-filter-panel .view-filter-rule > .view-filter-join { grid-column: 1 / -1; padding-top: 0; }
+  .view-filter-panel .view-filter-rule > select, .view-filter-panel .view-filter-rule > .view-filter-value { grid-column: 1; }
+  .view-filter-panel .view-filter-rule > .icon-button { grid-column: 2; grid-row: 2; }
+  .view-filter-panel .view-filter-group { margin-left: 8px; }
+  .quick-filter-panel .quick-filter-actions { margin-left: 0; }
 }
