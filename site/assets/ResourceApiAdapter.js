@@ -424,6 +424,8 @@ class ResourceApiAdapter {
   // T2 Quick filter counts: GET /boards/:id/records/facets for up to 8 columns. → { total, facets: { key: { values: [{ value,
   // count }], more } }, today }. Group values are group names ("" = no group), as the filter's group conditions use.
   async facets(boardId, { keys, filter = null, also = null, q = null, archived = false, search = null, limit = null } = {}) {
+    // Never sent without real column keys (an empty key is refused by the server for the whole request): refused here, no request.
+    if (!Array.isArray(keys) || !keys.length || keys.some((k) => typeof k !== "string" || !k.trim())) throw new StorageError(StorageError.CODES.VALIDATION_ERROR, "No column to count.");
     const board = this.boards.get(this.resolve(boardId));
     if (!board) throw new StorageError(StorageError.CODES.NOT_FOUND, "This board no longer exists. Reload to see the latest data.");
     const query = new URLSearchParams({ keys: keys.join(",") });
