@@ -921,7 +921,19 @@ class AppView {
 
   // Skeleton rows while a board's records load (shape of the table, no flashing spinner).
   // Desktop: the records table fills the rest of the window and scrolls inside the board (its header stays visible).
-  fitBoard(){const wrap=this.root?.querySelector?.(".board-view-region .table-wrap");if(!wrap)return;const top=Math.round(wrap.getBoundingClientRect().top+window.scrollY);if(top>0)document.documentElement.style.setProperty("--table-top",`${top}px`);}
+  // --table-top: where the table starts. --table-below: what the page still needs under it (what follows it in the board,
+  // the board's padding and margins, its containers' bottom padding), measured from the board itself so it never depends on
+  // the table's own height or on anything stretched to the window; the table's height leaves room for it, so the page
+  // doesn't scroll as well as the list (it used to by that amount).
+  fitBoard(){
+    const wrap=this.root?.querySelector?.(".board-view-region .table-wrap");if(!wrap)return;
+    const r=wrap.getBoundingClientRect(),top=Math.round(r.top+window.scrollY),style=document.documentElement.style;
+    if(top>0)style.setProperty("--table-top",`${top}px`);
+    const surface=wrap.closest(".board-surface");if(!surface||typeof getComputedStyle!=="function")return;
+    let below=surface.getBoundingClientRect().bottom-r.bottom;
+    for(let el=surface;el&&el!==document.documentElement;el=el.parentElement){const s=getComputedStyle(el);below+=parseFloat(s.marginBottom)||0;if(el!==surface)below+=(parseFloat(s.paddingBottom)||0)+(parseFloat(s.borderBottomWidth)||0);}
+    style.setProperty("--table-below",`${Math.max(0,Math.ceil(below))}px`);
+  }
   // ---- Motion (Phase 4). Animations only when what the person is looking at changes (another screen, board or view;
   // records finishing loading), never on routine re-renders such as live updates. Off with "reduce motion".
   reducedMotion(){return Boolean(window.matchMedia?.("(prefers-reduced-motion: reduce)").matches);}

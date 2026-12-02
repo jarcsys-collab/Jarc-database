@@ -1360,7 +1360,10 @@ tr.row-exit > td { animation: jarc-row-exit var(--dur-base) var(--ease-in) forwa
   /* Records: close to the toolbar, full width, the table scrolls inside the board (sticky header). */
   .data-region { padding: 0 20px 14px; }
   .group-title { padding: 2px 0 6px; font-size: var(--fs-sm); }
-  .table-wrap { max-height: calc(100vh - var(--table-top, 240px) - 14px); }
+  /* The list is the one vertical scrolling surface: it takes the window's height less what is above it (--table-top) and
+     what the board still shows below it (--table-below, AppView.fitBoard), so the page itself doesn't scroll too. A very
+     short window keeps at least 240px of list (the page then scrolls, so nothing becomes unreachable). */
+  .table-wrap { max-height: max(240px, calc(100vh - var(--table-top, 240px) - var(--table-below, 14px))); }
   /* Columns keep exactly the widths set for them (by type, or by resizing); long headers and values truncate. Spare
      width goes to the trailing "add column" cell; wider boards scroll sideways inside the board. */
   .editable-table { table-layout: fixed; width: 100%; }
