@@ -219,7 +219,7 @@ class ResourceApiAdapter {
     return { ...body, ...(Array.isArray(body.columns) ? { columns: body.columns.map(strip) } : {}), ...(body.column ? { column: strip(body.column) } : {}) };
   }
   // The app's own refreshes (feed, people, live updates): authenticated as usual, but not counted as activity.
-  background(path) { return this.http.request("GET", path, undefined, { background: true }); }
+  background(path, { signal = null } = {}) { return this.http.request("GET", path, undefined, signal ? { background: true, signal } : { background: true }); }
   noteBoardCount(boardId, count) { const board = this.boards.get(boardId); if (board) board.recordCount = count; }
   resolve(id) { return id === null || id === undefined ? id : this.aliases.has(String(id)) ? this.aliases.get(String(id)) : id; }
   alias(from, to, reconcile) { if (String(from) === String(to)) return; this.aliases.set(String(from), to); reconcile.mapId(from, to); }
@@ -423,7 +423,8 @@ class ResourceApiAdapter {
   }
   // T2 Quick filter counts: GET /boards/:id/records/facets for up to 8 columns. → { total, facets: { key: { values: [{ value,
   // count }], more } }, today }. Group values are group names ("" = no group), as the filter's group conditions use.
-  async facets(boardId, { keys, filter = null, also = null, q = null, archived = false, search = null, limit = null } = {}) {
+  // signal (Advanced filters value list): an obsolete search is aborted, also while it waits for a slot (never sent then).
+  async facets(boardId, { keys, filter = null, also = null, q = null, archived = false, search = null, limit = null, signal = null } = {}) {
     // Never sent without real column keys (an empty key is refused by the server for the whole request): refused here, no request.
     if (!Array.isArray(keys) || !keys.length || keys.some((k) => typeof k !== "string" || !k.trim())) throw new StorageError(StorageError.CODES.VALIDATION_ERROR, "No column to count.");
     const board = this.boards.get(this.resolve(boardId));
@@ -435,7 +436,8 @@ class ResourceApiAdapter {
     if (archived) query.set("archived", "true");
     if (search) query.set("search", search);
     if (limit) query.set("limit", String(limit));
-    const r = await this.budgeted("facets", () => this.background(`/boards/${board.id}/records/facets?${query}`));
+    const cancelled = () => { const e = new Error("The request was cancelled."); e.name = "AbortError"; return e; };
+    const r = await this.budgeted("facets", () => { if (signal?.aborted) throw cancelled(); return signal ? this.background(`/boards/${board.id}/records/facets?${query}`, { signal }) : this.background(`/boards/${board.id}/records/facets?${query}`); });
     return { total: r.total, facets: r.facets || {}, today: r.today || null };
   }
   // T3 (T2 risk): the server limits counts to 120 and Quick filter counts to 40 per person per 10 s (routes/resources.js). This tab

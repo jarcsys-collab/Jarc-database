@@ -306,6 +306,18 @@ class AppView {
     }
   }
   static FILTER_NO_VALUE=new Set(["empty","notEmpty","checked","unchecked"]);
+  // Which suggestions a list condition offers (FilterValuePicker.sourceFor; the same rules when that file isn't loaded).
+  static filterValueSource(column,cmp){
+    if(typeof FilterValuePicker==="function")return FilterValuePicker.sourceFor(column,cmp);
+    if(!["in","notIn","anyToken","noToken"].includes(cmp))return null;
+    const t=column?.type;return ["status","priority","dropdown"].includes(t)?"options":t==="group"?"group":t==="owner"?"people":!t||["date","checkbox","files","connect","mirror"].includes(t)?"typed":"values";
+  }
+  // The Value control of a list condition: chosen values kept exactly in a hidden input; chips and list drawn on mount.
+  static filterValuePicker(r,c,view){
+    const v=(r.values||[]).filter((x)=>typeof x==="string"),source=AppView.filterValueSource(c,r.cmp)||"typed",label=view.escape(c?.label||r.key||"column");
+    return `<div class="fvp" data-fvp="${source}" data-key="${view.attr(r.key)}" data-cmp="${view.attr(r.cmp)}"><input type="hidden" name="values-json" value="${view.attr(JSON.stringify(v))}"><div class="fvp-box"><span class="fvp-chips" role="list" aria-label="Chosen values for ${label}"></span><input class="fvp-search" type="text" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-haspopup="listbox" autocomplete="off" spellcheck="false" maxlength="500" aria-label="Values for ${label}: search or choose"></div><div class="fvp-list" role="listbox" aria-multiselectable="true" aria-label="Values for ${label}" hidden></div><span class="fvp-status" role="status" aria-live="polite"></span></div>`;
+  }
+  static mountFilterPickers(form,model){if(typeof FilterValuePicker==="function"&&form&&typeof form.querySelectorAll==="function")FilterValuePicker.mountAll(form,model);}
   filterRuleText(model,r){
     const c=model.board.columns.find((x)=>x.key===r.key),v=r.values||[],label=this.escape(c?.label||r.key),word=AppView.FILTER_WORDS[r.cmp]||r.cmp;
     if(r.cmp==="datePreset"){const[p,n]=v;return `${label} is within ${this.escape(p==="pastDays"?`the past ${n} days`:p==="nextDays"?`the next ${n} days`:AppView.FILTER_PRESETS[p]||p)}`;}
@@ -334,10 +346,11 @@ class AppView {
       if(["eq","ne","gt","lt","gte","lte"].includes(r.cmp))return `<input name="value" type="number" step="any" value="${this.attr(v[0]??"")}" aria-label="Number">`;
       if(type==="date"&&["in","before","after","onOrAfter"].includes(r.cmp))return `<input name="value" type="date" value="${this.attr(v[0]??"")}" aria-label="Date">`;
       if(["equalsText","notEqualsText","startsWith","endsWith"].includes(r.cmp))return `<input name="value" type="text" maxlength="500" value="${this.attr(v[0]??"")}" aria-label="Text">`;
-      // A list to pick from: labels, groups, people ("me" = whoever is viewing).
-      const pick=type==="group"?model.board.groups.map((g)=>[g,g]):type==="owner"?[["@me","Me (whoever is viewing)"],...[...model.people.entries()].map(([id,p])=>[id,p.displayName||id])]:["status","priority","dropdown"].includes(type)?(c.options||[]).map((o)=>[o,o]):null;
-      if(pick)return `<select name="values" multiple size="${Math.min(6,pick.length+1)}" aria-label="Values">${[["","(empty)"],...pick].map(([val,t])=>`<option value="${this.attr(val)}" ${v.includes(val)?"selected":""}>${this.escape(t)}</option>`).join("")}${v.filter((x)=>x!==""&&!pick.some(([val])=>val===x)).map((x)=>`<option value="${this.attr(x)}" selected>${this.escape(x)}</option>`).join("")}</select>`;
-      return `<textarea name="values" rows="2" aria-label="Values, one per line" placeholder="One value per line">${this.escape(v.join("\n"))}</textarea>`;
+      // "contains" / "doesn't contain": typed text on one line (a saved condition with several texts keeps them as chips).
+      if(["contains","notContains"].includes(r.cmp)&&v.length<=1)return `<input name="value" type="text" maxlength="500" value="${this.attr(v[0]??"")}" aria-label="Text">`;
+      // Everything else: a searchable list of the column's values (FilterValuePicker), chosen values as chips. The values are
+      // kept exactly in a hidden input; the chips and the list are drawn with textContent when the form is mounted.
+      return AppView.filterValuePicker(r,c,this);
     };
     const rule=(r,i,path,op)=>{
       const c=byKey.get(r.key),cmps=AppView.filterCmpsFor(c?.type);if(!cmps.includes(r.cmp))cmps.unshift(r.cmp); // a saved comparison is never silently changed
@@ -370,10 +383,11 @@ class AppView {
       <p class="menu-note">Periods such as "this week" are counted from today (Philippine time) whenever the view is opened. Weeks start on Monday.</p></div>
       <div class="modal-actions view-filter-footer"><button type="button" class="button secondary" data-action="close-overlay">Cancel</button><button class="button primary" type="submit">Apply</button><span class="modal-spacer"></span><button type="button" class="link-button quick-switch" data-action="view-filter-quick" ${quickOk?"":'disabled title="Conditions joined by “any of these” can only be edited here"'}>Switch to quick filters</button></div>`;
     const open=document.querySelector("#overlay-root .view-filter-form");
-    if(open){open.innerHTML=body;this.placeFilterPanel(open,anchor);AppView.watchFilterJoins(open);return;}
+    if(open){open.innerHTML=body;this.placeFilterPanel(open,anchor);AppView.watchFilterJoins(open);AppView.mountFilterPickers(open,model);return;}
     this.overlay(`<form class="modal view-filter-form view-filter-panel" data-action="view-filter-form" aria-label="Advanced filters">${body}</form>`,"filter-overlay");
     this.placeFilterPanel(document.querySelector("#overlay-root .view-filter-form"),anchor);
     AppView.watchFilterJoins(document.querySelector("#overlay-root .view-filter-form"));
+    AppView.mountFilterPickers(document.querySelector("#overlay-root .view-filter-form"),model);
   }
   // Advanced filters: the word between a group's rows, from that group's operator ("and" → And, "or" → Or).
   static filterJoinWord(op){return op==="or"?"Or":"And";}

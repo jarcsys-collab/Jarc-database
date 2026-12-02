@@ -230,7 +230,7 @@ describe("Saved view conditions (real app, headless browser)", { skip: BROWSER ?
     await admin.evaluate("document.querySelector('.view-filter-note [data-action=view-filter]').click()"); await sleep(150);
     assert.equal(await admin.evaluate("document.querySelectorAll('.view-filter-rule').length"), 1);
     await admin.evaluate("document.querySelector('[data-action=view-filter-add]').click()"); await sleep(100);
-    await admin.evaluate(`(() => { const row = document.querySelectorAll('.view-filter-rule')[1]; row.querySelector('[name=key]').value = 'eng'; row.querySelector('[name=values]').value = 'Other'; document.querySelector('.view-filter-form [name=op]').value = 'or'; document.querySelector('.view-filter-form').requestSubmit(); })()`);
+    await admin.evaluate(`(() => { const row = document.querySelectorAll('.view-filter-rule')[1]; row.querySelector('[name=key]').value = 'eng'; row.querySelector('[name=values-json]').value = JSON.stringify(['Other']); document.querySelector('.view-filter-form [name=op]').value = 'or'; document.querySelector('.view-filter-form').requestSubmit(); })()`);
     assert.ok(await admin.waitFor("/^90 records/.test(document.querySelector('.records-indicator')?.textContent || '')", 8000), `any-of: ${await notice(admin)}`);
     assert.match(await admin.evaluate("document.querySelector('.view-filter-note span').textContent"), /Engineer is Zed or Engineer is Other/);
     const before = (await api(admin, "GET", `/boards/${board.id}`)).body.board.savedViews[0].state.filter;
@@ -249,8 +249,8 @@ describe("Saved view conditions (real app, headless browser)", { skip: BROWSER ?
     await admin.evaluate("document.querySelector('[data-action=view-filter-add-group][data-path=r]').click()"); await sleep(100);
     assert.equal(await admin.evaluate("document.querySelectorAll('.view-filter-group').length"), 1);
     await admin.evaluate(`(() => { const s = document.querySelector('.view-filter-group .view-filter-rule [name=key]'); s.value = 'state'; s.dispatchEvent(new Event('change', { bubbles: true })); })()`); await sleep(150);
-    assert.equal(await admin.evaluate("document.querySelector('.view-filter-group .view-filter-rule [name=values]').tagName"), "SELECT", "a Status column offers its labels");
-    await admin.evaluate(`(() => { const box = document.querySelector('.view-filter-group .view-filter-rule [name=values]'); [...box.options].forEach((o) => { o.selected = o.value === 'Open'; }); document.querySelector('.view-filter-form [name=op]').value = 'and'; document.querySelector('.view-filter-form').requestSubmit(); })()`);
+    assert.equal(await admin.evaluate("document.querySelector('.view-filter-group .view-filter-rule .fvp')?.dataset.fvp"), "options", "a Status column offers its labels");
+    await admin.evaluate(`(() => { document.querySelector('.view-filter-group .view-filter-rule [name=values-json]').value = JSON.stringify(['Open']); document.querySelector('.view-filter-form [name=op]').value = 'and'; document.querySelector('.view-filter-form').requestSubmit(); })()`);
     assert.ok(await admin.waitFor("/^45 records/.test(document.querySelector('.records-indicator')?.textContent || '')", 8000), `nested: ${await notice(admin)}`);
     assert.match(await admin.evaluate("document.querySelector('.view-filter-note span').textContent"), /Engineer is Other and State is Open/);
     assert.equal((await api(admin, "GET", `/boards/${board.id}/records/count?filter=${qs({ op: "and", rules: [{ key: "eng", cmp: "in", values: ["Other"] }], groups: [{ op: "and", rules: [{ key: "state", cmp: "in", values: ["Open"] }] }] })}`)).body.total, 45);

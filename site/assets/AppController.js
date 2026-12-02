@@ -666,7 +666,7 @@ class AppController {
   // Inside OneJarc's frame a screen that offers "Sign in with Microsoft" also gets that sign-in ready (EntraAuth.prepareFrameSignIn),
   // so the click can open the pop-up at once; options.prepare === false skips it (an automatic sign-in is starting).
   showEntraGate(state, options = {}) {
-    this.entraGate = state; this.command?.reset(); this.fabric?.forget(); this.employees?.forget(); this.clearModuleReturn?.(); this.navOpen = false; this.applyNav(); this.view.renderEntraGate(state, this.model, options);
+    this.entraGate = state; this.command?.reset(); this.fabric?.forget(); this.employees?.forget(); if (typeof FilterValuePicker === "function") FilterValuePicker.forget(); this.clearModuleReturn?.(); this.navOpen = false; this.applyNav(); this.view.renderEntraGate(state, this.model, options);
     if (options.prepare !== false && ["signed-out", "expired", "error"].includes(state)) this.entra?.prepareFrameSignIn?.();
   }
   // Inside OneJarc's frame signIn resolves with an outcome instead of leaving the page (EntraAuth.signInInFrame): Microsoft needs
@@ -850,7 +850,9 @@ class AppController {
     if(["view-filter-add","view-filter-remove","view-filter-add-group","view-filter-remove-group"].includes(action)){
       this.readFilterDraft();
       const path=(target.dataset.path||"r").split(".").slice(1).map(Number),at=(p)=>p.reduce((n,i)=>n?.groups?.[i],this.filterDraft),node=at(path);
-      const first=this.model.board.columns.find((c)=>c.type!=="group"&&c.type!=="mirror"),fresh=()=>({key:first?.key,cmp:first&&first.type!=="text"?this.view.constructor.filterCmpsFor(first.type)[0]:"in",values:[""]});
+      // A new condition starts with nothing chosen: a list condition ("is", "includes") shows an empty Value list (Apply leaves an
+      // untouched one out, as it does an empty text), never a preselected "(empty)".
+      const first=this.model.board.columns.find((c)=>c.type!=="group"&&c.type!=="mirror"),fresh=()=>{const cmp=first&&first.type!=="text"?this.view.constructor.filterCmpsFor(first.type)[0]:"in";return {key:first?.key,cmp,values:this.view.constructor.filterValueSource(first,cmp)?[]:[""]};};
       if(node&&action==="view-filter-add")(node.rules||=[]).push(fresh());
       if(node&&action==="view-filter-remove")node.rules.splice(Number(target.dataset.index),1);
       if(node&&action==="view-filter-add-group")(node.groups||=[]).push({op:"and",rules:[fresh()]});
@@ -1249,6 +1251,8 @@ class AppController {
       if(noValue.has(cmp))return {key,cmp};
       if(cmp==="datePreset"){const preset=q("preset")?.value||"today";return {key,cmp,values:preset==="pastDays"||preset==="nextDays"?[preset,String(q("days")?.value||"7").trim()]:[preset]};}
       if(q("from")||q("to"))return {key,cmp,values:[String(q("from")?.value??"").trim(),String(q("to")?.value??"").trim()]};
+      // The value list (FilterValuePicker): the chosen values exactly as stored (spaces kept), [] when none is chosen.
+      const json=q("values-json"); if(json){let list=[];try{list=JSON.parse(json.value);}catch{list=[];}return {key,cmp,values:Array.isArray(list)?list.filter((x)=>typeof x==="string"):[]};}
       const one=q("value"); if(one)return {key,cmp,values:[String(one.value).trim()]};
       const box=q("values"),list=!box?[]:box.tagName==="SELECT"?[...box.selectedOptions].map((o)=>o.value):box.value.split("\n").map((v)=>v.trim()).filter(Boolean);
       return {key,cmp,values:list.length?list:[""]};
@@ -1296,8 +1300,10 @@ class AppController {
       const row=event.target.closest(".view-filter-rule"),path=(row.dataset.path||"r").split(".").slice(1).map(Number),index=Number(row.dataset.index);
       this.readFilterDraft();
       const node=path.reduce((n,i)=>n?.groups?.[i],this.filterDraft),r=node?.rules?.[index];
-      if(r&&event.target.name==="key"){const c=this.model.board.columns.find((x)=>x.key===r.key),cmps=this.view.constructor.filterCmpsFor(c?.type);node.rules[index]={key:r.key,cmp:cmps.includes(r.cmp)?r.cmp:cmps[0],values:[""]};}
-      if(r&&event.target.name==="cmp")node.rules[index]={key:r.key,cmp:r.cmp,values:r.cmp==="datePreset"?["today"]:[""]};
+      // A new column or comparison clears the draft's values (they may not fit it); nothing is applied or saved until Apply / Save.
+      const V=this.view.constructor,cleared=(c,cmp)=>cmp==="datePreset"?["today"]:V.filterValueSource(c,cmp)?[]:[""];
+      if(r&&event.target.name==="key"){const c=this.model.board.columns.find((x)=>x.key===r.key),cmps=V.filterCmpsFor(c?.type),cmp=cmps.includes(r.cmp)?r.cmp:cmps[0];node.rules[index]={key:r.key,cmp,values:cleared(c,cmp)};}
+      if(r&&event.target.name==="cmp")node.rules[index]={key:r.key,cmp:r.cmp,values:cleared(this.model.board.columns.find((x)=>x.key===r.key),r.cmp)};
       this.view.showViewFilter(this.model,this.filterDraft);
       document.querySelector(`.view-filter-rule[data-path="${row.dataset.path}"][data-index="${index}"] [name="${event.target.name}"]`)?.focus();
       return;
