@@ -73,9 +73,18 @@ describe("live release evidence (role_based, one fake database)", () => {
     assert.ok(changes(s).some((e) => e.recordId === rec.id), "the member still receives live updates");
     assert.equal(s.ended, false);
     await s.close();
-    // Retried once the counter is writable: succeeds (the escalation procedure's first step).
-    assert.equal((await admin.request("PATCH", `/api/v1/workspaces/${ws.id}/members/${benMember.id}`, { role: "VIEWER" })).status, 200);
-    assert.equal((await admin.request("PATCH", `/api/v1/workspaces/${ws.id}/members/${benMember.id}`, { role: "MEMBER" })).status, 200);
+    // Each refused action, retried once the counter is writable, succeeds (the escalation procedure's first step).
+    assert.equal((await admin.request("PATCH", `/api/v1/workspaces/${ws.id}/members/${benMember.id}`, { role: "VIEWER" })).status, 200, "role change retried");
+    assert.equal((await A.db.collection("workspaceMembers").findOne({ _id: new ObjectId(benMember.id) })).role, "VIEWER");
+    const v1 = (await admin.request("GET", `/api/v1/boards/${board.id}`)).body.board.version;
+    assert.equal((await admin.request("POST", `/api/v1/boards/${board.id}/move`, { workspaceId: ws2.id, expectedVersion: v1 })).status, 200, "board move retried");
+    assert.equal((await A.db.collection("boards").findOne({ _id: new ObjectId(board.id) })).workspaceId.toHexString(), ws2.id);
+    const v2 = (await admin.request("GET", `/api/v1/boards/${board.id}`)).body.board.version;
+    assert.equal((await admin.request("POST", `/api/v1/boards/${board.id}/move`, { workspaceId: ws.id, expectedVersion: v2 })).status, 200, "moved back for the later tests");
+    assert.equal((await admin.request("DELETE", `/api/v1/workspaces/${ws.id}/members/${benMember.id}`)).status, 200, "removal retried");
+    assert.equal((await A.db.collection("workspaceMembers").find({ _id: new ObjectId(benMember.id), status: "active" }).toArray()).length, 0);
+    const after = await readEpochs(A.db);
+    assert.ok(after.access >= before.epochs.access + 4, "each successful retry incremented the access epoch");
   });
 
   // ---- b
@@ -123,7 +132,8 @@ describe("live release evidence (role_based, one fake database)", () => {
       release();
       assert.ok(await s.waitFor((m) => m.event === "ready", 15000));
       const got = changes(s);
-      assert.ok(s.messages.some((m) => m.event === "resync"), "resync");
+      // Pinned to the HELD-EVENTS cap: its own reason (the stubbed replay's null would say "Some changes couldn't be replayed.").
+      assert.ok(s.messages.some((m) => m.event === "resync" && m.data?.reason === "Too many changes arrived while catching up."), "resync from the 5,000 held-event cap");
       assert.equal(got.length, 0, "none of the 5,002 held events is delivered individually");
       const after = await record(board, "Synthetic after catch-up");
       const by = Date.now() + 20000;
