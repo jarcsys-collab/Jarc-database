@@ -130,12 +130,14 @@ class AccountsPanel {
       else if (a) this.detail = await this.api("GET", `/${encodeURIComponent(a.id)}`);
       if (this.detail) this.showDetail();
     } catch (error) {
-      this.view.showMessage("Not changed", this.message(error));
+      this.view.showMessage(this.title(error), this.message(error));
       if (a && error?.code === "CONFLICT") { this.items = null; this.load(); }
     }
   }
   // live-auth D3: an access change that could not be saved (server ACCESS_CHANGE_NOT_SAVED / ACCESS_CHANGE_UNKNOWN, any status).
   static ACCESS_CHANGE = { ACCESS_CHANGE_NOT_SAVED: "Access was NOT changed: nothing was saved. Try again; if it keeps failing, follow the access-escalation procedure.", ACCESS_CHANGE_UNKNOWN: "It isn't known whether this access change was saved. Reload and check the current access before trying again; if it is still unclear, follow the access-escalation procedure." };
+  // The dialog title: never "Not changed" when the server can't tell whether the change was saved.
+  title(error) { return error?.cause?.serverCode === "ACCESS_CHANGE_UNKNOWN" ? "Outcome unknown" : "Not changed"; }
   message(error) {
     const server = error?.cause?.serverCode;
     if (AccountsPanel.ACCESS_CHANGE[server]) return AccountsPanel.ACCESS_CHANGE[server];
@@ -159,7 +161,7 @@ class AccountsPanel {
     if (action === "acct-claim") {
       this.confirm({ title: "Become Super Admin?", text: "You will be the only person who can approve accounts, assign roles and block access. This is recorded in the audit trail.", label: "Become Super Admin", phrase: AccountsPanel.CONFIRM.bootstrap, run: async () => {
         try { await this.api("POST", "/bootstrap", { confirm: AccountsPanel.CONFIRM.bootstrap }); this.view.closeOverlay(); this.view.toast("You are now the Super Admin"); window.location.reload(); } // a fresh start with the new role
-        catch (error) { this.view.showMessage("Not changed", this.message(error)); }
+        catch (error) { this.view.showMessage(this.title(error), this.message(error)); }
       } });
       return;
     }

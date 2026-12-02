@@ -52,3 +52,65 @@ describe("the panels show the server's meaning (browser files, unchanged)", () =
     assert.match(EmployeeManage.info({ code: "SERVICE_UNAVAILABLE", cause: { status: 503, serverCode: "EMPLOYEES_UNAVAILABLE" } }, false).message, /temporarily unavailable/, "other 503s unchanged");
   });
 });
+
+// Review follow-ups (8cbdd7d..c32fa6e): codes kept where meaningful, unknown outcomes never called "not saved", programming errors
+// logged with stack frames only, the AccountsPanel title, and workspace deletion (it increments the access epoch too).
+describe("review follow-ups", () => {
+  const fails = async (error) => { const log = logger(); let out; try { await accessTransaction(conn(error), log, "w", async () => {}); } catch (e) { out = e; } return { e: out, log: log.lines }; };
+  const mongo = (props, labels = []) => Object.assign(new Error("driver text with secret-host"), { name: "MongoServerError", hasErrorLabel: (l) => labels.includes(l) }, props);
+  test("duplicate key stays 409 CONFLICT", async () => {
+    const { e } = await fails(mongo({ code: 11000 }));
+    assert.deepEqual([e.status, e.code], [409, "CONFLICT"]);
+  });
+  test("write-concern errors and codes 64 / 79 / 91 / 100 are an UNKNOWN outcome; an aborted transaction (TransientTransactionError) is NOT_SAVED", async () => {
+    for (const props of [{ writeConcernError: { code: 64 } }, { errInfo: { writeConcernError: { code: 100 } } }, { code: 64 }, { code: 79 }, { code: 91 }, { code: 100 }]) {
+      const { e } = await fails(mongo(props));
+      assert.deepEqual([e.status, e.code], [503, "ACCESS_CHANGE_UNKNOWN"], JSON.stringify(props));
+      assert.doesNotMatch(e.message, /nothing was saved|NOT changed/);
+    }
+    assert.equal((await fails(mongo({ code: 91 }, ["TransientTransactionError"]))).e.code, "ACCESS_CHANGE_NOT_SAVED");
+    assert.equal((await fails(mongo({ code: 112 }, ["TransientTransactionError"]))).e.code, "ACCESS_CHANGE_NOT_SAVED", "retries exhausted: nothing saved");
+  });
+  test("a programming error logs its stack frames, never its message; a driver error logs class and code only", async () => {
+    const te = new TypeError("Cannot read properties of person Synthetic Secret Name");
+    const { e, log } = await fails(te);
+    assert.equal(e.code, "ACCESS_CHANGE_NOT_SAVED");
+    assert.match(log[0], /^\[access\] w: ACCESS_CHANGE_NOT_SAVED \(TypeError\) stack: at /);
+    assert.ok(!log[0].includes("Synthetic Secret Name"), "no message text");
+    const { log: dl } = await fails(mongo({ code: 112 }));
+    assert.deepEqual(dl, ["[access] w: ACCESS_CHANGE_NOT_SAVED (MongoServerError 112)"]);
+  });
+  test("AccountsPanel: title 'Not changed' for NOT_SAVED, 'Outcome unknown' for UNKNOWN; bodies match", () => {
+    const window = { location: { search: "" }, addEventListener() {} };
+    const ctx = vm.createContext({ window, document: { querySelector: () => null, querySelectorAll: () => [] }, console });
+    vm.runInContext(fs.readFileSync(path.resolve(__dirname, "..", "..", "site", "assets", "AccountsPanel.js"), "utf8"), ctx);
+    const AccountsPanel = vm.runInContext("AccountsPanel", ctx), p = AccountsPanel.prototype;
+    const f = (serverCode) => ({ code: "SERVICE_UNAVAILABLE", cause: { status: 503, serverCode } });
+    assert.deepEqual([p.title.call({}, f("ACCESS_CHANGE_NOT_SAVED")), p.message.call({}, f("ACCESS_CHANGE_NOT_SAVED"))], ["Not changed", NOT]);
+    const unknown = [p.title.call({}, f("ACCESS_CHANGE_UNKNOWN")), p.message.call({}, f("ACCESS_CHANGE_UNKNOWN"))];
+    assert.equal(unknown[0], "Outcome unknown");
+    assert.match(unknown[1], /isn't known whether this access change was saved/);
+    assert.equal(p.title.call({}, { code: "CONFLICT" }), "Not changed", "others unchanged");
+  });
+  test("WORKSPACE DELETION with the epoch write failing → 503 ACCESS_CHANGE_NOT_SAVED; workspace and memberships still there", async () => {
+    const { startEntraApp, SessionClient } = require("./helpers");
+    const { createTokenIssuer } = require("./support/entra-tokens");
+    const { ObjectId } = require("mongodb");
+    const issuer = await createTokenIssuer();
+    const app = await startEntraApp({ issuer });
+    try {
+      const admin = new SessionClient(app.url, app.entra.appOrigin); await admin.signIn(issuer.person("Synthetic D3 Delete Admin", { admin: true }));
+      const m = new SessionClient(app.url, app.entra.appOrigin); await m.signIn(issuer.person("Synthetic D3 Delete Member"));
+      const mid = (await m.request("GET", "/api/v1/me")).body.user.id;
+      const ws = (await admin.request("POST", "/api/v1/workspaces", { name: "Synthetic D3 Delete" })).body.workspace;
+      await admin.request("POST", `/api/v1/workspaces/${ws.id}/members`, { userId: mid, role: "MEMBER" });
+      app.fake.failNext({ collection: "counters", op: "updateOne", error: Object.assign(new Error("simulated counter write failure"), { name: "MongoServerError" }) });
+      const res = await admin.request("DELETE", `/api/v1/workspaces/${ws.id}?expectedVersion=${ws.version}`);
+      assert.deepEqual([res.status, res.body.error], [503, { code: "ACCESS_CHANGE_NOT_SAVED", message: NOT }]);
+      assert.ok(await app.db.collection("workspaces").findOne({ _id: new ObjectId(ws.id) }), "workspace still there");
+      assert.equal((await app.db.collection("workspaceMembers").find({ workspaceId: new ObjectId(ws.id), userId: new ObjectId(mid), status: "active" }).toArray()).length, 1, "membership intact");
+      assert.equal((await m.request("GET", `/api/v1/workspaces/${ws.id}`)).status, 200, "the member still has access");
+      assert.ok(app.logger.errors.some((l) => l === "[access] workspace deletion: ACCESS_CHANGE_NOT_SAVED (MongoServerError)"));
+    } finally { await app.close(); }
+  });
+});

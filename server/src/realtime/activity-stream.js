@@ -47,6 +47,7 @@ class ActivityStream {
     this.lastSweep = 0;
     this.startedAt = null; // when the stream (re)started: entries written before it are each connection's replay's job
     this.timer = null; this.polling = false;
+    this.continueTimer = null; // the one pending follow-on read of a backlog (never two chains)
   }
 
   // subscriber: { deliver(events) → Promise, close(reason) }. Returns an unsubscribe function.
@@ -58,7 +59,7 @@ class ActivityStream {
     }
     return () => {
       this.subscribers.delete(subscriber);
-      if (!this.subscribers.size && this.timer) { clearInterval(this.timer); this.timer = null; this.cursor = null; this.resume = null; this.seen.clear(); this.primed = false; }
+      if (!this.subscribers.size && this.timer) { clearInterval(this.timer); this.timer = null; this.stopContinue(); this.cursor = null; this.resume = null; this.seen.clear(); this.primed = false; }
     };
   }
 
@@ -107,7 +108,7 @@ class ActivityStream {
         await Promise.all([...this.subscribers].map((s) => s.deliver(events).catch(() => s.close("error"))));
       }
       // More are waiting beyond the pages read: read again straight away, from where this read stopped (always forward).
-      if (!sweep && full) { const t = setTimeout(() => this.poll(), CONTINUE_MS); t.unref?.(); }
+      if (!sweep && full && !this.continueTimer) { this.continueTimer = setTimeout(() => { this.continueTimer = null; this.poll(); }, CONTINUE_MS); this.continueTimer.unref?.(); }
     } catch (error) {
       this.logger.error(`[live] could not read activity: ${error?.name || "Error"}`);
     } finally { this.polling = false; }
@@ -133,7 +134,8 @@ class ActivityStream {
   async latestId() { const [last] = await this.activities.listRecent({ limit: 1 }); return last ? last._id.toHexString() : null; }
 
   // Server shutdown: end every stream so the process can exit (browsers reconnect to the next instance).
-  closeAll() { for (const s of [...this.subscribers]) s.close("shutdown"); }
+  closeAll() { this.stopContinue(); for (const s of [...this.subscribers]) s.close("shutdown"); }
+  stopContinue() { clearTimeout(this.continueTimer); this.continueTimer = null; }
 }
 
 module.exports = { ActivityStream, toEvent };

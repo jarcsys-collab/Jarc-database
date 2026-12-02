@@ -105,6 +105,43 @@ describe("bounded change processing (unit): the activity feed pages forward thro
       assert.ok(gaps.every((g) => g >= 90), "continuations spaced by the 100 ms gap");
     } finally { unsubscribe(); }
   });
+
+  test("D2 review: an interval poll overlapping a pending follow-on never starts a second chain; the follow-on is cleared on unsubscribe and closeAll", async () => {
+    const db = new FakeMongoClient().db("jarc_database");
+    const repo = new ActivityRepository(db);
+    const stream = new ActivityStream({ activities: repo, logger: { error() {} }, pollMs: 3600000, overlapMs: 5000, sweepEveryMs: 3600000 });
+    const batches = []; let total = 0;
+    let unsubscribe = stream.subscribe({ deliver: async (events) => { batches.push(Date.now()); total += events.length; }, close() {} });
+    const realSetTimeout = global.setTimeout; let scheduled = 0;
+    try {
+      await sleep(5);
+      const workspaceId = new ObjectId(), at = new Date();
+      const coll = db.collection("activities"); coll.docs = [...coll.docs, ...Array.from({ length: 11000 }, () => ({ _id: new ObjectId(), action: "record.created", workspaceId, recordId: new ObjectId(), createdAt: at, loggedAt: at }))];
+      global.setTimeout = (fn, ms, ...rest) => { if (ms === 100) scheduled += 1; return realSetTimeout(fn, ms, ...rest); };
+      await stream.poll(); // full: schedules the follow-on
+      const pending = stream.continueTimer;
+      assert.ok(pending, "a follow-on is pending");
+      await stream.poll(); // the interval tick lands meanwhile: reads its own pages, schedules nothing new
+      assert.equal(stream.continueTimer, pending, "still the same single follow-on");
+      const until = Date.now() + 20000;
+      while (Date.now() < until && total < 11000) await sleep(20);
+      assert.equal(total, 11000, "everything delivered once");
+      const gaps = batches.slice(2).map((t, i) => t - batches[i + 1]);
+      console.log(`[D2] overlap: ${batches.length} batches, ${scheduled} follow-ons scheduled, gaps after the overlap ${JSON.stringify(gaps)} ms`);
+      assert.equal(batches.length, 6, "11,000 / 2,000 = 6 batches");
+      assert.equal(scheduled, 4, "one follow-on after each full batch except the overlapping tick's");
+      assert.ok(gaps.every((g) => g >= 90), "one chain only: every later batch is a single follow-on apart");
+      assert.equal(stream.continueTimer, null, "nothing pending once caught up");
+      // Cleared when the last subscriber leaves, and by closeAll.
+      coll.docs = [...coll.docs, ...Array.from({ length: 2500 }, () => ({ _id: new ObjectId(), action: "record.created", workspaceId, recordId: new ObjectId(), createdAt: at, loggedAt: at }))];
+      await stream.poll(); assert.ok(stream.continueTimer, "pending again");
+      unsubscribe(); unsubscribe = () => {};
+      assert.equal(stream.continueTimer, null, "cleared on unsubscribe-last");
+      const again = stream.subscribe({ deliver: async () => {}, close() {} });
+      stream.continueTimer = realSetTimeout(() => {}, 100000); stream.closeAll();
+      assert.equal(stream.continueTimer, null, "cleared by closeAll"); again();
+    } finally { global.setTimeout = realSetTimeout; unsubscribe(); }
+  });
 });
 
 describe("live-auth hardening (two instances, one fake database)", () => {
