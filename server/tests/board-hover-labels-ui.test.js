@@ -91,6 +91,22 @@ describe("Board controls: no duplicate hover labels (real app, headless browser)
     await hover('.board-tools [data-menu="groupby"]'); assert.equal(await tooltips(), 0, "Group by: no bubble"); await away();
   });
 
+  test("a visible count is not a name: Sort / Hide with their labels collapsed and a badge, and the bell with unread, get one hint", async () => {
+    // The narrow-toolbar state (labels hidden by the container query, a count badge shown) and an unread count on the bell,
+    // set on the real buttons.
+    await b.evaluate(`(() => {
+      for (const s of ['.board-tools [data-action="sort"]', '.board-tools [data-action="column-picker"]']) { const el = document.querySelector(s); el.querySelector('.tool-label').style.display = 'none'; if (!el.querySelector('.tool-count')) { const c = document.createElement('small'); c.className = 'tool-count'; c.textContent = '2'; el.append(c); } }
+      const bell = document.querySelector('[data-action="notifications"]'); if (!bell.querySelector('b')) { const n = document.createElement('b'); n.textContent = '3'; bell.append(n); }
+    })()`);
+    for (const [sel, name] of [['.board-tools [data-action="sort"]', /^Sort/], ['.board-tools [data-action="column-picker"]', /^Hide columns/], ['[data-action="notifications"]', /^Notifications/]]) {
+      assert.match(await b.evaluate(`document.querySelector(${JSON.stringify(sel)}).innerText.trim()`), /^\d+$/, `${sel}: only a count is visible`);
+      await hover(sel);
+      const tips = await b.evaluate("[...document.querySelectorAll('.ui-tooltip')].map((t) => t.textContent)");
+      assert.equal(tips.length, 1, `${sel}: one hint (${JSON.stringify(tips)})`); assert.match(tips[0], name);
+      await away();
+    }
+  });
+
   test("an icon whose text isn't visible (data-tooltip, as the collapsed sidebar's) still gets its one bubble", async () => {
     // A probe in the app's root, shaped as a collapsed sidebar item: an icon, its text hidden, a data-tooltip, no title.
     await b.evaluate("(() => { const x = document.createElement('button'); x.id = 'probe-tip'; x.type = 'button'; x.dataset.tooltip = 'Home'; x.setAttribute('aria-label', 'Home'); x.style.cssText = 'position:fixed;left:600px;top:400px;width:40px;height:40px;z-index:9999'; x.innerHTML = '<span style=\"display:none\">Home</span>'; document.querySelector('#app').append(x); })()");

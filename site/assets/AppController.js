@@ -74,12 +74,12 @@ class AppController {
     window.addEventListener("beforeprint",()=>{if(this.signedIn&&this.model.screen==="board"&&this.view.virtual&&!this.view.printAll){this.view.printAll=true;this.update();this.watchPrintEnd();}});
     window.addEventListener("afterprint",()=>this.endPrintAll());
     // The app's own hover text: exactly one hint, only where it adds something. Never on a button with a native title (the
-    // browser shows that one). A button with no visible words (an icon, ×, ⋯) shows its data-tooltip or aria-label; a button with
+    // browser shows that one). A button with no visible words (an icon, ×, ⋯, or only a count) shows its data-tooltip or aria-label; a button with
     // visible words shows nothing, unless its data-tooltip names something cut short (a long workspace or board name). It no
     // longer repeats the name of a labelled action such as Group by (that drew a second bubble over the browser's own).
     root.addEventListener("pointerover",e=>{
       const target=e.target.closest('button');if(!target||target.hasAttribute("title"))return;
-      const words=/[\p{L}\p{N}]/u.test(target.innerText||"");
+      const words=/\p{L}/u.test(target.innerText||""); // letters only: a count badge (2, 9+) or a symbol doesn't name the action
       const label=words?target.dataset.tooltip:(target.dataset.tooltip||target.getAttribute("aria-label"));
       if(!label)return;
       if(words&&![target,...target.querySelectorAll("*")].some((el)=>el.scrollWidth>el.clientWidth+1))return;
