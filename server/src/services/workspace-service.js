@@ -2,6 +2,7 @@
 const { ObjectId } = require("mongodb");
 const validate = require("../validation/resources");
 const { notFound, conflict, missingOrStale, activityEntry, appendActivity, fieldChanges, sweepAfterCommit } = require("./shared");
+const { assertBoardUnlocked } = require("../conversion/write-guard");
 
 class WorkspaceService {
   constructor({ repos, connection, logger, searchIndex = null }) { Object.assign(this, { repos, connection, logger, searchIndex }); }
@@ -53,6 +54,8 @@ class WorkspaceService {
       const workspace = await this.repos.workspaces.findById(id, { session });
       if (!workspace) throw notFound("workspace");
       if (workspace.version !== expectedVersion) throw conflict("workspace", workspace);
+      // A board with a column being converted can't be deleted (column conversion engine): cancel or finish it first.
+      for (const b of await this.repos.boards.collection.find({ workspaceId: id, columnMeta: { $exists: true } }, { projection: { columnMeta: 1 }, session }).toArray()) assertBoardUnlocked(b, "deleted");
       await listBoards(session);
       const records = await this.repos.records.deleteByWorkspace(id, { session });
       const boards = await this.repos.boards.deleteByWorkspace(id, { session });

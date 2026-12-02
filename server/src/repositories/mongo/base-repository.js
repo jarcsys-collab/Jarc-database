@@ -20,8 +20,11 @@ class VersionedRepository {
 
   // Optimistic concurrency: updates only if the stored version still equals expectedVersion, then increments it
   // atomically. Returns the document as it was before the update, or null when nothing matched (missing or stale).
-  updateVersioned(id, expectedVersion, set, { session } = {}) {
-    return this.collection.findOneAndUpdate({ _id: id, version: expectedVersion }, { $set: set, $inc: { version: 1 } }, { returnDocument: "before", session });
+  // deadline (record writes, conversion/write-guard.js): the server also requires $$NOW < deadline, so a write validated
+  // against an old board can't commit after a column lock's grace period.
+  updateVersioned(id, expectedVersion, set, { session, deadline = null } = {}) {
+    const filter = { _id: id, version: expectedVersion };
+    return this.collection.findOneAndUpdate(deadline ? { ...filter, $expr: { $lt: ["$$NOW", deadline] } } : filter, { $set: set, $inc: { version: 1 } }, { returnDocument: "before", session });
   }
 
   async deleteVersioned(id, expectedVersion, { session } = {}) {

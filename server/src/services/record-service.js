@@ -13,6 +13,26 @@ const { ApiError } = require("../middleware/errors");
 const recordFilter = require("../domain/record-filter");
 const recordFacets = require("../domain/record-facets");
 const { FacetCache } = require("./facet-cache");
+// Column conversion write guard (conversion/write-guard.js): a write naming a column that is being converted is refused
+// (409 COLUMN_CONVERTING); every write that changes a column's data counts it on the board (columnMeta.<key>.writes) in the
+// same transaction (O9); new records leave a converting column out (O10); the counter update is conditional on no lock and on the column
+// definitions the write was validated against. No time fence on these paths (review 34 I1: identical to 197f2d9 without a
+// conversion).
+// Only columns a conversion could ever lock are counted (countedKeys), only cells a write really changes (changedKeys, with
+// the record as read inside the transaction), and the board update comes LAST in each transaction so the board document is
+// held for the shortest time (19-G4-GUARD-PERFORMANCE.md).
+const { assertValuesWritable, prepareNewRecords, countColumnWrites, notePendingDefaults, createdKeys, countedKeys, changedKeys, onBoardQueue } = require("../conversion/write-guard");
+const { writeMetrics } = require("../monitoring/write-metrics");
+// The raw create body with the converting columns taken care of (prepareNewRecords), and the validation option that goes with it.
+function guardedCreate(board, raw, { many = false } = {}) {
+  const items = many ? (Array.isArray(raw?.records) ? raw.records : null) : [raw];
+  if (!items) return { raw, skipDefaults: null, deferred: [] };
+  const isObj = (v) => v && typeof v === "object" && !Array.isArray(v);
+  const prepared = prepareNewRecords(board, items.map((i) => (isObj(i) ? i.values : undefined)));
+  if (!prepared.skipDefaults.size) return { raw, skipDefaults: null, deferred: [] };
+  const next = items.map((i, n) => (isObj(i) && isObj(i.values) ? { ...i, values: prepared.valueSets[n] } : i));
+  return { raw: many ? { ...raw, records: next } : next[0], skipDefaults: prepared.skipDefaults, deferred: prepared.deferred };
+}
 
 const FILTER_TIME_MS = 10000;
 // Quick filter counts (T2): bounded tighter than a list, since the panel asks again as choices change.
@@ -84,7 +104,9 @@ class RecordService {
   }
 
   // Every record of the board is considered, not only those a browser has loaded.
-  async listFiltered(board, { limit, filtered: { filter, also, q, orderBy, archived, after, groupId } }, reading = {}) {
+  async listFiltered(board, { limit, filtered: { filter, also, q, orderBy, archived, after: cursorAfter, groupId, requested = null } }, reading = {}) {
+    // A cursor from before a conversion paused or restored a sort by its column: the first page of the order used now, marked.
+    const restarted = Boolean(cursorAfter?.restart), after = restarted ? null : cursorAfter, mark = restarted ? { restarted: true } : {};
     const parts = await this.filterParts(board, { filter, also, q, archived }, reading);
     if (groupId !== undefined) parts.push({ groupId });
     const byColumn = orderBy.some((s) => s.path.startsWith("values."));
@@ -92,14 +114,14 @@ class RecordService {
       const stages = recordFilter.columnSortStages(orderBy, after ? { values: after.values, oid: new ObjectId(after.id) } : null);
       try {
         const page = await this.repos.records.listByColumn(board._id, { query: { $and: parts }, stages, sortField: recordFilter.SORT_FIELD, collation: recordFilter.COLLATION, limit, maxTimeMS: FILTER_TIME_MS });
-        return { items: page.items, limit, nextCursor: page.hasMore ? recordFilter.encodeCursor(orderBy, page.items.at(-1), page.lastSort) : null };
+        return { items: page.items, limit, nextCursor: page.hasMore ? recordFilter.encodeCursor(orderBy, page.items.at(-1), page.lastSort, requested) : null, ...mark };
       } catch (error) { throw filterTimedOut(error); }
     }
     if (after) parts.push(recordFilter.afterQuery(orderBy, after.values, new ObjectId(after.id)));
     const sort = Object.fromEntries([...orderBy.map((s) => [s.path, s.dir === "desc" ? -1 : 1]), ["_id", orderBy.at(-1).dir === "desc" ? -1 : 1]]);
     try {
       const page = await this.repos.records.listFiltered(board._id, { query: { $and: parts }, sort, limit, maxTimeMS: FILTER_TIME_MS });
-      return { items: page.items, limit, nextCursor: page.hasMore ? recordFilter.encodeCursor(orderBy, page.items.at(-1)) : null };
+      return { items: page.items, limit, nextCursor: page.hasMore ? recordFilter.encodeCursor(orderBy, page.items.at(-1), null, requested) : null, ...mark };
     } catch (error) { throw filterTimedOut(error); }
   }
 
@@ -161,9 +183,11 @@ class RecordService {
 
   // If the board is deleted while the record is being written, the record is removed again (the board delete also
   // sweeps after committing), so a record never outlives its board.
-  async create(boardId, raw, actor, people) {
+  async create(boardId, raw, actor, people) { return writeMetrics.timed("write.record", "create", () => this.createOne(boardId, raw, actor, people)); }
+  async createOne(boardId, raw, actor, people) {
     const board = await this.board(boardId);
-    const input = validate.recordCreate(raw, board);
+    const guard = guardedCreate(board, raw);
+    const input = validate.recordCreate(guard.raw, board, { skipDefaults: guard.skipDefaults });
     await this.checkPeople(board, [input.values], people);
     const now = new Date();
     const doc = {
@@ -171,7 +195,7 @@ class RecordService {
       position: input.position ?? await this.repos.records.firstPosition(boardId), archived: input.archived, pinned: input.pinned,
       createdBy: actor.userId, updatedBy: actor.userId, createdAt: now, updatedAt: now, version: 1
     };
-    await this.repos.records.insert(doc);
+    await this.insertCounted([doc], { boardId, board, deferred: guard.deferred });
     // Read the board again: gone → remove the record; moved meanwhile → this record follows it.
     const current = await settleRecords(this.repos, boardId, doc.workspaceId, [doc._id]);
     if (!current) {
@@ -185,18 +209,50 @@ class RecordService {
     return doc;
   }
 
-  // Partial update: only the values sent are changed ($set on values.<column key>), with $inc on version, matched on
-  // _id AND expectedVersion in one atomic operation.
-  async update(id, raw, actor, people) {
+  // Inserts new records in one short transaction: the inserts, `also` (e.g. the activity entry), the note on a conversion
+  // job for records whose converting column has a default (O10), and last the column write counts of the convertible
+  // columns they give a value (O9; conditional on no lock and on the column definitions they were validated against, so a
+  // lock or a published conversion meanwhile refuses all). No time fence (review 34 I1): with no conversion, a slow create
+  // succeeds exactly as before G4.
+  async insertCounted(docs, { session: outer = null, also = null, boardId = docs[0].boardId, deferred = [], board = null } = {}) {
+    const db = this.connection?.db;
+    const keys = createdKeys(docs.map((d) => d.values));
+    const run = async (session) => {
+      await this.repos.records.insertMany(docs, { session });
+      if (also) await also(session);
+      if (deferred.length) await notePendingDefaults(db, deferred, docs.map((d) => d._id), { session });
+      await countColumnWrites(db, boardId, board ? countedKeys(board, keys) : keys, { session, validatedOn: board });
+    };
+    if (outer) return run(outer);
+    // Creates that count a column queue per board in this process (write-guard onBoardQueue: fewer WriteConflict retries).
+    if ((board ? countedKeys(board, keys) : keys).length) return onBoardQueue(boardId, () => this.connection.withTransaction(run, { metric: "record" }), { source: "record" });
+    return this.connection.withTransaction(run, { metric: "record" });
+  }
+
+  async update(id, raw, actor, people) { return writeMetrics.timed("write.record", "update", () => this.updateOne(id, raw, actor, people)); }
+  async updateOne(id, raw, actor, people) {
     const record = await this.get(id);
     const board = await this.board(record.boardId);
     const { expectedVersion, change } = validate.recordPatch(raw, board);
+    assertValuesWritable(board, [change.values]);
     await this.checkPeople(board, [change.values], people);
     const now = new Date();
     const set = { updatedBy: actor.userId, updatedAt: now };
     for (const [key, value] of Object.entries(change.values || {})) set[`values.${key}`] = value; // validated column keys
     for (const field of ["groupId", "position", "archived", "pinned"]) if (change[field] !== undefined) set[field] = change[field];
-    const before = await this.repos.records.updateVersioned(id, expectedVersion, set);
+    const keys = countedKeys(board, Object.keys(change.values || {}));
+    // A change of values in a convertible column: one transaction — the versioned record update, then the write count of the
+    // cells it really changed (O9; conditional on no lock and on the definitions validated against, so a lock or a published
+    // conversion meanwhile aborts the whole write with 409). A cell written with its current value changes nothing and is
+    // not counted. Group moves, reorders, archive, pin and values of never-convertible columns (the Item name, Group, Files,
+    // Connect, Mirror): one conditional update exactly as before G4. No time fence on either (review 34 I1).
+    const before = keys.length
+      ? await onBoardQueue(record.boardId, () => this.connection.withTransaction(async (session) => {
+        const prior = await this.repos.records.updateVersioned(id, expectedVersion, set, { session });
+        if (prior) await countColumnWrites(this.connection.db, record.boardId, changedKeys(board, prior, change.values), { session, validatedOn: board });
+        return prior;
+      }, { metric: "record" }), { source: "record" })
+      : await this.repos.records.updateVersioned(id, expectedVersion, set);
     if (!before) throw await missingOrStale(this.repos.records, id, "record");
     const after = { ...applyVersionedUpdate(before, set), workspaceId: board.workspaceId };
     const changes = [
@@ -222,9 +278,11 @@ class RecordService {
 // ---- Batch operations (Stage 11): CSV import, bulk edits, multi-delete, reorders and undo. Each batch is ONE
 // transaction: every record is validated first, versions are checked for all of them, and either everything is
 // written or nothing is. A stale version anywhere → 409 CONFLICT listing the records.
-RecordService.prototype.createMany = async function createMany(boardId, raw, actor, people) {
+RecordService.prototype.createMany = function createMany(boardId, raw, actor, people) { return writeMetrics.timed("write.batch", "create", () => this.createManyNow(boardId, raw, actor, people)); };
+RecordService.prototype.createManyNow = async function createManyNow(boardId, raw, actor, people) {
   const board = await this.board(boardId);
-  const inputs = validate.recordBatchCreate(raw, board);
+  const guard = guardedCreate(board, raw, { many: true });
+  const inputs = validate.recordBatchCreate(guard.raw, board, { skipDefaults: guard.skipDefaults });
   await this.checkPeople(board, inputs.map((i) => i.values), people);
   const now = new Date();
   let next = await this.repos.records.firstPosition(boardId) - 1000 * (inputs.length + 1);
@@ -233,10 +291,11 @@ RecordService.prototype.createMany = async function createMany(boardId, raw, act
     position: input.position ?? (next += 1000), archived: input.archived, pinned: input.pinned,
     createdBy: actor.userId, updatedBy: actor.userId, createdAt: now, updatedAt: now, version: 1
   }));
-  await this.connection.withTransaction(async (session) => {
-    await this.repos.records.insertMany(docs, { session });
-    await this.repos.activities.append(activityEntry({ workspaceId: board.workspaceId, boardId, actorUserId: actor.userId, actorName: actor.displayName, action: "records.created", entityType: "board", entityId: boardId, summary: `Added ${docs.length} records`, now }), { session });
-  });
+  const counted = countedKeys(board, createdKeys(docs.map((d) => d.values))).length > 0;
+  const insert = () => this.connection.withTransaction(async (session) => {
+    await this.insertCounted(docs, { session, boardId, board, deferred: guard.deferred, also: (s) => this.repos.activities.append(activityEntry({ workspaceId: board.workspaceId, boardId, actorUserId: actor.userId, actorName: actor.displayName, action: "records.created", entityType: "board", entityId: boardId, summary: `Added ${docs.length} records`, now }), { session: s }) });
+  }, { metric: "batch" });
+  await (counted ? onBoardQueue(boardId, insert, { source: "batch" }) : insert());
   // Read the board again: gone → remove its records; moved meanwhile → these records follow it.
   const current = await settleRecords(this.repos, boardId, board.workspaceId, docs.map((d) => d._id));
   if (!current) { await this.repos.records.deleteByBoard(boardId); throw notFound("board"); }
@@ -257,12 +316,15 @@ async function checkVersions(repos, boardId, items, { session, skipMissing = fal
   return found;
 }
 
-RecordService.prototype.updateMany = async function updateMany(boardId, raw, actor, people) {
+RecordService.prototype.updateMany = function updateMany(boardId, raw, actor, people) { return writeMetrics.timed("write.batch", "update", () => this.updateManyNow(boardId, raw, actor, people)); };
+RecordService.prototype.updateManyNow = async function updateManyNow(boardId, raw, actor, people) {
   const board = await this.board(boardId);
   const items = validate.recordBatchUpdate(raw, board);
+  assertValuesWritable(board, items.map((i) => i.change.values));
   await this.checkPeople(board, items.map((i) => i.change.values), people);
   const now = new Date();
-  const updated = await this.connection.withTransaction(async (session) => {
+  const counted = items.some((i) => countedKeys(board, Object.keys(i.change.values || {})).length);
+  const updated = await (counted ? (fn) => onBoardQueue(boardId, fn, { source: "batch" }) : (fn) => fn())(() => this.connection.withTransaction(async (session) => {
     const found = await checkVersions(this.repos, boardId, items, { session });
     const entries = [];
     const updates = items.map(({ id, expectedVersion, change }) => {
@@ -277,19 +339,24 @@ RecordService.prototype.updateMany = async function updateMany(boardId, raw, act
       if (changes.length) entries.push(activityEntry({ workspaceId: board.workspaceId, boardId, recordId: id, actorUserId: actor.userId, actorName: actor.displayName, action: "record.updated", entityType: "record", entityId: id, changes, now }));
       return { filter: { _id: id, boardId, version: expectedVersion }, update: { $set: set, $inc: { version: 1 } } };
     });
+    // Activity entries, the versioned record writes, then the column write counts of the cells really changed (the records
+    // as read in this transaction; conditional on no lock and on the definitions validated against) — the board document is
+    // held for the shortest time. No time fence (review 34 I1).
+    await this.repos.activities.appendMany(entries, { session });
     const matched = await this.repos.records.bulkUpdate(updates, { session });
     if (matched !== items.length) throw new ApiError(409, "CONFLICT", "Some records were changed by someone else. Reload them and try again.");
-    await this.repos.activities.appendMany(entries, { session });
+    await countColumnWrites(this.connection.db, boardId, items.flatMap((i) => changedKeys(board, found.get(i.id.toHexString()), i.change.values)), { session, validatedOn: board });
     const after = new Map((await this.repos.records.findManyInBoard(boardId, items.map((i) => i.id), { session })).map((r) => [r._id.toHexString(), r]));
     return items.map((i) => after.get(i.id.toHexString()));
-  });
+  }, { metric: "batch" }));
   this.searchIndex?.refresh(boardId, items.map((i) => i.id));
   this.facetCache?.invalidate(boardId); // Quick counts of this board are asked again (the change stamp would also tell)
   return updated;
 };
 
 // Records that are already gone are skipped, so repeating a delete is safe.
-RecordService.prototype.deleteMany = async function deleteMany(boardId, raw, actor) {
+RecordService.prototype.deleteMany = function deleteMany(boardId, raw, actor) { return writeMetrics.timed("write.batch", "delete", () => this.deleteManyNow(boardId, raw, actor)); };
+RecordService.prototype.deleteManyNow = async function deleteManyNow(boardId, raw, actor) {
   const board = await this.board(boardId);
   const items = validate.recordBatchDelete(raw);
   const now = new Date();
@@ -300,7 +367,7 @@ RecordService.prototype.deleteMany = async function deleteMany(boardId, raw, act
     if (deleted !== present.length) throw new ApiError(409, "CONFLICT", "Some records were changed by someone else. Reload them and try again.");
     await this.repos.activities.appendMany(present.map((i) => activityEntry({ workspaceId: board.workspaceId, boardId, recordId: i.id, actorUserId: actor.userId, actorName: actor.displayName, action: "record.deleted", entityType: "record", entityId: i.id, summary: String(found.get(i.id.toHexString()).values?.serial ?? "").slice(0, 200), now })), { session });
     return { deleted, alreadyDeleted: items.length - present.length };
-  });
+  }, { metric: "batch" });
   this.searchIndex?.refresh(boardId, items.map((i) => i.id));
   this.facetCache?.invalidate(boardId); // Quick counts of this board are asked again (the change stamp would also tell)
   return result;

@@ -160,7 +160,7 @@ function orderByForBoard(raw, board) {
   // S0-B / C3.0 (plan 17 §2, corrected rather than refused so saved views keep loading): a Connect cell holds record IDs and a
   // Mirror has no stored value, so the server never sorts by them (that would order by hex IDs, or by an always-missing field).
   // The browser sorts the loaded rows by linked name instead. A bounded server sort is M3.4.
-  }).filter((s) => s.type !== "connect" && s.type !== "mirror").map(({ type, ...s }) => s);
+  }).filter((s) => s.type !== "connect" && s.type !== "mirror" && !converting(board, s.key)).map(({ type, ...s }) => s);
   if (!out.length) return [{ key: "position", dir: "asc", path: "position" }];
   // Record IDs are unique: anything sorted after one can't change the order, and _id must stay the last key.
   const id = out.findIndex((s) => s.path === "_id");
@@ -277,10 +277,15 @@ function ruleQuery(rule, byKey, board) {
   }
 }
 // ctx: { me, today } for this reading (see resolveFilter). Without ctx: no reader, today in TIME_ZONE.
+// A column that is being converted (G4 lock, board.columnMeta.<key>.lock) holds old- and new-type cells side by side until the
+// conversion publishes, so a comparison on it would give answers that drift while it runs (review 34 M1). Its conditions are
+// PAUSED: each one matches every record (a deterministic superset, the same from start to publish), and sorts by it are left
+// out (the next sort level, then _id, decide). The browser does the same (BoardModel.isConvertingColumn) and says so.
+const converting = (board, key) => Boolean(board?.columnMeta?.[key]?.lock);
 function filterQuery(filter, board, ctx = {}) {
   const byKey = new Map(board.columns.map((c) => [c.key, c]));
   const node = ({ op, rules = [], groups = [] }) => {
-    const parts = [...rules.map((r) => ruleQuery(r, byKey, board)), ...groups.map(node)];
+    const parts = [...rules.map((r) => (converting(board, r.key) ? {} : ruleQuery(r, byKey, board))), ...groups.map(node)];
     if (parts.length === 1) return parts[0];
     return { [op === "or" ? "$or" : "$and"]: parts };
   };
@@ -333,16 +338,27 @@ function columnSortStages(orderBy, after) {
 }
 
 const pathValue = (doc, path) => { let v = doc; for (const p of path.split(".")) v = v?.[p]; return v === undefined ? null : v; };
-// sortValues: the row's computed sort values, on a page sorted by a column.
-function encodeCursor(orderBy, doc, sortValues = null) {
+// The order a request ASKED for (before the server left anything out), as one string: "key:dir,key:dir".
+const orderSignature = (list) => list.map((s) => `${s.key}:${s.dir}`).join();
+// sortValues: the row's computed sort values, on a page sorted by a column. requested: orderSignature of the asked-for order.
+function encodeCursor(orderBy, doc, sortValues = null, requested = null) {
   const values = orderBy.map((s, i) => { const v = sortValues ? (sortValues[`k${i}`] ?? null) : pathValue(doc, s.path); return v instanceof Date ? { d: v.toISOString() } : v; });
-  return Buffer.from(JSON.stringify({ o: orderBy.map((s) => `${s.key}:${s.dir}`), v: values, i: doc._id.toHexString() })).toString("base64url");
+  return Buffer.from(JSON.stringify({ o: orderBy.map((s) => `${s.key}:${s.dir}`), v: values, i: doc._id.toHexString(), ...(requested ? { r: requested } : {}) })).toString("base64url");
 }
-function decodeCursor(text, orderBy) {
+// -> { values, id } to continue after, or { restart: true } (review 34 P5): the request asks for the SAME order as the page the
+// cursor came from, but the order the server uses changed in between (a conversion of a sorted-by column took its lock, so the
+// sort by it is paused, or published, so it applies again). Continuing would mix two orders, so the list starts again from its
+// first page (200, `restarted: true`), never a 400. Any other mismatch (another order asked for, a damaged cursor) stays 400.
+function decodeCursor(text, orderBy, requested = null) {
   const invalid = () => fail("cursor is not valid for this list. Start again from the first page.");
   if (typeof text !== "string" || text.length > 4000 || !/^[A-Za-z0-9_-]+$/.test(text)) invalid();
   let c; try { c = JSON.parse(Buffer.from(text, "base64url").toString("utf8")); } catch { invalid(); }
-  if (!isPlain(c) || !Array.isArray(c.v) || !Array.isArray(c.o) || c.o.join() !== orderBy.map((s) => `${s.key}:${s.dir}`).join() || c.v.length !== orderBy.length || typeof c.i !== "string" || !/^[0-9a-f]{24}$/.test(c.i)) invalid();
+  if (!isPlain(c) || !Array.isArray(c.v) || !Array.isArray(c.o) || typeof c.i !== "string" || !/^[0-9a-f]{24}$/.test(c.i)) invalid();
+  if (c.o.join() !== orderBy.map((s) => `${s.key}:${s.dir}`).join()) {
+    if (requested && typeof c.r === "string" && c.r === requested) return { restart: true };
+    invalid();
+  }
+  if (c.v.length !== orderBy.length) invalid();
   const values = c.v.map((v) => {
     if (v === null || ["string", "number", "boolean"].includes(typeof v)) return v;
     if (isPlain(v) && typeof v.d === "string" && !Number.isNaN(Date.parse(v.d))) return new Date(v.d);
@@ -354,4 +370,4 @@ function decodeCursor(text, orderBy) {
 // Sorting by a column: numbers kept as text order numerically, as people expect, and comparisons stay case-sensitive.
 const COLLATION = Object.freeze({ locale: "en", numericOrdering: true });
 
-module.exports = { QUERY_VALUE_MAX, TIME_ZONE, ME, PRESETS, dayIn, addDays, presetRange, resolveFilter, RECORD_ID_KEY, columnSortStages, SORT_FIELD, cleanFilter, cleanOrderBy, filterForBoard, refuseRestricted, orderByForBoard, filterQuery, afterQuery, encodeCursor, decodeCursor, rulesIn, escapeRegex, COLLATION, CMPS, MAX };
+module.exports = { QUERY_VALUE_MAX, orderSignature, TIME_ZONE, ME, PRESETS, dayIn, addDays, presetRange, resolveFilter, RECORD_ID_KEY, columnSortStages, SORT_FIELD, cleanFilter, cleanOrderBy, filterForBoard, refuseRestricted, orderByForBoard, filterQuery, afterQuery, encodeCursor, decodeCursor, rulesIn, escapeRegex, COLLATION, CMPS, MAX };

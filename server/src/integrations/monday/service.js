@@ -18,6 +18,7 @@ const { activityEntry, appendActivity } = require("../../services/shared");
 const { MondayClient, MondayApiError } = require("./client");
 const { mapColumns, mapItem, mapItemChecked } = require("./mapping");
 const { randomToken, encrypt, decrypt, verifyJwt, sameText } = require("./secrets");
+const { assertValuesWritable, countColumnWrites, createdKeys, fenceDeadline, fenced, beforeDeadline, frozenDefinition, FENCE_MS } = require("../../conversion/write-guard");
 
 const PROVIDER = "monday";
 const STATE_TTL_MS = 10 * 60 * 1000;
@@ -190,6 +191,11 @@ class MondayIntegration {
   // the sync). Each batch commits records and mappings together. Returns how many were created.
   async upsertItems(board, boardMap, items, { actorId = null } = {}) {
     if (!items.length) return 0;
+    // Column conversion guard: the board is read again here (callers hold it for a whole import), the write fence starts
+    // before that read, and a batch naming a column that is being converted is refused as a whole (the job retries later).
+    const startedAt = Date.now();
+    board = (await this.repos.boards?.findById?.(board._id)) || board;
+    const deadline = fenceDeadline(startedAt);
     const plan = boardMap.plan, columns = boardMap.columns, now = this.now();
     const existing = new Map((await this.repos.integrations.listMappings({ provider: PROVIDER, kind: "item", sourceId: { $in: items.map((i) => String(i.id)) } })).map((m) => [m.sourceId, m]));
     const creates = [], mappings = [], updates = [];
@@ -214,15 +220,47 @@ class MondayIntegration {
       creates.push({ _id, workspaceId: board.workspaceId, boardId: board._id, values, groupId, position: (position += 1000), archived: false, pinned: false, createdBy: actorId, updatedBy: actorId, createdAt: now, updatedAt: now, version: 1 });
       mappings.push({ _id: new ObjectId(), provider: PROVIDER, kind: "item", sourceId: String(item.id), targetId: _id, boardId: board._id, sourceBoardId: boardMap.sourceId, sourceUpdatedAt: updatedAt, lastSyncedAt: now });
     }
+    assertValuesWritable(board, [...creates.map((c) => c.values), ...updates.map((u) => u.values)]);
     // Search index: only the records this call wrote, and also when it stops part-way (whatever was written is queued).
     const touched = [];
+    // Every write of this page carries its OWN fence (review 34 M5): before it, when more than half the fence has passed since
+    // the board was last read, the board is read again — the keys it writes must still be unlocked and their definitions
+    // unchanged since the values were mapped (else 409; the sync retries the page) — and the fence restarts from that read. So
+    // a page is never refused only because, as a whole (listing mappings, then creates, then up to 100 updates), it took longer
+    // than 5 s. The page's new records are ONE write (one transaction: records + their mappings, all or nothing), checked
+    // right before it; each update is its own write, checked before it.
+    let readAt = startedAt, writeDeadline = deadline;
+    const recheck = async (valueSets) => {
+      if (Date.now() - readAt <= FENCE_MS / 2 || typeof this.repos.boards?.findById !== "function") return;
+      const at = Date.now(), fresh = await this.repos.boards.findById(board._id);
+      if (!fresh) throw fail(404, "NOT_FOUND", "The board doesn't exist.");
+      assertValuesWritable(fresh, valueSets);
+      const def = (b, k) => frozenDefinition((b.columns || []).find((c) => c.key === k));
+      if (valueSets.some((values) => Object.keys(values).some((k) => def(fresh, k) !== def(board, k)))) throw fail(409, "CONFLICT", "The board changed while syncing. The sync will try again.");
+      readAt = at; writeDeadline = fenceDeadline(at);
+    };
     try {
-      if (creates.length) { await this.connection.withTransaction(async (session) => { await this.repos.records.insertMany(creates, { session }); await this.repos.integrations.insertMappings(mappings, { session }); }); touched.push(...creates.map((c) => c._id)); }
+      if (creates.length) {
+        await recheck(creates.map((c) => c.values));
+        await this.connection.withTransaction(async (session) => {
+          await this.repos.records.insertMany(creates, { session }); await this.repos.integrations.insertMappings(mappings, { session });
+          await countColumnWrites(this.connection?.db, board._id, createdKeys(creates.map((c) => c.values)), { session }); // O9
+          const records = this.repos.records.collection; // (stub repositories in unit tests have no findOne: nothing to fence)
+          if (typeof records?.findOne === "function" && !await records.findOne({ _id: creates[0]._id, ...beforeDeadline(writeDeadline) }, { session, projection: { _id: 1 } })) throw fail(409, "CONFLICT", "The board changed while syncing. The sync will try again.");
+        });
+        touched.push(...creates.map((c) => c._id));
+      }
+      // Column write counts of the updates (O9). Synced boards are read-only in JARC and conversions refuse them, so this
+      // only keeps the counters honest; it is conditional on no lock like every guarded write.
+      if (updates.length) await countColumnWrites(this.connection?.db, board._id, updates.flatMap((u) => Object.keys(u.values)));
+      // Each update: its own fence (recheck above).
       for (const u of updates) {
         const set = { updatedAt: now, groupId: u.groupId, archived: Boolean(u.archived) };
         for (const [k, v] of Object.entries(u.values)) set[`values.${k}`] = v;
+        await recheck([u.values]);
         touched.push(u.map.targetId);
-        await this.repos.records.collection.updateOne({ _id: u.map.targetId, boardId: board._id }, { $set: set, $inc: { version: 1 } });
+        const res = await this.repos.records.collection.updateOne(fenced({ _id: u.map.targetId, boardId: board._id }, writeDeadline), { $set: set, $inc: { version: 1 } });
+        if (res && !res.matchedCount && await this.repos.records.collection.countDocuments({ _id: u.map.targetId, boardId: board._id }, { limit: 1 })) throw fail(409, "CONFLICT", "The board changed while syncing. The sync will try again.");
         await this.repos.integrations.updateMapping(u.map._id, { sourceUpdatedAt: u.updatedAt, lastSyncedAt: now });
       }
     } finally {

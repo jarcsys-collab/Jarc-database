@@ -232,6 +232,8 @@ class ResourceApiAdapter {
       manualOrder: b.manualOrder, nextItemNumber: b.nextItemNumber, columns: resourceClone(b.columns), groups: resourceClone(b.groups),
       savedViews: resourceClone(b.savedViews), version: b.version, createdAt: b.createdAt, updatedAt: b.updatedAt,
       source: b.source ? resourceClone(b.source) : null,
+      // Column conversion state (G4): which columns the server is converting (read-only meanwhile). Absent on most boards.
+      columnState: b.columnState ? resourceClone(b.columnState) : null,
       recordCount: b.recordCount ?? previous?.recordCount ?? 0,
       load: previous?.load || { state: "none", cursor: null, activity: [], recordActivity: {} }
     };
@@ -251,7 +253,7 @@ class ResourceApiAdapter {
   }
   modelBoardFields(b) {
     // nextItemNumber is not shared: the model derives it from the board's "New item N" names when it loads.
-    return { publicId: b.publicId ?? null, source: b.source ? resourceClone(b.source) : null, name: b.name, description: b.description, icon: b.icon, archived: b.archived, manualOrder: b.manualOrder, columns: resourceClone(b.columns), groups: b.groups.map((g) => g.name), groupMeta: Object.fromEntries(b.groups.map((g) => [g.name, { color: g.color || "", archived: Boolean(g.archived) }])), savedViews: b.savedViews.map((v) => ({ ...resourceClone(v.state), id: v.id, name: v.name, ...(v.personal ? { personal: true } : {}), ...(v.createdBy ? { createdBy: v.createdBy } : {}) })), createdAt: b.createdAt, updatedAt: b.updatedAt, recordCount: b.recordCount };
+    return { publicId: b.publicId ?? null, source: b.source ? resourceClone(b.source) : null, columnState: b.columnState ? resourceClone(b.columnState) : null, name: b.name, description: b.description, icon: b.icon, archived: b.archived, manualOrder: b.manualOrder, columns: resourceClone(b.columns), groups: b.groups.map((g) => g.name), groupMeta: Object.fromEntries(b.groups.map((g) => [g.name, { color: g.color || "", archived: Boolean(g.archived) }])), savedViews: b.savedViews.map((v) => ({ ...resourceClone(v.state), id: v.id, name: v.name, ...(v.personal ? { personal: true } : {}), ...(v.createdBy ? { createdBy: v.createdBy } : {}) })), createdAt: b.createdAt, updatedAt: b.updatedAt, recordCount: b.recordCount };
   }
   modelBoard(b, pref = {}) {
     return { id: b.id, ...this.modelBoardFields(b), records: this.boardRecords(b.id).map((r) => this.modelRow(r, b)), activity: resourceClone(b.load.activity), favorite: Boolean(pref.favorite), ...(pref.lastView ? { lastView: pref.lastView } : {}), openCount: pref.openCount || 0 };
@@ -405,7 +407,8 @@ class ResourceApiAdapter {
     }
     this.noteRestricted(board.id, page);
     for (const r of page.items) if (!this.records.has(r.id)) this.records.set(r.id, this.recordFrom(r));
-    return { records: page.items.map((r) => this.modelRow(this.records.get(r.id), board)), ids: page.items.map((r) => r.id), nextCursor: page.nextCursor };
+    // restarted: the server's order changed since the cursor's page (a conversion paused or restored a sort): this is page 1 again.
+    return { records: page.items.map((r) => this.modelRow(this.records.get(r.id), board)), ids: page.items.map((r) => r.id), nextCursor: page.nextCursor, restarted: page.restarted === true };
   }
   static ORDER_BY_MAX = 5; // pinned + 4 levels (domain/record-filter.js orderByForBoard)
   // → { total, groups: { group name: count } }.

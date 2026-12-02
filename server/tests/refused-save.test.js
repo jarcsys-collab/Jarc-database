@@ -107,7 +107,8 @@ describe("A refused save keeps the board's rows", () => {
       ["forbidden (403)", refuse(403, "FORBIDDEN"), "FORBIDDEN"],
       ["not found (404)", refuse(404, "NOT_FOUND"), "NOT_FOUND"],
       ["stale version (409)", refuse(409, "CONFLICT"), "CONFLICT"],
-      ["column converting (409)", refuse(409, "COLUMN_CONVERTING"), "CONFLICT"],
+      // G4 R4 (StorageService): a locked column keeps its own code, so the app explains the conversion instead of "someone else changed it".
+      ["column converting (409)", refuse(409, "COLUMN_CONVERTING"), "COLUMN_CONVERTING"],
       ["network", () => Promise.reject(new TypeError("Failed to fetch")), "OFFLINE"],
       ["server error (503)", refuse(503, "SERVICE_UNAVAILABLE"), "SERVICE_UNAVAILABLE"],
       ["server error (500)", refuse(500, "INTERNAL_ERROR"), "INTERNAL_ERROR"],

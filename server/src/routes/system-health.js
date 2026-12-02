@@ -14,6 +14,7 @@ const express = require("express");
 const { emergencyReadiness, freshAdminReadiness, READINESS_ACTION, READINESS_WINDOW_MS } = require("../auth/admin-policy");
 const { ObjectId } = require("mongodb");
 const { allowOnly, queryString, fail, OBJECT_ID } = require("../validation/common");
+const { writeMetrics: defaultWriteMetrics } = require("../monitoring/write-metrics");
 const { monitor: defaultMonitor } = require("../monitoring/monitor");
 const { redact } = require("../db/connection");
 const { hex, iso } = require("../api/serialize");
@@ -120,6 +121,17 @@ const bool = (v) => (typeof v === "boolean" ? v : null);
 const CODE = /^[A-Z0-9_]{2,64}$/;
 const timing = (s) => ({ samples: num(s?.samples), avgMs: num(s?.avgMs), p50Ms: num(s?.p50Ms), p95Ms: num(s?.p95Ms), p99Ms: num(s?.p99Ms), maxMs: num(s?.maxMs) });
 const endpointView = (e) => ({ route: e.route, count: num(e?.count), serverErrors: num(e?.serverErrors), clientErrors: num(e?.clientErrors), errorRate: num(e?.errorRate), ...timing(e), lastAt: isoText(e?.lastAt) });
+// Write-path metrics (G4 D7): rebuilt through allow-lists like everything else here — metric names and labels must look like
+// the registry's (dotted lower-case names, short code-like labels), every number must be a finite number. Never an ID or value.
+const METRIC = /^[a-z][a-z0-9]*(\.[a-z][a-zA-Z0-9]*)+$/, METRIC_LABEL = /^(?![0-9a-fA-F]{12,}$)[A-Za-z][A-Za-z0-9_]{0,39}$/; // never an ID-like hex string
+const numbers = (list) => (Array.isArray(list) ? list.slice(0, 20).map((n) => num(n) ?? 0) : []);
+function writesView(w) {
+  if (!w || typeof w !== "object") return null;
+  const by = (o, fn) => Object.fromEntries(Object.entries(o || {}).filter(([k]) => METRIC_LABEL.test(k)).slice(0, 20).map(([k, v]) => [k, fn(v)]));
+  const counters = Object.fromEntries(Object.entries(w.counters || {}).filter(([k]) => METRIC.test(k)).slice(0, 60).map(([k, c]) => [k, { total: num(c?.total) ?? 0, by: by(c?.by, (v) => num(v) ?? 0) }]));
+  const timings = Object.fromEntries(Object.entries(w.timings || {}).filter(([k]) => METRIC.test(k)).slice(0, 60).map(([k, t]) => [k, by(t, (s) => ({ count: num(s?.count) ?? 0, avgMs: num(s?.avgMs), p50Ms: num(s?.p50Ms), p95Ms: num(s?.p95Ms), maxMs: num(s?.maxMs), buckets: numbers(s?.buckets) }))]));
+  return { since: isoText(w.since), bucketsMs: numbers(w.bucketsMs), counters, timings };
+}
 const countBy = (items, key) => { const out = {}; for (const i of items || []) { const k = key(i); if (k !== null) out[k] = (out[k] || 0) + 1; } return out; };
 const partView = (p, fn) => (p === null || p === undefined ? null : p.unavailable ? { unavailable: true } : fn(p));
 const activityView = (a) => (a ? { ok: num(a.ok), failed: num(a.failed), retries: num(a.retries), timeouts: num(a.timeouts), rateLimited: num(a.rateLimited), lastSuccessAt: isoText(a.lastSuccessAt), lastFailureAt: isoText(a.lastFailureAt), lastErrorCode: a.lastError && CODE.test(a.lastError.code || "") ? a.lastError.code : null, lastErrorStatus: num(a.lastError?.status) } : null);
@@ -146,6 +158,8 @@ function viewerView(full) {
       searchIndex: full.jobs.searchIndex ? { mode: oneOf(full.jobs.searchIndex.mode, SEARCH_MODES), ready: Boolean(full.jobs.searchIndex.ready) } : null,
       recentFailures: { count: (full.jobs.recentFailures || []).length, byKind: countBy(full.jobs.recentFailures, (f) => (/^[a-z0-9._-]{1,60}$/i.test(f.kind || "") ? f.kind : null)) }
     },
+    // Write-path metrics (counts and timings only): the same allow-list for viewers.
+    writes: writesView(full.writes),
     // Fabric index health (only while Fabric Data is on): rebuilt again through the same allow-lists; never the admin extras.
     ...(full.fabric ? { fabric: full.fabric.detail === true ? detailedView(full.fabric, { admin: false }) : generalView(full.fabric) } : {})
   };
@@ -157,7 +171,7 @@ function viewerView(full) {
 // canSeeFabricDetail(actor): a Fabric reader (detailedView); anyone else gets generalView (healthy | degraded | unavailable).
 // adminPolicy / adminObserver / superAdmin: JARC_ADMIN_POLICY (auth/admin-policy.js); counts only, administrators only.
 // Members-only workspaces: counts only (listed, not found), administrators only. Never an ID.
-function systemHealthRoutes({ dataLayer, access, environment, version, monitor = defaultMonitor, canManageDrive = () => false, enabled = {}, viewerObjectIds = [], tenantId = null, fabricHealth = null, canSeeFabricDetail = () => false, adminPolicy = null, adminObserver = null, superAdmin = null, membersOnlyCheck = null }) {
+function systemHealthRoutes({ dataLayer, access, environment, version, monitor = defaultMonitor, writeMetrics = defaultWriteMetrics, canManageDrive = () => false, enabled = {}, viewerObjectIds = [], tenantId = null, fabricHealth = null, canSeeFabricDetail = () => false, adminPolicy = null, adminObserver = null, superAdmin = null, membersOnlyCheck = null }) {
   const router = express.Router();
   const send = (res, body) => res.status(200).set("Cache-Control", "no-store").json(body);
   const admin = (req) => access.requireSystemAdmin(req.actor);
@@ -218,7 +232,10 @@ function systemHealthRoutes({ dataLayer, access, environment, version, monitor =
         googleDrive: { ...(drive || { enabled: false }), activity: snap.integrations["google-drive"] || null }
       },
       jobs: { integration: integrationJobs, imports, midAttachments: mid, searchIndex: search ? { mode: search.mode, ready: Boolean(search.ready) } : null, recentFailures: snap.jobFailures },
-      fabric
+      fabric,
+      // Write-path metrics (G4 D7): transaction calls / retries / failures by route class, board-queue waits, record and batch
+      // write latency, guard refusals (and, with the conversion engine, its failures by reason and recovery problems).
+      writes: writesView(writeMetrics.snapshot())
     };
     send(res, viewer ? viewerView(full) : full);
   });
@@ -271,4 +288,4 @@ async function importSummary(db) {
   return { active, failed, recent: recent.map((j) => ({ id: String(j._id), status: j.status, createdAt: iso(j.createdAt), finishedAt: iso(j.finishedAt) })) };
 }
 
-module.exports = { systemHealthRoutes, activityQuery, safeValue, activityToAdmin, summariseDrive, isSystemHealthViewer, viewerView };
+module.exports = { systemHealthRoutes, activityQuery, safeValue, activityToAdmin, summariseDrive, isSystemHealthViewer, viewerView, writesView };

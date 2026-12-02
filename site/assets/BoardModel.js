@@ -337,9 +337,10 @@ class BoardModel {
     this.sortKey=list[0].key;this.sortDirection=list[0].dir;this.manualSort=false;
     return {ok:true,changed:true};
   }
-  get liveOrderBy(){const keys=new Set([...(this.board?.columns||[]).map((c)=>c.key),"createdAt","updatedAt","position"]);const list=(this.viewOrderBy||[]).filter((s)=>keys.has(s.key));return list.length?list:null;}
+  get liveOrderBy(){const keys=new Set([...(this.board?.columns||[]).map((c)=>c.key),"createdAt","updatedAt","position"]);const list=(this.viewOrderBy||[]).filter((s)=>keys.has(s.key)&&!this.isConvertingColumn(s.key));return list.length?list:null;}
   static filterTokens(text){return String(text).split(", ").map((t)=>t.trim());}
   matchesFilterRule(row,rule){
+    if(this.isConvertingColumn(rule.key))return true; // paused while the column converts (mixed old/new cells); the server does the same
     const raw=row[rule.key], list=Array.isArray(raw)?raw.map(String):raw===null||raw===undefined?[]:[String(raw)], text=list.join(", "), values=rule.values||[];
     const has=(v)=>v===""?text==="":list.includes(v);
     const tokens=()=>list.flatMap((t)=>BoardModel.filterTokens(t));
@@ -431,7 +432,7 @@ class BoardModel {
     // Searching for an exact Record ID finds that record, whatever the board's search index holds.
     const text=this.query.trim(), byId=this.serverBacked&&BoardModel.isRecordId(text), sortKey=this.sortKey||this.sortColumn?.key;
     if(byId)rules.push({key:BoardModel.RECORD_ID,cmp:"in",values:[text.toLowerCase()]});
-    const order=this.liveOrderBy||(!this.manualSort&&sortKey&&(this.board.columns.some((c)=>c.key===sortKey)||(sortKey===BoardModel.RECORD_ID&&this.serverBacked))?[{key:sortKey,dir:this.sortDirection==="asc"?"asc":"desc"}]:[{key:"position",dir:"asc"}]);
+    const order=this.liveOrderBy||(!this.manualSort&&sortKey&&!this.isConvertingColumn(sortKey)&&(this.board.columns.some((c)=>c.key===sortKey)||(sortKey===BoardModel.RECORD_ID&&this.serverBacked))?[{key:sortKey,dir:this.sortDirection==="asc"?"asc":"desc"}]:[{key:"position",dir:"asc"}]);
     return {filter:this.liveViewFilter,also:rules.length?{op:"and",rules}:null,q:!byId&&text.length>=2&&this.boardSearchAvailable?text.slice(0,100):null,orderBy:[{key:"pinned",dir:"desc"},...order].slice(0,1+BoardModel.SORT_LEVELS),archived:Boolean(this.showArchived)};
   }
   // After the current render, and once for several changes together.
@@ -494,6 +495,9 @@ class BoardModel {
     try{
       const page=await this.storage.loadFiltered(boardId,{...view.query,...(group===null?{}:{group}),cursor:entry.cursor,limit});
       if(view.token!==this.serverViewToken)return false;
+      // The server's order changed under this view (a conversion paused or restored a sort, review 34 P5): start the view
+      // again from its first page (count + pages), so its rows are never a mix of two orders. Never shown as an error.
+      if(page.restarted&&entry.cursor){entry.loading=false;this.startServerView(boardId,view.key,view.query,view.flat);return false;}
       this.addServerPage(boardId,page);
       page.ids.forEach((id)=>{if(!view.order.has(String(id)))view.order.set(String(id),view.order.size);});
       entry.cursor=page.nextCursor; entry.done=!page.nextCursor; entry.count+=page.ids.length; entry.loading=false;
@@ -519,7 +523,7 @@ class BoardModel {
     const view=this.serverView; if(!view)return true;
     if(view.total>max)return false;
     const rows=[]; let cursor=null;
-    do{const page=await this.storage.loadFiltered(this.board.id,{...view.query,cursor,limit:200});if(view.token!==this.serverViewToken)return "changed";rows.push(...page.records);page.ids.forEach((id)=>{if(!view.order.has(String(id)))view.order.set(String(id),view.order.size);});cursor=page.nextCursor;}while(cursor);
+    do{const page=await this.storage.loadFiltered(this.board.id,{...view.query,cursor,limit:200});if(view.token!==this.serverViewToken)return "changed";if(page.restarted&&cursor){this.startServerView(this.board.id,view.key,view.query,view.flat);return "changed";}rows.push(...page.records);page.ids.forEach((id)=>{if(!view.order.has(String(id)))view.order.set(String(id),view.order.size);});cursor=page.nextCursor;}while(cursor);
     this.addServerPage(this.board.id,{records:rows});
     for(const name of [...Object.keys(view.groups),"\u0000flat"])view.perGroup.set(name,{cursor:null,done:true,loading:false,count:view.groups[name]||rows.length});
     return true;
@@ -688,7 +692,7 @@ class BoardModel {
     const compare = BoardModel.COLLATOR.compare, memo = new Map();
     const textOf = (column, row, key) => { let byRow = memo.get(key); if (!byRow) memo.set(key, (byRow = new Map())); let text = byRow.get(row); if (text === undefined) { text = this.sortText(column, this.cellOf(row, key)); byRow.set(row, text); } return text; };
     const order = orderBy ? orderBy.map((s) => ({ ...s, column: this.board.columns.find((c) => c.key === s.key) })) : null;
-    const key = this.sortKey || this.sortColumn?.key, column = key ? this.board.columns.find((c) => c.key === key) : null, desc = this.sortDirection === "desc", manual = this.manualSort;
+    const sorted = this.sortKey || this.sortColumn?.key, key = sorted && !this.isConvertingColumn(sorted) ? sorted : "", column = key ? this.board.columns.find((c) => c.key === key) : null, desc = this.sortDirection === "desc", manual = this.manualSort;
     return (a, b) => {
       if (!server && Boolean(a.pinned) !== Boolean(b.pinned)) return a.pinned ? -1 : 1;
       if (serverOrder) { const x = serverOrder.get(String(a.id)) ?? -1, y = serverOrder.get(String(b.id)) ?? -1; if (x !== y) return x - y; }
@@ -811,7 +815,8 @@ class BoardModel {
     const at=new Date().toISOString();
     if(!prior&&!(this.groupField in record)&&this.activeGroups.length)record={...record,[this.groupField]:this.activeGroups[0]}; // new records without a group join the first one
     const clean = { ...prior, ...record, id, createdAt:prior?.createdAt || at, updatedAt:at, activity:[...(prior?.activity||[]),{at,text:prior?"Record updated":"Record created",by:this.profile.name}].slice(-50) };
-    this.board.columns.forEach((column)=>{ if(clean[column.key] === undefined) clean[column.key]=column.type==="checkbox"?false:this.isMultiColumn(column)?this.valueList(column.defaultValue):column.defaultValue; else if(this.isMultiColumn(column)) clean[column.key]=this.valueList(clean[column.key]); });
+    // A column the server is converting (G4) gets no default here: the server fills its default when the conversion ends.
+    this.board.columns.forEach((column)=>{ if(clean[column.key] === undefined && this.isConvertingColumn(column.key)) return; if(clean[column.key] === undefined) clean[column.key]=column.type==="checkbox"?false:this.isMultiColumn(column)?this.valueList(column.defaultValue):column.defaultValue; else if(this.isMultiColumn(column)) clean[column.key]=this.valueList(clean[column.key]); });
     const index = this.rows.findIndex((row) => row.id === id);
     if (index >= 0) this.rows[index] = clean; else this.rows.unshift(clean);
     this.log(index >= 0 ? `Updated ${clean.serial}` : `Added ${clean.serial}`); this.save({op:index>=0?"updateRecord":"createRecord",boardId:this.board.id,recordId:id}); return clean;
@@ -820,7 +825,7 @@ class BoardModel {
   moveRecord(id, updates) { const row = this.rows.find((item) => item.id === this.idOf(id)); if (!row) return; this.snapshot("Record move undone"); Object.assign(row, updates); this.log(`Moved ${row.serial} to ${updates.status || updates.group}`); this.save({op:"updateRecord",boardId:this.board.id,recordId:row.id,fields:Object.keys(updates)}); }
   remove(ids) { this.snapshot("Record deletion undone"); const removeIds = new Set(ids.map((id)=>this.idOf(id))); const names = this.rows.filter((row) => removeIds.has(row.id)).map((row) => row.serial); this.board.records = this.rows.filter((row) => !removeIds.has(row.id)); removeIds.forEach((id) => this.selected.delete(id)); this.log(`Deleted ${names.join(", ")}`); this.save({op:"deleteRecords",boardId:this.board.id,recordIds:[...removeIds]}); }
   duplicateRecord(id) { const source = this.rows.find((row) => row.id === this.idOf(id)); if (!source) return false; this.snapshot("Item duplication undone"); const copy = { ...source, id: Date.now()*1000+Math.floor(Math.random()*1000), serial: `${source.serial} copy`, archived:false }; this.rows.unshift(copy); this.manualSort=true; this.log(`Duplicated ${source.serial}`); this.save({op:"createRecord",boardId:this.board.id,recordId:copy.id}); return copy.id; }
-  quickAdd(group=null) { this.snapshot("Quick add undone"); const id = this.nextRecordId(); const row={id,archived:false,pinned:false}; this.board.columns.forEach((column)=>{ if(column.type==="checkbox")row[column.key]=false; else if(column.type==="group")row[column.key]=column.defaultValue||this.board.groups[0]; else if(column.type==="status")row[column.key]=column.defaultValue||column.options[0]||"Review"; else if(column.type==="owner")row[column.key]=this.valueList(column.defaultValue); else if(this.isMultiColumn(column))row[column.key]=this.valueList(column.defaultValue); else if(column.type==="priority")row[column.key]=column.defaultValue||"Medium"; else row[column.key]=column.defaultValue; }); const used=new Set(this.rows.map((item)=>String(item.serial||"").toLowerCase())); let number=this.board.nextItemNumber||1,name=number===1?"New item":`New item ${number}`; while(used.has(name.toLowerCase())){number+=1;name=`New item ${number}`;} this.board.nextItemNumber=number+1; row.serial=name; { const g=group&&this.board.groups.includes(group)?group:this.groupOf(row)||this.activeGroups[0]; if(g)row[this.groupField]=g; } this.rows.unshift(row); this.showArchived=false; this.manualSort=true; this.log(`Added ${name}`); this.save({op:"createRecord",boardId:this.board.id,recordId:id}); return id; }
+  quickAdd(group=null) { this.snapshot("Quick add undone"); const id = this.nextRecordId(); const row={id,archived:false,pinned:false}; this.board.columns.forEach((column)=>{ if(this.isConvertingColumn(column.key))return; if(column.type==="checkbox")row[column.key]=false; else if(column.type==="group")row[column.key]=column.defaultValue||this.board.groups[0]; else if(column.type==="status")row[column.key]=column.defaultValue||column.options[0]||"Review"; else if(column.type==="owner")row[column.key]=this.valueList(column.defaultValue); else if(this.isMultiColumn(column))row[column.key]=this.valueList(column.defaultValue); else if(column.type==="priority")row[column.key]=column.defaultValue||"Medium"; else row[column.key]=column.defaultValue; }); const used=new Set(this.rows.map((item)=>String(item.serial||"").toLowerCase())); let number=this.board.nextItemNumber||1,name=number===1?"New item":`New item ${number}`; while(used.has(name.toLowerCase())){number+=1;name=`New item ${number}`;} this.board.nextItemNumber=number+1; row.serial=name; { const g=group&&this.board.groups.includes(group)?group:this.groupOf(row)||this.activeGroups[0]; if(g)row[this.groupField]=g; } this.rows.unshift(row); this.showArchived=false; this.manualSort=true; this.log(`Added ${name}`); this.save({op:"createRecord",boardId:this.board.id,recordId:id}); return id; }
   togglePin(id) { const row=this.rows.find((item)=>item.id===this.idOf(id)); if(!row)return; this.snapshot("Pin change undone"); row.pinned=!row.pinned; this.log(`${row.pinned?"Pinned":"Unpinned"} ${row.serial}`); this.save({op:"updateRecord",boardId:this.board.id,recordId:row.id,fields:["pinned"]}); }
   archiveItem(id, archived=true) { const row=this.rows.find((item)=>item.id===this.idOf(id)); if(!row)return; this.snapshot(archived?"Archive undone":"Restore undone"); row.archived=archived; this.recordActivity(row,archived?"Record archived":"Record restored"); this.selected.delete(row.id); this.log(`${archived?"Archived":"Restored"} ${row.serial}`); this.save({op:"updateRecord",boardId:this.board.id,recordId:row.id,fields:["archived"]}); }
   reorderRecord(id,targetId,position="before") {
@@ -871,7 +876,10 @@ class BoardModel {
   // The columns a new record can't be saved without: required, with no default, and not filled in automatically (the Name is asked
   // for separately; the group comes from the group choice; a checkbox starts unticked; files are added after creation). The server
   // checks the same rule (validation/resources.js), so quick create asks for exactly these and nothing else.
-  get quickCreateColumns(){return (this.board?.columns||[]).filter((c)=>c.key!=="serial"&&c.key!==this.groupField&&c.required&&!["checkbox","files","group"].includes(c.type)&&!this.hasValue(c.defaultValue));}
+  // A column the server is converting to another type (G4 columnState): read-only until the conversion ends; new records
+  // leave it out (the server writes its default when the conversion ends).
+  isConvertingColumn(key){return Boolean(this.board?.columnState?.[key]?.converting);}
+  get quickCreateColumns(){return (this.board?.columns||[]).filter((c)=>c.key!=="serial"&&c.key!==this.groupField&&c.required&&!["checkbox","files","group"].includes(c.type)&&!this.hasValue(c.defaultValue)&&!this.isConvertingColumn(c.key));}
   get archivedGroupNames(){const meta=this.board?.groupMeta||{};return (this.board?.groups||[]).filter((g)=>meta[g]?.archived);}
   groupColor(name){const own=this.board?.groupMeta?.[name]?.color;if(BoardModel.isGroupColor(own))return own;const i=Math.max(0,(this.board?.groups||[]).indexOf(name));return BoardModel.GROUP_COLORS[i%BoardModel.GROUP_COLORS.length].value;}
   nextGroupColor(){const used=new Set(this.board.groups.map((g)=>this.groupColor(g)));return (BoardModel.GROUP_COLORS.find((c)=>!used.has(c.value))||BoardModel.GROUP_COLORS[this.board.groups.length%BoardModel.GROUP_COLORS.length]).value;}

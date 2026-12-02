@@ -28,6 +28,10 @@ const { convertCell, lineLookup, DEFAULT_GROUP, LIMITS: BOARD_LIMITS } = require
 const { readWorkbook, checkWorkbook } = require("./workbook-runner");
 const { activityEntry, appendActivity } = require("./shared");
 const { settleRecords } = require("./board-workspace-sync");
+const { lockedKeys, countColumnWrites, createdKeys, FENCE_MS } = require("../conversion/write-guard");
+// A column the import writes is being converted (column conversion engine): the job pauses, before writing the batch.
+const convertingIn = (board, job) => lockedKeys(board).filter((k) => job.target === "new-board" || Object.prototype.hasOwnProperty.call(job.mapping || {}, k));
+const CONVERTING = "A column of this board is being converted to another type. Resume the import when the conversion has finished, or cancel.";
 
 const BATCH_ROWS = 100, BATCH_BYTES = 4 * 1024 * 1024, KEEP_MS = 7 * 24 * 3600 * 1000, PREVIEW_ROWS = 500, MAX_ERRORS = 200;
 // A batch costs about 230 database operations. This pace keeps an import well under the Atlas Flex limit of 500 per second.
@@ -357,6 +361,7 @@ class ImportJobService {
     if (job.status !== "ready") throw new ApiError(409, "IMPORT_NOT_READY", "Choose the columns for this import first.");
     if (job.previousImport && body.repeat !== true) throw new ApiError(409, "ALREADY_IMPORTED", "This same file was already imported to this board.", { previousImport: job.previousImport });
     if (await this.batches.countDocuments({ jobId: job._id }) !== job.batchCount) throw new ApiError(409, "IMPORT_EXPIRED", "This upload has expired. Upload the file again.");
+    if (board && lockedKeys(board).length) throw new ApiError(409, "BOARD_BUSY", "A column of this board is being converted to another type. Start the import when it has finished.");
     const first = await this.repos.records.firstPosition(board._id);
     const updated = await this.jobs.findOneAndUpdate({ _id: job._id, status: "ready" }, { $set: { status: "queued", basePosition: first - 1000 * (job.rowCount + 1), everyone: Boolean(everyone), startedAt: new Date(), updatedAt: new Date() } }, { returnDocument: "after" });
     if (!updated) throw new ApiError(409, "IMPORT_NOT_READY", "This import has already started.");
@@ -434,6 +439,7 @@ class ImportJobService {
       job = held;
     }
     while (!this.stopping) {
+      const readAt = Date.now();
       const board = await this.repos.boards.findById(job.boardId);
       if (!board) { // a batch on its way when the board was deleted may have written after that: nothing stays on a board that no longer exists
         if (job.target === "new-board" && job.boardId) {
@@ -446,16 +452,18 @@ class ImportJobService {
       if (job.target === "new-board" && !board.importJobId?.equals?.(job._id)) return this.finish(job, "failed", "This import's board belongs to something else. Nothing more was imported.");
       const columns = new Set(board.columns.map((c) => c.key)), gone = Object.keys(job.mapping).find((k) => !columns.has(k));
       if (gone) return this.halt(job, "A column this import uses was removed from the board. Resume after restoring it, or cancel.");
+      if (convertingIn(board, job).length) return this.halt(job, CONVERTING);
       const batch = await this.batches.findOne({ jobId: job._id, n: job.nextBatch });
       if (!batch) {
         if (job.nextBatch >= job.batchCount) return this.finish(job, "done");
         return this.finish(job, "failed", "This upload's rows have expired. Upload the file again; rows already imported are recognized if you use the same duplicate rule.");
       }
       let outcome;
-      try { outcome = await this.runBatch(job, board, batch); }
+      try { outcome = await this.runBatch(job, board, batch, readAt); }
       catch (error) {
         const attempts = (job.attempts || 0) + 1;
         this.logger.error?.(`[imports] batch failed: ${error?.name || "Error"}${error?.code ? ` ${error.code}` : ""}`);
+        if (error?.code === "COLUMN_CONVERTING") return this.halt(job, CONVERTING);
         if (attempts >= MAX_ATTEMPTS) return this.halt(job, "The database couldn't be reached. Resume to continue from where it stopped.");
         const held = await this.jobs.findOneAndUpdate({ _id: job._id, leaseOwner: this.workerId, status: "running" }, { $set: { attempts, leaseUntil: new Date(Date.now() + this.leaseMs), updatedAt: new Date() } }, { returnDocument: "after" });
         if (!held) return undefined;
@@ -481,7 +489,10 @@ class ImportJobService {
     }
     return undefined;
   }
-  async runBatch(job, board, batch) {
+  // readAt: when run() read the board. Inserts here can't carry a server-side fence (unordered, duplicates tolerated), so a
+  // batch that took longer than half the fence re-reads the board before writing; the conversion engine also refuses to
+  // start while an import is queued, running or paused on the board (BOARD_BUSY).
+  async runBatch(job, board, batch, readAt = Date.now()) {
     const hex = job._id.toHexString(), legacyOf = (line) => `import:${hex}:${line}`;
     if (job.target === "new-board") { const { skip, groupOf } = lineLookup(job.structure), groupIds = new Map(board.groups.map((g) => [g.name, g.id])); batch = { ...batch, rows: batch.rows.filter(([line]) => !skip.has(line) && line >= job.structure.headerLine) }; job = { ...job, groupOf: (line) => groupIds.get(groupOf(line)) ?? board.groups[0]?.id ?? null }; }
     const context = job.target === "new-board" ? { dateOrder: job.dateOrder } : { people: await this.peopleFor(board, job.everyone), dateOrder: job.dateOrder };
@@ -513,6 +524,10 @@ class ImportJobService {
     }));
     // Rows an interrupted attempt wrote are refreshed too: that attempt may have stopped before it could queue them.
     if (written.length) this.searchIndex?.refresh(board._id, written.map((r) => r._id));
+    if (docs.length && Date.now() - readAt > FENCE_MS / 2) {
+      const fresh = await this.repos.boards.findById(board._id);
+      if (fresh && convertingIn(fresh, job).length) throw Object.assign(new Error("COLUMN_CONVERTING"), { code: "COLUMN_CONVERTING" });
+    }
     if (docs.length) {
       // Even a failed insert may have written some rows. Queued regardless: an ID that wasn't written simply finds no record.
       try { await this.repos.records.collection.insertMany(docs, { ordered: false }); }
@@ -520,6 +535,9 @@ class ImportJobService {
       // A board moved while this batch was written: its rows follow the board (P4-0; access never relies on the copy).
       await settleRecords(this.repos, board._id, board.workspaceId, [...docs, ...written].map((d) => d._id));
       this.searchIndex?.refresh(board._id, docs.map((d) => d._id));
+      // Column write counts (O9): a conversion preview taken before this batch is now stale. The engine refuses to start while
+      // the import is queued, running or paused, so no lock can appear between the insert and this count.
+      await countColumnWrites(this.connection?.db, board._id, createdKeys(docs.map((d) => d.values)));
     }
     return { imported: candidates.length, skippedDuplicates, errors };
   }

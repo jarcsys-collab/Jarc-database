@@ -6,6 +6,15 @@
 const { MongoClient } = require("mongodb");
 const { assertJarcDatabaseName } = require("../config");
 const { monitor: defaultMonitor } = require("../monitoring/monitor");
+const { writeMetrics } = require("../monitoring/write-metrics");
+const { runInTransaction, enclosingSessions } = require("./tx-context");
+// A transaction started INSIDE another open one (review 34 §5): if it hits a write conflict it is almost always with the
+// transaction that encloses it and awaits it (the same document, e.g. a board written raw by the outer one), which can never
+// commit first — the driver would re-run it for up to 120 s. Nested transactions therefore run at most NESTED_MAX_ATTEMPTS
+// times and for at most NESTED_MAX_MS, then fail with NESTED_TRANSACTION_CONFLICT, a programming error answered as a server error (no transient label: the driver stops,
+// the outer transaction aborts when it doesn't catch it, sessions end, queues release). Top-level transactions are unchanged.
+const NESTED_MAX_ATTEMPTS = 3, NESTED_MAX_MS = 2000;
+const nestedConflict = (attempts) => Object.assign(new Error("A transaction started inside another one conflicted with it; nothing was written. Pass the outer session down instead."), { name: "NestedTransactionConflict", code: "NESTED_TRANSACTION_CONFLICT", attempts });
 
 const CLIENT_OPTIONS = Object.freeze({
   appName: "jarc-database-api",
@@ -100,11 +109,24 @@ class MongoConnection {
 
   // Runs fn(session) inside a transaction (Atlas is a replica set, so transactions are available). The driver may
   // retry fn on transient errors, so fn must only depend on its inputs.
-  async withTransaction(fn) {
+  // metric: the route class for System Health's transaction counters (write-metrics.js TX_CLASSES; anything else "other").
+  async withTransaction(fn, { metric = "other" } = {}) {
     const session = this.client.startSession();
+    const nested = enclosingSessions().length > 0, startedAt = Date.now();
+    let attempts = 0;
     try {
-      return await session.withTransaction(() => fn(session), { readConcern: { level: "snapshot" }, writeConcern: { w: "majority" } });
+      // runInTransaction: nested vs parallel transactions are told apart by the board gate (db/tx-context.js).
+      return await session.withTransaction(() => {
+        if (nested && attempts > 0 && (attempts >= NESTED_MAX_ATTEMPTS || Date.now() - startedAt >= NESTED_MAX_MS)) throw nestedConflict(attempts);
+        attempts += 1;
+        return runInTransaction(session, () => fn(session));
+      }, { readConcern: { level: "snapshot" }, writeConcern: { w: "majority" } });
+    } catch (error) {
+      writeMetrics.count("tx.failures", metric);
+      throw error;
     } finally {
+      writeMetrics.count("tx.calls", metric);
+      if (attempts > 1) writeMetrics.count("tx.retries", metric, attempts - 1);
       await session.endSession();
     }
   }
@@ -133,4 +155,4 @@ function redact(text) {
     .slice(0, 500);
 }
 
-module.exports = { MongoConnection, DatabaseConnectionError, redact, CLIENT_OPTIONS, watchCommands };
+module.exports = { NESTED_MAX_ATTEMPTS, NESTED_MAX_MS, MongoConnection, DatabaseConnectionError, redact, CLIENT_OPTIONS, watchCommands };

@@ -5,6 +5,7 @@ const { normalizeColumns, normalizeGroups, splitSavedViews, BLANK_BOARD_COLUMNS,
 const { ApiError } = require("../middleware/errors");
 const { notFound, conflict, missingOrStale, activityEntry, appendActivity, fieldChanges, sweepAfterCommit } = require("./shared");
 const { planOf } = require("./record-search-index");
+const { assertSchemaWritable, assertBoardUnlocked } = require("../conversion/write-guard");
 
 class BoardService {
   constructor({ repos, connection, logger, searchIndex = null }) { Object.assign(this, { repos, connection, logger, searchIndex }); }
@@ -83,6 +84,7 @@ class BoardService {
     const id = board._id;
     const { expectedVersion, set, removedGroupIds } = validate.boardPatch(raw, board, { actorId: actor.userId, now, canEditShared });
     if (board.version !== expectedVersion) throw conflict("board", board);
+    assertSchemaWritable(board, set.columns); // a column being converted keeps its type, options and settings (conversion/write-guard.js)
     if (removedGroupIds.length) {
       const inUse = await this.repos.records.countInGroups(id, removedGroupIds);
       if (inUse) throw new ApiError(400, "VALIDATION_ERROR", `${inUse} record${inUse === 1 ? " is" : "s are"} still in a group you removed. Move ${inUse === 1 ? "it" : "them"} to another group first.`);
@@ -106,6 +108,7 @@ class BoardService {
       const board = await this.repos.boards.findById(id, { session });
       if (!board) throw notFound("board");
       if (board.version !== expectedVersion) throw conflict("board", board);
+      assertBoardUnlocked(board, "deleted");
       const records = await this.repos.records.deleteByBoard(id, { session });
       if (!await this.repos.boards.deleteVersioned(id, expectedVersion, { session })) throw conflict("board", board);
       await this.repos.activities.append(activityEntry({ workspaceId: board.workspaceId, boardId: id, actorUserId: actor.userId, actorName: actor.displayName, action: "board.deleted", entityType: "board", entityId: id, summary: `Deleted board ${board.name} with ${records} records`, now }), { session });

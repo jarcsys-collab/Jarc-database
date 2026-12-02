@@ -21,7 +21,7 @@ const EMAIL_RE = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/;
 
 // The exact keys of the viewer view (the allow-list).
 const VIEWER_SHAPE = {
-  "": ["scope", "generatedAt", "server", "database", "api", "slowestEndpoints", "failingEndpoints", "endpoints", "trend", "errors", "integrations", "jobs"],
+  "": ["scope", "generatedAt", "server", "database", "api", "slowestEndpoints", "failingEndpoints", "endpoints", "trend", "errors", "integrations", "jobs", "writes"],
   server: ["status", "version", "uptimeSeconds", "memoryMb", "monitoringSince"],
   database: ["status", "pingMs", "commands", "failed", "slow", "slowThresholdMs"],
   api: ["requests", "serverErrors", "clientErrors", "errorRate", "statuses", "samples", "avgMs", "p50Ms", "p95Ms", "p99Ms", "maxMs"],

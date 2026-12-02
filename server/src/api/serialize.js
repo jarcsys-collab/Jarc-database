@@ -25,7 +25,27 @@ function savedViewsOut(doc, personal) {
   const rank = new Map((personal.order || []).map((id, i) => [id, i])), all = [...shared, ...mine];
   return all.map((v, i) => [v, rank.has(v.id) ? rank.get(v.id) : 100000 + i]).sort((a, b) => a[1] - b[1]).map(([v]) => v);
 }
+// columnState (only when a column has conversion metadata, board.columnMeta — see conversion/engine.js): per column key,
+// { converting, conversionId, kind, to, since } while a conversion holds the column, and typeChangedAt / previousType after
+// one was published. Never values. Older boards have no columnMeta and get no columnState.
+// defaultPending (O10): the converting column has a default, so records created since `since` are stored WITHOUT the cell and
+// get the default when the conversion ends (converted at publication, the old default on cancel) — their empty cell means
+// "default pending", not "blank". (A record created after `since` without the cell is exactly such a record.)
+const hasDefault = (column) => !!column && column.type !== "checkbox" && (Array.isArray(column.defaultValue) ? column.defaultValue.length > 0 : column.defaultValue !== undefined && column.defaultValue !== null && String(column.defaultValue).trim() !== "");
+function columnStateOut(doc) {
+  const out = {};
+  for (const [key, meta] of Object.entries(doc.columnMeta || {})) {
+    if (!meta || typeof meta !== "object") continue;
+    const state = {
+      ...(meta.lock ? { converting: true, conversionId: hex(meta.lock.jobId), kind: meta.lock.kind || "convert", to: meta.lock.to ?? null, since: iso(meta.lock.since), ...(hasDefault((doc.columns || []).find((c) => c.key === key)) ? { defaultPending: true } : {}) } : {}),
+      ...(meta.typeChangedAt ? { typeChangedAt: iso(meta.typeChangedAt), previousType: meta.previousType ?? null } : {})
+    };
+    if (Object.keys(state).length) out[key] = state;
+  }
+  return Object.keys(out).length ? out : null;
+}
 function boardToApi(doc, { personal = null } = {}) {
+  const columnState = columnStateOut(doc);
   return withLegacy(doc, {
     id: hex(doc._id), ...(doc.publicId === undefined ? {} : { publicId: doc.publicId }), workspaceId: hex(doc.workspaceId), name: doc.name, description: doc.description, icon: doc.icon,
     archived: doc.archived, position: doc.position, manualOrder: doc.manualOrder,
@@ -37,6 +57,7 @@ function boardToApi(doc, { personal = null } = {}) {
     ...(doc.nextItemNumber === undefined ? {} : { nextItemNumber: doc.nextItemNumber }),
     ...(doc.recordCount === undefined ? {} : { recordCount: doc.recordCount }),
     ...(doc.source ? { source: { provider: doc.source.provider, sourceBoardId: doc.source.sourceBoardId, readOnly: Boolean(doc.source.readOnly) } } : {}),
+    ...(columnState ? { columnState } : {}),
     createdBy: hex(doc.createdBy), createdAt: iso(doc.createdAt), updatedAt: iso(doc.updatedAt), version: doc.version
   });
 }

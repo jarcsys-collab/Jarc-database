@@ -60,7 +60,13 @@ function workspaceToExternal(doc) { return { id: hex(doc._id), name: doc.name, d
 // A column's API ID is its stored key: unique on its board, and unchanged by renaming, reordering, hiding or a change of type. Together
 // with the board's ID it names one column anywhere in JARC.
 const columnToExternal = (c) => ({ id: c.key, name: c.label, type: c.type, required: Boolean(c.required), visible: c.visible !== false, options: [...(c.options || [])], ...(c.multiple ? { multiple: true } : {}), ...(c.description ? { description: c.description } : {}) });
-const columnsOf = (board) => board.columns.map((c, position) => ({ ...columnToExternal(c), position }));
+// Column conversion (additive, only for columns that have conversion metadata): state "converting" + pendingType while a
+// conversion holds the column (values are still returned as stored, in the old type); typeChangedAt / previousType after.
+// convertingSince + pendingDefault (O10): the column has a default, so records created since convertingSince are returned
+// with this cell null until the conversion ends, when they get the default — null there means "default pending", not blank.
+const pendingDefaultOf = (board, key) => { const c = board.columns.find((x) => x.key === key); return !!c && c.type !== "checkbox" && (Array.isArray(c.defaultValue) ? c.defaultValue.length > 0 : c.defaultValue !== undefined && c.defaultValue !== null && String(c.defaultValue).trim() !== ""); };
+const conversionOf = (board, key) => { const m = board.columnMeta?.[key]; return !m ? {} : { ...(m.lock ? { state: "converting", pendingType: m.lock.to ?? null, convertingSince: iso(m.lock.since), ...(pendingDefaultOf(board, key) ? { pendingDefault: true } : {}) } : {}), ...(m.typeChangedAt ? { typeChangedAt: iso(m.typeChangedAt), previousType: m.previousType ?? null } : {}) }; };
+const columnsOf = (board) => board.columns.map((c, position) => ({ ...columnToExternal(c), position, ...conversionOf(board, c.key) }));
 const groupsOf = (board) => board.groups.map(({ id, name, color, archived, position }) => ({ id, name, color: color ?? "", archived: Boolean(archived), position }));
 function boardSummary(board, recordCount) { return { id: hex(board._id), workspaceId: hex(board.workspaceId), name: board.name, description: board.description ?? "", archived: Boolean(board.archived), position: board.position, recordCount, createdAt: iso(board.createdAt), updatedAt: iso(board.updatedAt), version: board.version }; }
 // A cell exactly as stored, with its type. Never set: null. The board's main group column is kept on the record as groupId, so
@@ -77,7 +83,16 @@ function cellValue(doc, column, board) {
 // workspaces that the owner can read now. Otherwise the cell is null and named in `restricted`, with no IDs and no count.
 // Link / Email / Phone values are returned exactly as stored (the contract): this API derives no URL or href from them, and new
 // writes are checked (validation/record-values.js).
-const cellToExternal = (doc, column, board, restricted = null) => ({ boardId: hex(board._id), columnId: column.key, columnName: column.label, columnType: column.type, recordId: hex(doc._id), value: restricted?.has(column.key) ? null : cellValue(doc, column, board), ...(restricted?.has(column.key) ? { restricted: true } : {}), updatedAt: iso(doc.updatedAt) });
+// One cell of a converting column (additive): columnState "converting"; and pendingDefault when this record was created during
+// the conversion of a column with a default and has no value yet (it gets the default when the conversion ends) — so a null here
+// isn't mistaken for a blank.
+const cellConversionOf = (doc, column, board) => {
+  const lock = board.columnMeta?.[column.key]?.lock;
+  if (!lock) return {};
+  const pending = pendingDefaultOf(board, column.key) && doc.values?.[column.key] === undefined && doc.createdAt instanceof Date && lock.since instanceof Date && doc.createdAt >= lock.since;
+  return { columnState: "converting", ...(pending ? { pendingDefault: true } : {}) };
+};
+const cellToExternal = (doc, column, board, restricted = null) => ({ boardId: hex(board._id), columnId: column.key, columnName: column.label, columnType: column.type, recordId: hex(doc._id), value: restricted?.has(column.key) ? null : cellValue(doc, column, board), ...(restricted?.has(column.key) ? { restricted: true } : {}), ...cellConversionOf(doc, column, board), updatedAt: iso(doc.updatedAt) });
 // Every requested column is present, so each row of a table has the same shape.
 function recordToExternal(doc, board, columns, restricted = null) {
   const values = {}, hidden = [];
