@@ -93,7 +93,8 @@ function signInRoutes({ entra, verify, repos, access, accounts = null, logger = 
     if (account && !account.legacy && account.status === "blocked") return sendError(res, 403, "ACCOUNT_DISABLED", "Your JARC account is blocked. Contact a JARC administrator.");
     // A new session every time (never reuse an earlier cookie's session).
     const previous = readCookie(req, SESSION_COOKIE);
-    if (previous) { await repos.sessions.removeBySecret(previous); await sessionEnded(repos, logger); } // live-auth-fix: its streams end
+    // live-auth-fix: its streams end. Signalled only when a session was actually deleted (an expired or stale cookie costs nothing).
+    if (previous && (await repos.sessions.removeBySecret(previous))) await sessionEnded(repos, logger);
     const sessionSecret = randomSecret();
     const session = await repos.sessions.create({ sessionSecret, userId: user._id, tenantId: identity.tenantId, objectId: identity.objectId, isSystemAdmin: identity.isSystemAdmin, now, idleMs, maxMs: sessionLifetimeMs });
     await accounts?.onSignIn(user, created, now);
@@ -111,7 +112,9 @@ function signInRoutes({ entra, verify, repos, access, accounts = null, logger = 
 }
 
 // Mounted after session authentication.
-function sessionRoutes({ repos, access, accounts = null, logger = console }) {
+// onSignedOut (optional): (userId) → re-check that person's live streams on THIS instance at once (app.js: the events router's
+// recheckUser). It needs no counter, so this instance's streams of the session end even when the epoch increment fails.
+function sessionRoutes({ repos, access, accounts = null, logger = console, onSignedOut = null }) {
   const router = express.Router();
   router.get("/auth/session", async (req, res) => {
     allowOnly(req.query, [], "the query");
@@ -122,6 +125,7 @@ function sessionRoutes({ repos, access, accounts = null, logger = console }) {
     allowOnly(req.query, [], "the query");
     await repos.sessions.remove(req.actor.sessionId);
     await sessionEnded(repos, logger); // live-auth-fix: live streams of this session (any tab, any instance) end now
+    try { await onSignedOut?.(req.actor.userId); } catch (error) { logger?.error?.(`[auth] live streams not re-checked at sign-out: ${error?.name || "Error"}`); }
     res.append("Set-Cookie", clearCookie(SESSION_COOKIE));
     res.set("Cache-Control", "no-store").json({ signedOut: true });
   });

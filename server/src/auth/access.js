@@ -142,9 +142,10 @@ class Access {
   }
 
   // Workspace IDs the caller can see with their role (null: every workspace, with globalRole).
-  async visibleRoles(actor) {
+  // options.readPreference (optional): the live stream pins "primary" for its re-reads (routes/events.js, plan 56 §12).
+  async visibleRoles(actor, options = {}) {
     if (this.globalRole(actor)) return null;
-    const memberships = await this.repos.memberships.listForUser(actor.userId);
+    const memberships = await this.repos.memberships.listForUser(actor.userId, options);
     return new Map(memberships.map((m) => [m.workspaceId.toHexString(), this.effective(actor, m.role)]).filter(([, role]) => role));
   }
 

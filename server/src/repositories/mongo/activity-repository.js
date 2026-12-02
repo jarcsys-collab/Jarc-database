@@ -27,9 +27,14 @@ class ActivityRepository {
   }
 
   // Oldest first by when entries were written (older entries without loggedAt: by createdAt), for the live update
-  // stream and its replay after a reconnect.
-  listSince(since, { limit = 500 } = {}) {
-    return this.collection.find({ $or: [{ loggedAt: { $gte: since } }, { loggedAt: { $exists: false }, createdAt: { $gte: since } }] }, { sort: { loggedAt: 1, createdAt: 1, _id: 1 }, limit: Math.min(limit, 2000) }).toArray();
+  // stream and its replay after a reconnect. Ordered by (loggedAt, _id): a unique key, so the stream can page through a window
+  // holding more than one page. after { at, id } (plan 56 §12.2): only entries after that key (entries sharing one loggedAt, as
+  // appendMany writes them, are told apart by _id). Same indexes as before ("logged", "created"); the _id tie-break is sorted with
+  // the bounded page, as the previous createdAt tie-break was.
+  listSince(since, { limit = 500, after = null } = {}) {
+    const window = { $or: [{ loggedAt: { $gte: since } }, { loggedAt: { $exists: false }, createdAt: { $gte: since } }] };
+    const filter = after ? { $and: [window, { $or: [{ loggedAt: { $gt: after.at } }, { loggedAt: after.at, _id: { $gt: after.id } }] }] } : window;
+    return this.collection.find(filter, { sort: { loggedAt: 1, _id: 1 }, limit: Math.min(limit, 2000) }).toArray();
   }
 
   // Newest first across several workspaces (null = all), for the notification feed. before: only entries older than

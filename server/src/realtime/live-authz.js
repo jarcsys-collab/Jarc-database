@@ -14,7 +14,7 @@
 // revoked person's stream also ENDS promptly: an account epoch change re-checks every stream on this instance (session check +
 // access re-read); an access epoch change marks every stream for an access re-read before its next batch and forgets BoardScope.
 const { ObjectId } = require("mongodb");
-const { readEpochs } = require("./access-epoch");
+const { readEpochs, PRIMARY } = require("./access-epoch");
 
 const HEX = /^[0-9a-f]{24}$/;
 const BOARD_TTL_MS = 15000;
@@ -72,7 +72,7 @@ class BoardScope {
     const found = new Map(), generation = this.generation;
     for (let i = 0; i < ids.length; i += READ_CHUNK) {
       this.reads += 1;
-      const rows = await this.boards.findManyByIds(ids.slice(i, i + READ_CHUNK).map((id) => new ObjectId(id)), { _id: 1, workspaceId: 1 });
+      const rows = await this.boards.findManyByIds(ids.slice(i, i + READ_CHUNK).map((id) => new ObjectId(id)), { _id: 1, workspaceId: 1 }, PRIMARY);
       for (const b of rows) found.set(b._id.toHexString(), b.workspaceId ? b.workspaceId.toHexString() : null);
     }
     const at = this.now();

@@ -18,6 +18,8 @@ const OVERLAP_MS = 5000;
 const SWEEP_EVERY_MS = 15000;
 const SWEEP_WINDOW_MS = 120000;
 const BATCH_LIMIT = 500;
+// Keyset paging (plan 56 §12.2): at most this many pages of BATCH_LIMIT per tick; a longer backlog resumes on the next read.
+const MAX_PAGES_PER_TICK = 4;
 
 const logTime = (doc) => (doc.loggedAt instanceof Date ? doc.loggedAt : doc.createdAt).getTime();
 // entityId (live-auth-fix): kept on the event for the server's own authorization (which membership a member.* entry is about) but
@@ -38,6 +40,7 @@ class ActivityStream {
     this.observers = new Set(); // observe(fn): told of the same new entries while the stream runs, without keeping it running
     this.seen = new Map(); // activity ID → log time (ms); kept for the sweep window
     this.cursor = null;     // newest log time delivered (ms)
+    this.resume = null;     // { at, id }: where the previous read stopped inside a window holding more than it read
     this.lastSweep = 0;
     this.startedAt = null; // when the stream (re)started: entries written before it are each connection's replay's job
     this.timer = null; this.polling = false;
@@ -52,7 +55,7 @@ class ActivityStream {
     }
     return () => {
       this.subscribers.delete(subscriber);
-      if (!this.subscribers.size && this.timer) { clearInterval(this.timer); this.timer = null; this.cursor = null; this.seen.clear(); this.primed = false; }
+      if (!this.subscribers.size && this.timer) { clearInterval(this.timer); this.timer = null; this.cursor = null; this.resume = null; this.seen.clear(); this.primed = false; }
     };
   }
 
@@ -69,8 +72,26 @@ class ActivityStream {
       const sweep = now - this.lastSweep >= this.sweepEveryMs;
       const since = new Date((sweep ? Math.min(this.cursor - this.overlapMs, now - this.sweepWindowMs) : this.cursor - this.overlapMs));
       if (sweep) this.lastSweep = now;
-      const docs = await this.activities.listSince(since, { limit: sweep ? BATCH_LIMIT * 4 : BATCH_LIMIT });
-      const unseen = docs.filter((d) => !this.seen.has(d._id.toHexString()));
+      // Page through the window by (log time, _id), continuing where the previous tick stopped. Before this, a window holding a
+      // full page of entries already delivered (an import or bulk edit: hundreds of entries with one loggedAt) was re-read from
+      // its start on every tick: no progress, and an immediate re-read loop until those entries aged out of `seen` (2 minutes),
+      // then duplicates. Now each read moves forward; at most MAX_PAGES_PER_TICK pages are read per tick (the sweep: one).
+      const limit = sweep ? BATCH_LIMIT * 4 : BATCH_LIMIT;
+      let after = sweep ? null : this.resume, full = false, pages = 0;
+      const unseen = [];
+      for (;;) {
+        const page = await this.activities.listSince(since, after ? { limit, after } : { limit });
+        pages += 1;
+        for (const d of page) if (!this.seen.has(d._id.toHexString())) unseen.push(d);
+        full = page.length >= limit;
+        const last = page[page.length - 1];
+        const next = last ? { at: new Date(logTime(last)), id: last._id } : after;
+        const moved = Boolean(last) && !(after && next.at.getTime() === after.at.getTime() && String(next.id) === String(after.id));
+        after = next;
+        if (!full || !moved) { full = full && moved; break; }
+        if (sweep || pages >= MAX_PAGES_PER_TICK) break;
+      }
+      if (!sweep) this.resume = full ? after : null;
       for (const d of unseen) { this.seen.set(d._id.toHexString(), logTime(d)); this.cursor = Math.max(this.cursor, logTime(d)); }
       // Entries already visible when the stream started were covered by each connection's replay; only later ones (and
       // slow commits that become visible later) are new. After the first read every unseen entry is new.
@@ -82,8 +103,8 @@ class ActivityStream {
         for (const fn of this.observers) { try { fn(events); } catch { /* an observer never stops delivery */ } }
         await Promise.all([...this.subscribers].map((s) => s.deliver(events).catch(() => s.close("error"))));
       }
-      // A full batch means more are waiting: read again straight away.
-      if (!sweep && docs.length >= BATCH_LIMIT) setImmediate(() => this.poll());
+      // More are waiting beyond the pages read: read again straight away, from where this read stopped (always forward).
+      if (!sweep && full) setImmediate(() => this.poll());
     } catch (error) {
       this.logger.error(`[live] could not read activity: ${error?.name || "Error"}`);
     } finally { this.polling = false; }

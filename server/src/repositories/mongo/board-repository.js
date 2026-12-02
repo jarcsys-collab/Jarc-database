@@ -50,10 +50,11 @@ class BoardRepository extends VersionedRepository {
   // P4 authorization context (auth/authz-context.js, ctx.boards): boards by ID, wherever they are, in ONE $in read. projection
   // null = whole boards (what Access.board returns). Missing IDs are simply absent. Not used by any route yet (P4-0).
   // At most MAX_BOARDS_BY_IDS IDs (plan 35 F4; the context refuses earlier with 400 TOO_MANY_BOARDS).
-  findManyByIds(ids, projection = null) {
+  // readPreference (optional): the live stream's BoardScope pins "primary" (realtime/live-authz.js, plan 56 §12).
+  findManyByIds(ids, projection = null, { readPreference } = {}) {
     if (ids.length > MAX_BOARDS_BY_IDS) return Promise.reject(new RangeError(`findManyByIds: at most ${MAX_BOARDS_BY_IDS} board IDs per read.`));
     if (!ids.length) return Promise.resolve([]);
-    return this.collection.find({ _id: { $in: ids } }, { limit: ids.length, ...(projection ? { projection } : {}) }).toArray();
+    return this.collection.find({ _id: { $in: ids } }, { limit: ids.length, ...(projection ? { projection } : {}), ...(readPreference ? { readPreference } : {}) }).toArray();
   }
   // Employee Management P2 (employees/jarc-access.js, read-only): every board in one bounded query, only ID, workspace, name,
   // public number, archived and whether it is a read-only synchronized board (never the columns or views).

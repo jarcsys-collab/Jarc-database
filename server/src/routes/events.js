@@ -38,6 +38,7 @@ const { allowOnly, queryString, fail } = require("../validation/common");
 const { sendError } = require("../middleware/errors");
 const { accountOf } = require("../auth/accounts");
 const { BoardScope, EpochWatch, BOARD_TTL_MS, EPOCH_POLL_MS } = require("../realtime/live-authz");
+const { PRIMARY } = require("../realtime/access-epoch");
 
 const HEARTBEAT_MS = 20000;
 const ACCESS_REFRESH_MS = 15000;
@@ -50,10 +51,15 @@ const ACCESS_ACTIONS = /^(member\.|workspace\.(created|deleted)|board\.moved|boa
 // (access is re-read on its own schedule and may already exclude it); they carry IDs only.
 const ENDING_ACTIONS = /^(member\.removed|member\.role_changed|workspace\.deleted|board\.moved)$/;
 const LOST_ACCESS_GRACE_MS = 60000;
+// Bounded memory per connection (plan 56 §12.2). A browser (or proxy) that stops reading: once more than this is waiting in the
+// response's buffer, the stream is dropped (no more is queued) and the browser reconnects with Last-Event-ID (replay, or resync).
+const MAX_BUFFERED_BYTES = 1024 * 1024;
+// Live batches held back while a replay is being sent: beyond this many events, they are dropped and the browser is told to resync.
+const MAX_HELD_EVENTS = 5000;
 
 function eventRoutes({ stream, access, repos, sessionCheck = null, timings = {}, logger = console }) {
   const router = express.Router();
-  const t = { heartbeat: HEARTBEAT_MS, access: ACCESS_REFRESH_MS, session: SESSION_CHECK_MS, epoch: EPOCH_POLL_MS, boardScope: BOARD_TTL_MS, ...timings };
+  const t = { heartbeat: HEARTBEAT_MS, access: ACCESS_REFRESH_MS, session: SESSION_CHECK_MS, epoch: EPOCH_POLL_MS, boardScope: BOARD_TTL_MS, maxBuffered: MAX_BUFFERED_BYTES, maxHeld: MAX_HELD_EVENTS, ...timings };
   const openByUser = new Map();
   const checksByUser = new Map(); // user ID (hex) → the re-checks of that person's open streams (O5 End sessions)
   const connections = new Set(); // every open stream's { onEpochs } on this instance
@@ -80,9 +86,9 @@ function eventRoutes({ stream, access, repos, sessionCheck = null, timings = {},
 
     // The epochs known BEFORE access is read (older is safe: a later mismatch only causes one more re-read). null: unknown yet.
     let seenEpochs = epochs.last;
-    let roles = await access.visibleRoles(req.actor); // null = every workspace
+    let roles = await access.visibleRoles(req.actor, PRIMARY); // null = every workspace
     // This person's own membership IDs per workspace (only when memberships decide), to recognise their own removal notice.
-    const ownMemberships = async (r) => (r === null ? new Map() : new Map((await repos.memberships.listForUser(req.actor.userId)).map((m) => [m.workspaceId.toHexString(), m._id.toHexString()])));
+    const ownMemberships = async (r) => (r === null ? new Map() : new Map((await repos.memberships.listForUser(req.actor.userId, PRIMARY)).map((m) => [m.workspaceId.toHexString(), m._id.toHexString()])));
     let own = await ownMemberships(roles);
     let rolesAt = Date.now(), stale = false; // when `roles` was read; stale: re-read before the next batch
     const lost = new Map(); // workspace ID → { at: when this person stopped seeing it (this instance's clock only), memberId }
@@ -106,13 +112,18 @@ function eventRoutes({ stream, access, repos, sessionCheck = null, timings = {},
 
     let closed = false, unsubscribe = null, checkNow = null, recheck = null;
     const connection = { onEpochs: async () => {} };
-    const write = (text) => { if (!closed) res.write(text); };
+    const write = (text) => {
+      if (closed) return;
+      // Backpressure: nothing more is queued for a reader this far behind; it reconnects and resumes from its last event.
+      if ((res.writableLength || 0) > t.maxBuffered) { logger?.warn?.("[events] a live stream was not being read; closed (the browser resumes)"); close("overflow"); return; }
+      res.write(text);
+    };
     const send = (event, data, id) => write(`${id ? `id: ${id}\n` : ""}event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
     const timers = [];
     let expiryTimer = null; // the session's own expiry (scheduleExpiry below)
     const close = (reason) => {
       if (closed) return;
-      if (reason === "session") send("session-ended", { reason: "Your session has ended. Sign in again." });
+      if (reason === "session" && (res.writableLength || 0) <= t.maxBuffered) send("session-ended", { reason: "Your session has ended. Sign in again." });
       closed = true;
       timers.forEach(clearInterval);
       clearTimeout(expiryTimer);
@@ -122,12 +133,12 @@ function eventRoutes({ stream, access, repos, sessionCheck = null, timings = {},
       epochs.release();
       openByUser.set(userKey, Math.max(0, (openByUser.get(userKey) || 1) - 1));
       if (!openByUser.get(userKey)) openByUser.delete(userKey);
-      res.end();
+      if (reason === "overflow") res.destroy(); else res.end(); // overflow: drop what is queued (memory), don't wait for the reader
     };
     const refreshAccess = async () => {
       if (closed) return;
       try {
-        const next = await access.visibleRoles(req.actor);
+        const next = await access.visibleRoles(req.actor, PRIMARY);
         const nextOwn = await ownMemberships(next);
         if (closed) return;
         if (roles && next) for (const id of roles.keys()) if (!next.has(id)) lost.set(id, { at: Date.now(), memberId: own.get(id) || null });
@@ -162,9 +173,8 @@ function eventRoutes({ stream, access, repos, sessionCheck = null, timings = {},
       if (closed) return [];
       // Access (and the session) are now at least as new as `now` (read after it).
       seenEpochs = { access: Math.max(now.access, seenEpochs?.access ?? 0), account: Math.max(now.account, seenEpochs?.account ?? 0) };
-      if (roles === null) return events;
       let where = null;
-      const named = scope ? events.filter((e) => e.boardId && (visible(e) || !e.workspaceId)).map((e) => e.boardId) : [];
+      const named = roles !== null && scope ? events.filter((e) => e.boardId && (visible(e) || !e.workspaceId)).map((e) => e.boardId) : [];
       if (named.length) {
         try { where = await scope.workspacesOf(named); } catch (error) {
           logger?.error?.(`[events] board access read failed; live stream closed: ${error?.name || "Error"}`);
@@ -172,16 +182,25 @@ function eventRoutes({ stream, access, repos, sessionCheck = null, timings = {},
         }
         if (closed) return [];
       }
+      // The session's stored end (absolute or idle) has passed by this instance's clock: the session check decides BEFORE anything is
+      // written (no query otherwise). Together with the expiry timer, nothing is written after the stored end (plan 56 §12.1).
+      if (checkNow && req.sessionEndsAt instanceof Date && Date.now() >= req.sessionEndsAt.getTime()) { await checkNow(); if (closed) return []; }
+      if (roles === null) return events;
       return events.filter((e) => (e.workspaceId ? visible(e) && (!e.boardId || !where || boardVisible(e, where.get(e.boardId))) : attributed(e, where)));
     };
     // An entry written without a workspace (none known on this base; Connect's link entries may) that names an existing board:
     // judged by that board's current workspace, the HTTP rule. Anything else without a workspace: withheld (fail closed).
     const attributed = (e, where) => { const ws = e.boardId && where ? where.get(e.boardId) : null; return Boolean(ws) && roles.has(ws); };
     const deliverNow = async (events) => { for (const e of await authorize(events)) emit(e); };
-    let buffered = []; // live deliveries held back while the replay is being sent
+    let buffered = []; // live deliveries held back while the replay is being sent (at most t.maxHeld; beyond: dropped + resync)
+    let heldOverflow = false;
     const subscriber = {
       deliver: async (events) => {
-        if (buffered) { buffered.push(...events); return; }
+        if (buffered) {
+          if (heldOverflow) return;
+          if (buffered.length + events.length > t.maxHeld) { buffered = []; heldOverflow = true; return; }
+          buffered.push(...events); return;
+        }
         await deliverNow(events);
       },
       close
@@ -195,7 +214,7 @@ function eventRoutes({ stream, access, repos, sessionCheck = null, timings = {},
     const scheduleExpiry = () => {
       clearTimeout(expiryTimer); expiryTimer = null;
       const at = req.sessionEndsAt instanceof Date ? req.sessionEndsAt.getTime() : NaN;
-      if (closed || !checkNow || !Number.isFinite(at)) return;
+      if (closed || !checkNow || !Number.isFinite(at) || t.expiryTimer === false) return; // expiryTimer false: tests of the delivery gate only
       expiryTimer = setTimeout(() => checkNow(), Math.min(Math.max(0, at - Date.now()) + 5, 2147483647)); expiryTimer.unref?.();
     };
     // "refresh": the person's account role or status changed — the stream ends without "session-ended" and the browser
@@ -223,6 +242,11 @@ function eventRoutes({ stream, access, repos, sessionCheck = null, timings = {},
     scheduleExpiry();
     if (!checksByUser.has(userKey)) checksByUser.set(userKey, new Set());
     checksByUser.get(userKey).add(recheck);
+    // Open-time check on the PRIMARY (plan 56 §12.3): the request's own session read (HTTP middleware) follows the connection's
+    // default read preference; this one doesn't, so a session already signed out can't open a stream that then waits for the next
+    // epoch change or the 30 s check. 2 small _id reads per stream opened; nothing per event.
+    await checkNow?.();
+    if (closed) return;
     // Subscribe first, then replay: nothing saved in between can slip through the gap.
     unsubscribe = stream.subscribe(subscriber);
     if (lastEventId || since) {
@@ -234,6 +258,7 @@ function eventRoutes({ stream, access, repos, sessionCheck = null, timings = {},
     // Held-back live deliveries, judged at the moment they are written (in order; anything arriving meanwhile joins the queue).
     while (buffered.length && !closed) { const held = buffered; buffered = []; await deliverNow(held); }
     buffered = null;
+    if (heldOverflow) send("resync", { reason: "Too many changes arrived while catching up." });
     if (closed) return;
     const latest = await stream.latestId().catch(() => null);
     if (closed) return; // the browser left while we were reading: start no timers for a closed connection
@@ -262,12 +287,12 @@ function eventRoutes({ stream, access, repos, sessionCheck = null, timings = {},
 // or the account changed since the stream opened (Account Management: version, status, role or legacy).
 function entraSessionCheck({ sessions, users }) {
   return async (req) => {
-    const session = await sessions.findBySecret(req.sessionSecret);
+    const session = await sessions.findBySecret(req.sessionSecret, PRIMARY);
     const now = new Date();
     if (!session || session.expiresAt <= now || session.idleExpiresAt <= now) return false;
     // live-auth-fix: when this session ends by itself (absolute or idle expiry, as stored now), for the stream's expiry timer.
     req.sessionEndsAt = new Date(Math.min(session.expiresAt.getTime(), session.idleExpiresAt.getTime()));
-    const user = await users.findById(session.userId);
+    const user = await users.findById(session.userId, PRIMARY);
     if (!user || user.status !== "active") return false;
     if (req.actor && typeof req.actor.hasAdminAppRole === "boolean" && Boolean(session.isSystemAdmin) !== req.actor.hasAdminAppRole) return "refresh";
     if (!req.actor?.account) return true;

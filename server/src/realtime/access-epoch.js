@@ -16,13 +16,19 @@ const { COLLECTIONS } = require("../db/bootstrap");
 const ACCESS_EPOCH = "liveAccessEpoch";
 const ACCOUNT_EPOCH = "liveAccountEpoch";
 const REVOKING_ACTIVITIES = Object.freeze(["member.removed", "member.role_changed", "workspace.deleted", "board.moved"]);
-const QUIET_AUDIT = Object.freeze(["account.signed_in", "account.created", "employee.access.rejected"]);
+// admin_policy.readiness_verified: MO1's sign-in evidence (not on this base; inert here). Quiet so that, once merged, an ordinary
+// sign-in never makes every live stream re-check its session (plan 56 §12.5).
+const QUIET_AUDIT = Object.freeze(["account.signed_in", "account.created", "employee.access.rejected", "admin_policy.readiness_verified"]);
+// Reads that authorization depends on are pinned to the PRIMARY (plan 56 §12.3): the epochs, the session check, the access re-read and
+// the boards' current workspaces must be at least as new as the event batch they judge. Set per operation, so it holds whatever the
+// connection string's readPreference is (the main client sets none: the driver default is primary unless the URI says otherwise).
+const PRIMARY = Object.freeze({ readPreference: "primary" });
 
 const bump = (db, name, session) => db.collection(COLLECTIONS.counters).updateOne({ _id: name }, { $inc: { value: 1 } }, { upsert: true, ...(session ? { session } : {}) });
 
 // → { access, account } (0 when a counter doesn't exist yet). One _id $in read.
 async function readEpochs(db) {
-  const docs = await db.collection(COLLECTIONS.counters).find({ _id: { $in: [ACCESS_EPOCH, ACCOUNT_EPOCH] } }, { projection: { _id: 1, value: 1 } }).toArray();
+  const docs = await db.collection(COLLECTIONS.counters).find({ _id: { $in: [ACCESS_EPOCH, ACCOUNT_EPOCH] } }, { projection: { _id: 1, value: 1 }, ...PRIMARY }).toArray();
   const get = (id) => Number(docs.find((d) => d._id === id)?.value || 0);
   return { access: get(ACCESS_EPOCH), account: get(ACCOUNT_EPOCH) };
 }
@@ -37,4 +43,4 @@ async function sessionEnded(repos, logger = console) {
   try { await bump(db, ACCOUNT_EPOCH); } catch (error) { logger?.error?.(`[live] session end not signalled to live streams: ${error?.name || "Error"}`); }
 }
 
-module.exports = { ACCESS_EPOCH, ACCOUNT_EPOCH, REVOKING_ACTIVITIES, QUIET_AUDIT, bump, readEpochs, sessionEnded };
+module.exports = { ACCESS_EPOCH, ACCOUNT_EPOCH, REVOKING_ACTIVITIES, QUIET_AUDIT, PRIMARY, bump, readEpochs, sessionEnded };
