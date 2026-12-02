@@ -26,6 +26,9 @@ class AppController {
     if (this.command) { const open = this.command.open.bind(this.command); this.command.open = (query = "") => { if (this.shellOnly) { this.loadJarc().then((ok) => { if (ok) { this.update(); open(query); } }); return; } open(query); }; }
     root.addEventListener("click", (event) => this.guard(()=>this.onClick(event)));
     root.addEventListener("input", (event) => this.onInput(event));
+    // Advanced filters: a date box typed only in part fires no input event (its value stays ""), so its row is also checked as
+    // keys are released and when it loses the focus.
+    for (const type of ["keyup", "focusout"]) root.addEventListener(type, (event) => { if (event.target.matches?.('.view-filter-rule input[type="date"]')) this.syncDateRow(event.target); });
     root.addEventListener("change", (event) => this.guard(()=>this.onChange(event)));
     root.addEventListener("submit", (event) => { if(this.busy)event.preventDefault(); this.guard(()=>this.onSubmit(event)); }); // never a native submit, even while busy
     root.addEventListener("pointerdown", () => this.auth.touch());
@@ -1092,8 +1095,7 @@ class AppController {
   }
 
   onInput(event) {
-    // Advanced filters: a date "is" / "is not" says on its row when no date is chosen (it is then left out on Apply).
-    if (event.target.matches?.('.view-filter-rule input[type="date"][name="value"]')) { const hint = event.target.parentElement?.querySelector(".date-removal"); if (hint) hint.hidden = Boolean(event.target.value); }
+    if (event.target.matches?.('.view-filter-rule input[type="date"]')) this.syncDateRow(event.target);
     if (this.appearance?.onInput(event.target)) return;
     if (event.target.closest?.(".form-wizard")) { this.forms?.onInput?.(event.target); return; }
     if (event.target.dataset?.action === "comment-input") { this.comments?.onInput(event.target); return; }
@@ -1283,6 +1285,14 @@ class AppController {
     if(first){const p=first.closest?.(".fvp")?.fvp;if(p)p.focusQuietly();else first.focus();return false;}
     return true;
   }
+  // A date box's row, one message at a time: empty → the removal hint only ("is" / "is not"); typed but incomplete or not a
+  // date (the browser then reports "" with badInput) → the date error only; a valid date → neither.
+  syncDateRow(input){
+    const row=input.closest?.(".view-filter-rule");if(!row)return;
+    const bad=Boolean(input.validity?.badInput),hint=input.parentElement?.querySelector(".date-removal");
+    if(hint)hint.hidden=Boolean(input.value)||bad;
+    this.checkFilterRow(row);
+  }
   // One row's check (Apply, and again as a marked number / date is corrected, so a fixed value loses its message at once).
   // → the element to focus when something can't be used, else null.
   checkFilterRow(row,{commit=false}={}){
@@ -1292,6 +1302,7 @@ class AppController {
     for(const input of row.querySelectorAll('input[type="number"],input[type="date"]')){
       const wrong=input.validity?.badInput||(input.type==="number"&&input.value!==""&&!Number.isFinite(Number(input.value)));
       input.toggleAttribute("aria-invalid",Boolean(wrong));
+      if(wrong&&input.type==="date"){const h=input.parentElement?.querySelector(".date-removal");if(h)h.hidden=true;} // the error, not also the hint
       if(wrong&&!bad){bad=input.type==="number"?"Enter a number here (digits, an optional decimal point and minus sign).":"Enter a complete date here, or clear it.";at=input;}
       if(wrong&&!input.dataset.recheck){input.dataset.recheck="1";const again=()=>this.checkFilterRow(row);input.addEventListener("input",again);input.addEventListener("change",again);}
     }

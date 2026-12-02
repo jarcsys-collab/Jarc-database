@@ -324,12 +324,23 @@ describe("Advanced filters value picker (real app, headless browser)", { timeout
     const r0 = rowSel(0), r1 = rowSel(1);
     await setSelect(r0, "key", "due"); await sleep(150); await setSelect(r0, "cmp", "in"); await sleep(150);
     const hintShown = (sel) => b.evaluate(`(() => { const h = document.querySelector(${JSON.stringify(sel)} + ' .date-removal'); return !!h && !h.hidden && h.getBoundingClientRect().height > 0 ? h.textContent : null; })()`);
-    assert.equal(await hintShown(r0), "No value chosen: this condition will be removed when you apply.", "visible before Apply");
-    // Typing a date hides it; clearing it shows it again.
+    const errorShown = (sel) => b.evaluate(`(() => { const e = document.querySelector(${JSON.stringify(sel)} + ' .view-filter-row-error'); return !!e && !e.hidden && e.getBoundingClientRect().height > 0 ? e.textContent : null; })()`);
+    // 1. Empty: the removal hint only.
+    assert.equal(await hintShown(r0), "No value chosen: this condition will be removed when you apply.", "empty: the hint");
+    assert.equal(await errorShown(r0), null, "empty: no error");
+    // 2. Typed in part (the browser reports "" and badInput): the date error only.
+    await press(`${r0} input[name=value]`, "Due date");
+    for (const type of ["keyDown", "keyUp"]) await b.send("Input.dispatchKeyEvent", { type, key: "1", code: "Digit1", ...(type === "keyDown" ? { text: "1" } : {}), windowsVirtualKeyCode: 49 });
+    await sleep(150);
+    assert.deepEqual(await b.evaluate(`(() => { const i = document.querySelector(${JSON.stringify(r0)} + ' input[name=value]'); return [i.value, i.validity.badInput]; })()`), ["", true], "incomplete date");
+    assert.equal(await hintShown(r0), null, "incomplete: no removal hint");
+    assert.match(await errorShown(r0) || "", /Enter a complete date/, "incomplete: the date error");
+    // 3. A valid date: neither.
     await b.evaluate(`(() => { const i = document.querySelector(${JSON.stringify(r0)} + ' input[name=value]'); i.value = '2026-01-15'; i.dispatchEvent(new Event('input', { bubbles: true })); })()`);
-    assert.equal(await hintShown(r0), null, "a date chosen: no hint");
+    assert.deepEqual([await hintShown(r0), await errorShown(r0)], [null, null], "valid: neither");
+    // Cleared again: the hint only.
     await b.evaluate(`(() => { const i = document.querySelector(${JSON.stringify(r0)} + ' input[name=value]'); i.value = ''; i.dispatchEvent(new Event('input', { bubbles: true })); })()`);
-    assert.ok(await hintShown(r0), "cleared: the hint is back");
+    assert.deepEqual([Boolean(await hintShown(r0)), await errorShown(r0)], [true, null], "cleared: the hint only");
     // A second condition that is applied, so the result is visible.
     await focusSearch(r1); await type("Unit 001"); await realKey(b, "Escape");
     await b.evaluate("window.__m = document.querySelector('.fvp').fvp.model");
