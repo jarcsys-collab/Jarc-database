@@ -302,7 +302,7 @@ class AppController {
         if (comments.length) this.comments?.onRemote(comments);
         const files = events.filter((e) => /^attachment\./.test(e.action)), rest = events.filter((e) => !/^(attachment|comment)\./.test(e.action));
         if (files.length) this.applyRemoteFiles(files);
-        if (rest.length) { this.remoteQueue.push(...rest); this.processRemote(); }
+        if (rest.length) { if (typeof FilterValuePicker === "function") FilterValuePicker.forgetChanges(rest); this.remoteQueue.push(...rest); this.processRemote(); }
         this.scheduleFeed();
       },
       onResync: () => this.resync(),
@@ -318,6 +318,7 @@ class AppController {
   // fresh from that moment on; processRemote skips a board (or the workspace list) whose full fetch already STARTED at or after it,
   // so two resync requests for the same gap fetch once (live-auth D5). A request no fetch has covered yet is always fetched.
   resync(gapAt = performance.now()) {
+    if (typeof FilterValuePicker === "function") FilterValuePicker.cache.clear(); // value suggestions are asked again after a gap
     this.model.attachmentBoards.clear(); this.ensureAttachments();
     const events = [{ action: "workspace.updated", workspaceId: null, gapAt }];
     for (const w of this.model.workspaces) for (const b of w.boards) if (this.model.boardLoadState(b.id).state !== "none") events.push({ action: "board.updated", boardId: b.id, workspaceId: w.id, gapAt });
@@ -839,6 +840,7 @@ class AppController {
     if(action==="view-filter-clear"){this.readFilterDraft();this.filterDraft={op:this.filterDraft?.op==="or"?"or":"and",rules:[]};this.view.showViewFilter(this.model,this.filterDraft);return;}
     // Apply (and then save, or switch to the quick filters): the same checks as the Apply button.
     if(action==="view-filter-save"||action==="view-filter-quick"){
+      if(!this.checkFilterRows())return; // a value that can't be applied: the row says why, the panel stays open
       this.readFilterDraft();const done=this.finishFilterDraft();
       if(done.error){this.view.showViewFilter(this.model,this.filterDraft,{error:done.error});return;}
       this.model.setViewFilter(done.filter);this.view.closeOverlay();this.update();
@@ -1241,8 +1243,8 @@ class AppController {
     if(input&&document.activeElement===input&&!document.querySelector("#overlay-root")?.children.length){const at=input.selectionStart;this.update();const next=document.querySelector('[data-action="search"]');next?.focus();next?.setSelectionRange(at,at);return;}
     this.refreshWhenIdle();
   }
-  // The editor's conditions as a filter, read from the form (groups nested as drawn). A row whose column or comparison was
-  // just changed keeps what it can of its values; one with nothing typed yet keeps [""] so it stays on screen.
+  // The editor's conditions as a filter, read from the form (groups nested as drawn). Every row stays in the draft whatever its
+  // values; finishFilterDraft (Apply / Save) leaves out a list condition with nothing chosen, as it does an empty text.
   readFilterDraft(){
     const form=document.querySelector(".view-filter-form"); if(!form)return;
     const noValue=this.view.constructor.FILTER_NO_VALUE;
@@ -1251,17 +1253,42 @@ class AppController {
       if(noValue.has(cmp))return {key,cmp};
       if(cmp==="datePreset"){const preset=q("preset")?.value||"today";return {key,cmp,values:preset==="pastDays"||preset==="nextDays"?[preset,String(q("days")?.value||"7").trim()]:[preset]};}
       if(q("from")||q("to"))return {key,cmp,values:[String(q("from")?.value??"").trim(),String(q("to")?.value??"").trim()]};
-      // The value list (FilterValuePicker): the chosen values exactly as stored (spaces kept), [] when none is chosen.
-      const json=q("values-json"); if(json){let list=[];try{list=JSON.parse(json.value);}catch{list=[];}return {key,cmp,values:Array.isArray(list)?list.filter((x)=>typeof x==="string"):[]};}
+      // The value list (FilterValuePicker): text typed and not chosen is committed first (never dropped), then the chosen values
+      // exactly as stored (spaces kept), [] when none is chosen.
+      // Text that can't be committed (not a choice / person) stays in the draft as `pending`, drawn back into the box on a redraw;
+      // checkFilterRows stops Apply on it, and finishFilterDraft never sends it.
+      const json=q("values-json"); if(json){const p=row.querySelector(".fvp")?.fvp,typed=p?.commitTyped?.();let list=[];try{list=JSON.parse(json.value);}catch{list=[];}const values=Array.isArray(list)?list.filter((x)=>typeof x==="string"):[];return typed&&!typed.ok?{key,cmp,values,pending:p.text()}:{key,cmp,values};}
       const one=q("value"); if(one)return {key,cmp,values:[String(one.value).trim()]};
-      const box=q("values"),list=!box?[]:box.tagName==="SELECT"?[...box.selectedOptions].map((o)=>o.value):box.value.split("\n").map((v)=>v.trim()).filter(Boolean);
-      return {key,cmp,values:list.length?list:[""]};
+      return {key,cmp,values:[""]};
     };
     const nodeOf=(el)=>{
       const groups=[...el.querySelector(":scope > .view-filter-groups").children].filter((g)=>g.classList.contains("view-filter-node")).map(nodeOf);
       return {op:el.querySelector(":scope > .field [name='op'], :scope > .view-filter-group-head [name='op']")?.value==="or"?"or":"and",rules:[...el.querySelector(":scope > .view-filter-rules").querySelectorAll(":scope > .view-filter-rule")].map(ruleOf),...(groups.length?{groups}:{})};
     };
     const root=form.querySelector(".view-filter-node"); if(root)this.filterDraft=nodeOf(root);
+  }
+  // Before Apply / Save: every value typed but not yet applied must be one the condition can use. Typed list text is committed
+  // (exact text, or the one choice / person it names); a person, label, number or date that can't be used marks its row with
+  // the reason, focuses it and stops Apply (the panel stays open with what was typed). → true when everything can be applied.
+  checkFilterRows(){
+    const form=document.querySelector(".view-filter-form"); if(!form)return true;
+    let first=null;
+    for(const row of form.querySelectorAll(".view-filter-rule")){
+      let bad="",at=null;
+      const p=row.querySelector(".fvp")?.fvp;
+      if(p){const r=p.commitTyped();p.showError(r.ok?"":r.error);if(!r.ok){bad=r.error;at=p.input;}}
+      for(const input of row.querySelectorAll('input[type="number"],input[type="date"]')){
+        const wrong=input.validity?.badInput||(input.type==="number"&&input.value!==""&&!Number.isFinite(Number(input.value)));
+        input.toggleAttribute("aria-invalid",Boolean(wrong));
+        if(wrong&&!bad){bad=input.type==="number"?"Enter a number here (digits, an optional decimal point and minus sign).":"Enter a complete date here, or clear it.";at=input;}
+      }
+      let note=row.querySelector(":scope > .view-filter-row-error");
+      if(!p){if(bad&&!note){note=document.createElement("p");note.className="view-filter-row-error field-error";note.setAttribute("role","alert");row.append(note);}if(note){note.textContent=bad;note.hidden=!bad;}}
+      row.classList.toggle("is-invalid",Boolean(bad));
+      if(bad&&!first)first=at;
+    }
+    if(first){first.focus();return false;}
+    return true;
   }
   // The draft cleaned for saving: rules without a value dropped (as before), empty groups dropped. Returns { filter } or
   // { error } with the first problem a person can fix (the server checks the same and refuses anything else).
@@ -1270,8 +1297,9 @@ class AppController {
     const check=(r)=>{
       const v=r.values||[];
       if(noValue.has(r.cmp))return {key:r.key,cmp:r.cmp};
-      // "is" / "is not" / "includes" with nothing chosen keep [""] = "(empty)", as the editor always did.
-      if(["in","notIn","anyToken","noToken"].includes(r.cmp))return v.length?r:null;
+      // "is" / "is not" / "includes": the values chosen (a saved [""] = "(empty)" stays); with nothing chosen (an untouched new
+      // condition, or every chip removed) the condition is left out.
+      if(["in","notIn","anyToken","noToken"].includes(r.cmp))return v.length?{key:r.key,cmp:r.cmp,values:v}:null;
       if(r.cmp==="datePreset"){if(v.length===2&&!(/^\d{1,4}$/.test(v[1])&&Number(v[1])>=1&&Number(v[1])<=3650))error||="Enter a number of days from 1 to 3650.";return r;}
       if(r.cmp==="between"||r.cmp==="dateRange"){
         if(v[0]===""&&v[1]==="")return null;
@@ -1375,6 +1403,7 @@ class AppController {
     if (action === "add-group-form") { if (this.model.addGroup(data.name)) { this.view.showGroupManager(this.model); this.view.toast("Group added"); } else this.view.showMessage("Group not added","Use a unique, non-empty group name."); }
     if (action === "connect-picker-form") { this.saveConnect(); return; }
     if (action === "view-filter-form") {
+      if (!this.checkFilterRows()) return; // a value that can't be applied: the row says why, the panel stays open
       this.readFilterDraft();
       const done=this.finishFilterDraft();
       if(done.error){this.view.showViewFilter(this.model,this.filterDraft,{error:done.error});return;}

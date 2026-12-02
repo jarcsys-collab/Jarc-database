@@ -315,7 +315,7 @@ class AppView {
   // The Value control of a list condition: chosen values kept exactly in a hidden input; chips and list drawn on mount.
   static filterValuePicker(r,c,view){
     const v=(r.values||[]).filter((x)=>typeof x==="string"),source=AppView.filterValueSource(c,r.cmp)||"typed",label=view.escape(c?.label||r.key||"column");
-    return `<div class="fvp" data-fvp="${source}" data-key="${view.attr(r.key)}" data-cmp="${view.attr(r.cmp)}"><input type="hidden" name="values-json" value="${view.attr(JSON.stringify(v))}"><div class="fvp-box"><span class="fvp-chips" role="list" aria-label="Chosen values for ${label}"></span><input class="fvp-search" type="text" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-haspopup="listbox" autocomplete="off" spellcheck="false" maxlength="500" aria-label="Values for ${label}: search or choose"></div><div class="fvp-list" role="listbox" aria-multiselectable="true" aria-label="Values for ${label}" hidden></div><span class="fvp-status" role="status" aria-live="polite"></span></div>`;
+    return `<div class="fvp" data-fvp="${source}" data-key="${view.attr(r.key)}" data-cmp="${view.attr(r.cmp)}"><input type="hidden" name="values-json" value="${view.attr(JSON.stringify(v))}"><div class="fvp-box"><span class="fvp-chips" role="list" aria-label="Chosen values for ${label}"></span><input class="fvp-search" type="text" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-haspopup="listbox" autocomplete="off" spellcheck="false" maxlength="500" value="${view.attr(typeof r.pending==="string"?r.pending:"")}" aria-label="Values for ${label}: search or choose"></div><div class="fvp-list" role="listbox" aria-multiselectable="true" aria-label="Values for ${label}" hidden></div><span class="fvp-status" role="status" aria-live="polite"></span></div>`;
   }
   static mountFilterPickers(form,model){if(typeof FilterValuePicker==="function"&&form&&typeof form.querySelectorAll==="function")FilterValuePicker.mountAll(form,model);}
   filterRuleText(model,r){
@@ -384,7 +384,8 @@ class AppView {
       <div class="modal-actions view-filter-footer"><button type="button" class="button secondary" data-action="close-overlay">Cancel</button><button class="button primary" type="submit">Apply</button><span class="modal-spacer"></span><button type="button" class="link-button quick-switch" data-action="view-filter-quick" ${quickOk?"":'disabled title="Conditions joined by “any of these” can only be edited here"'}>Switch to quick filters</button></div>`;
     const open=document.querySelector("#overlay-root .view-filter-form");
     if(open){open.innerHTML=body;this.placeFilterPanel(open,anchor);AppView.watchFilterJoins(open);AppView.mountFilterPickers(open,model);return;}
-    this.overlay(`<form class="modal view-filter-form view-filter-panel" data-action="view-filter-form" aria-label="Advanced filters">${body}</form>`,"filter-overlay");
+    // novalidate: Apply's own checks (AppController.checkFilterRows / finishFilterDraft) mark the row and say why, in the panel.
+    this.overlay(`<form class="modal view-filter-form view-filter-panel" data-action="view-filter-form" aria-label="Advanced filters" novalidate>${body}</form>`,"filter-overlay");
     this.placeFilterPanel(document.querySelector("#overlay-root .view-filter-form"),anchor);
     AppView.watchFilterJoins(document.querySelector("#overlay-root .view-filter-form"));
     AppView.mountFilterPickers(document.querySelector("#overlay-root .view-filter-form"),model);

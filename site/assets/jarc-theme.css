@@ -730,6 +730,9 @@ td.cell-rejected .cell-display { animation: jarc-cell-reject 700ms var(--ease-ou
 .view-filter-panel .fvp-note { padding: 6px 8px; color: var(--muted); font-size: var(--fs-sm, 13px); }
 .view-filter-panel .fvp-note.fvp-error { color: var(--danger, #b42318); }
 .view-filter-panel .fvp-retry { width: auto; display: inline; padding: 0; border: 0; background: none; color: inherit; text-decoration: underline; cursor: pointer; }
+.view-filter-panel .fvp-removal { margin: 4px 0 0; color: var(--muted); font-size: var(--fs-sm, 13px); font-style: italic; }
+.view-filter-panel .fvp-error-text, .view-filter-panel .view-filter-row-error { margin: 4px 0 0; color: var(--danger, #b42318); font-size: var(--fs-sm, 13px); grid-column: 2 / -1; }
+.view-filter-panel .fvp.is-invalid .fvp-box, .view-filter-panel .view-filter-rule input[aria-invalid] { border-color: var(--danger, #b42318); box-shadow: 0 0 0 1px var(--danger, #b42318); }
 .view-filter-panel .fvp-status { position: absolute; width: 1px; height: 1px; margin: -1px; overflow: hidden; clip: rect(0 0 0 0); clip-path: inset(50%); white-space: nowrap; }
 @media (max-width: 600px) {
   .view-filter-panel .fvp-chip-text { max-width: 160px; }

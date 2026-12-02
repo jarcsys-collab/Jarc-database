@@ -104,6 +104,29 @@ describe("Advanced filters: the Value control for each column type and compariso
     assert.equal(P.sourceFor({ type: "number" }, "gt"), null);
     assert.deepEqual([...P.parse('["a"," b ",3,null]')], ["a", " b "]); assert.deepEqual([...P.parse("not json")], []);
   });
+
+  test("People: a value that isn't a user ID shows as it is; an unknown user ID never shows its raw ID", async () => {
+    const { ctx } = await setup();
+    const label = (v) => ctx.FilterValuePicker.prototype.label.call({ source: "people", model: { people: new Map([["user:0123456789abcdef01234567", { displayName: "Pat" }]]), peopleLoaded: true } }, v);
+    assert.equal(label("Legacy Name"), "Legacy Name");
+    assert.equal(label("user:0123456789abcdef01234567"), "Pat");
+    assert.equal(label("user:ffffffffffffffffffffffff"), "Unknown person");
+    assert.equal(label("@me"), "Me (whoever is viewing)");
+  });
+
+  test("cache: answers go on that board's live changes, everything on access changes, other boards' on mount", async () => {
+    const { ctx } = await setup();
+    const P = ctx.FilterValuePicker, put = (k, boardId) => P.cache.set(k, { at: Date.now(), boardId, facet: { values: [], more: false } });
+    put("a", "b1"); put("b", "b2");
+    P.forgetChanges([{ action: "record.updated", boardId: "b1" }]);
+    assert.deepEqual([...P.cache.keys()], ["b"]);
+    put("a", "b1"); P.forgetChanges([{ action: "member.removed", workspaceId: "w1" }]);
+    assert.equal(P.cache.size, 0, "a membership change forgets everything");
+    put("a", "b1"); put("b", "b2"); P.forgetChanges([{ action: "board.moved", boardId: "b1" }]);
+    assert.equal(P.cache.size, 0, "a moved board may change who can read it");
+    put("a", "b1"); put("b", "b2"); P.mountAll(null, { board: { id: "b2" } });
+    assert.deepEqual([...P.cache.keys()], ["b"], "another board's answers are let go");
+  });
 });
 
 describe("value requests can be cancelled (an obsolete search is never sent or used)", () => {
@@ -115,6 +138,45 @@ describe("value requests can be cancelled (an obsolete search is never sent or u
     const c = new AbortController(); c.abort();
     await assert.rejects(adapter.facets("b1", { keys: ["serial"], search: "x", limit: 50, signal: c.signal }), (e) => e.name === "AbortError");
     assert.equal(calls, 0);
+  });
+  test("an aborted search takes no budget token and gives up its place in line at once", async () => {
+    const ctx = load();
+    let release; const calls = [];
+    const adapter = new ctx.ResourceApiAdapter({ baseUrl: "http://jarc.invalid/api/v1", fetch: async () => { throw new Error("unused"); }, timeoutMs: 1000 });
+    adapter.boards.set("b1", { id: "b1", groups: [], columns: [] });
+    adapter.background = (p) => { calls.push(p); return new Promise((r) => { release = () => r({ total: 0, facets: {} }); }); };
+    const first = adapter.facets("b1", { keys: ["serial"] });                                  // holds the one facets slot
+    const c = new AbortController();
+    const waiting = adapter.facets("b1", { keys: ["serial"], search: "x", signal: c.signal }); // waits in line
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(adapter.inFlight.facets.line.length, 1);
+    c.abort();
+    await assert.rejects(waiting, (e) => e.name === "AbortError");
+    assert.equal(adapter.inFlight.facets.line.length, 0, "left the line");
+    release(); await first;
+    assert.equal(calls.length, 1, "the aborted search was never sent");
+    assert.equal(adapter.budgetTimes.facets.length, 1, "and took no budget token");
+    assert.equal(adapter.inFlight.facets.n, 0, "the slot is free");
+  });
+  test("a search already sent keeps the one facets slot until its answer settles, even when aborted", async () => {
+    const ctx = load();
+    const pending = []; const calls = [];
+    const adapter = new ctx.ResourceApiAdapter({ baseUrl: "http://jarc.invalid/api/v1", fetch: async () => { throw new Error("unused"); }, timeoutMs: 1000 });
+    adapter.boards.set("b1", { id: "b1", groups: [], columns: [] });
+    adapter.background = (p) => { calls.push(p); return new Promise((r) => pending.push(() => r({ total: 0, facets: {} }))); };
+    const c = new AbortController();
+    const first = adapter.facets("b1", { keys: ["serial"], search: "a", signal: c.signal });
+    await new Promise((r) => setTimeout(r, 5));
+    c.abort();
+    const second = adapter.facets("b1", { keys: ["serial"], search: "ab" });
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(calls.length, 1, "the second waits: the server may still be running the first");
+    assert.equal(adapter.inFlight.facets.n, 1);
+    pending.shift()(); await first;
+    await new Promise((r) => setTimeout(r, 5));
+    assert.equal(calls.length, 2, "sent once the first settled");
+    pending.shift()(); await second;
+    assert.equal(adapter.inFlight.facets.n, 0);
   });
   test("a request in flight is aborted when its signal is: AbortError, not an offline / time-out error", async () => {
     const ctx = load();

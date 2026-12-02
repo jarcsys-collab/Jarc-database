@@ -18,7 +18,7 @@ const COLUMNS = [{ key: "serial", label: "Name", type: "text", required: true },
   { key: "who", label: "Owner", type: "owner" }, { key: "due", label: "Due", type: "date" }, { key: "qty", label: "Qty", type: "number" },
   { key: "done", label: "Checked", type: "checkbox" }, { key: "notes", label: "Notes", type: "text" }];
 const EVIL = `<img src=x onerror="window.__xss=1">`, SPACED = "  Spaced  value  ";
-const SAVED = { op: "and", rules: [{ key: "serial", cmp: "in", values: ["Unit 299", "Ghost not on board"] }], groups: [{ op: "or", rules: [{ key: "state", cmp: "in", values: ["Open"] }, { key: "notes", cmp: "empty" }] }] };
+const SAVED = { op: "and", rules: [{ key: "serial", cmp: "in", values: ["Unit 299", "Ghost not on board"] }, { key: "notes", cmp: "in", values: [""] }, { key: "who", cmp: "in", values: ["Legacy Person"] }], groups: [{ op: "or", rules: [{ key: "state", cmp: "in", values: ["Open"] }, { key: "notes", cmp: "empty" }] }] };
 
 describe("Advanced filters value picker (real app, headless browser)", { timeout: 300000, skip: BROWSER ? false : "no Chrome or Edge installed" }, () => {
   let server, base, b, board, ana;
@@ -42,7 +42,7 @@ describe("Advanced filters value picker (real app, headless browser)", { timeout
   const chips = (sel) => b.evaluate(`[...document.querySelectorAll(${JSON.stringify(sel)} + ' .fvp-chip-text')].map((c) => c.textContent)`);
   const stored = (sel) => b.evaluate(`JSON.parse(document.querySelector(${JSON.stringify(sel)} + ' [name=values-json]').value)`);
   const options = () => b.evaluate("[...document.querySelectorAll('.fvp-list:not([hidden]) .fvp-option')].map((o) => o.querySelector('.fvp-option-text').textContent)");
-  const focusSearch = async (sel) => { await press(`${sel} .fvp-search`, "value search"); assert.ok(await b.waitFor("!!document.querySelector('.fvp-list:not([hidden])')", 3000), "list open"); };
+  const focusSearch = async (sel) => { await b.evaluate("document.querySelectorAll('.fvp').forEach((e) => e.fvp?.close()); document.activeElement?.blur?.()"); await sleep(30); await press(`${sel} .fvp-search`, "value search"); assert.ok(await b.waitFor("!!document.querySelector('.fvp-list:not([hidden])')", 3000), "list open"); };
   const type = async (text) => { await b.send("Input.insertText", { text }); await sleep(50); };
   const clearSearch = (sel) => b.evaluate(`(() => { const i = document.querySelector(${JSON.stringify(sel)} + ' .fvp-search'); i.value = ''; i.dispatchEvent(new Event('input', { bubbles: true })); })()`);
 
@@ -102,6 +102,7 @@ describe("Advanced filters value picker (real app, headless browser)", { timeout
     assert.deepEqual(await b.evaluate("[!!document.querySelector('form.view-filter-panel'), !!document.querySelector('.fvp-list:not([hidden])')]"), [true, false], "Escape: list closed, panel open");
     await press(`${row} .fvp-chip:first-child .fvp-chip-remove`, "remove Unit 290");
     assert.deepEqual(await stored(row), ["Unit 299"]);
+    await clearSearch(row); await realKey(b, "Escape"); // the search text is cleared (typed text would be applied as a value)
     // Apply: the server applies "Name is Unit 299" to the whole board.
     await b.evaluate("window.__m = document.querySelector('.fvp').fvp.model");
     await press("form.view-filter-panel button[type=submit]", "Apply");
@@ -117,6 +118,7 @@ describe("Advanced filters value picker (real app, headless browser)", { timeout
 
   test("exact values: spaces kept, markup shown as text (never run), debounced search", async () => {
     await openBoard();
+    await b.evaluate("FilterValuePicker.prototype.valueMode = () => 'server'"); // the large-board path, even if this tab has every record
     await b.evaluate("window.__facets = []; const f = window.fetch; window.fetch = (u, o) => { if (String(u).includes('/records/facets')) window.__facets.push(String(u)); return f(u, o); }");
     await openAdvanced();
     await press("form.view-filter-panel [data-action=view-filter-add][data-path=r]", "New filter");
@@ -153,6 +155,9 @@ describe("Advanced filters value picker (real app, headless browser)", { timeout
     await openAdvanced();
     const row = rowSel(0);
     assert.deepEqual(await chips(row), ["Unit 299", "Ghost not on board"], "saved values shown");
+    assert.deepEqual([await chips(rowSel(1)), await stored(rowSel(1))], [["(empty)"], [""]], "a saved \"is (empty)\" stays exactly");
+    assert.equal(await b.evaluate(`!!document.querySelector(${JSON.stringify(rowSel(1))} + ' .fvp-removal:not([hidden])')`), false, "and is not marked for removal");
+    assert.deepEqual([await chips(rowSel(2)), await stored(rowSel(2))], [["Legacy Person"], ["Legacy Person"]], "a legacy People value keeps its text");
     await focusSearch(row);
     assert.ok(await b.waitFor("document.querySelectorAll('.fvp-list:not([hidden]) .fvp-option').length > 0", 5000));
     assert.equal((await options()).includes("Ghost not on board"), false, "not offered by the list…");
@@ -173,7 +178,7 @@ describe("Advanced filters value picker (real app, headless browser)", { timeout
     await shot("03-status-choice-list.png");
     await realKey(b, "Escape");
     await press("form.view-filter-panel [data-action=view-filter-save]", "Save to this view");
-    const expect = { op: "and", rules: [{ key: "serial", cmp: "in", values: ["Unit 299", "Ghost not on board", "Unit 001"] }], groups: [{ op: "or", rules: [{ key: "state", cmp: "in", values: ["Open", "Waiting"] }, { key: "notes", cmp: "empty" }] }] };
+    const expect = { op: "and", rules: [{ key: "serial", cmp: "in", values: ["Unit 299", "Ghost not on board", "Unit 001"] }, { key: "notes", cmp: "in", values: [""] }, { key: "who", cmp: "in", values: ["Legacy Person"] }], groups: [{ op: "or", rules: [{ key: "state", cmp: "in", values: ["Open", "Waiting"] }, { key: "notes", cmp: "empty" }] }] };
     assert.ok(await b.waitFor(`(async () => { const r = await (await fetch("/api/v1/boards/${board.id}")).json(); return (r.board.savedViews[0].state.filter?.rules?.[0]?.values || []).length === 3; })()`, 8000), "saved");
     assert.deepEqual((await api("GET", `/boards/${board.id}`)).body.board.savedViews[0].state.filter, expect, "every value kept, the group too");
   });
@@ -217,8 +222,79 @@ describe("Advanced filters value picker (real app, headless browser)", { timeout
     assert.equal(await b.evaluate(`(async () => JSON.stringify((await (await fetch("/api/v1/boards/${board.id}")).json()).board.savedViews))()`), was, "nothing saved");
   });
 
+  test("typed Apply: exact text kept; a label, a person or a number that can't be used blocks Apply on its row; removal is shown", async () => {
+    await openBoard();
+    await openAdvanced();
+    for (let i = 0; i < 4; i += 1) await press("form.view-filter-panel [data-action=view-filter-add][data-path=r]", "New filter");
+    const [r0, r1, r2, r3] = [0, 1, 2, 3].map((i) => rowSel(i));
+    // Removal is shown: an untouched new condition says it will be left out.
+    assert.equal(await b.evaluate(`document.querySelector(${JSON.stringify(r3)} + ' .fvp-removal:not([hidden])')?.textContent`), "No value chosen: this condition will be removed when you apply.");
+    await shot("07-removal-hint.png");
+    await focusSearch(r0); await type("  Acme not chosen ");
+    await setSelect(r1, "key", "state"); await sleep(150); // a redraw: the typed text of row 0 is committed, not lost
+    assert.deepEqual(await stored(r0), ["  Acme not chosen "], "kept exactly through a redraw");
+    await setSelect(r2, "key", "who"); await sleep(150);
+    await setSelect(r3, "key", "qty"); await sleep(150);
+    await focusSearch(r1); await type("waiting"); await realKey(b, "Escape");
+    assert.equal(await b.evaluate(`document.querySelector(${JSON.stringify(r1)} + ' .fvp-search').value`), "waiting");
+    await focusSearch(r2); await type("Nobody Here"); await realKey(b, "Escape");
+    assert.equal(await b.evaluate(`document.querySelector(${JSON.stringify(r2)} + ' .fvp-search').value`), "Nobody Here", `typed into the Owner row (focus: ${await b.evaluate("document.activeElement?.closest('.view-filter-rule')?.dataset.index")})`);
+    assert.equal(await b.evaluate("document.querySelectorAll('.fvp-list:not([hidden])').length"), 0, "Escape closed the list");
+    await b.evaluate("document.activeElement?.blur?.()"); await sleep(30);
+    await press(`${r3} input[name=value]`, "Qty"); await type("1e");
+    await b.evaluate("window.__m = document.querySelector('.fvp').fvp.model");
+    const was = await b.evaluate("JSON.stringify(window.__m.viewFilter ?? null)");
+    await press("form.view-filter-panel button[type=submit]", "Apply");
+    assert.ok(await b.evaluate("!!document.querySelector('form.view-filter-panel')"), "Apply blocked: the panel stays open");
+    assert.match(await b.evaluate(`document.querySelector(${JSON.stringify(r2)} + ' .fvp-error-text')?.textContent || ''`), /No one in the directory matches “Nobody Here”/);
+    assert.equal(await b.evaluate(`document.querySelector(${JSON.stringify(r2)} + ' .fvp-search').value`), "Nobody Here", "what was typed stays");
+    assert.match(await b.evaluate(`document.querySelector(${JSON.stringify(r3)} + ' .view-filter-row-error')?.textContent || ''`), /Enter a number/);
+    assert.equal(await b.evaluate("JSON.stringify(window.__m.viewFilter ?? null)"), was, "nothing applied");
+    assert.deepEqual(await stored(r1), ["Waiting"], "a label typed exactly is its choice");
+    await shot("08-validation-state.png");
+    // Fixed: the person named exactly (stable ID stored), a real number.
+    await b.evaluate(`(() => { const i = document.querySelector(${JSON.stringify(r2)} + ' .fvp-search'); i.value = ''; i.dispatchEvent(new Event('input', { bubbles: true })); })()`);
+    await focusSearch(r2); await type("ana"); await realKey(b, "Escape");
+    await b.evaluate(`(() => { const i = document.querySelector(${JSON.stringify(r3)} + ' input[name=value]'); i.value = '12'; })()`);
+    await shot("09-typed-apply.png");
+    await press("form.view-filter-panel button[type=submit]", "Apply");
+    assert.ok(await b.waitFor("!document.querySelector('form.view-filter-panel')", 3000), "applied");
+    assert.deepEqual(JSON.parse(await b.evaluate("JSON.stringify(window.__m.viewFilter)")), { op: "and", rules: [{ key: "serial", cmp: "in", values: ["  Acme not chosen "] }, { key: "state", cmp: "in", values: ["Waiting"] }, { key: "who", cmp: "in", values: [`user:${ana}`] }, { key: "qty", cmp: "eq", values: ["12"] }] });
+    // Removing every chip: the row says the condition will be removed, and Apply leaves it out (never "is empty").
+    await openAdvanced();
+    await press(`${r0} .fvp-chip-remove`, "remove the only chip");
+    assert.ok(await b.evaluate(`!!document.querySelector(${JSON.stringify(r0)} + ' .fvp-removal:not([hidden])')`), "removal shown");
+    await realKey(b, "Escape");
+    await press("form.view-filter-panel button[type=submit]", "Apply");
+    assert.ok(await b.waitFor("!document.querySelector('form.view-filter-panel')", 3000));
+    assert.deepEqual(JSON.parse(await b.evaluate("JSON.stringify(window.__m.viewFilter)")).rules.map((r) => r.key), ["state", "who", "qty"], "the emptied condition is gone");
+    await openAdvanced();
+    await press("form.view-filter-panel [data-action=view-filter-clear]", "Clear all");
+    await press("form.view-filter-panel button[type=submit]", "Apply");
+  });
+
+  test("rapid searches: never more than one value query in flight; late answers never replace the latest", async () => {
+    await openBoard();
+    // Slow answers (1 s each), counted while in flight.
+    // Earlier tests may have loaded every record into this tab; the large-board path (values from the server) is what's tested.
+    await b.evaluate("FilterValuePicker.prototype.valueMode = () => 'server'");
+    await b.evaluate("FilterValuePicker.forget(); window.__now = 0; window.__max = 0; window.__sent = []; const f = window.fetch; window.fetch = (u, o) => { if (!String(u).includes('/records/facets')) return f(u, o); window.__sent.push(String(u)); window.__now += 1; window.__max = Math.max(window.__max, window.__now); return new Promise((r) => setTimeout(r, 1000)).then(() => f(u, o)).finally(() => { window.__now -= 1; }); }");
+    await openAdvanced();
+    await press("form.view-filter-panel [data-action=view-filter-add][data-path=r]", "New filter");
+    const row = rowSel(0);
+    await focusSearch(row);
+    for (const ch of ["U", "n", "i", "t", " ", "1", "5"]) { await type(ch); await sleep(300); } // each past the debounce
+    assert.ok(await b.waitFor("window.__now === 0 && document.querySelector('.fvp-list:not([hidden])')?.getAttribute('aria-busy') === 'false'", 15000), "settled");
+    assert.equal(await b.evaluate("window.__max"), 1, "one query at a time");
+    const list = await options();
+    assert.ok(list.length > 1 && list.slice(1).every((x) => x.includes("Unit 15")), `the latest search's answer: ${JSON.stringify(list)}`);
+    assert.ok(await b.evaluate("window.__sent.length") < 8, `obsolete searches not all sent: ${await b.evaluate("window.__sent.length")}`);
+    await press("form.view-filter-panel .view-filter-footer [data-action=close-overlay]", "Cancel");
+  });
+
   test("a refused request (no access, limits, offline): an error and no values; Try again asks again", async () => {
     await openBoard();
+    await b.evaluate("FilterValuePicker.prototype.valueMode = () => 'server'"); // the large-board path (see above)
     await b.evaluate("FilterValuePicker.forget(); window.__refuse = true; const f = window.fetch; window.fetch = (u, o) => (window.__refuse && String(u).includes('/records/facets') ? Promise.resolve(new Response(JSON.stringify({ error: { code: 'FORBIDDEN', message: 'x' } }), { status: 403, headers: { 'Content-Type': 'application/json' } })) : f(u, o))");
     await openAdvanced();
     await press("form.view-filter-panel [data-action=view-filter-add][data-path=r]", "New filter");

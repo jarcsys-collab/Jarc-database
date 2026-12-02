@@ -13,8 +13,12 @@
 //   people   the People directory this person was given (model.people) by stable ID, the name shown; "Me" = @me.
 //   typed    anything else that still holds several values (a saved condition): chips and free typing, no suggestions.
 // Search as you type: 250 ms debounce; the previous server request is aborted (AbortController) and every answer is checked
-// against a sequence number, so a slow earlier answer never replaces a newer one. Answers are kept 60 s in memory (at most 100,
-// per board + version + column + search + reader) and forgotten on sign-out (FilterValuePicker.forget()).
+// against a sequence number, so a slow earlier answer never replaces a newer one. Answers are kept 15 s in memory (at most 100,
+// per board + version + column + search + reader + workspace role). They are forgotten on sign-out (forget()), when another
+// board's filters open, and on live changes (forgetChanges(): that board's answers on record / board changes; everything on
+// workspace, member or access changes, or a resync).
+// Text typed and not chosen is never dropped: reading the draft (Apply, Save, redraws) commits it (commitTyped) as an exact
+// value where typing is allowed, or as the option whose label it names exactly.
 // A failed request (no access, rate limit, offline) shows an error state and no values. Chosen values are kept EXACTLY (no
 // trimming) in a hidden input (name="values-json") that AppController.readFilterDraft reads; a saved value that the list doesn't
 // offer stays a chip until removed. Every value is written with textContent / properties, never as markup.
@@ -27,7 +31,7 @@ class FilterValuePicker {
   static SEARCH_MAX = 100;  // the server's facet search limit
   static VALUE_MAX = 500;   // the filter's value limit (domain/record-filter.js MAX.value)
   static MAX_VALUES = 100;  // values per condition (MAX.values)
-  static TTL = 60000;
+  static TTL = 15000;
   static MAX_CACHE = 100;
   static LIST_CMPS = new Set(["in", "notIn", "anyToken", "noToken"]);
   static cache = new Map();
@@ -48,8 +52,19 @@ class FilterValuePicker {
   }
   static parse(json) { try { const v = JSON.parse(json); return Array.isArray(v) ? v.filter((x) => typeof x === "string") : []; } catch { return []; } }
   static forget() { FilterValuePicker.cache.clear(); for (const p of [...FilterValuePicker.live]) p.destroy(); }
+  static forgetBoard(boardId) { for (const [k, v] of FilterValuePicker.cache) if (String(v.boardId) === String(boardId)) FilterValuePicker.cache.delete(k); }
+  // Live changes (AppController onChanges / resync): a board's answers go when its records or the board change; any workspace,
+  // member, role or access change (or an event without a board) empties the cache, so permissions are never served stale.
+  static forgetChanges(events) {
+    for (const e of events || []) {
+      const action = String(e?.action || "");
+      if (!e?.boardId || action === "board.moved" || !/^(records?|board|group|column|view|form|integration|legacy)\./.test(action)) { FilterValuePicker.cache.clear(); return; }
+      FilterValuePicker.forgetBoard(e.boardId);
+    }
+  }
   // Every picker in a freshly drawn Advanced filters form. Pickers of an earlier drawing are stopped (their requests aborted).
   static mountAll(form, model) {
+    for (const [k, v] of FilterValuePicker.cache) if (String(v.boardId) !== String(model?.board?.id)) FilterValuePicker.cache.delete(k); // another board
     for (const p of [...FilterValuePicker.live]) if (!p.root.isConnected || (form && form.contains && !form.contains(p.root))) p.destroy();
     if (!form || typeof form.querySelectorAll !== "function") return [];
     return [...form.querySelectorAll("[data-fvp]")].filter((el) => !el.fvp).map((el) => new FilterValuePicker(el, model));
@@ -67,7 +82,7 @@ class FilterValuePicker {
     this.items = []; this.active = -1; this.seq = 0; this.timer = null; this.controller = null; this.state = "idle"; this.more = false; this.note = "";
     this.on(this.input, "focus", () => this.open());
     this.on(this.input, "click", () => this.open());
-    this.on(this.input, "input", () => this.searchSoon());
+    this.on(this.input, "input", () => { this.showError(""); this.updateHint(); this.searchSoon(); });
     this.on(this.input, "keydown", (e) => this.keydown(e));
     this.on(this.input, "blur", () => setTimeout(() => { if (!this.root.contains(document.activeElement)) this.close(); }, 0));
     this.on(this.root.querySelector(".fvp-box"), "mousedown", (e) => { if (e.target === e.currentTarget || e.target === this.chips) { e.preventDefault(); this.input.focus(); } });
@@ -84,8 +99,33 @@ class FilterValuePicker {
   label(v) {
     if (v === "") return "(empty)";
     if (v === "@me") return "Me (whoever is viewing)";
-    if (this.source === "people") { const p = this.model?.people?.get?.(v); return p?.displayName || (this.model?.peopleLoaded ? "Unknown person" : v); }
+    // A People value that isn't a user ID (an older or migrated name) shows as it is, as the table and the old editor did.
+    if (this.source === "people" && /^user:[0-9a-f]{24}$/.test(v)) { const p = this.model?.people?.get?.(v); return p?.displayName || (this.model?.peopleLoaded ? "Unknown person" : "…"); }
     return v;
+  }
+  // The text typed and not chosen, committed before the draft is applied (never silently dropped). → { ok, error? }
+  //   values / typed  the exact text (spaces kept), as "Use “…”" does; refused past the value or count limits
+  //   options / group one label (or stored value) it names exactly, ignoring case; anything else is refused
+  //   people          exactly one person whose name or email it names exactly, or "me" (never a guessed ID); a search text is
+  //                   never turned into a legacy-name condition
+  // A refusal leaves the text in the box and returns the reason, so Apply stops with the row marked.
+  commitTyped() {
+    const text = this.text(); if (!text.trim()) return { ok: true };
+    let value = null, error = "";
+    if (["values", "typed"].includes(this.source)) value = text;
+    else {
+      const t = text.trim().toLowerCase(), all = this.localItems("").filter((x) => x.value !== "" && !x.typed);
+      const hits = all.filter((x) => x.label.toLowerCase() === t || x.value.toLowerCase() === t || String(x.hint || "").toLowerCase() === t || (x.value === "@me" && t === "me"));
+      if (hits.length === 1) value = hits[0].value;
+      else error = this.source === "people" ? (hits.length ? `More than one person matches “${text.trim()}”: choose one from the list.` : `No one in the directory matches “${text.trim()}”: choose a person from the list.`)
+        : `“${text.trim()}” isn't one of this column's ${this.source === "group" ? "groups" : "choices"}: choose from the list.`;
+    }
+    if (!error && value.length > FilterValuePicker.VALUE_MAX) error = `A value can be at most ${FilterValuePicker.VALUE_MAX} characters.`;
+    if (!error && !this.has(value) && this.values.length >= FilterValuePicker.MAX_VALUES) error = `A condition can have at most ${FilterValuePicker.MAX_VALUES} values.`;
+    if (error) return { ok: false, error };
+    if (!this.has(value)) { this.values = [...this.values, value]; this.save(); }
+    this.input.value = ""; this.drawChips();
+    return { ok: true };
   }
   save() { if (this.hidden) this.hidden.value = JSON.stringify(this.values); }
   has(v) { return this.values.includes(v); }
@@ -110,6 +150,23 @@ class FilterValuePicker {
       chip.append(text, x); box.append(chip);
     });
     this.input.placeholder = this.values.length ? "Add more…" : this.source === "typed" ? "Type a value, then Enter" : "Search or choose values";
+    this.updateHint();
+  }
+  // Nothing chosen (and nothing typed): said on the row, so leaving the condition out on Apply is never a surprise, and never
+  // read as "is empty". A saved "(empty)" is a chosen value, so it never shows this.
+  updateHint() {
+    let hint = this.root.querySelector(".fvp-removal");
+    if (!hint) { hint = document.createElement("p"); hint.className = "fvp-removal"; this.root.append(hint); }
+    const none = !this.values.length && !this.text().trim();
+    hint.hidden = !none; hint.textContent = none ? "No value chosen: this condition will be removed when you apply." : "";
+  }
+  // A refused typed value (Apply): shown on the row until the text changes.
+  showError(text) {
+    let el = this.root.querySelector(".fvp-error-text");
+    if (!el) { el = document.createElement("p"); el.className = "fvp-error-text"; el.setAttribute("role", "alert"); el.id = `${this.id}-error`; this.root.append(el); }
+    el.textContent = text || ""; el.hidden = !text;
+    this.root.classList.toggle("is-invalid", Boolean(text));
+    if (text) { this.input.setAttribute("aria-invalid", "true"); this.input.setAttribute("aria-describedby", el.id); } else { this.input.removeAttribute("aria-invalid"); this.input.removeAttribute("aria-describedby"); }
   }
 
   // ---- List ---------------------------------------------------------------------------------------------------------------
@@ -145,7 +202,7 @@ class FilterValuePicker {
     if (mode !== "server") { this.items = this.localItems(text); this.note = mode === "partial" ? "From the records loaded so far." : ""; this.state = "ready"; return this.drawList(); }
     const search = text.trim().slice(0, FilterValuePicker.SEARCH_MAX);
     if (text.trim().length > FilterValuePicker.SEARCH_MAX) { this.items = this.withTyped([], text); this.state = "ready"; this.note = "Search uses the first 100 characters; the full text can still be added."; return this.drawList(); }
-    const m = this.model, board = m.board, cacheKey = JSON.stringify([board.id, board.version ?? null, this.key, search, m.me ?? null]);
+    const m = this.model, board = m.board, cacheKey = JSON.stringify([board.id, board.version ?? null, this.key, search, m.me ?? null, m.workspace?.role ?? null]);
     const hit = FilterValuePicker.cache.get(cacheKey);
     if (hit && Date.now() - hit.at < FilterValuePicker.TTL) { this.fromAnswer(hit.facet, text); return this.drawList(); }
     this.state = "loading"; this.items = []; this.drawList();
@@ -156,7 +213,7 @@ class FilterValuePicker {
       const facet = r?.facets?.[this.key];
       if (!facet || facet.failed || !Array.isArray(facet.values)) throw new Error("no values");
       const clean = { values: facet.values.filter((x) => x && typeof x.value === "string").map((x) => ({ value: x.value, truncated: Boolean(x.truncated) })), more: Boolean(facet.more) };
-      FilterValuePicker.cache.set(cacheKey, { at: Date.now(), facet: clean });
+      FilterValuePicker.cache.set(cacheKey, { at: Date.now(), boardId: board.id, facet: clean });
       while (FilterValuePicker.cache.size > FilterValuePicker.MAX_CACHE) FilterValuePicker.cache.delete(FilterValuePicker.cache.keys().next().value);
       this.fromAnswer(clean, text);
     } catch (error) {
