@@ -1,7 +1,7 @@
 // Boards: always inside an existing workspace. Columns, groups and saved views are embedded; records are not.
 const { ObjectId } = require("mongodb");
 const validate = require("../validation/resources");
-const { normalizeColumns, normalizeGroups, splitSavedViews, BLANK_BOARD_COLUMNS, LEGACY_DEFAULT_GROUPS } = require("../domain/board-schema");
+const { normalizeColumns, normalizeGroups, splitSavedViews, BLANK_BOARD_COLUMNS, LEGACY_DEFAULT_GROUPS, optionsRemovedByUpdate } = require("../domain/board-schema");
 const { ApiError } = require("../middleware/errors");
 const { notFound, conflict, missingOrStale, activityEntry, appendActivity, fieldChanges, sweepAfterCommit } = require("./shared");
 const { planOf } = require("./record-search-index");
@@ -57,7 +57,8 @@ class BoardService {
   // savedViews arrive as the person sees them; personal ones are stored apart (repositories/mongo/personal-view-repository.js)
   // and never in the board document. A change to personal views alone doesn't touch the board (no new version, no activity).
   //   canEditShared: false for a workspace Viewer (personal views only)   allowPersonal: the personal views switch, for new ones
-  async update(id, raw, actor, { canEditShared = true, allowPersonal = true } = {}) {
+  //   canRemoveOptions: false below WORKSPACE_ADMIN (CAP column.destructive, as PUT …/columns/:key/options): see writeBoard
+  async update(id, raw, actor, { canEditShared = true, allowPersonal = true, canRemoveOptions = true } = {}) {
     const board = await this.get(id);
     const now = new Date();
     let body = raw, personal = null;
@@ -73,16 +74,24 @@ class BoardService {
       if (!involved) personal = null;
     }
     let after = board;
-    if (!personal || Object.keys(body).some((k) => k !== "expectedVersion")) after = await this.writeBoard(board, body, actor, now, canEditShared);
+    if (!personal || Object.keys(body).some((k) => k !== "expectedVersion")) after = await this.writeBoard(board, body, actor, now, canEditShared, canRemoveOptions);
     if (personal && (personal.mine || personal.views.length) && JSON.stringify([personal.mine?.views || [], personal.mine?.order || []]) !== JSON.stringify([personal.views, personal.order])) {
       await this.repos.personalViews.put(id, actor.userId, { views: personal.views, order: personal.order }, now);
     }
     return after;
   }
-  async writeBoard(board, raw, actor, now, canEditShared) {
+  async writeBoard(board, raw, actor, now, canEditShared, canRemoveOptions = true) {
     const id = board._id;
     const { expectedVersion, set, removedGroupIds } = validate.boardPatch(raw, board, { actorId: actor.userId, now, canEditShared });
     if (board.version !== expectedVersion) throw conflict("board", board);
+    // Removing options (a full column list with a shorter options list) is for workspace admins, as on PUT …/options. Checked here,
+    // after the version check, against the EXACT stored board this write replaces (updateVersioned below only writes over this
+    // version): a stale request gets 409, a current one 403 before anything is written, and no concurrent change can slip a
+    // removal past it. Same definition as the options route (domain/board-schema.js optionsRemovedByUpdate).
+    if (!canRemoveOptions && set.columns) {
+      const next = new Map(set.columns.map((c) => [c.key, c]));
+      if ((board.columns || []).some((c) => optionsRemovedByUpdate(c, next.get(c.key)).size)) throw new ApiError(403, "FORBIDDEN", "Only workspace admins can remove options.");
+    }
     if (removedGroupIds.length) {
       const inUse = await this.repos.records.countInGroups(id, removedGroupIds);
       if (inUse) throw new ApiError(400, "VALIDATION_ERROR", `${inUse} record${inUse === 1 ? " is" : "s are"} still in a group you removed. Move ${inUse === 1 ? "it" : "them"} to another group first.`);

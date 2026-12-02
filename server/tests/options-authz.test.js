@@ -131,6 +131,27 @@ describe("role_based: PATCH /boards/:id and PUT …/options", () => {
     assert.deepEqual(await w.snapshot(board.id), was);
   });
 
+  test("race: the board changes between the route's authorization read and the service's read → the removal is still refused", async () => {
+    const { board } = await w.fresh("Race");
+    const v = (await w.board(board.id)).version;
+    const columns = (await w.board(board.id)).columns.map((c) => (c.key === "state" ? { ...c, options: ["Open", "Doing"] } : c));
+    // Another request (a harmless rename) commits AFTER the route loaded version v and BEFORE board-service reads the board.
+    const service = w.app.dataLayer.services.boards, realGet = service.get;
+    const { ObjectId } = require("mongodb");
+    service.get = async function (id) {
+      service.get = realGet;
+      await w.app.db.collection("boards").updateOne({ _id: new ObjectId(board.id), version: v }, { $set: { name: "Renamed meanwhile" }, $inc: { version: 1 } });
+      return realGet.call(this, id);
+    };
+    try {
+      const res = await w.as(w.P.member, "PATCH", `/api/v1/boards/${board.id}`, { expectedVersion: v + 1, columns });
+      assert.equal(res.status, 403, JSON.stringify(res.body));
+    } finally { service.get = realGet; }
+    const now = await w.board(board.id);
+    assert.equal(now.version, v + 1, "only the concurrent rename was written");
+    assert.deepEqual(now.columns.find((c) => c.key === "state").options, ["Open", "Doing", "Done"]);
+  });
+
   test("a stored blank option name doesn't turn every MEMBER column-list PATCH into a 403", async () => {
     const { board } = await w.fresh("Blank option");
     const { ObjectId } = require("mongodb");

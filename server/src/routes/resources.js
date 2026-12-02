@@ -10,7 +10,7 @@
 const express = require("express");
 const { ObjectId } = require("mongodb");
 const { parseId, versionParam, allowOnly, queryString, fail, isSafeKey, requireBody, isObject } = require("../validation/common");
-const { GROUP_ID, optionsPlan, optionsRemovedByUpdate } = require("../domain/board-schema");
+const { GROUP_ID, optionsPlan } = require("../domain/board-schema");
 const validate = require("../validation/resources");
 const { Access, forbidden, hasValidationMarker, VALIDATION_PREFIX } = require("../auth/access");
 const { workspaceToApi, boardToApi } = require("../api/serialize");
@@ -152,17 +152,11 @@ function resourceRoutes({ services, access, features = { personalViews: true, co
     const { board, role } = await access.board(req.actor, boardId(req), viewsOnly ? "VIEWER" : "MEMBER");
     if (board.source?.readOnly && isObject(req.body) && Object.keys(req.body).some((k) => !["expectedVersion", "archived", "savedViews", "position"].includes(k))) throw readOnly(); // only archiving, views and order
     noQuery(req);
-    // Removing options is destructive: workspace admins only, as on PUT …/columns/:key/options (CAP
-    // column.destructive). A board update with the full column list must not bypass that: checked before anything is read or written.
-    // Only against the version the request was made from: a stale request (another version) gets the usual 409 from the update,
-    // so an out-of-date tab reloads and recovers instead of being refused for a difference it never saw.
-    if (isObject(req.body) && Array.isArray(req.body.columns) && req.body.expectedVersion === board.version && !Access.atLeast(role, "WORKSPACE_ADMIN")) {
-      const next = new Map(req.body.columns.filter(isObject).map((c) => [c.key, c]));
-      if (board.columns.some((c) => optionsRemovedByUpdate(c, next.get(c.key)).size)) throw forbidden("Only workspace admins can remove options.");
-    }
     await related.checkColumns(ctxOf(req), columnsIn(req.body), board.columns, { allowNew: features.connectBoards });
     if (isObject(req.body) && req.body.archived !== undefined && !Access.atLeast(role, "WORKSPACE_ADMIN")) throw forbidden("Only workspace admins can archive or restore boards.");
-    send(res, 200, { board: await boardOut(req, await services.boards.update(board._id, req.body, req.actor, { canEditShared: Access.atLeast(role, "MEMBER"), allowPersonal: features.personalViews })) });
+    // canRemoveOptions: removing options through the full column list is for workspace admins, as on PUT …/options. Checked by
+    // board-service after its version check, against the exact stored board the write replaces (no race with a concurrent change).
+    send(res, 200, { board: await boardOut(req, await services.boards.update(board._id, req.body, req.actor, { canEditShared: Access.atLeast(role, "MEMBER"), allowPersonal: features.personalViews, canRemoveOptions: Access.atLeast(role, "WORKSPACE_ADMIN") })) });
   });
   router.delete("/boards/:boardId", async (req, res) => {
     const { board } = await access.board(req.actor, boardId(req), "WORKSPACE_ADMIN");
