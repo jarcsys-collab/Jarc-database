@@ -25,8 +25,13 @@ class QuickFilters {
     this.searched = {};         // key → { text, values, more } from the server (a search within values)
     // failed: the TOTAL (the panel's record count) didn't load — the only panel-level failure. A column whose counts didn't load is
     // marked in result.facets[key] = { failed: true, reason } and keeps its own "Try again"; the other columns keep their counts.
-    // retried: columns already asked again once automatically after a transient failure (bounded: at most once per signature).
-    this.pending = new Set(); this.failed = false; this.retried = new Set(); this.token = 0; this.timer = null; this.columnsOpen = false;
+    // Per panel OPENING (kept across signature changes, e.g. while the board is still arriving; reset by open() and Try again):
+    //   attempts   key → failed requests that included it
+    //   retryQueue keys asked again ONCE, alone (a transient failure of a batch: a healthy companion gets its counts even when
+    //              another key of that batch keeps failing)
+    //   exhausted  key → reason: failed for good this opening (validation, or a second failure); never asked again automatically
+    // So a key that keeps failing is in at most 2 requests per opening, unless the person chooses Try again.
+    this.pending = new Set(); this.failed = false; this.attempts = new Map(); this.retryQueue = []; this.exhausted = new Map(); this.token = 0; this.timer = null; this.columnsOpen = false;
     if (typeof window !== "undefined") { const again = () => { if (this.isOpen()) this.refresh(); }; window.addEventListener("jarc-board-status", again); window.addEventListener("jarc-server-view", again); }
   }
   get model() { return this.c.model; }
@@ -55,7 +60,10 @@ class QuickFilters {
   }
   ensureCounts() {
     const sig = this.signature(), src = this.source();
-    if (!this.result || this.result.sig !== sig || this.result.source !== src) { this.result = { sig, source: src, total: null, facets: {}, today: null }; this.searched = {}; this.failed = false; this.retried.clear(); this.pending.clear(); }
+    if (!this.result || this.result.sig !== sig || this.result.source !== src) {
+      this.result = { sig, source: src, total: null, facets: {}, today: null }; this.searched = {}; this.failed = false; this.retryQueue = []; this.pending.clear();
+      for (const [k, reason] of this.exhausted) this.result.facets[k] = { values: [], more: false, failed: true, reason }; // still failed: Try again asks
+    }
     // A complete board: counted again on every draw (at most LOCAL_MAX records, ~50 ms for 2,000), so an edit made here or by a
     // colleague (same number of records) is never shown with older counts.
     if (src === "local") { const r = FilterValues.localFacets(this.model, this.columns().map((c) => c.key)); Object.assign(this.result, { total: r.total, facets: r.facets, today: r.today }); return; }
@@ -69,7 +77,7 @@ class QuickFilters {
     let inView = [...real];
     const strip = panel?.querySelector(".quick-cols");
     if (strip) { const box = strip.getBoundingClientRect(); inView = [...strip.querySelectorAll(".quick-col")].filter((el) => { const r = el.getBoundingClientRect(); return r.right >= box.left - 40 && r.left <= box.right + 260; }).map((el) => el.dataset.key); }
-    return [...new Set(inView)].filter((k) => k && real.has(k) && !have[k] && !this.pending.has(k)).slice(0, FilterValues.MAX_KEYS);
+    return [...new Set(inView)].filter((k) => k && real.has(k) && !have[k] && !this.pending.has(k) && !this.exhausted.has(k) && !this.retryQueue.includes(k)).slice(0, FilterValues.MAX_KEYS);
   }
   schedule() { clearTimeout(this.timer); this.timer = setTimeout(() => this.fetch(), QuickFilters.DEBOUNCE_MS); }
   // Why a request failed, for its columns: rate-limited (429, already asked once more by the adapter), timeout (503 / 504 / no answer
@@ -89,8 +97,16 @@ class QuickFilters {
   static AUTO_RETRY = Object.freeze(new Set(["timeout", "network"]));
   async fetch() {
     if (!this.isOpen() || this.source() !== "server") return;
-    const keys = this.wanted(); if (!keys.length && (this.result.total !== null || this.failed)) return; // the total failed: wait for Try again
-    const ask = keys.length ? keys : [this.columns()[0]?.key].filter(Boolean); if (!ask.length) return;
+    let ask;
+    // A key waiting for its one automatic retry goes first, alone.
+    const queued = this.retryQueue.find((k) => !this.pending.has(k) && !this.result.facets[k]);
+    if (queued) { this.retryQueue = this.retryQueue.filter((k) => k !== queued); ask = [queued]; }
+    else {
+      const keys = this.wanted(); if (!keys.length && (this.result.total !== null || this.failed)) return; // the total failed: wait for Try again
+      // Only the total is missing: any real column not asked yet (never one that failed or is being asked); none left → stop.
+      ask = keys.length ? keys : this.columns().map((c) => c.key).filter((k) => k && !this.result.facets[k] && !this.pending.has(k) && !this.exhausted.has(k) && !this.retryQueue.includes(k)).slice(0, 1);
+      if (!ask.length) { if (this.result.total === null && this.exhausted.size) { this.failed = true; this.refresh(); } return; }
+    }
     const token = ++this.token, sig = this.result.sig, q = this.model.serverQuery();
     ask.forEach((k) => this.pending.add(k)); this.refresh();
     try {
@@ -98,18 +114,21 @@ class QuickFilters {
       if (!this.result || this.result.sig !== sig) return; // the conditions changed meanwhile: this answer is for other conditions
       this.result.total = r.total; this.result.today = r.today; Object.assign(this.result.facets, r.facets); this.failed = false;
     } catch (error) {
-      if (!this.result || this.result.sig !== sig) return;
+      // Counted for this opening whatever happened to the conditions meanwhile, so a changing signature can't re-ask a failing key.
+      const reason = QuickFilters.failureReason(error), again = [];
+      for (const k of ask) {
+        const n = (this.attempts.get(k) || 0) + 1; this.attempts.set(k, n);
+        if (QuickFilters.AUTO_RETRY.has(reason) && n === 1) again.push(k); else this.exhausted.set(k, reason);
+      }
+      if (!this.result || this.result.sig !== sig) { this.retryQueue.push(...again); return; }
       if (error?.details?.reason === "restricted-filter") this.model.noteRefusedFilter?.(this.model.board.id, error.details.field);
       // Only the columns of THIS request failed; every other column keeps its counts. The panel-level note is for the total only.
-      const reason = QuickFilters.failureReason(error);
-      for (const k of ask) {
-        if (QuickFilters.AUTO_RETRY.has(reason) && !this.retried.has(k)) { this.retried.add(k); delete this.result.facets[k]; } // asked again below
-        else this.result.facets[k] = { values: [], more: false, failed: true, reason };
-      }
-      if (this.result.total === null) this.failed = true;
+      for (const k of ask) if (this.exhausted.has(k)) this.result.facets[k] = { values: [], more: false, failed: true, reason }; else delete this.result.facets[k];
+      this.retryQueue.push(...again.filter((k) => !this.retryQueue.includes(k)));
+      if (this.result.total === null && !this.retryQueue.length && !this.wanted().length) this.failed = true;
     } finally { ask.forEach((k) => this.pending.delete(k)); }
-    // Scheduling continues after a failure: the other columns in view are still asked for (failed ones aren't, until Try again).
-    if (this.isOpen()) { this.refresh(); if (token === this.token && this.wanted().length) this.schedule(); }
+    // Scheduling continues after a failure: queued retries and the other columns in view (never failed or pending ones).
+    if (this.isOpen()) { this.refresh(); if (token === this.token && (this.retryQueue.length || this.wanted().length)) this.schedule(); }
   }
   // A search within one column's values on the server (text past the top values).
   async searchServer(key, text) {
@@ -230,13 +249,16 @@ class QuickFilters {
     const more = adv ? `<button type="button" class="quick-chip quick-chip-advanced" data-action="view-filter">${q.readOnly ? `${adv} condition${adv === 1 ? "" : "s"} joined by “any of these”` : `+ ${adv} advanced condition${adv === 1 ? "" : "s"}`} · Edit in advanced</button>` : "";
     const any = (m.filterConditionCount ?? 0) > 0 || m.status !== "All" || m.quickFilter !== "all" || Boolean(m.personFilter);
     // The saved-view action: offered on a view this person may change, usable once there is something to save.
+    // Always shown (as in the reference layout); usable only on a saved view this person may change, once there is something to
+    // save. The tooltip says why it can't be used.
     const canManage = Boolean(m.activeView && m.canManageView?.(m.activeView)), canSave = canManage && Boolean(m.viewChanged);
+    const whyNot = !m.activeView ? "Open a saved view to save these filters to it" : !canManage ? "You can't change this view" : "Nothing to save";
     return `<div class="quick-filter-head">
       <div class="quick-filter-title"><strong>Quick filters</strong><small class="quick-filter-count" role="status" aria-live="polite">${this.esc(count)}</small></div>
       <div class="quick-filter-actions">
         ${this.showHtml(m.quickEditable !== false)}
         <button type="button" class="link-button quick-head-action" data-action="qf-clear-all"${any ? "" : ' disabled aria-disabled="true"'}>Clear all</button>
-        ${canManage ? `<button type="button" class="button secondary small" data-action="save-active-view"${canSave ? "" : ' disabled aria-disabled="true" title="Nothing to save"'}>Save to this view</button>` : ""}
+        <button type="button" class="button secondary small quick-save" data-action="save-active-view"${canSave ? "" : ` disabled aria-disabled="true" title="${this.attr(whyNot)}"`}>Save to this view</button>
         <button type="button" class="icon-button" data-action="close-overlay" aria-label="Close">${icon("close")}</button>
       </div></div>
       ${more ? `<div class="quick-chips">${more}</div>` : ""}
@@ -258,6 +280,7 @@ class QuickFilters {
   }
   open() {
     if (this.result?.source === "server") this.result = null; // each opening asks the server again (its cache keeps that cheap)
+    this.attempts.clear(); this.exhausted.clear(); this.retryQueue = []; // a new opening: failed columns are asked again
     this.ensureCounts();
     document.querySelector("#overlay-root").innerHTML = `<div class="popover toolbar-menu-popover quick-filter-panel" role="dialog" aria-label="Quick filters">${this.html()}</div>`;
     this.place(this.panel());
@@ -326,9 +349,9 @@ class QuickFilters {
       case "qf-clear-all": m.clearAllFilters(); return this.changed("");
       case "qf-clear": return this.changed(FilterValues.setSelection(m, key, []));
       case "qf-show": { m.setQuickShow(value || "all"); const note = m.takeQuickNotice?.(); this.changed(""); if (note) this.view.toast(note); return; }
-      case "qf-retry": this.failed = false; this.result = null; this.ensureCounts(); this.refresh(); return;
+      case "qf-retry": this.failed = false; this.result = null; this.attempts.clear(); this.exhausted.clear(); this.retryQueue = []; this.ensureCounts(); this.refresh(); return;
       // One column asked again (by hand: not counted against the automatic retry). Never while it is already being asked.
-      case "qf-retry-col": { if (!this.result?.facets?.[key]?.failed || this.pending.has(key)) return; delete this.result.facets[key]; this.refresh(); this.schedule(); return; }
+      case "qf-retry-col": { if (!this.result?.facets?.[key]?.failed || this.pending.has(key)) return; delete this.result.facets[key]; this.exhausted.delete(key); this.attempts.delete(key); this.refresh(); this.schedule(); return; }
       case "qf-columns": this.columnsOpen = !this.columnsOpen; this.refresh(); return;
       case "qf-step": { const strip = this.panel()?.querySelector(".quick-cols"); if (strip) strip.scrollBy({ left: Number(target.dataset.dir || 1) * Math.max(160, strip.clientWidth - 80), behavior: "smooth" }); return; }
       case "qf-column-toggle": this.setHidden(key, !target.checked); this.refresh(); return;

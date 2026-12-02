@@ -86,7 +86,8 @@ describe("Quick filter counts: failures stay with their columns", () => {
     qf.panel = () => stripOf([keys[0]]);
     await qf.fetch(); // timeout: asked again once automatically
     assert.equal(qf.result.facets[keys[0]], undefined, "cleared for one automatic retry");
-    assert.deepEqual(plain(qf.wanted()), [keys[0]]);
+    assert.deepEqual(plain(qf.retryQueue), [keys[0]], "queued for its one retry, alone");
+    assert.deepEqual(plain(qf.wanted()), [], "never re-batched while queued");
     await qf.fetch(); // fails again: now marked, not asked again
     assert.equal(qf.result.facets[keys[0]].reason, "timeout"); assert.equal(qf.result.facets[keys[0]].failed, true);
     assert.deepEqual(plain(qf.wanted()), []); await qf.fetch(); assert.equal(tries[keys[0]], 2, "bounded: 1 automatic retry");
@@ -113,6 +114,28 @@ describe("Quick filter counts: failures stay with their columns", () => {
     assert.equal(qf.result.facets[keys[3]].reason, "network"); assert.equal(tries[keys[3]], 2);
     // No call ever carried an empty key or the same key twice.
     for (const c of calls) { assert.ok(c.every(Boolean)); assert.equal(new Set(c).size, c.length); }
+  });
+
+  test("live-path regression: one key always 503 in a batch → at most 2 requests contain it; companions and the total still load", async () => {
+    const bad = "state";
+    const { window, qf, keys, calls, m } = await panel((ks) => { if (ks.includes(bad)) fail(window, "SERVICE_UNAVAILABLE"); return ok(ks, 24); });
+    qf.panel = () => stripOf(keys);
+    // Run the panel's own scheduling to rest (bounded), with a signature change part-way (the board still arriving).
+    for (let i = 0; i < 30; i += 1) {
+      if (i === 2) { m.board.records = [{ id: "r1", serial: "a" }]; qf.ensureCounts(); }
+      const before = calls.length; await qf.fetch(); if (calls.length === before && !qf.retryQueue.length && !qf.wanted().length) break;
+    }
+    const withBad = calls.filter((c) => c.includes(bad)).length;
+    assert.ok(withBad <= 2, `requests containing the failing key: ${withBad} (${JSON.stringify(calls)})`);
+    assert.equal(qf.result.facets[bad].failed, true);
+    for (const k of keys.filter((k) => k !== bad)) assert.equal(qf.result.facets[k]?.failed, undefined, `${k} has its counts`), assert.ok(qf.result.facets[k]?.values, k);
+    assert.equal(qf.result.total, 24, "the total came from other columns"); assert.equal(qf.failed, false);
+    assert.doesNotMatch(qf.headHtml(), /data-action="qf-retry"/);
+    // Scrolling / redraws never re-send it; only Try again does (once).
+    for (let i = 0; i < 3; i += 1) await qf.fetch();
+    assert.equal(calls.filter((c) => c.includes(bad)).length, withBad);
+    qf.onAction("qf-retry-col", { dataset: { key: bad } }); await qf.fetch();
+    assert.equal(calls.filter((c) => c.includes(bad)).length, withBad + 1);
   });
 
   test("the panel-level note only when the total failed; a later success clears it; counts are never made from loaded rows", async () => {
