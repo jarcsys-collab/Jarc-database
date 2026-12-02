@@ -336,16 +336,18 @@ describe("Account Management (ACCOUNT_MANAGEMENT=enforced, with ACCESS_POLICY=de
     assert.equal((await members()).length, 1, "assigned (previous test)");
     const audits = async () => (await app.db.collection("accountAudit").find({ targetUserId: new ObjectId(viewer.id) }).toArray()).length;
     const before = await audits();
-    const failCounter = () => app.fake.failNext({ collection: "counters", op: "updateOne", error: Object.assign(new Error("simulated counter write failure"), { name: "MongoServerError" }) });
-    failCounter();
-    assert.equal((await as(P.root, "DELETE", `/accounts/${viewer.id}/workspaces/${ws1.id}`)).status, 500);
+    // skip: the removal itself bumps liveAccessEpoch first (its own entry); the ACCOUNT epoch write after it is the one that fails.
+    const failCounter = (skip = 0) => app.fake.failNext({ collection: "counters", op: "updateOne", skip, error: Object.assign(new Error("simulated counter write failure"), { name: "MongoServerError" }) });
+    failCounter(1);
+    { const r = await as(P.root, "DELETE", `/accounts/${viewer.id}/workspaces/${ws1.id}`); assert.equal(r.status, 500, JSON.stringify(r.body)); }
     assert.equal((await members()).length, 1, "removal rolled back with the failed epoch write (no committed change behind the 500)");
     assert.equal(await audits(), before, "no audit entry either");
-    failCounter();
-    assert.equal((await as(P.root, "PUT", `/accounts/${viewer.id}/workspaces/${ws1.id}`, { role: "MEMBER" })).status, 500);
-    assert.equal((await members())[0].role, "VIEWER", "role change rolled back too");
     ok(await as(P.root, "DELETE", `/accounts/${viewer.id}/workspaces/${ws1.id}`), "succeeds once the counter is writable");
     assert.equal((await members()).length, 0);
+    assert.equal(await audits(), before + 1);
+    failCounter();
+    { const r = await as(P.root, "PUT", `/accounts/${viewer.id}/workspaces/${ws1.id}`, { role: "VIEWER" }); assert.equal(r.status, 500, JSON.stringify(r.body)); }
+    assert.equal((await members()).length, 0, "assignment rolled back too");
     assert.equal(await audits(), before + 1);
     ok(await as(P.root, "PUT", `/accounts/${viewer.id}/workspaces/${ws1.id}`, { role: "VIEWER" }), "re-assign");
     assert.equal(await audits(), before + 2);
