@@ -191,12 +191,16 @@ function resourceRoutes({ services, access, features = { personalViews: true, co
     return oneAtATime(countRunning, req, res, async () => send(res, 200, await services.records.count(board._id, req.query, { ...reading(req), restricted: await restrictedFor(ctxOf(req), board) })));
   });
   // Quick filter values with counts (T2, domain/record-facets.js). Access first (404 / 403 as for the list), then the limiter, then
-  // the cache, whose key includes the reader's permission scope: role here + the Connect / Mirror columns restricted for them.
+  // the cache, whose key includes the reader's permission scope: role here + the Connect / Mirror columns restricted for them +
+  // (MO1, only while JARC_MEMBERS_ONLY_WORKSPACE_IDS lists something) the members-only workspaces hidden from them, so an answer
+  // computed for a member is never served to a non-member. With nothing listed the set is empty (no read) and the scope is
+  // exactly bcffd41's.
   router.get("/boards/:boardId/records/facets", async (req, res) => {
     const { board, role } = await access.board(req.actor, boardId(req), "VIEWER");
     if (!facetLimiter(readerKey(req))) return tooMany(res);
     const restricted = await restrictedFor(ctxOf(req), board);
-    const scope = `${role || ""}|${[...restricted].sort().join(",")}`;
+    const hidden = await access.hiddenWorkspaceIds(req.actor);
+    const scope = `${role || ""}|${[...restricted].sort().join(",")}${hidden.size ? `|mo:${[...hidden].sort().join(",")}` : ""}`;
     return oneAtATime(facetRunning, req, res, async () => send(res, 200, await services.records.facets(board._id, req.query, { ...reading(req), restricted, scope })));
   });
   router.post("/boards/:boardId/records", async (req, res) => {

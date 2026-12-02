@@ -167,6 +167,9 @@ describe("release preflight: the commit check ignores comments and strings; comm
     const lines = [];
     const at = (commit, extra = {}) => { lines.length = 0; return run(["--commit", commit, "--listed=yes"], { git, log: (l) => lines.push(l), ...extra }); };
     for (const c of ["00bbdbd", "baa55ba", "2308096", "f69fdbc"]) { assert.equal(at(c), 1, c); assert.match(lines.join(" "), /DENIED_COMMIT/, c); }
+    // MO1 rebased onto bcffd41 (T1-T3): the intermediate commits, including the cherry-picked 8bbffa8 (020fef9) without the facets
+    // cache scope, are denied too.
+    for (const c of ["6aac437", "92802c3", "020fef9"]) { assert.equal(at(c), 1, c); assert.match(lines.join(" "), /DENIED_COMMIT/, c); }
     assert.equal(at("HEAD"), 1, "decision C: listed and boundaryCommit unrecorded");
     assert.match(lines.join(" "), /BOUNDARY_NOT_RECORDED/, "the new head is not denied, only unrecorded");
     const full = (c) => git(["rev-parse", c]).trim();
