@@ -31,7 +31,8 @@ class QuickFilters {
     //              another key of that batch keeps failing)
     //   exhausted  key → reason: failed for good this opening (validation, or a second failure); never asked again automatically
     // So a key that keeps failing is in at most 2 requests per opening, unless the person chooses Try again.
-    this.pending = new Set(); this.failed = false; this.attempts = new Map(); this.retryQueue = []; this.exhausted = new Map(); this.token = 0; this.timer = null; this.columnsOpen = false;
+    // pending: key → the request (token) asking for it; a request only releases the keys it still owns.
+    this.pending = new Map(); this.failed = false; this.attempts = new Map(); this.retryQueue = []; this.exhausted = new Map(); this.token = 0; this.timer = null; this.columnsOpen = false;
     if (typeof window !== "undefined") { const again = () => { if (this.isOpen()) this.refresh(); }; window.addEventListener("jarc-board-status", again); window.addEventListener("jarc-server-view", again); }
   }
   get model() { return this.c.model; }
@@ -108,7 +109,7 @@ class QuickFilters {
       if (!ask.length) { if (this.result.total === null && this.exhausted.size) { this.failed = true; this.refresh(); } return; }
     }
     const token = ++this.token, sig = this.result.sig, q = this.model.serverQuery();
-    ask.forEach((k) => this.pending.add(k)); this.refresh();
+    ask.forEach((k) => this.pending.set(k, token)); this.refresh();
     try {
       const r = await this.model.storage.adapter.facets(this.model.board.id, { keys: ask, filter: q.filter, also: q.also, q: q.q, archived: q.archived, limit: QuickFilters.ASK });
       if (!this.result || this.result.sig !== sig) return; // the conditions changed meanwhile: this answer is for other conditions
@@ -118,7 +119,9 @@ class QuickFilters {
       const reason = QuickFilters.failureReason(error), again = [];
       for (const k of ask) {
         const n = (this.attempts.get(k) || 0) + 1; this.attempts.set(k, n);
-        if (QuickFilters.AUTO_RETRY.has(reason) && n === 1) again.push(k); else this.exhausted.set(k, reason);
+        // Transient kinds, and a 400 on a batch (one column may be gone, e.g. deleted meanwhile): each key asked once more ALONE, so the
+        // healthy ones get their counts. A 400 on a key asked alone is final.
+        if ((QuickFilters.AUTO_RETRY.has(reason) || (reason === "validation" && ask.length > 1)) && n === 1) again.push(k); else this.exhausted.set(k, reason);
       }
       if (!this.result || this.result.sig !== sig) { this.retryQueue.push(...again); return; }
       if (error?.details?.reason === "restricted-filter") this.model.noteRefusedFilter?.(this.model.board.id, error.details.field);
@@ -126,7 +129,7 @@ class QuickFilters {
       for (const k of ask) if (this.exhausted.has(k)) this.result.facets[k] = { values: [], more: false, failed: true, reason }; else delete this.result.facets[k];
       this.retryQueue.push(...again.filter((k) => !this.retryQueue.includes(k)));
       if (this.result.total === null && !this.retryQueue.length && !this.wanted().length) this.failed = true;
-    } finally { ask.forEach((k) => this.pending.delete(k)); }
+    } finally { ask.forEach((k) => { if (this.pending.get(k) === token) this.pending.delete(k); }); }
     // Scheduling continues after a failure: queued retries and the other columns in view (never failed or pending ones).
     if (this.isOpen()) { this.refresh(); if (token === this.token && (this.retryQueue.length || this.wanted().length)) this.schedule(); }
   }

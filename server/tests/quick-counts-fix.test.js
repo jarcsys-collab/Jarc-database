@@ -62,17 +62,24 @@ describe("Quick filter counts: what is asked", () => {
 });
 
 describe("Quick filter counts: failures stay with their columns", () => {
-  test("one failing batch: only its columns are failed (reason kept), others keep their counts, scheduling continues", async () => {
-    let n = 0;
-    const { window, qf, keys, scheduled } = await panel((ks) => { n += 1; if (n === 2) fail(window, "VALIDATION_ERROR"); return ok(ks); });
+  test("a 400 on a batch (one column gone meanwhile): each key asked once alone; only the bad one fails; others keep counts; scheduling continues", async () => {
+    let gone = null;
+    const { window, qf, keys, scheduled, calls } = await panel((ks) => { if (gone && ks.includes(gone)) fail(window, "VALIDATION_ERROR"); return ok(ks); });
+    gone = keys[2];
     qf.panel = () => stripOf([keys[0]]); await qf.fetch(); // first batch: one column
-    qf.panel = () => stripOf([keys[1], keys[2]]); await qf.fetch(); // second batch fails (validation)
+    qf.panel = () => stripOf([keys[1], keys[2]]); await qf.fetch(); // second batch: 400 because of keys[2]
+    assert.deepEqual(plain(qf.retryQueue), [keys[1], keys[2]], "each asked again alone, not marked failed");
+    await qf.fetch(); await qf.fetch(); // keys[1] alone → counts; keys[2] alone → 400 again: final
     qf.panel = () => stripOf(keys); const before = scheduled();
     assert.equal(qf.result.facets[keys[0]].failed, undefined, "kept");
-    for (const k of [keys[1], keys[2]]) assert.deepEqual(plain(qf.result.facets[k]), { values: [], more: false, failed: true, reason: "validation" });
+    assert.equal(qf.result.facets[keys[1]].failed, undefined, "the healthy companion has its counts");
+    assert.deepEqual(plain(qf.result.facets[keys[2]]), { values: [], more: false, failed: true, reason: "validation" });
+    assert.equal(calls.filter((c) => c.includes(keys[2])).length, 2, "at most 2 requests with the bad key");
+    assert.deepEqual(plain(calls.slice(-2)), [[keys[1]], [keys[2]]]);
+    for (const k of [keys[2]]) assert.deepEqual(plain(qf.result.facets[k]), { values: [], more: false, failed: true, reason: "validation" });
     assert.equal(qf.result.total, 5); assert.equal(qf.failed, false, "the total loaded: no panel-level failure");
     assert.doesNotMatch(qf.headHtml(), /Counts didn&#39;t load|Counts didn't load/);
-    const html = qf.columnHtml(qf.columns().find((c) => c.key === keys[1]), true);
+    const html = qf.columnHtml(qf.columns().find((c) => c.key === keys[2]), true);
     assert.match(html, /Couldn't load · <button type="button" class="link-button" data-action="qf-retry-col" data-key="[^"]+">Try again<\/button>/);
     // The rest of the columns are still asked for (scheduling didn't stop), never the failed ones.
     assert.deepEqual(plain(qf.wanted()), keys.slice(3));
@@ -95,7 +102,7 @@ describe("Quick filter counts: failures stay with their columns", () => {
     assert.equal(qf.failed, true); assert.match(qf.headHtml(), /data-action="qf-retry"/);
     // Manual Try again for that column: asked once more; not while it's already being asked.
     mode = null;
-    qf.pending.add(keys[0]); qf.onAction("qf-retry-col", { dataset: { key: keys[0] } }); assert.equal(qf.result.facets[keys[0]].failed, true, "in flight: no duplicate");
+    qf.pending.set(keys[0], -1); qf.onAction("qf-retry-col", { dataset: { key: keys[0] } }); assert.equal(qf.result.facets[keys[0]].failed, true, "in flight: no duplicate");
     qf.pending.delete(keys[0]); qf.onAction("qf-retry-col", { dataset: { key: keys[0] } });
     assert.deepEqual(plain(qf.wanted()), [keys[0]]);
     await qf.fetch();
@@ -114,6 +121,23 @@ describe("Quick filter counts: failures stay with their columns", () => {
     assert.equal(qf.result.facets[keys[3]].reason, "network"); assert.equal(tries[keys[3]], 2);
     // No call ever carried an empty key or the same key twice.
     for (const c of calls) { assert.ok(c.every(Boolean)); assert.equal(new Set(c).size, c.length); }
+  });
+
+  test("an older request finishing after a signature change never releases a newer request's keys (no duplicate in flight)", async () => {
+    const gates = [];
+    const { qf, keys, calls, m } = await panel(() => new Promise((resolve) => gates.push(resolve)));
+    qf.panel = () => stripOf([keys[0]]);
+    const first = qf.fetch(); await Promise.resolve();
+    assert.ok(qf.pending.has(keys[0]));
+    m.board.records = [{ id: "r1", serial: "a" }]; qf.ensureCounts(); // the conditions changed: pending cleared, keys asked again
+    const second = qf.fetch(); await Promise.resolve();
+    assert.equal(calls.length, 2);
+    gates[0](ok([keys[0]])); await first; // the OLD request ends
+    assert.ok(qf.pending.has(keys[0]), "still owned by the newer request");
+    assert.deepEqual(plain(qf.wanted()), [], "not asked a third time while in flight");
+    gates[1](ok([keys[0]])); await second;
+    assert.equal(qf.pending.has(keys[0]), false);
+    assert.equal(calls.length, 2);
   });
 
   test("live-path regression: one key always 503 in a batch → at most 2 requests contain it; companions and the total still load", async () => {

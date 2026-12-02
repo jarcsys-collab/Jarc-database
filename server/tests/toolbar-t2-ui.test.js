@@ -75,7 +75,7 @@ describe("T2 Quick filters panel (real app, headless browser)", { timeout: 30000
       await b.evaluate(`document.documentElement.dataset.theme = ${JSON.stringify(theme)}`); await sleep(120);
       await usable('.board-tools [data-menu="filter"]', "!!document.querySelector('.quick-filter-panel .quick-col')", `${theme}: Filter opens the panel; Escape closes it`);
       await openPanel(`${theme}: Filter`);
-      const geo = await b.evaluate("(() => { const p = document.querySelector('.quick-filter-panel').getBoundingClientRect(), a = document.querySelector('.board-tools [data-menu=filter]').getBoundingClientRect(), cols = [...document.querySelectorAll('.quick-filter-panel .quick-col')].map((c) => c.getBoundingClientRect()); return { below: p.top >= a.bottom - 1 && p.top - a.bottom < 16, inside: p.left >= 0 && p.right <= innerWidth && p.bottom <= innerHeight, oneRow: new Set(cols.map((c) => Math.round(c.top))).size === 1, leftToRight: cols.every((c, i) => !i || c.left > cols[i - 1].left) }; })()");
+      const geo = await b.evaluate("(() => { const p = document.querySelector('.quick-filter-panel').getBoundingClientRect(), a = document.querySelector('.board-tools [data-menu=filter]').getBoundingClientRect(), cols = [...document.querySelectorAll('.quick-filter-panel .quick-col')].map((c) => c.getBoundingClientRect()); return { below: (p.top >= a.bottom - 1 && p.top - a.bottom < 16) || p.bottom >= innerHeight - 13, inside: p.left >= 11.5 && p.right <= innerWidth - 11.5 && p.top >= 0 && p.bottom <= innerHeight && p.width <= Math.min(860, innerWidth - 24) + 1, oneRow: new Set(cols.map((c) => Math.round(c.top))).size === 1, leftToRight: cols.every((c, i) => !i || c.left > cols[i - 1].left) }; })()");
       assert.deepEqual(geo, { below: true, inside: true, oneRow: true, leftToRight: true }, `${theme}: placement`);
       const c = await b.evaluate("(() => { const s = getComputedStyle(document.querySelector('.quick-filter-panel')); return { bg: s.backgroundColor, fg: s.color }; })()");
       const lum = (rgb) => { const [r, g, bl] = rgb.match(/[\d.]+/g).map(Number); return 0.2126 * r + 0.7152 * g + 0.0722 * bl; };
@@ -88,7 +88,7 @@ describe("T2 Quick filters panel (real app, headless browser)", { timeout: 30000
     await openPanel("Filter");
     // Values by type: labels with their colours, people with Me first, Checked / Unchecked, periods, Blank; counts.
     assert.equal(await b.evaluate("document.querySelector('.quick-col[data-key=owner] [data-action=qf-value]').dataset.value"), "@me", "Me first");
-    assert.equal(await b.evaluate(`!!document.querySelector(${JSON.stringify(value("state", "Done"))} + ' .pill')`), true, "a coloured label");
+    assert.equal(await b.evaluate(`!!document.querySelector(${JSON.stringify(value("state", "Done"))} + ' .quick-dot[data-tone]')`), true, "a coloured dot");
     assert.deepEqual(await Promise.all([count("state", "Done"), count("state", "Open"), count("owner", "@me"), count("owner", `user:${ana}`), count("owner", ""), count("ok", "true"), count("ok", "false"), count("due", "today"), count("due", ""), count("notes", "south yard"), count("notes", "")]), ["3", "3", "3", "3", "1", "2", "4", "2", "4", "3", "1"]);
     await realKey(b, "Escape");
   });
@@ -155,7 +155,7 @@ describe("T2 Quick filters panel (real app, headless browser)", { timeout: 30000
     await b.evaluate("document.querySelector('.filter-chips [data-action=clear-all-filters]')?.click()"); await waitRows(6, "cleared");
   });
 
-  test("a 390 px phone, light and dark: a bottom sheet; values reachable by tap; no sideways scroll", async () => {
+  test("a 390 px phone, light and dark: full width minus 12 px margins, inside the viewport; values reachable by tap; no sideways scroll", async () => {
     await openBoard("T2 board", 6, 390, 760);
     for (const theme of ["light", "dark"]) {
       await b.evaluate(`document.documentElement.dataset.theme = ${JSON.stringify(theme)}`); await sleep(120);
@@ -163,7 +163,7 @@ describe("T2 Quick filters panel (real app, headless browser)", { timeout: 30000
       await press('.board-tools [data-menu="filter"]', `${theme}: Filter`, { touch: true });
       assert.ok(await b.waitFor("!!document.querySelector('.quick-filter-panel .quick-col')", 3000));
       const sheet = await b.evaluate("(() => { const r = document.querySelector('.quick-filter-panel').getBoundingClientRect(); return { left: Math.round(r.left), right: Math.round(r.right), bottom: Math.round(r.bottom), top: r.top >= 0, w: innerWidth, h: innerHeight }; })()");
-      assert.equal(sheet.left, 0); assert.equal(sheet.right, sheet.w); assert.ok(Math.abs(sheet.bottom - sheet.h) <= 1, JSON.stringify(sheet)); assert.equal(sheet.top, true);
+      assert.equal(sheet.left, 12, JSON.stringify(sheet)); assert.equal(sheet.right, sheet.w - 12, JSON.stringify(sheet)); assert.ok(sheet.bottom <= sheet.h, JSON.stringify(sheet)); assert.equal(sheet.top, true);
       assert.equal(await b.evaluate("document.documentElement.scrollWidth - document.documentElement.clientWidth"), 0, `${theme}: no sideways scroll`);
       await press(value("state", "Done"), `${theme}: Done`, { touch: true });
       await waitRows(3, `${theme}: Done`);
@@ -207,7 +207,7 @@ describe("T2 Quick filters panel (real app, headless browser)", { timeout: 30000
       assert.ok(urls.length && urls.every((u) => new URL(u, base).searchParams.get("limit") === "21"), `limit=21: ${urls.join(" ")}`);
       const t = await b.evaluate("(() => { const el = document.querySelector('.quick-col[data-key=serial] .quick-value.is-truncated'); return { disabled: el.disabled, count: el.querySelector('.quick-count').textContent, label: el.querySelector('.quick-value-label').textContent, title: el.title }; })()");
       assert.equal(t.disabled, true); assert.equal(t.count, "5"); assert.match(t.label, /^Long note q+… \(long text\)$/); assert.ok(t.label.length < 140, "shortened"); assert.match(t.title, /too long to choose here/);
-      assert.match(await b.evaluate("document.querySelector('.quick-col[data-key=state]').textContent"), /Counts for this column didn't load/);
+      assert.match(await b.evaluate("document.querySelector('.quick-col[data-key=state]').textContent"), /Couldn't load · Try again/);
       assert.equal(await count("state", "Done"), "", "no count shown for a failed column");
       assert.ok(Number((await count("serial", "L1")) || "0") >= 0, "the other column keeps its counts");
       await realKey(b, "Escape");
