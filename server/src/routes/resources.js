@@ -154,7 +154,9 @@ function resourceRoutes({ services, access, features = { personalViews: true, co
     noQuery(req);
     await related.checkColumns(ctxOf(req), columnsIn(req.body), board.columns, { allowNew: features.connectBoards });
     if (isObject(req.body) && req.body.archived !== undefined && !Access.atLeast(role, "WORKSPACE_ADMIN")) throw forbidden("Only workspace admins can archive or restore boards.");
-    send(res, 200, { board: await boardOut(req, await services.boards.update(board._id, req.body, req.actor, { canEditShared: Access.atLeast(role, "MEMBER"), allowPersonal: features.personalViews })) });
+    // canRemoveOptions: removing options through the full column list is for workspace admins, as on PUT …/options. Checked by
+    // board-service after its version check, against the exact stored board the write replaces (no race with a concurrent change).
+    send(res, 200, { board: await boardOut(req, await services.boards.update(board._id, req.body, req.actor, { canEditShared: Access.atLeast(role, "MEMBER"), allowPersonal: features.personalViews, canRemoveOptions: Access.atLeast(role, "WORKSPACE_ADMIN") })) });
   });
   router.delete("/boards/:boardId", async (req, res) => {
     const { board } = await access.board(req.actor, boardId(req), "WORKSPACE_ADMIN");
