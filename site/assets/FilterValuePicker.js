@@ -168,7 +168,8 @@ class FilterValuePicker {
   updateHint() {
     let hint = this.root.querySelector(".fvp-removal");
     if (!hint) { hint = document.createElement("p"); hint.className = "fvp-removal"; this.root.append(hint); }
-    const none = !this.values.length && !this.text().trim();
+    // Anything typed, even only spaces, hides it: spaces get their own reason on Apply, never both messages at once.
+    const none = !this.values.length && !this.text();
     hint.hidden = !none; hint.textContent = none ? "No value chosen: this condition will be removed when you apply." : "";
   }
   // A refused typed value (Apply): shown on the row until the text changes.

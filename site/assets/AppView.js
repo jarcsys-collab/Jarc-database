@@ -347,7 +347,10 @@ class AppView {
       // A date: one date control, for "is" and a saved "is not" alike (checked as a date on Apply). A saved list of several dates
       // or "(empty)" keeps every value as a chip (FilterValuePicker, "date": typed dates checked) instead of showing only the first.
       const oneDate=!["in","notIn"].includes(r.cmp)||!v.length||(v.length===1&&v[0]!=="");
-      if(type==="date"&&["in","notIn","before","after","onOrAfter"].includes(r.cmp)&&oneDate)return `<input name="value" type="date" value="${this.attr(v[0]??"")}" aria-label="Date">`;
+      // "is" / "is not" with no date: said on the row (Apply leaves it out), as the value lists say it (AppController.onInput keeps
+      // it in step while a date is typed or cleared).
+      const dateHint=["in","notIn"].includes(r.cmp)?`<p class="fvp-removal date-removal"${v[0]?" hidden":""}>No value chosen: this condition will be removed when you apply.</p>`:"";
+      if(type==="date"&&["in","notIn","before","after","onOrAfter"].includes(r.cmp)&&oneDate)return `<input name="value" type="date" value="${this.attr(v[0]??"")}" aria-label="Date">${dateHint}`;
       if(["equalsText","notEqualsText","startsWith","endsWith"].includes(r.cmp))return `<input name="value" type="text" maxlength="500" value="${this.attr(v[0]??"")}" aria-label="Text">`;
       // "contains" / "doesn't contain": typed text on one line (a saved condition with several texts keeps them as chips).
       if(["contains","notContains"].includes(r.cmp)&&v.length<=1)return `<input name="value" type="text" maxlength="500" value="${this.attr(v[0]??"")}" aria-label="Text">`;

@@ -310,9 +310,35 @@ describe("Advanced filters value picker (real app, headless browser)", { timeout
     await press("form.view-filter-panel button[type=submit]", "Apply");
     assert.ok(await b.evaluate("!!document.querySelector('form.view-filter-panel')"), "blocked");
     assert.equal(await b.evaluate(`document.querySelector(${JSON.stringify(row)} + ' .fvp-error-text')?.textContent`), "Only spaces typed: clear the box or enter a value.");
+    assert.equal(await b.evaluate(`!!document.querySelector(${JSON.stringify(row)} + ' .fvp-removal:not([hidden])')`), false, "only the error, not also the removal hint");
     assert.deepEqual(await stored(row), [], "no value made of spaces");
     assert.equal(await b.evaluate("JSON.stringify(window.__m.viewFilter ?? null)"), was, "nothing applied");
     await press("form.view-filter-panel .view-filter-footer [data-action=close-overlay]", "Cancel");
+  });
+
+  test("an empty date \"is\" / \"is not\" says it will be removed, and Apply leaves it out", async () => {
+    await openBoard();
+    await openAdvanced();
+    await press("form.view-filter-panel [data-action=view-filter-add][data-path=r]", "New filter");
+    await press("form.view-filter-panel [data-action=view-filter-add][data-path=r]", "Another filter");
+    const r0 = rowSel(0), r1 = rowSel(1);
+    await setSelect(r0, "key", "due"); await sleep(150); await setSelect(r0, "cmp", "in"); await sleep(150);
+    const hintShown = (sel) => b.evaluate(`(() => { const h = document.querySelector(${JSON.stringify(sel)} + ' .date-removal'); return !!h && !h.hidden && h.getBoundingClientRect().height > 0 ? h.textContent : null; })()`);
+    assert.equal(await hintShown(r0), "No value chosen: this condition will be removed when you apply.", "visible before Apply");
+    // Typing a date hides it; clearing it shows it again.
+    await b.evaluate(`(() => { const i = document.querySelector(${JSON.stringify(r0)} + ' input[name=value]'); i.value = '2026-01-15'; i.dispatchEvent(new Event('input', { bubbles: true })); })()`);
+    assert.equal(await hintShown(r0), null, "a date chosen: no hint");
+    await b.evaluate(`(() => { const i = document.querySelector(${JSON.stringify(r0)} + ' input[name=value]'); i.value = ''; i.dispatchEvent(new Event('input', { bubbles: true })); })()`);
+    assert.ok(await hintShown(r0), "cleared: the hint is back");
+    // A second condition that is applied, so the result is visible.
+    await focusSearch(r1); await type("Unit 001"); await realKey(b, "Escape");
+    await b.evaluate("window.__m = document.querySelector('.fvp').fvp.model");
+    await press("form.view-filter-panel button[type=submit]", "Apply");
+    assert.ok(await b.waitFor("!document.querySelector('form.view-filter-panel')", 3000), "applied");
+    assert.deepEqual(JSON.parse(await b.evaluate("JSON.stringify(window.__m.viewFilter)")), { op: "and", rules: [{ key: "serial", cmp: "in", values: ["Unit 001"] }] }, "the empty date condition is absent");
+    await openAdvanced();
+    await press("form.view-filter-panel [data-action=view-filter-clear]", "Clear all");
+    await press("form.view-filter-panel button[type=submit]", "Apply");
   });
 
   test("a refused request (no access, limits, offline): an error and no values; Try again asks again", async () => {

@@ -1092,6 +1092,8 @@ class AppController {
   }
 
   onInput(event) {
+    // Advanced filters: a date "is" / "is not" says on its row when no date is chosen (it is then left out on Apply).
+    if (event.target.matches?.('.view-filter-rule input[type="date"][name="value"]')) { const hint = event.target.parentElement?.querySelector(".date-removal"); if (hint) hint.hidden = Boolean(event.target.value); }
     if (this.appearance?.onInput(event.target)) return;
     if (event.target.closest?.(".form-wizard")) { this.forms?.onInput?.(event.target); return; }
     if (event.target.dataset?.action === "comment-input") { this.comments?.onInput(event.target); return; }
