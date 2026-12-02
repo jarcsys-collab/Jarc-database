@@ -28,7 +28,7 @@ const PROBE = `(() => {
   window.EventSource = class extends ES { constructor(u, o) { super(u, o); window.__sources.push(this); this.addEventListener("resync", (e) => { let r = null; try { r = JSON.parse(e.data).reason; } catch {} window.__resyncs.push(r); }); } };
   const f = window.fetch.bind(window);
   window.fetch = async (u, i) => { const s = String(u && u.url || u), m = (i && i.method) || "GET";
-    if (m === "GET" && /\\/boards\\/[0-9a-f]{24}\\/records(\\?|$)/.test(s)) { window.__listFetches += 1; window.__listLog.push([Math.round(performance.now()), s.split("/records")[1] || "", window.__resyncs.length]); }
+    if (m === "GET" && /\\/boards\\/[0-9a-f]{24}\\/records(\\?|$)/.test(s)) { window.__listFetches += 1; window.__listLog.push([Math.round(performance.now()), (s.match(/boards\\/([0-9a-f]{24})/) || [])[1]?.slice(-6), window.__resyncs.length, (new Error().stack || "").split("\\n").slice(2, 10).map((l) => l.trim().replace(/^at /, "").replace(/\\(?https?:[^)]*\\/assets\\/([A-Za-z]+)\\.js[^:)]*:(\\d+):\\d+\\)?/, "$1:$2")).join(" < ")]); }
     if (m === "PATCH" && /\\/records\\/[0-9a-f]{24}$/.test(s)) { window.__patches += 1; if (window.__delayPatchMs) await new Promise((r) => setTimeout(r, window.__delayPatchMs)); }
     return f(u, i); };
 })();`;
@@ -94,6 +94,12 @@ describe("D5: live-update cap fallback (resync) in the real app", { skip: BROWSE
     const upd = await api(ana, "PATCH", `/boards/${bulk.id}/records`, { items: bulkRows.map((r) => ({ id: r.id, expectedVersion: r.version, values: { notes: "bulk edit" } })) });
     assert.ok(upd.status < 300, `1,001 updates (${upd.status} ${JSON.stringify(upd.body).slice(0, 200)})`);
     for (const serial of ["NEW-1", "NEW-2"]) await api(ana, "POST", `/boards/${board.id}/records`, { values: { serial } });
+    // Force the second resync trigger deterministically: a board check that fails while offline (the app's own revalidation event)
+    // leaves needsResync set, so going live asks for a resync AGAIN right after the server's own one. Before the coalescing fix this
+    // fetched the board twice, ~300 ms apart (the intermittent double fetch seen on df26a92).
+    const attemptsBefore = await ben.evaluate("window.__listLog.length");
+    await ben.evaluate(`window.dispatchEvent(new CustomEvent("jarc-board-revalidate", { detail: { boardId: ${JSON.stringify(board.id)} } }))`);
+    assert.ok(await ben.waitFor(`window.__listLog.length > ${attemptsBefore}`, 3000), "the board check was attempted while offline (and failed)");
     const fetchesBefore = await ben.evaluate("window.__listFetches");
     await ben.send("Network.emulateNetworkConditions", { offline: false, latency: 0, downloadThroughput: -1, uploadThroughput: -1 });
     await ben.evaluate("window.dispatchEvent(new Event('online'))");
@@ -116,6 +122,12 @@ describe("D5: live-update cap fallback (resync) in the real app", { skip: BROWSE
     assert.equal(await rowsFor(ben, "NEW-2"), 1);
     assert.deepEqual(await rowStats(ben), { rows: 32, duplicated: 0 }, "30 + 2 rows rendered, none duplicated");
     assert.equal(await duplicateRowIds(ben), 0, "no duplicate rows rendered");
+    // Exactly ONE full fetch of Ben's board starts after the server's resync arrived, whatever the order of the races (the failed
+    // check's retry may land before the resync — it is then not counted — or after it, when it covers the resync and the
+    // later requests are skipped). Without the coalescing: two (the server resync + needsResync's).
+    const boardKey = board.id.slice(-6);
+    const afterResync = (await ben.evaluate("window.__listLog")).filter(([, b, resyncs]) => b === boardKey && resyncs >= 1);
+    assert.equal(afterResync.length, 1, `one full fetch of the open board after the resync (${JSON.stringify(afterResync.map(([t]) => t))})`);
     assert.ok(refetches >= 1, "the loaded board was refetched");
     } finally { await ben.send("Network.emulateNetworkConditions", { offline: false, latency: 0, downloadThroughput: -1, uploadThroughput: -1 }); await ben.evaluate("window.dispatchEvent(new Event('online'))").catch(() => {}); }
   });

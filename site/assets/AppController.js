@@ -307,16 +307,20 @@ class AppController {
       },
       onResync: () => this.resync(),
       onSessionEnded: () => { this.stopLive(); window.dispatchEvent(new CustomEvent("jarc-session-expired")); },
-      onState: (state) => { this.liveState = state; this.saveFeedback(); if (state === "live" && this.needsResync) { this.needsResync = false; this.resync(); } }
+      // connectAt: when this connection attempt began. A refresh asked for because something failed while disconnected (needsResync)
+      // needs data from no earlier than that moment, which the server's own resync fetch already provides (D5 coalescing).
+      onState: (state) => { if (state === "connecting" || state === "reconnecting") this.connectAt = performance.now(); this.liveState = state; this.saveFeedback(); if (state === "live" && this.needsResync) { this.needsResync = false; this.resync(this.connectAt); } }
     }).start();
     window.addEventListener("pagehide", () => this.stopLive(), { once: true });
   }
   stopLive() { this.live?.stop(); this.live = null; this.liveState = null; clearTimeout(this.remoteTimer); }
-  // Reload everything this tab shows (after a gap the server couldn't replay).
-  resync() {
+  // Reload everything this tab shows (after a gap the server couldn't replay). gapAt (performance.now() time): the data must be
+  // fresh from that moment on; processRemote skips a board (or the workspace list) whose full fetch already STARTED at or after it,
+  // so two resync requests for the same gap fetch once (live-auth D5). A request no fetch has covered yet is always fetched.
+  resync(gapAt = performance.now()) {
     this.model.attachmentBoards.clear(); this.ensureAttachments();
-    const events = [{ action: "workspace.updated", workspaceId: null }];
-    for (const w of this.model.workspaces) for (const b of w.boards) if (this.model.boardLoadState(b.id).state !== "none") events.push({ action: "board.updated", boardId: b.id, workspaceId: w.id });
+    const events = [{ action: "workspace.updated", workspaceId: null, gapAt }];
+    for (const w of this.model.workspaces) for (const b of w.boards) if (this.model.boardLoadState(b.id).state !== "none") events.push({ action: "board.updated", boardId: b.id, workspaceId: w.id, gapAt });
     this.remoteQueue.push(...events); this.processRemote(); this.scheduleFeed();
   }
   scheduleFeed() { clearTimeout(this.feedTimerSoon); this.feedTimerSoon = setTimeout(() => this.loadFeed(), Math.max(0, 1500 - (Date.now() - (this.feedAt || 0)))); }
@@ -343,12 +347,17 @@ class AppController {
     if (saving()) { clearTimeout(this.remoteTimer); this.remoteTimer = setTimeout(() => this.processRemote(), 300); return; }
     this.remoteBusy = true;
     // dataSaves: saves that change shared data (BoardModel.save) — a per-user save (selection, last view) never makes an answer stale.
-    const events = this.remoteQueue.splice(0), adapter = this.model.storage.adapter, seq = this.model.dataSaves;
+    // D5: resync refreshes already covered by a full fetch that started at or after their gap moment are dropped (never fetched twice).
+    const fullAt = (this.fullFetchAt ||= new Map()), keyOf = (e) => (e.action === "workspace.updated" ? "*workspaces" : e.action === "board.updated" && e.boardId ? String(e.boardId) : null);
+    const events = this.remoteQueue.splice(0).filter((e) => e.gapAt === undefined || !keyOf(e) || !((fullAt.get(keyOf(e)) ?? -Infinity) >= e.gapAt)), adapter = this.model.storage.adapter, seq = this.model.dataSaves;
+    if (!events.length) { this.remoteBusy = false; return; }
+    const startedAt = performance.now(); // recorded as covering only once this fetch has been applied (a failed or discarded one covers nothing)
     try {
       const plan = await adapter.fetchRemote(events);
       // A save started (and maybe even finished) while fetching: what was fetched may predate it. Fetch again.
       if (saving() || this.model.dataSaves !== seq) { this.remoteQueue.unshift(...events); return; }
       const { reconcile, summary } = adapter.commitRemote(plan);
+      for (const e of events) { const k = keyOf(e); if (k && !((fullAt.get(k) ?? -Infinity) > startedAt)) fullAt.set(k, startedAt); }
       const before = this.remoteSnapshot(summary);
       if (this.model.applyRemote(reconcile)) this.renderRemote(summary, before, events);
       const boardId = this.model.board?.id, reloaded = boardId && [...summary.boards].some((id) => String(id) === String(this.model.serverId?.(boardId) ?? boardId));
