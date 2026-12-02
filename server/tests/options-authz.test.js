@@ -192,3 +192,48 @@ describe("default deny: a caller that doesn't pass canRemoveOptions can't remove
     assert.deepEqual(ok.columns.find((c) => c.key === "state").options, ["Open"]);
   });
 });
+
+// MO1 (JARC_MEMBERS_ONLY_WORKSPACE_IDS): in a listed workspace shared access doesn't apply, so the option rule follows the REAL
+// membership role: a MEMBER can't remove options via PATCH, a WORKSPACE_ADMIN member can; outside the list (development_shared)
+// every signed-in employee is a workspace admin, as before.
+describe("members-only workspace (MO1): the real membership role decides option removal", () => {
+  const { FakeMongoClient } = require("./support/fake-mongo");
+  let issuer, fake, seed, app, P, listed, open;
+  const sessions = new Map();
+  const as = async (a, p, method, url, body) => {
+    const k = `${a.url}|${p.oid}`;
+    if (!sessions.has(k)) { const c = new SessionClient(a.url, a.entra.appOrigin); assert.equal((await c.signIn(p)).status, 201); sessions.set(k, c); }
+    return sessions.get(k).request(method, url, body);
+  };
+  const board = async (id) => (await as(app, P.owner, "GET", `/api/v1/boards/${id}`)).body.board;
+  const fresh = async (ws, name) => (await as(seed, P.owner, "POST", `/api/v1/workspaces/${ws.id}/boards`, { name, columns: [{ key: "serial", label: "Task", type: "text", required: true }, { key: "state", label: "State", type: "status", options: ["Open", "Doing", "Done"] }] })).body.board;
+  const removeDone = async (p, id) => { const b = await board(id); return as(app, p, "PATCH", `/api/v1/boards/${id}`, { expectedVersion: b.version, columns: b.columns.map((c) => (c.key === "state" ? { ...c, options: ["Open", "Doing"] } : c)) }); };
+  before(async () => {
+    issuer = await createTokenIssuer(); fake = new FakeMongoClient();
+    P = { owner: issuer.person("Owner Person", { admin: true }), admin: issuer.person("Listed Admin"), member: issuer.person("Listed Member"), outsider: issuer.person("No Membership") };
+    seed = await startEntraApp({ issuer, fake });
+    listed = (await as(seed, P.owner, "POST", "/api/v1/workspaces", { name: "Members only" })).body.workspace;
+    open = (await as(seed, P.owner, "POST", "/api/v1/workspaces", { name: "Shared" })).body.workspace;
+    const id = async (p) => (await as(seed, p, "GET", "/api/v1/me")).body.user.id;
+    for (const [p, role] of [[P.admin, "WORKSPACE_ADMIN"], [P.member, "MEMBER"]]) assert.equal((await as(seed, P.owner, "POST", `/api/v1/workspaces/${listed.id}/members`, { userId: await id(p), role })).status, 201);
+    app = await startEntraApp({ issuer, fake, accessPolicy: "development_shared", app: { membersOnly: { workspaceIds: [listed.id], tokenIssuance: "off" } } });
+  });
+  after(async () => { for (const a of [seed, app]) await a?.close(); });
+
+  test("listed workspace: MEMBER → 403 (nothing written); WORKSPACE_ADMIN member → 200; non-member → 404", async () => {
+    const b = await fresh(listed, "Listed board");
+    const was = await board(b.id);
+    const refused = await removeDone(P.member, b.id);
+    assert.equal(refused.status, 403, JSON.stringify(refused.body)); assert.equal(refused.body.error.message, "Only workspace admins can remove options.");
+    assert.deepEqual(await board(b.id), was, "nothing written");
+    assert.equal((await removeDone(P.outsider, b.id)).status, 404, "a non-member doesn't see the board at all");
+    const ok = await removeDone(P.admin, b.id);
+    assert.equal(ok.status, 200, JSON.stringify(ok.body));
+    assert.deepEqual((await board(b.id)).columns.find((c) => c.key === "state").options, ["Open", "Doing"]);
+  });
+
+  test("an unlisted workspace under development_shared: everyone is a workspace admin, removal allowed (unchanged)", async () => {
+    const b = await fresh(open, "Shared board");
+    assert.equal((await removeDone(P.outsider, b.id)).status, 200);
+  });
+});
