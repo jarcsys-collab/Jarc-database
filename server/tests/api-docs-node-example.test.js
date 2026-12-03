@@ -112,6 +112,28 @@ describe("Documentation: Node.js write example", () => {
     assert.deepEqual(timers.waits, [2000, 4000, 2000], "network error: backs off; otherwise Retry-After");
   });
 
+  test("create: IDEMPOTENCY_IN_PROGRESS is waited out past the 30-second lease with the SAME key; a key can be passed in to resume", async () => {
+    const timers = fakeTimers(), keys = [];
+    const answers = [...Array.from({ length: 16 }, () => () => response(409, { error: { code: "IDEMPOTENCY_IN_PROGRESS", message: "x" } }, { "retry-after": "2" })), () => response(201, { record: record({ version: 1 }) })];
+    const fetch = async (url, init) => { keys.push(init.headers["Idempotency-Key"]); return answers.shift()(); };
+    let made = 0;
+    const { createRecord } = load("js-write", names, { fetch, setTimeout: timers.setTimeout, require: () => ({ randomUUID: () => `fresh-${made++}` }) });
+    assert.equal((await createRecord(BOARD, { status: "Working on it" }, "saved-key-1")).id, RECORD);
+    assert.equal(made, 0, "a key passed in is used; no new one is made");
+    assert.equal(keys.length, 17); assert.ok(keys.every((k) => k === "saved-key-1"), "never a new key on IN_PROGRESS");
+    assert.equal(timers.waits.reduce((a, b) => a + b, 0), 32000, "waits beyond the 30-second lease");
+  });
+
+  test("the docs tell clients to keep the key on IN_PROGRESS and network errors", () => {
+    const source = fs.readFileSync(path.resolve(__dirname, "..", "..", "site", "assets", "ApiTokenDocs.js"), "utf8");
+    const sandbox = { window: {} };
+    vm.runInNewContext(source, sandbox);
+    const html = sandbox.window.ApiTokenDocs.html((v) => String(v ?? ""), BASE);
+    assert.match(html, /Retry the same request with the same <code>Idempotency-Key<\/code> after <code>Retry-After<\/code> seconds; do not use a new key\./);
+    assert.match(html, /Never switch keys on <code>409 IDEMPOTENCY_IN_PROGRESS<\/code> or on a network error or timeout\./);
+    assert.match(renderedExample("js-write"), /Never switch to a new key on\n\/\/ 409 IDEMPOTENCY_IN_PROGRESS or on a network error/);
+  });
+
   test("create: a 400 is not retried and its code reaches the caller", async () => {
     const timers = fakeTimers(); let calls = 0;
     const { createRecord } = load("js-write", names, { fetch: async () => { calls += 1; return response(400, { error: { code: "UNSUPPORTED_COLUMN", message: "x", details: { field: "files" } } }); }, setTimeout: timers.setTimeout });

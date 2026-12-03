@@ -10,7 +10,7 @@ const { MongoConnection } = require("../src/db/connection");
 const { ensureDatabase, COLLECTIONS, INDEXES, FEATURE_COLLECTIONS } = require("../src/db/bootstrap");
 const { createDataLayer } = require("../src/data-layer");
 const { MemoryFileStore } = require("../src/files/file-store");
-const { ApiIdempotencyService, canonicalJson, payloadHash, checkKey, LEASE_MS, RETENTION_MS } = require("../src/services/api-idempotency-service");
+const { ApiIdempotencyService, canonicalJson, payloadHash, checkKey, LEASE_MS, RETENTION_MS, RETRY_GUIDANCE } = require("../src/services/api-idempotency-service");
 const { ApiError } = require("../src/middleware/errors");
 
 const silent = { log() {}, info() {}, warn() {}, error() {} };
@@ -287,6 +287,81 @@ describe("runCreate: failures", () => {
     const created = settled.filter((s) => s.status === "fulfilled" && !s.value.replayed).length;
     const others = settled.filter((s) => (s.status === "fulfilled" && s.value.replayed) || (s.status === "rejected" && s.reason.code === "IDEMPOTENCY_IN_PROGRESS")).length;
     assert.equal(created, 1); assert.equal(others, 19);
+    assert.equal(await w.count(), 1);
+  });
+});
+
+describe("preflight: an existing reservation is answered before the values are checked (LOW-2)", () => {
+  const pre = (w, key, p, { boardId = w.board._id, token = w.tokenId } = {}) => w.service.preflight({ tokenId: token, key, boardId, payload: p });
+
+  test("no reservation → null (the caller checks the values, then runCreate); a bad key is refused first", async () => {
+    const w = await world();
+    assert.equal(await pre(w, "k-none", payload()), null);
+    await assert.rejects(pre(w, "bad key", payload()), code("VALIDATION_ERROR"));
+    await assert.rejects(w.service.preflight({ tokenId: "x", key: "k", boardId: w.board._id, payload: {} }), TypeError);
+  });
+
+  test("done → replay of the stored record; its record deleted → 409 REUSED (record_deleted)", async () => {
+    const w = await world();
+    const first = await w.run("k-1", payload());
+    const again = await pre(w, "k-1", payload());
+    assert.equal(again.replayed, true); assert.ok(again.record._id.equals(first.record._id));
+    await w.db.collection(COLLECTIONS.records).deleteOne({ _id: first.record._id });
+    await assert.rejects(pre(w, "k-1", payload()), (e) => e.code === "IDEMPOTENCY_KEY_REUSED" && e.details?.reason === "record_deleted");
+    assert.equal(await w.count(), 0);
+  });
+
+  test("pending with its record already written (mark-done failed) → marked done now and replayed, even within the lease", async () => {
+    const w = await world();
+    const left = await w.leave("k-1", payload());
+    await w.dl.services.records.create(w.board._id, payload(), w.actor, undefined, { id: left.recordId });
+    w.clock.t += 1000;
+    const again = await pre(w, "k-1", payload());
+    assert.equal(again.replayed, true); assert.ok(again.record._id.equals(left.recordId));
+    assert.equal((await w.reservation("k-1")).state, "done");
+    assert.equal(await w.count(), 1);
+  });
+
+  test("pending, no record, lease running → 409 IN_PROGRESS with retryAfter and the same-key guidance; nothing changes", async () => {
+    const w = await world();
+    const left = await w.leave("k-1", payload());
+    w.clock.t += LEASE_MS - 1;
+    await assert.rejects(pre(w, "k-1", payload()), (e) => e.status === 409 && e.code === "IDEMPOTENCY_IN_PROGRESS" && e.retryAfter === 2 && e.details.retryAfterSeconds === 2
+      && e.message.includes(RETRY_GUIDANCE) && /same Idempotency-Key after Retry-After seconds; do not use a new key/.test(e.message));
+    const stored = await w.reservation("k-1");
+    assert.equal(stored.state, "pending"); assert.equal(stored.updatedAt.getTime(), left.updatedAt.getTime());
+    assert.equal(await w.count(), 0);
+  });
+
+  test("pending, no record, lease expired → { takeover: true } without touching the reservation; runCreate then takes it over", async () => {
+    const w = await world();
+    const left = await w.leave("k-1", payload());
+    w.clock.t += LEASE_MS;
+    assert.deepEqual(await pre(w, "k-1", payload()), { takeover: true });
+    assert.equal((await w.reservation("k-1")).updatedAt.getTime(), START, "preflight takes nothing over itself");
+    const result = await w.run("k-1", payload());
+    assert.equal(result.replayed, false); assert.ok(result.record._id.equals(left.recordId));
+    assert.equal(await w.count(), 1);
+  });
+
+  test("expired lease taken over, then the values are refused (4xx in create) → the reservation is released; nothing written", async () => {
+    const w = await world();
+    await w.leave("k-1", payload());
+    w.clock.t += LEASE_MS;
+    const invalid = new ApiError(400, "VALIDATION_ERROR", "synthetic: an option removed since");
+    await assert.rejects(w.run("k-1", payload(), { create: async () => { throw invalid; } }), (e) => e === invalid);
+    assert.equal(await w.reservation("k-1"), null, "released as on the 4xx path");
+    assert.equal(await w.count(), 0);
+  });
+
+  test("another payload or board → 409 REUSED, for done and pending reservations alike", async () => {
+    const w = await world();
+    await w.run("k-done", payload("S-1"));
+    await w.leave("k-pend", payload("S-1"));
+    for (const key of ["k-done", "k-pend"]) {
+      await assert.rejects(pre(w, key, payload("S-2")), (e) => e.code === "IDEMPOTENCY_KEY_REUSED" && e.details === undefined, key);
+      await assert.rejects(pre(w, key, payload("S-1"), { boardId: w.other._id }), code("IDEMPOTENCY_KEY_REUSED"), key);
+    }
     assert.equal(await w.count(), 1);
   });
 });

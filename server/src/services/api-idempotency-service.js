@@ -8,9 +8,13 @@
 //   Idempotency-Replayed: true) as it is stored now, even if it was edited or archived since. If that record has since been
 //   deleted, the answer is 409 IDEMPOTENCY_KEY_REUSED (use a new key to create another one).
 // - The same key with a different body or board: 409 IDEMPOTENCY_KEY_REUSED. Nothing is written.
-// - While the first request with a key is still running: 409 IDEMPOTENCY_IN_PROGRESS with Retry-After: 2. Wait and retry with
-//   the same key. A request that stopped part-way (timeout, lost connection, server restart) is safe to retry with the same
-//   key: after at most 30 seconds the retry either returns the record that was created or creates it, never both.
+// - While the first request with a key is still running: 409 IDEMPOTENCY_IN_PROGRESS with Retry-After: 2. Retry the same
+//   request with the same key after Retry-After seconds; NEVER switch keys on IN_PROGRESS or on a network error. A request that
+//   stopped part-way (timeout, lost connection, server restart) is safe to retry with the same key: after at most 30 seconds the
+//   retry either returns the record that was created or creates it, never both.
+// - Every retry is authorized again first (a revoked or expired key, or an owner without MEMBER access, is refused before any
+//   replay). An existing reservation is then answered BEFORE the body is checked against the board as it is now (preflight), so a
+//   column or option removed in between never turns a retry into a 400.
 // - A create refused as invalid (400, 403, 404 …) leaves no reservation: fix the request and send it with a NEW key (the same
 //   key with the same invalid body is simply refused again).
 // - After 24 hours the key is forgotten, and the same key would create a new record. Retry within minutes, not days.
@@ -32,6 +36,7 @@ const KEY_PATTERN = /^[A-Za-z0-9._:-]{1,128}$/;
 const LEASE_MS = 30 * 1000;
 const RETENTION_MS = 24 * 60 * 60 * 1000;
 const RETRY_AFTER_SECONDS = 2;
+const RETRY_GUIDANCE = "Retry the same request with the same Idempotency-Key after Retry-After seconds; do not use a new key.";
 const OPERATION = "record.create";
 const DUPLICATE_KEY = new Set([11000, 11001]);
 const isDuplicate = (error) => DUPLICATE_KEY.has(error?.code);
@@ -58,7 +63,7 @@ const reused = () => new ApiError(409, "IDEMPOTENCY_KEY_REUSED", "This Idempoten
 const gone = () => new ApiError(409, "IDEMPOTENCY_KEY_REUSED", "The record created with this Idempotency-Key no longer exists. Use a new key to create another record.", { reason: "record_deleted" });
 // The route sets the Retry-After header from error.retryAfter.
 function inProgress() {
-  const error = new ApiError(409, "IDEMPOTENCY_IN_PROGRESS", "A request with this Idempotency-Key is still being processed. Retry in a few seconds with the same key.", { retryAfterSeconds: RETRY_AFTER_SECONDS });
+  const error = new ApiError(409, "IDEMPOTENCY_IN_PROGRESS", `A request with this Idempotency-Key is still being processed. ${RETRY_GUIDANCE}`, { retryAfterSeconds: RETRY_AFTER_SECONDS });
   error.retryAfter = RETRY_AFTER_SECONDS;
   return error;
 }
@@ -88,24 +93,37 @@ class ApiIdempotencyService {
     throw inProgress();
   }
 
-  // A COMPLETED create for (tokenId, key), looked up before the request's values are checked against the board as it is now (a
-  // column or option removed since the first success must not turn a retry into a 400). → null when there is none (no
-  // reservation, or one still pending: runCreate decides); { replayed: true, record } when it was this same request (same
-  // payload hash and board); throws 409 IDEMPOTENCY_KEY_REUSED when the key was used for another request or its record was deleted.
-  async replayCompleted({ tokenId, key, boardId, payload }) {
+  // An EXISTING reservation for (tokenId, key), answered after authorization and BEFORE the request's values are checked against
+  // the board as it is now: a column or option removed since the first attempt must never turn a retry into a 400 (which would
+  // lead the client to a new key and a duplicate record). A reservation is answered until MongoDB's TTL removes it.
+  //   → null: no reservation (check the values, then runCreate).
+  //   → { takeover: true }: this same request, pending, no record, lease expired. Call runCreate WITHOUT checking the values
+  //     first: it takes the lease over and create() checks them; a 4xx from create() releases the reservation.
+  //   → { replayed: true, record }: this same request, done; or pending with its record already written (marked done now).
+  //   throws 409 IDEMPOTENCY_KEY_REUSED (another payload or board, or its record was deleted), or 409 IDEMPOTENCY_IN_PROGRESS
+  //   (pending, no record, lease still running; error.retryAfter in seconds).
+  async preflight({ tokenId, key, boardId, payload }) {
     checkKey(key);
     if (!(tokenId instanceof ObjectId) || !(boardId instanceof ObjectId)) throw new TypeError("tokenId and boardId must be ObjectIds.");
     const existing = await this.repos.apiIdempotency.findByTokenKey(tokenId, key);
-    if (!existing || existing.state !== "done") return null; // (as runCreate: a reservation is answered until MongoDB's TTL removes it)
-    if (existing.operation !== OPERATION || existing.payloadHash !== payloadHash(payload) || !existing.boardId?.equals?.(boardId)) throw reused();
-    return this.replay(existing);
+    if (!existing) return null;
+    return (await this.settle(existing, { hash: payloadHash(payload), boardId })) || { takeover: true };
   }
 
-  async resolve(existing, { hash, boardId }, create) {
+  // The same request? Then everything short of a takeover: done → replay; pending with its record → mark done, replay; pending,
+  // no record, lease running → IN_PROGRESS. → null when the lease has expired (the caller may take it over).
+  async settle(existing, { hash, boardId }) {
     if (existing.operation !== OPERATION || existing.payloadHash !== hash || !existing.boardId?.equals?.(boardId)) throw reused();
     if (existing.state === "done") return this.replay(existing);
     const record = await this.repos.records.findById(existing.recordId);
     if (record) { await this.finish(existing); return { replayed: true, record }; }
+    if (this.now().getTime() - existing.updatedAt.getTime() < LEASE_MS) throw inProgress();
+    return null;
+  }
+
+  async resolve(existing, { hash, boardId }, create) {
+    const settled = await this.settle(existing, { hash, boardId });
+    if (settled) return settled;
     const now = this.now();
     if (now.getTime() - existing.updatedAt.getTime() < LEASE_MS) throw inProgress();
     if (!(await this.repos.apiIdempotency.takeOver(existing._id, existing.updatedAt, now))) throw inProgress();
@@ -144,4 +162,4 @@ class ApiIdempotencyService {
   }
 }
 
-module.exports = { ApiIdempotencyService, canonicalJson, payloadHash, checkKey, KEY_PATTERN, LEASE_MS, RETENTION_MS, RETRY_AFTER_SECONDS };
+module.exports = { ApiIdempotencyService, canonicalJson, payloadHash, checkKey, KEY_PATTERN, LEASE_MS, RETENTION_MS, RETRY_AFTER_SECONDS, RETRY_GUIDANCE };
