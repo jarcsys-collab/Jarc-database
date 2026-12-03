@@ -64,14 +64,14 @@ class RelatedService {
   // relations: { status() → { ok, reason } } from the record link index startup check (relations/record-links.js), or null when
   // that check isn't in use (Connect switched off, or a caller that doesn't run it). ok false → Connect / Mirror fail CLOSED.
   // broken: whether the C3.0-a `broken` state is reported (routes: only while JARC_FEATURE_CONNECT_BOARDS is on; with the switch off a
-  // deleted target board reads exactly as before — restricted).
+  // deleted target board reads exactly as before — restricted). Off by default (direct callers), like archived.
   // archived: whether C3.0-b applies (routes: only while JARC_FEATURE_CONNECT_BOARDS is on): no NEW link (cell or column) to an
   // archived board or a board in an archived workspace (400, reason connect-archived, after authorization), and /related lists the
   // Connect columns whose linked board is archived in `archived: [keys]` (existing links read normally). Off (the default for direct
   // callers, and the routes with the switch off): reads and refusals exactly as before, no workspace read.
   // mirrorConfig: Mirror configuration allowed (MIRROR_CONFIG_ENABLED; only test fixtures outside production pass true, through
   // createApp's testOnly option — never an environment variable).
-  constructor({ repos, access, relations = null, broken = true, archived = false, mirrorConfig = MIRROR_CONFIG_ENABLED }) { this.repos = repos; this.access = access; this.relations = relations; this.brokenState = broken !== false; this.archivedState = archived === true; this.mirrorConfig = mirrorConfig === true; this.byteBudget = LIMITS.bytes; }
+  constructor({ repos, access, relations = null, broken = false, archived = false, mirrorConfig = MIRROR_CONFIG_ENABLED }) { this.repos = repos; this.access = access; this.relations = relations; this.brokenState = broken === true; this.archivedState = archived === true; this.mirrorConfig = mirrorConfig === true; this.byteBudget = LIMITS.bytes; }
 
   // C3.0-b: of these loaded linked boards → Map(board hex → "board" | "workspace") for the archived ones (none while off).
   async archivedOf(boards) {

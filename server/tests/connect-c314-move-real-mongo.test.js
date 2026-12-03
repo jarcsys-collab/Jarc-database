@@ -57,7 +57,7 @@ describe("C3.1-4 server-side record move (local test MongoDB)", { concurrency: f
     const x1 = rec(X, { serial: "x1", src: [hex(s1._id)] });
     await db.collection("records").insertMany([t1, t2, tA, s1, s2, x1]);
     for (const b of [S, X]) await links.reconcile(b, { apply: true }); // rows from the cells
-    const related = new RelatedService({ repos: dl.services.records.repos, access: null, relations: null });
+    const related = new RelatedService({ repos: dl.services.records.repos, access: null, relations: null, broken: true });
     const move = (ids, { ctx = fakeCtx([T, S, D, X]), versions = null, target = D } = {}) => moveRecords({ records: dl.services.records, links, related, ctx, source: S, target, items: ids.map((d) => ({ id: d._id, expectedVersion: versions?.get(hex(d._id)) ?? d.version })), actor: ACTOR, people: { everyone: true } });
     const clean = async () => { for (const b of [S, D, X]) { const r = await links.reconcile(b); assert.equal(r.missing + r.extra, 0, `rows = cells on ${b.name}: ${JSON.stringify(r)}`); } };
     const snapshot = async () => ({ records: await db.collection("records").find({}, { projection: { _id: 1, version: 1, values: 1, boardId: 1 } }).sort({ _id: 1 }).toArray(), rows: await db.collection(COLLECTION).countDocuments(), activity: await db.collection("activities").countDocuments(), jobs: await db.collection(W.CLEANUPS).countDocuments() });
@@ -179,7 +179,7 @@ describe("C3.1-4 server-side record move (local test MongoDB)", { concurrency: f
     const s2 = rec(S, { serial: "s2" }), s3 = rec(S, { serial: "s3" }), s1 = rec(S, { serial: "s1", peer: [hex(s2._id), hex(s3._id)] });
     await db.collection("records").insertMany([s1, s2, s3]);
     await links.reconcile(S, { apply: true });
-    const related = new RelatedService({ repos: dl.services.records.repos, access: null, relations: null });
+    const related = new RelatedService({ repos: dl.services.records.repos, access: null, relations: null, broken: true });
     const r = await moveRecords({ records: dl.services.records, links, related, ctx: fakeCtx([S, D]), source: S, target: D, items: [s1, s2].map((d) => ({ id: d._id, expectedVersion: d.version })), actor: ACTOR, people: { everyone: true } });
     const n1 = await db.collection("records").findOne({ _id: new ObjectId(r.moved[0].to) });
     assert.deepEqual(n1.values.peer, [hex(s3._id)], "the link to the co-moved s2 is removed; the link to s3 (still on the source board) is carried");

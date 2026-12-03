@@ -153,7 +153,7 @@ describe("/related byte budget (doc 35 F4, D-35-7)", () => {
     const hosts = linked.map((l, i) => ({ _id: new ObjectId(), boardId: host._id, values: { serial: `H${i}`, client: [hex(l._id)] } }));
     return { target, host, linked, hosts, docs: [...linked, ...hosts] };
   }
-  const svc = (docs, budget) => { const s = new RelatedService({ repos: { records: W.fakeRecordsRepo(docs) }, access: null, relations: null }); if (budget) s.byteBudget = budget; return s; };
+  const svc = (docs, budget) => { const s = new RelatedService({ repos: { records: W.fakeRecordsRepo(docs) }, access: null, relations: null, broken: true }); if (budget) s.byteBudget = budget; return s; };
   const bytes = (x) => Buffer.byteLength(JSON.stringify(x));
 
   test("the default budget is 1 MB; under it nothing changes (no partial)", async () => {

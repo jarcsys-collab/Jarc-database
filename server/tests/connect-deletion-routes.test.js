@@ -30,7 +30,7 @@ function world() {
   const h = { _id: new ObjectId(), boardId: host._id, workspaceId: host.workspaceId, values: { serial: "Order 1", client: [hex(live._id), hex(archived._id), hex(deletedId)] }, archived: false, version: 3 };
   return { target, host, live, archived, deletedId, h, docs: [live, archived, h] };
 }
-const related = (docs) => new RelatedService({ repos: { records: fakeRecordsRepo(docs) }, access: null, relations: null });
+const related = (docs) => new RelatedService({ repos: { records: fakeRecordsRepo(docs) }, access: null, relations: null, broken: true });
 // Cascade activity entry as principle 6 defines it (IDs only).
 const cascadeEntry = (w, from, to, summary = "Linked record deleted") => ({ _id: new ObjectId(), workspaceId: w.host.workspaceId, boardId: w.host._id, recordId: w.h._id, actorUserId: W.ACTOR.userId, actorName: W.ACTOR.displayName, action: "record.updated", entityType: "record", entityId: w.h._id, changes: [{ field: "values.client", from, to }], summary, createdAt: new Date() });
 
@@ -129,7 +129,7 @@ describe("Connect deletion: what readers see", () => {
     const w = world();
     let reads = 0;
     const repo = { findByIds: async () => { reads += 1; return []; } };
-    const svc = new RelatedService({ repos: { records: repo }, access: null, relations: null });
+    const svc = new RelatedService({ repos: { records: repo }, access: null, relations: null, broken: true });
     const ctx = fakeCtx([w.host]);
     await assert.rejects(svc.checkLinks(ctx, w.host, [{ values: { client: [hex(new ObjectId())] }, current: { client: [] } }]), (e) => e.status === 400 && e.details?.reason === "connect-broken" && !JSON.stringify(e).includes(hex(w.target._id)));
     await assert.rejects(svc.checkLinks(ctx, w.host, [{ values: { client: [hex(new ObjectId())] }, current: null }], { mode: "create" }), (e) => e.details?.reason === "connect-broken");
@@ -187,6 +187,9 @@ describe("Connect deletion: what readers see", () => {
     const hidden = await RG.activityOut(fakeCtx([w.host, w.target], { visible: (b) => b.name === "Orders" }), [cascadeEntry(w, [hex(w.live._id)], [])], { connect: false });
     assert.equal(hidden[0].summary, "Linked record deleted");
     assert.equal(tombstone, 0, "no tombstone read with the switch off");
+    // Review item 6: a RelatedService built without options reports no `broken` state (as with the switch off); the routes pass it.
+    assert.equal(new RelatedService({ repos: {}, access: null }).brokenState, false);
+    assert.equal(new RelatedService({ repos: {}, access: null, broken: true }).brokenState, true);
     const routes = require("fs").readFileSync(require("path").join(__dirname, "..", "src", "routes", "resources.js"), "utf8");
     assert.equal((routes.match(/activityOut\(ctxOf\(req\), .*\{ connect: Boolean\(features\.connectBoards\) \}\)/g) || []).length, 2, "both activity routes pass the switch");
   });
