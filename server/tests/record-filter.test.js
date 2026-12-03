@@ -95,7 +95,7 @@ async function scenario(world, s) {
 }
 let browserProto = null;
 const browserModel = () => (browserProto ||= loadBrowser().window.BoardModel.prototype);
-const clientMatch = (filter, rowValues) => { const proto = browserModel(); const m = Object.create(proto); return m.matchesFilterNode(rowValues, filter); };
+const clientMatch = (filter, rowValues) => { const proto = browserModel(); const m = Object.assign(Object.create(proto), { workspaces: [] }); return m.matchesFilterNode(rowValues, filter); };
 function shared(getWorld) {
   const list = (s, b, query) => s.records.list(b._id, query);
   test("every condition: the server returns exactly the records the browser's rules select, with correct totals", async () => {
