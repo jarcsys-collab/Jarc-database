@@ -34,3 +34,33 @@ html[data-font-size=large] body{font-size:15px}html[data-font-size=large] input,
 
 /* Connect boards picker and Mirror cells. */
 .connect-picker{max-width:min(560px,96vw)}.relation-list{display:flex;flex-direction:column;gap:2px;max-height:240px;overflow:auto;margin:8px 0;border:1px solid var(--line);border-radius:8px;padding:6px}.relation-option{display:flex;gap:8px;align-items:center;padding:4px 6px;border-radius:6px;cursor:pointer}.relation-option:hover{background:var(--accent-soft)}.relation-option.is-chosen{font-weight:600}.relation-mirror{color:var(--muted)}.relation-locked{display:inline-flex;gap:4px;align-items:center;color:var(--faint)}.view-refused-actions{display:flex;gap:8px;justify-content:center;flex-wrap:wrap}.drawer-relation .drawer-relation-value{padding:4px 0}.relation-partial{display:inline-block;margin-left:4px;padding:0 4px;border:1px solid var(--line);border-radius:4px;color:var(--muted);font-size:10px;line-height:14px;vertical-align:middle}.view-personal-badge{margin-left:4px;padding:0 5px;border-radius:999px;background:var(--accent-soft);color:var(--muted);font-size:11px}
+/* Connect (stream D): linked-record chips, broken columns, picker notices and the linked-record drawer. Theme tokens only. */
+.link-chip--archived{text-decoration:line-through;opacity:.72}
+.relation-option.link-chip--archived span{text-decoration:line-through}
+.relation-option.link-chip--restricted{color:var(--muted);font-weight:500}
+.relation-option.link-chip--restricted .icon{width:14px;height:14px}
+.relation-option.is-disabled{opacity:.55;cursor:not-allowed}
+.relation-option input:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.relation-broken{display:inline-flex;gap:6px;align-items:center;color:var(--faint)}
+.relation-broken .icon{width:14px;height:14px;opacity:.6}
+.relation-broken-text,.relation-locked-text{color:var(--muted);font-size:12px}
+.relation-notice{display:flex;gap:6px;align-items:flex-start;margin:6px 0;color:var(--muted)}
+.relation-notice .icon{flex:0 0 auto;width:14px;height:14px;margin-top:2px}
+.relation-more{align-self:flex-start;margin:4px 6px}
+.relation-count{margin:0 0 4px}
+.relation-chips.is-drawer{flex-wrap:wrap;overflow:visible}
+button.link-chip{border:0;font:inherit;cursor:pointer}
+button.link-chip:hover{filter:brightness(.95);text-decoration:underline}
+button.link-chip:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.linked-record-drawer{max-width:min(520px,96vw)}
+.linked-record-body{max-height:min(60vh,520px);overflow:auto}
+.linked-fields{display:grid;gap:8px;margin:8px 0}
+.linked-fields>div{display:grid;grid-template-columns:minmax(90px,35%) 1fr;gap:8px;align-items:baseline}
+.linked-fields dt{color:var(--muted);font-size:12px}
+.linked-fields dd{margin:0;overflow-wrap:anywhere}
+.column-link-info.is-broken .field-note{color:var(--text)}
+@media (max-width:640px){.linked-fields>div{grid-template-columns:1fr;gap:2px}.connect-picker .relation-list{max-height:30vh}}
+.drawer-backlinks{display:grid;gap:6px;padding-top:8px;border-top:1px solid var(--line)}
+.drawer-backlinks h3{margin:0}
+.backlinks-group{display:grid;gap:4px}
+.relation-more{display:inline-block;margin-left:4px;color:var(--muted);font-size:11px}

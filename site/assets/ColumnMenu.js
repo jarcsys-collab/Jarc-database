@@ -80,13 +80,14 @@ class ColumnMenu {
       // Its targets replace the menu's items in place (no second popup), so no aria-haspopup.
       targets.length ? item("change-column-type", "swap", "Change type") : "",
       item("add-column-right", "plus", `Add column to the right${full ? reason("200 columns at most") : ""}`, full ? "disabled" : ""),
-      primary || !this.can(c, "duplicate") ? "" : item("duplicate-column", "copy", "Duplicate column"),
+      // D-35-1: R7 refuses a new Mirror column (a duplicate is one); with the switch off the menu is as in 197f2d9.
+      primary || !this.can(c, "duplicate") || (c.type === "mirror" && model.connectOn === true && model.mirrorConfigAvailable !== true) ? "" : item("duplicate-column", "copy", "Duplicate column"),
       inView ? "" : arrange
     ].join("") : "";
     const viewItems = [
-      this.can(c, "sort") ? item("sort-column", "arrowUp", `Sort ascending${sortedHere && model.sortDirection === "asc" ? reason("Active") : ""}`, 'data-direction="asc"') + item("sort-column", "arrowDown", `Sort descending${sortedHere && model.sortDirection === "desc" ? reason("Active") : ""}`, 'data-direction="desc"') : "",
+      this.can(c, "sort") && !model.mirrorQueryOff?.(c) ? item("sort-column", "arrowUp", `Sort ascending${sortedHere && model.sortDirection === "asc" ? reason("Active") : ""}`, 'data-direction="asc"') + item("sort-column", "arrowDown", `Sort descending${sortedHere && model.sortDirection === "desc" ? reason("Active") : ""}`, 'data-direction="desc"') : "",
       sortedHere ? `<button role="menuitem" data-action="clear-sort">${v.iconHtml("close")} <span class="menu-label">Clear sort</span></button>` : "",
-      c.type === "files" || !this.can(c, "filter") ? "" : item("filter-column", "filter", `Filter…${filteredHere ? reason("Active") : ""}`),
+      c.type === "files" || !this.can(c, "filter") || model.mirrorQueryOff?.(c) ? "" : item("filter-column", "filter", `Filter…${filteredHere ? reason("Active") : ""}`),
       filteredHere ? `<button role="menuitem" data-action="clear-column-filter" data-key="${v.attr(c.key)}">${v.iconHtml("close")} <span class="menu-label">Clear filter</span></button>` : "",
       groupable ? item("column-group-by", "group", groupedHere ? `Stop grouping by this column` : "Group by this column", groupedHere ? 'data-off="1"' : "") : "",
       inView ? arrange : "",

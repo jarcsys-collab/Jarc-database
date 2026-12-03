@@ -8,7 +8,8 @@ const { planOf } = require("./record-search-index");
 const { assertSchemaWritable, assertBoardUnlocked } = require("../conversion/write-guard");
 
 class BoardService {
-  constructor({ repos, connection, logger, searchIndex = null }) { Object.assign(this, { repos, connection, logger, searchIndex }); }
+  // recordLinks: RecordLinkService, attached only while JARC_FEATURE_CONNECT_BOARDS is on (null: delete exactly as before).
+  constructor({ repos, connection, logger, searchIndex = null, recordLinks = null }) { Object.assign(this, { repos, connection, logger, searchIndex, recordLinks }); }
 
   // Board summaries carry recordCount (active records), so lists can show counts without loading records.
   async listByWorkspace(workspaceId) {
@@ -113,6 +114,9 @@ class BoardService {
   // DELETE policy: cascade. One transaction removes the board's records (deleteMany scoped to this board's ObjectId)
   // and the board, if its version still matches; a scoped sweep after the commit catches records created meanwhile.
   // Activity history stays as the audit trail, plus one "board.deleted" entry.
+  // Connect on (doc 25 §19.4 row 4, D1 / D5): ONE durable board cleanup job is queued IN this transaction (recordLinks.onBoardDeleted):
+  // its record IDs are pulled from Connect cells on other boards, its own rows and the rows to it removed; its final phase also covers
+  // records the post-commit sweep removes. A rolled-back delete never has a job.
   async delete(id, expectedVersion, actor) {
     const now = new Date();
     const removed = await this.connection.withTransaction(async (session) => {
@@ -123,6 +127,7 @@ class BoardService {
       const records = await this.repos.records.deleteByBoard(id, { session });
       if (!await this.repos.boards.deleteVersioned(id, expectedVersion, { session })) throw conflict("board", board);
       await this.repos.activities.append(activityEntry({ workspaceId: board.workspaceId, boardId: id, actorUserId: actor.userId, actorName: actor.displayName, action: "board.deleted", entityType: "board", entityId: id, summary: `Deleted board ${board.name} with ${records} records`, now }), { session });
+      if (this.recordLinks) await this.recordLinks.onBoardDeleted(id, { session, actor });
       return { records };
     });
     removed.records += await sweepAfterCommit(this.logger, "board records", () => this.repos.records.deleteByBoard(id));

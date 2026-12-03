@@ -57,11 +57,12 @@ const settingsSet = (board, next) => (JSON.stringify(next) === JSON.stringify(bo
 const typeLabel = (t, m) => (t === "dropdown" && m ? "dropdown (several values)" : t);
 
 class BoardSchemaService {
-  constructor({ repos, connection, searchIndex = null, logger = null }) { Object.assign(this, { repos, connection, searchIndex, logger }); }
+  // recordLinks: RecordLinkService, attached only while JARC_FEATURE_CONNECT_BOARDS is on (null: column changes exactly as before).
+  constructor({ repos, connection, searchIndex = null, logger = null, recordLinks = null }) { Object.assign(this, { repos, connection, searchIndex, logger, recordLinks }); }
 
   // Shared executor. build(board, records) → { boardSet, changes: [{ record, set?, unset? }], affected, summary } (or a
-  // promise of it).
-  async change(boardId, expectedVersion, actor, { dryRun = false, action, build }) {
+  // promise of it). beforeWrite / afterWrite(board, plan, session): optional hooks inside the same transaction (never on a dry run).
+  async change(boardId, expectedVersion, actor, { dryRun = false, action, build, beforeWrite = null, afterWrite = null }) {
     const run = async (session) => {
       const board = await this.repos.boards.findById(boardId, { session });
       if (!board) throw notFound("board");
@@ -69,6 +70,7 @@ class BoardSchemaService {
       const records = await this.repos.records.listAllForBoard(boardId, { session });
       const plan = await build(board, records);
       if (dryRun) return { dryRun: true, affected: plan.affected };
+      if (beforeWrite) await beforeWrite(board, plan, session);
       const now = new Date();
       if (!await this.repos.boards.updateVersioned(boardId, expectedVersion, { ...plan.boardSet, updatedAt: now }, { session })) throw conflict("board", board);
       const updates = plan.changes.map(({ record, set = {}, unset = {} }) => ({
@@ -76,6 +78,7 @@ class BoardSchemaService {
         update: { $set: { ...set, updatedBy: actor.userId, updatedAt: now }, ...(Object.keys(unset).length ? { $unset: unset } : {}), $inc: { version: 1 } }
       }));
       await this.repos.records.bulkUpdate(updates, { session });
+      if (afterWrite) await afterWrite(board, plan, session);
       await this.repos.activities.append(activityEntry({ workspaceId: board.workspaceId, boardId, actorUserId: actor.userId, actorName: actor.displayName, action, entityType: "board", entityId: boardId, summary: plan.summary, now }), { session });
       return { board: { ...board, ...plan.boardSet, updatedAt: now, version: board.version + 1 }, affected: plan.affected, recordsChanged: updates.length };
     };
@@ -108,8 +111,13 @@ class BoardSchemaService {
       const config = (c) => JSON.stringify(c.type === "connect" ? { boardId: c.link?.boardId ?? null } : { via: c.mirror?.via ?? null, column: c.mirror?.column ?? null, show: c.mirror?.show ?? "list" });
       if (config(copyFrom) !== config(column)) throw invalid(column.type === "connect" ? "A duplicated Connect column links to the same board as the original." : "A duplicated Mirror column shows the same column through the same Connect column as the original.");
     }
+    // D6 (doc 25 §19.2): re-adding a retired Connect key (Undo) while its column cleanup job still runs would let the job's final
+    // cell pass remove the restored values: refused 409 CLEANUP_PENDING until the job is done (checked in the write transaction).
+    const cleanupCheck = this.recordLinks && column.type === "connect" ? async (current, _plan, session) => {
+      if (current.retiredColumns?.some((r) => r.key === column.key) && await this.recordLinks.columnCleanupPending(boardId, column.key, session)) throw new ApiError(409, "CLEANUP_PENDING", "The links of this deleted column are still being removed. Try again in a few minutes.");
+    } : null;
     return this.change(boardId, expectedVersion, actor, {
-      action: "column.added",
+      action: "column.added", beforeWrite: cleanupCheck,
       build: (current, records) => {
         // Duplicating a column that is being converted would copy a mix of old- and new-type values: refused until it ends.
         if (copyFrom) assertColumnsWritable(current, [copyFrom.key]);
@@ -138,8 +146,13 @@ class BoardSchemaService {
   async deleteColumn(boardId, key, query, actor) {
     const dryRun = validate.dryRunParam(query, ["expectedVersion"]);
     const expectedVersion = versionParam(query.expectedVersion);
+    // Connect on (doc 25 §19.4 row 6): a Connect column's rows go in this same transaction (its cells are $unset below), or ONE
+    // durable column job when there are more than the immediate limit (rows, then a final cell pass, D6). Other column types: nothing.
+    const linkCleanup = this.recordLinks ? async (board, _plan, session) => {
+      if (board.columns.find((c) => c.key === key)?.type === "connect") await this.recordLinks.onColumnDeleted(boardId, key, { session, actor });
+    } : null;
     return this.change(boardId, expectedVersion, actor, {
-      dryRun, action: "column.deleted",
+      dryRun, action: "column.deleted", afterWrite: linkCleanup,
       build: (board, records) => {
         const column = this.column(board, key);
         if (key === PRIMARY_KEY) throw invalid("The Item column can't be deleted.");

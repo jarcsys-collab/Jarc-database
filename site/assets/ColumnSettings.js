@@ -84,6 +84,21 @@ class ColumnSettings {
     const value = String(field.value ?? "");
     return { edited: value !== shown, invalid: false, value };
   }
+  // Connect / Mirror: which board the column links (a name only when this person can open it) and, when its linked board was
+  // deleted (C3.0-a broken), why its cells are empty. No IDs and no counts.
+  linkSection(model, c) {
+    if (c.type !== "connect" && c.type !== "mirror") return "";
+    const v = this.view, access = model.relatedAccess?.(c.key);
+    let text;
+    if (access === "broken") text = "The linked board was deleted, so this column's links can't be shown and no new links can be added. You can delete the column, or keep it for its history.";
+    else if (access === "connect-broken") text = "This mirror follows a Connect column whose linked board was deleted, so it has nothing to show.";
+    // Owner decision 2026-12-01 (Connect on): the same generic text for a board this person can't open and a deleted one they
+    // aren't authorized for (the server reports both as restricted).
+    else if (access === "restricted") text = model.connectOn ? "Linked board unavailable. Its links can't be shown or changed here." : "This column links a board you can't open.";
+    else if (c.type === "connect") { const b = (model.linkableBoards || []).find((x) => x.id === String(c.link?.boardId)); text = b ? `Links records of ${b.name} (${b.workspace}). Nothing is copied: the records stay on their own board.` : "Links records of another board."; }
+    else return "";
+    return `<section class="column-settings-section column-link-info${access === "broken" || access === "connect-broken" ? " is-broken" : ""}" aria-labelledby="column-settings-link"><h3 id="column-settings-link">Linked board</h3><p class="field-note">${v.escape(text)}</p></section>`;
+  }
   html(model, key, { section = "general" } = {}) {
     const v = this.view, c = model.board.columns.find((item) => item.key === key); if (!c) return "";
     const settings = this.settingsOf(c), labels = settings.includes("labels") || settings.includes("options"), primary = c.key === "serial";
@@ -97,7 +112,7 @@ class ColumnSettings {
     const groups = c.type === "group" ? `<section class="column-settings-section"><h3>Groups</h3><p class="field-note">This column puts each record in one of the board's groups.</p><button type="button" class="button secondary" data-action="manage-groups">${v.iconHtml("group")} Manage groups</button></section>` : "";
     // Display settings: the same permission as the other column edits (MEMBER, PATCH /boards/:id), never on a read-only board.
     const format = perm.edit ? this.formatSection(model, c) : "";
-    const body = perm.edit ? `${section === "labels" ? options + general : section === "format" ? format + general + options : general + format + options}${multiple}${groups}` : '<p class="menu-note">You can view this board. Changing its columns needs an editor.</p>';
+    const body = this.linkSection(model, c) + (perm.edit ? `${section === "labels" ? options + general : section === "format" ? format + general + options : general + format + options}${multiple}${groups}` : '<p class="menu-note">You can view this board. Changing its columns needs an editor.</p>');
     return `<div class="overlay drawer-overlay" data-action="close-overlay"><div class="settings-drawer column-settings-drawer column-settings-panel" role="dialog" aria-label="${v.attr(c.label)} settings" data-key="${v.attr(c.key)}" data-section="${v.attr(section)}"><div class="modal-head"><div><div class="eyebrow">${v.columnTypeIcon(c.type)} ${v.escape(typeLabel)} column</div><h2>${v.escape(c.label)} settings</h2><p class="column-scope-note"><span class="column-scope-tag is-board">Everyone on this board</span> Changes here apply to the board itself.</p></div><button type="button" class="icon-button" data-action="close-overlay" aria-label="Close">${v.iconHtml("close")}</button></div><div class="column-settings-body">${body}</div></div></div>`;
   }
 }

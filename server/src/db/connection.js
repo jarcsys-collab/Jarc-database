@@ -110,7 +110,8 @@ class MongoConnection {
   // Runs fn(session) inside a transaction (Atlas is a replica set, so transactions are available). The driver may
   // retry fn on transient errors, so fn must only depend on its inputs.
   // metric: the route class for System Health's transaction counters (write-metrics.js TX_CLASSES; anything else "other").
-  async withTransaction(fn, { metric = "other" } = {}) {
+  // maxCommitTimeMS: extra transaction option (for the Connect cleanup worker); read / write concerns stay fixed.
+  async withTransaction(fn, { metric = "other", maxCommitTimeMS } = {}) {
     const session = this.client.startSession();
     const nested = enclosingSessions().length > 0, startedAt = Date.now();
     let attempts = 0;
@@ -120,7 +121,7 @@ class MongoConnection {
         if (nested && attempts > 0 && (attempts >= NESTED_MAX_ATTEMPTS || Date.now() - startedAt >= NESTED_MAX_MS)) throw nestedConflict(attempts);
         attempts += 1;
         return runInTransaction(session, () => fn(session));
-      }, { readConcern: { level: "snapshot" }, writeConcern: { w: "majority" } });
+      }, { ...(maxCommitTimeMS ? { maxCommitTimeMS } : {}), readConcern: { level: "snapshot" }, writeConcern: { w: "majority" } });
     } catch (error) {
       writeMetrics.count("tx.failures", metric);
       throw error;

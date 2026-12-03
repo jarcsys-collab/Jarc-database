@@ -24,9 +24,30 @@ const valuesIn = (body) => (isObject(body) ? [body.values, ...(Array.isArray(bod
 // The writes of a body for checkLinks: create paths carry no stored values.
 const createWrites = (body) => valuesIn(body).map((values) => ({ values, current: null }));
 
+// C3.1-1 the single relationship writer (relations/record-links.js): ONLY while Connect is on AND the record link index check
+// exists and passed (server.js runs it only while Connect is on) AND the records service has a database connection. Built on
+// first use, never while Connect is off (with the switch off no Connect key reaches a write: checkLinks refuses it first).
+// When it is in use, checkLinks only authorizes; the existence / archived checks, the tolerant drop, the cell and the
+// link index rows happen together in the write's transaction (services/record-service.js). Without it (tests without the
+// index check) the R6 behaviour is unchanged: checkLinks validates and nothing writes the link index.
+// → () => RecordLinkService | null. Shared by the session routes and the external API, so both write the link index the same way.
+function connectLinkWriter({ services, features, relations }) {
+  let linkService = null;
+  return () => {
+    if (!features?.connectBoards || !relations || relations.status?.()?.ok !== true || !services?.records?.connection) return null;
+    // The deletion paths and these writes share the one RecordLinkService createApp attached while Connect is on.
+    const { RecordLinkService } = require("../relations/record-links");
+    return (linkService ??= services.records.recordLinks || new RecordLinkService({ db: services.records.connection.db, connection: services.records.connection }));
+  };
+}
+// The linking options of one write, and its dropped counts: from the writer (inside the transaction) when it ran, otherwise from checkLinks.
+const linking = (links) => ({ links, report: {} });
+const droppedOf = (checked, linkOpts) => linkOpts.report.dropped || checked.dropped;
+
 // services: the data layer's services (records); related: the RelatedService of the caller (Connect / Mirror checks);
-// features.connectBoards: whether links may be written at all (JARC_FEATURE_CONNECT_BOARDS).
-function recordWrites({ services, access, related, features = { connectBoards: true } }) {
+// features.connectBoards: whether links may be written at all (JARC_FEATURE_CONNECT_BOARDS); linkWriter: connectLinkWriter(…) or
+// null (no single writer: the R6 behaviour).
+function recordWrites({ services, access, related, features = { connectBoards: true }, linkWriter = null }) {
   // Who may be named in a People cell: everyone active under development_shared (and for the local developer), otherwise the
   // record's workspace's active members. Members-only workspaces: never everyone (access.sharedIn).
   const peopleRule = (actor, workspaceId) => ({ everyone: access.sharedIn(workspaceId) || actor.kind === "development" });
@@ -37,23 +58,27 @@ function recordWrites({ services, access, related, features = { connectBoards: t
     const { board } = await access.board(actor, boardId, "MEMBER");
     writable(board);
     if (afterWritable) await afterWritable(board);
-    const { dropped } = await related.checkLinks(ctxValue(ctx), board, createWrites(body), { allowWrite: features.connectBoards, mode: "create" });
+    const linkOpts = linking(linkWriter ? linkWriter() : null);
+    const checked = await related.checkLinks(ctxValue(ctx), board, createWrites(body), { allowWrite: features.connectBoards, mode: "create", authorizeOnly: Boolean(linkOpts.links) });
     const people = peopleRule(actor, board.workspaceId);
-    const doc = await (id ? services.records.create(board._id, body, actor, people, { id }) : services.records.create(board._id, body, actor, people));
-    return { board, doc, dropped };
+    const options = { ...(id ? { id } : {}), ...(linkOpts.links ? linkOpts : {}) };
+    const doc = await (Object.keys(options).length ? services.records.create(board._id, body, actor, people, options) : services.records.create(board._id, body, actor, people));
+    return { board, doc, dropped: droppedOf(checked, linkOpts) };
   }
 
   async function update({ actor, ctx, recordId, body, afterLinks = null }) {
     const { record } = await access.record(actor, recordId, "MEMBER");
     const board = await services.records.board(record.boardId);
     writable(board);
-    const { dropped } = await related.checkLinks(ctxValue(ctx), board, valuesIn(body).map((values) => ({ values, current: record.values || {} })), { allowWrite: features.connectBoards, mode: "update" });
+    const linkOpts = linking(linkWriter ? linkWriter() : null);
+    const checked = await related.checkLinks(ctxValue(ctx), board, valuesIn(body).map((values) => ({ values, current: record.values || {} })), { allowWrite: features.connectBoards, mode: "update", authorizeOnly: Boolean(linkOpts.links) });
     if (afterLinks) await afterLinks(board, record);
-    const doc = await services.records.update(record._id, body, actor, peopleRule(actor, board.workspaceId));
-    return { board, record, doc, dropped };
+    const people = peopleRule(actor, board.workspaceId);
+    const doc = await (linkOpts.links ? services.records.update(record._id, body, actor, people, linkOpts) : services.records.update(record._id, body, actor, people));
+    return { board, record, doc, dropped: droppedOf(checked, linkOpts) };
   }
 
   return { create, update, peopleRule };
 }
 
-module.exports = { recordWrites, writable, readOnly, valuesIn, createWrites };
+module.exports = { recordWrites, writable, readOnly, valuesIn, createWrites, connectLinkWriter, linking, droppedOf };

@@ -87,6 +87,13 @@ class CommentService {
     const doc = { _id: new ObjectId(), workspaceId: record.workspaceId, boardId: record.boardId, recordId: record._id, parentId: parent?._id || null, authorId: actor.userId, authorName: actor.displayName || null, body: text, mentions, createdAt: now, updatedAt: now, editedAt: null, deletedAt: null, deletedBy: null, version: 1 };
     const replyTo = parent?.authorId && !parent.authorId.equals(actor.userId) ? parent.authorId : null;
     await this.connection.withTransaction(async (session) => {
+      // Connect on (recordLinks attached, review 32 M-3): a conditional write on the record, so an update posted while a server move
+      // of that record runs conflicts with the move's delete (the move then re-reads the updates in its session and refuses), and an
+      // update posted after the move committed finds no record (404) instead of staying on the old ID. Switch off: as before.
+      if (this.recordLinks) {
+        const guard = await this.repos.records.collection.updateOne({ _id: record._id, boardId: record.boardId }, { $inc: { linkGuard: 1 } }, { session });
+        if (guard.matchedCount !== 1) throw new ApiError(404, "NOT_FOUND", "That record no longer exists.");
+      }
       await this.repos.comments.insert(doc, { session });
       await this.repos.activities.append(this.entry(actor, doc, "comment.created", { mentions: mentions.filter((m) => !m.equals(actor.userId)), replyTo, now }), { session });
     });

@@ -6,7 +6,7 @@ const { ObjectId } = require("mongodb");
 const { settleRecords } = require("./board-workspace-sync");
 const validate = require("../validation/resources");
 const { applyVersionedUpdate } = require("../repositories/mongo/base-repository");
-const { notFound, missingOrStale, activityEntry, appendActivity } = require("./shared");
+const { notFound, conflict, missingOrStale, activityEntry, appendActivity } = require("./shared");
 const { sameValue, valueList, USER_REF } = require("../domain/board-schema");
 
 const { ApiError } = require("../middleware/errors");
@@ -47,7 +47,9 @@ const facetError = (error) => (isTimeout(error) ? filterTimedOut(error) : isData
 const filterTimedOut = (error) => (error?.code === 50 || error?.codeName === "MaxTimeMSExpired" ? new ApiError(503, "FILTER_TIMEOUT", "This filter took too long. Try narrowing it.") : error);
 
 class RecordService {
-  constructor({ repos, connection, logger, searchIndex = null, facetCache = new FacetCache() }) { Object.assign(this, { repos, connection, logger, searchIndex, facetCache }); }
+  // recordLinks: the RecordLinkService (relations/record-links.js), attached by createApp ONLY while JARC_FEATURE_CONNECT_BOARDS is
+  // on (data-layer attachRecordLinks). null (the switch off): every delete path below is exactly as before.
+  constructor({ repos, connection, logger, searchIndex = null, facetCache = new FacetCache(), recordLinks = null }) { Object.assign(this, { repos, connection, logger, searchIndex, facetCache, recordLinks }); }
 
   // People cells may only name real, active JARC users ("user:<id>") who may be assigned in this workspace:
   // { everyone: true } (development_shared) → any active user; otherwise → the workspace's active members.
@@ -185,10 +187,15 @@ class RecordService {
   // sweeps after committing), so a record never outlives its board.
   // id: an optional pre-assigned ObjectId (only the external API passes it: services/api-idempotency-service.js reserves it
   // with the Idempotency-Key, so MongoDB's _id uniqueness refuses a second record for the same key). Omitted → a new one.
+  // linking: { links, report } (C3.1-1). links: the RecordLinkService single relationship writer, passed by the routes ONLY while
+  // Connect is on and the record link index is ready; report: an object that receives { dropped }. When the write carries a
+  // Connect key, the cell and its link index rows are written in ONE transaction (links.stageCells → write → links.syncRecords),
+  // which is also the R4 counted transaction (G-1: insertCounted with that session; the board turn is the gate's — R4's
+  // onBoardQueue — taken by links.onBoard). Without links, or when no Connect key is written, nothing differs from R4.
   async create(boardId, raw, actor, people, options = {}) {
     return writeMetrics.timed("write.record", "create", () => this.createOne(boardId, raw, actor, people, options));
   }
-  async createOne(boardId, raw, actor, people, { id } = {}) {
+  async createOne(boardId, raw, actor, people, { id, links = null, report = null } = {}) {
     if (id !== undefined && !(id instanceof ObjectId)) throw new TypeError("A pre-assigned record id must be an ObjectId.");
     const board = await this.board(boardId);
     const guard = guardedCreate(board, raw);
@@ -200,11 +207,20 @@ class RecordService {
       position: input.position ?? await this.repos.records.firstPosition(boardId), archived: input.archived, pinned: input.pinned,
       createdBy: actor.userId, updatedBy: actor.userId, createdAt: now, updatedAt: now, version: 1
     };
-    await this.insertCounted([doc], { boardId, board, deferred: guard.deferred });
+    if (links?.touches(board, [doc.values], { create: true })) {
+      await links.onBoard(boardId, () => this.connection.withTransaction(async (session) => {
+        const staged = await links.stageCells(board, [{ recordId: doc._id, values: doc.values, current: null }], { session });
+        await this.insertCounted([doc], { session, boardId, board, deferred: guard.deferred, also: (s) => links.syncRecords(board, [doc], { session: s }) });
+        if (report) report.dropped = staged.dropped;
+      }, { metric: "record" }));
+    } else await this.insertCounted([doc], { boardId, board, deferred: guard.deferred });
     // Read the board again: gone → remove the record; moved meanwhile → this record follows it.
     const current = await settleRecords(this.repos, boardId, doc.workspaceId, [doc._id]);
     if (!current) {
-      await this.repos.records.deleteVersioned(doc._id, 1);
+      // Connect on (review 30 M-1): through the cleanup, so the rows this create wrote never outlive it (the board job's outbound
+      // phase may already have run). Off: exactly as before.
+      if (this.recordLinks) await this.recordLinks.deleteRecords(boardId, [doc._id], { actor, versions: new Map([[doc._id.toHexString(), 1]]) });
+      else await this.repos.records.deleteVersioned(doc._id, 1);
       throw notFound("board");
     }
     doc.workspaceId = current.workspaceId;
@@ -234,47 +250,92 @@ class RecordService {
     return this.connection.withTransaction(run, { metric: "record" });
   }
 
-  async update(id, raw, actor, people) { return writeMetrics.timed("write.record", "update", () => this.updateOne(id, raw, actor, people)); }
-  async updateOne(id, raw, actor, people) {
+  // Partial update: only the values sent are changed ($set on values.<column key>), with $inc on version, matched on
+  // _id AND expectedVersion in one atomic operation.
+  // linking: { links, report } as for create. With a Connect key (and links): ONE transaction holding the stored-value read, the
+  // guard, the single versioned write (one version bump), the R4 column write counts, the rows and the activity entry, in the
+  // board turn the gate (R4's onBoardQueue) gives links.onBoard. Otherwise exactly as R4.
+  async update(id, raw, actor, people, linking = {}) { return writeMetrics.timed("write.record", "update", () => this.updateOne(id, raw, actor, people, linking)); }
+  async updateOne(id, raw, actor, people, { links = null, report = null } = {}) {
     const record = await this.get(id);
     const board = await this.board(record.boardId);
     const { expectedVersion, change } = validate.recordPatch(raw, board);
     assertValuesWritable(board, [change.values]);
     await this.checkPeople(board, [change.values], people);
-    const now = new Date();
-    const set = { updatedBy: actor.userId, updatedAt: now };
-    for (const [key, value] of Object.entries(change.values || {})) set[`values.${key}`] = value; // validated column keys
-    for (const field of ["groupId", "position", "archived", "pinned"]) if (change[field] !== undefined) set[field] = change[field];
+    const linked = Boolean(links?.touches(board, [change.values]));
     const keys = countedKeys(board, Object.keys(change.values || {}));
     // A change of values in a convertible column: one transaction — the versioned record update, then the write count of the
     // cells it really changed (O9; conditional on no lock and on the definitions validated against, so a lock or a published
     // conversion meanwhile aborts the whole write with 409). A cell written with its current value changes nothing and is
     // not counted. Group moves, reorders, archive, pin and values of never-convertible columns (the Item name, Group, Files,
     // Connect, Mirror): one conditional update exactly as before G4. No time fence on either (review 34 I1).
-    const before = keys.length
-      ? await onBoardQueue(record.boardId, () => this.connection.withTransaction(async (session) => {
-        const prior = await this.repos.records.updateVersioned(id, expectedVersion, set, { session });
-        if (prior) await countColumnWrites(this.connection.db, record.boardId, changedKeys(board, prior, change.values), { session, validatedOn: board });
-        return prior;
-      }, { metric: "record" }), { source: "record" })
-      : await this.repos.records.updateVersioned(id, expectedVersion, set);
-    if (!before) throw await missingOrStale(this.repos.records, id, "record");
-    const after = { ...applyVersionedUpdate(before, set), workspaceId: board.workspaceId };
-    const changes = [
-      ...Object.entries(change.values || {}).filter(([key, value]) => !sameValue(before.values[key], value)).map(([key, value]) => ({ field: `values.${key}`, from: before.values[key] ?? null, to: value })),
-      ...["groupId", "position", "archived", "pinned"].filter((f) => change[f] !== undefined && before[f] !== change[f]).map((f) => ({ field: f, from: before[f] ?? null, to: change[f] }))
-    ];
-    await appendActivity(this.repos.activities, this.logger, activityEntry({ workspaceId: board.workspaceId, boardId: record.boardId, recordId: id, actorUserId: actor.userId, actorName: actor.displayName, action: "record.updated", entityType: "record", entityId: id, changes, now }));
+    // With a Connect key (linked): the same transaction also holds the stored-value read, the link stage, the rows and the
+    // activity entry (C3.1-1). Returns null when the record is missing or stale (thrown below, after the transaction).
+    const write = async (session) => {
+      if (linked) {
+        const current = await this.repos.records.findById(id, { session });
+        if (!current) throw notFound("record");
+        if (current.version !== expectedVersion) throw conflict("record", current);
+        const staged = await links.stageCells(board, [{ recordId: id, values: change.values, current: current.values || {} }], { session });
+        if (report) report.dropped = staged.dropped;
+      }
+      const now = new Date();
+      const set = { updatedBy: actor.userId, updatedAt: now };
+      for (const [key, value] of Object.entries(change.values || {})) set[`values.${key}`] = value; // validated column keys
+      for (const field of ["groupId", "position", "archived", "pinned"]) if (change[field] !== undefined) set[field] = change[field];
+      const before = await this.repos.records.updateVersioned(id, expectedVersion, set, session ? { session } : undefined);
+      if (!before) return null;
+      if (session && keys.length) await countColumnWrites(this.connection.db, record.boardId, changedKeys(board, before, change.values), { session, validatedOn: board });
+      const after = { ...applyVersionedUpdate(before, set), workspaceId: board.workspaceId };
+      const changes = [
+        ...Object.entries(change.values || {}).filter(([key, value]) => !sameValue(before.values[key], value)).map(([key, value]) => ({ field: `values.${key}`, from: before.values[key] ?? null, to: value })),
+        ...["groupId", "position", "archived", "pinned"].filter((f) => change[f] !== undefined && before[f] !== change[f]).map((f) => ({ field: f, from: before[f] ?? null, to: change[f] }))
+      ];
+      const entry = activityEntry({ workspaceId: board.workspaceId, boardId: record.boardId, recordId: id, actorUserId: actor.userId, actorName: actor.displayName, action: "record.updated", entityType: "record", entityId: id, changes, now });
+      if (linked) { await links.syncRecords(board, [after], { session }); await this.repos.activities.append(entry, { session }); }
+      return { after, entry };
+    };
+    const inTransaction = () => this.connection.withTransaction(write, { metric: "record" });
+    const done = linked ? await links.onBoard(record.boardId, inTransaction)
+      : keys.length ? await onBoardQueue(record.boardId, inTransaction, { source: "record" })
+        : await write(undefined);
+    if (!done) throw await missingOrStale(this.repos.records, id, "record");
+    const { after, entry } = done;
+    if (!linked) await appendActivity(this.repos.activities, this.logger, entry);
     this.facetCache?.invalidate(record.boardId);
     this.searchIndex?.refresh(record.boardId, [id]);
     return after;
   }
 
+  // Connect on (recordLinks attached, doc 25 §19.4 row 1): the delete, the link cleanup (its ID pulled from every source cell + the
+  // rows, ≤ the immediate limit, else one durable job) and the record.deleted entry run in ONE transaction. The probe for links is
+  // the cleanup's own indexed read INSIDE that transaction, so a link saved concurrently either is seen or conflicts.
+  // → { pulledByBoard? } (links pulled per source board, for the response; never returned to the client as is)
   async delete(id, expectedVersion, actor) {
     const record = await this.get(id);
+    const entryFor = (board, now) => activityEntry({ workspaceId: board?.workspaceId ?? record.workspaceId, boardId: record.boardId, recordId: id, actorUserId: actor.userId, actorName: actor.displayName, action: "record.deleted", entityType: "record", entityId: id, summary: String(record.values?.serial ?? "").slice(0, 200), now });
+    if (this.recordLinks) {
+      const links = this.recordLinks;
+      let result;
+      try {
+        // onDeletion: the deleting board and the source boards of its links, taken up front in ascending _id (G4 seam, review I-3).
+        result = await links.onDeletion(record.boardId, [id], () => this.connection.withTransaction(async (session) => {
+          const r = await this.recordLinks.deleteRecord(record.boardId, id, { expectedVersion, actor, session });
+          const board = await this.repos.boards.workspaceOf(record.boardId, { session });
+          await this.repos.activities.append(entryFor(board, new Date()), { session });
+          return r;
+        }));
+      } catch (error) {
+        if (error?.status === 404 && error?.code === "NOT_FOUND") throw await missingOrStale(this.repos.records, id, "record");
+        throw error;
+      }
+      this.facetCache?.invalidate(record.boardId);
+      this.searchIndex?.refresh(record.boardId, [id]);
+      return { pulledByBoard: result.pulledByBoard || new Map() };
+    }
     if (!await this.repos.records.deleteVersioned(id, expectedVersion)) throw await missingOrStale(this.repos.records, id, "record");
     const board = await this.repos.boards.workspaceOf(record.boardId); // the entry goes to the board's workspace, not the copy's
-    await appendActivity(this.repos.activities, this.logger, activityEntry({ workspaceId: board?.workspaceId ?? record.workspaceId, boardId: record.boardId, recordId: id, actorUserId: actor.userId, actorName: actor.displayName, action: "record.deleted", entityType: "record", entityId: id, summary: String(record.values?.serial ?? "").slice(0, 200), now: new Date() }));
+    await appendActivity(this.repos.activities, this.logger, entryFor(board, new Date()));
     this.facetCache?.invalidate(record.boardId);
     this.searchIndex?.refresh(record.boardId, [id]);
   }
@@ -283,8 +344,10 @@ class RecordService {
 // ---- Batch operations (Stage 11): CSV import, bulk edits, multi-delete, reorders and undo. Each batch is ONE
 // transaction: every record is validated first, versions are checked for all of them, and either everything is
 // written or nothing is. A stale version anywhere → 409 CONFLICT listing the records.
-RecordService.prototype.createMany = function createMany(boardId, raw, actor, people) { return writeMetrics.timed("write.batch", "create", () => this.createManyNow(boardId, raw, actor, people)); };
-RecordService.prototype.createManyNow = async function createManyNow(boardId, raw, actor, people) {
+// linking: { links, report } as for create; with a Connect key the stage, the insert, the R4 counts and the rows share the batch's
+// transaction, in the gate's board turn (links.onBoard).
+RecordService.prototype.createMany = function createMany(boardId, raw, actor, people, linking = {}) { return writeMetrics.timed("write.batch", "create", () => this.createManyNow(boardId, raw, actor, people, linking)); };
+RecordService.prototype.createManyNow = async function createManyNow(boardId, raw, actor, people, { links = null, report = null } = {}) {
   const board = await this.board(boardId);
   const guard = guardedCreate(board, raw, { many: true });
   const inputs = validate.recordBatchCreate(guard.raw, board, { skipDefaults: guard.skipDefaults });
@@ -297,13 +360,23 @@ RecordService.prototype.createManyNow = async function createManyNow(boardId, ra
     createdBy: actor.userId, updatedBy: actor.userId, createdAt: now, updatedAt: now, version: 1
   }));
   const counted = countedKeys(board, createdKeys(docs.map((d) => d.values))).length > 0;
+  const linked = Boolean(links?.touches(board, docs.map((d) => d.values), { create: true }));
   const insert = () => this.connection.withTransaction(async (session) => {
-    await this.insertCounted(docs, { session, boardId, board, deferred: guard.deferred, also: (s) => this.repos.activities.append(activityEntry({ workspaceId: board.workspaceId, boardId, actorUserId: actor.userId, actorName: actor.displayName, action: "records.created", entityType: "board", entityId: boardId, summary: `Added ${docs.length} records`, now }), { session: s }) });
+    if (linked) { const staged = await links.stageCells(board, docs.map((d) => ({ recordId: d._id, values: d.values, current: null })), { session }); if (report) report.dropped = staged.dropped; }
+    await this.insertCounted(docs, { session, boardId, board, deferred: guard.deferred, also: async (s) => {
+      if (linked) await links.syncRecords(board, docs, { session: s });
+      await this.repos.activities.append(activityEntry({ workspaceId: board.workspaceId, boardId, actorUserId: actor.userId, actorName: actor.displayName, action: "records.created", entityType: "board", entityId: boardId, summary: `Added ${docs.length} records`, now }), { session: s });
+    } });
   }, { metric: "batch" });
-  await (counted ? onBoardQueue(boardId, insert, { source: "batch" }) : insert());
+  await (linked ? links.onBoard(boardId, insert) : counted ? onBoardQueue(boardId, insert, { source: "batch" }) : insert());
   // Read the board again: gone → remove its records; moved meanwhile → these records follow it.
   const current = await settleRecords(this.repos, boardId, board.workspaceId, docs.map((d) => d._id));
-  if (!current) { await this.repos.records.deleteByBoard(boardId); throw notFound("board"); }
+  if (!current) {
+    // Connect on (review 30 M-1): this batch's records go through the cleanup first (their rows with them); then the rest as before.
+    if (this.recordLinks) await this.recordLinks.deleteRecords(boardId, docs.map((d) => d._id), { actor });
+    await this.repos.records.deleteByBoard(boardId);
+    throw notFound("board");
+  }
   for (const d of docs) d.workspaceId = current.workspaceId;
   this.searchIndex?.refresh(boardId, docs.map((d) => d._id));
   this.facetCache?.invalidate(boardId); // Quick counts of this board are asked again (the change stamp would also tell)
@@ -321,16 +394,20 @@ async function checkVersions(repos, boardId, items, { session, skipMissing = fal
   return found;
 }
 
-RecordService.prototype.updateMany = function updateMany(boardId, raw, actor, people) { return writeMetrics.timed("write.batch", "update", () => this.updateManyNow(boardId, raw, actor, people)); };
-RecordService.prototype.updateManyNow = async function updateManyNow(boardId, raw, actor, people) {
+// linking: { links, report } as for create; with a Connect key the stage (stored values from this transaction's own version
+// check), the writes, the R4 counts, the rows and the activity share the batch's transaction, in the gate's board turn.
+RecordService.prototype.updateMany = function updateMany(boardId, raw, actor, people, linking = {}) { return writeMetrics.timed("write.batch", "update", () => this.updateManyNow(boardId, raw, actor, people, linking)); };
+RecordService.prototype.updateManyNow = async function updateManyNow(boardId, raw, actor, people, { links = null, report = null } = {}) {
   const board = await this.board(boardId);
   const items = validate.recordBatchUpdate(raw, board);
   assertValuesWritable(board, items.map((i) => i.change.values));
   await this.checkPeople(board, items.map((i) => i.change.values), people);
   const now = new Date();
   const counted = items.some((i) => countedKeys(board, Object.keys(i.change.values || {})).length);
-  const updated = await (counted ? (fn) => onBoardQueue(boardId, fn, { source: "batch" }) : (fn) => fn())(() => this.connection.withTransaction(async (session) => {
+  const linked = Boolean(links?.touches(board, items.map((i) => i.change.values)));
+  const write = () => this.connection.withTransaction(async (session) => {
     const found = await checkVersions(this.repos, boardId, items, { session });
+    if (linked) { const staged = await links.stageCells(board, items.map((i) => ({ recordId: i.id, values: i.change.values, current: found.get(i.id.toHexString()).values || {} })), { session }); if (report) report.dropped = staged.dropped; }
     const entries = [];
     const updates = items.map(({ id, expectedVersion, change }) => {
       const before = found.get(id.toHexString());
@@ -352,29 +429,42 @@ RecordService.prototype.updateManyNow = async function updateManyNow(boardId, ra
     if (matched !== items.length) throw new ApiError(409, "CONFLICT", "Some records were changed by someone else. Reload them and try again.");
     await countColumnWrites(this.connection.db, boardId, items.flatMap((i) => changedKeys(board, found.get(i.id.toHexString()), i.change.values)), { session, validatedOn: board });
     const after = new Map((await this.repos.records.findManyInBoard(boardId, items.map((i) => i.id), { session })).map((r) => [r._id.toHexString(), r]));
+    if (linked) await links.syncRecords(board, [...after.values()], { session });
     return items.map((i) => after.get(i.id.toHexString()));
-  }, { metric: "batch" }));
+  }, { metric: "batch" });
+  const updated = await (linked ? links.onBoard(boardId, write) : counted ? onBoardQueue(boardId, write, { source: "batch" }) : write());
   this.searchIndex?.refresh(boardId, items.map((i) => i.id));
   this.facetCache?.invalidate(boardId); // Quick counts of this board are asked again (the change stamp would also tell)
   return updated;
 };
 
 // Records that are already gone are skipped, so repeating a delete is safe.
+// Connect on (recordLinks attached, doc 25 §19.4 rows 2 / 8): the same transaction deletes through recordLinks.deleteRecords, which
+// cleans every inbound link of the whole batch (≤ the immediate limit, else ONE records job) — also the browser's group delete with
+// records and the originals of a record move. Off: exactly as before. The result gains pulledByBoard only while on (internal).
 RecordService.prototype.deleteMany = function deleteMany(boardId, raw, actor) { return writeMetrics.timed("write.batch", "delete", () => this.deleteManyNow(boardId, raw, actor)); };
 RecordService.prototype.deleteManyNow = async function deleteManyNow(boardId, raw, actor) {
   const board = await this.board(boardId);
   const items = validate.recordBatchDelete(raw);
   const now = new Date();
-  const result = await this.connection.withTransaction(async (session) => {
+  const links = this.recordLinks;
+  let pulledByBoard = null;
+  const write = () => this.connection.withTransaction(async (session) => {
     const found = await checkVersions(this.repos, boardId, items, { session, skipMissing: true });
     const present = items.filter((i) => found.has(i.id.toHexString()));
-    const deleted = await this.repos.records.bulkDelete(present.map((i) => ({ _id: i.id, boardId, version: i.expectedVersion })), { session });
+    let deleted;
+    if (links) {
+      const r = await this.recordLinks.deleteRecords(boardId, present.map((i) => i.id), { session, actor, versions: new Map(present.map((i) => [i.id.toHexString(), i.expectedVersion])) });
+      deleted = r.deleted; pulledByBoard = r.pulledByBoard;
+    } else deleted = await this.repos.records.bulkDelete(present.map((i) => ({ _id: i.id, boardId, version: i.expectedVersion })), { session });
     if (deleted !== present.length) throw new ApiError(409, "CONFLICT", "Some records were changed by someone else. Reload them and try again.");
     await this.repos.activities.appendMany(present.map((i) => activityEntry({ workspaceId: board.workspaceId, boardId, recordId: i.id, actorUserId: actor.userId, actorName: actor.displayName, action: "record.deleted", entityType: "record", entityId: i.id, summary: String(found.get(i.id.toHexString()).values?.serial ?? "").slice(0, 200), now })), { session });
     return { deleted, alreadyDeleted: items.length - present.length };
   }, { metric: "batch" });
+  const result = await (links ? links.onDeletion(boardId, items.map((i) => i.id), write) : write());
   this.searchIndex?.refresh(boardId, items.map((i) => i.id));
   this.facetCache?.invalidate(boardId); // Quick counts of this board are asked again (the change stamp would also tell)
+  if (links && pulledByBoard) Object.defineProperty(result, "pulledByBoard", { value: pulledByBoard, enumerable: false });
   return result;
 };
 

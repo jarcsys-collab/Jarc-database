@@ -177,11 +177,13 @@ describe("the picker contract", () => {
   const ids = (list) => list.map((d) => d.id);
   test("list(ctx): supported types only, picker order; relations only when available", () => {
     assert.deepEqual(ids(CT.list({ relationsAvailable: false })), ["status", "owner", "date", "number", "text", "checkbox", "dropdown", "priority", "email", "phone", "link", "files", "group"]);
-    assert.deepEqual(ids(CT.list({ relationsAvailable: true })), [...CT.PICKER_ORDER]);
+    assert.deepEqual(ids(CT.list({ relationsAvailable: true, mirrorConfig: true })), [...CT.PICKER_ORDER]);
+    // D-35-1 (R7): Mirror is offered only with mirrorConfig (false in R7: BoardModel.mirrorConfigAvailable).
+    assert.deepEqual(ids(CT.list({ relationsAvailable: true })), CT.PICKER_ORDER.filter((id) => id !== "mirror"));
     assert.deepEqual(ids(CT.list()), ids(CT.list({ relationsAvailable: false })), "no ctx = no relations");
     assert.ok(!ids(CT.list({ relationsAvailable: true, hasConnectColumn: false })).includes("mirror"));
     assert.ok(!ids(CT.list({ relationsAvailable: true, filesAvailable: false })).includes("files"));
-    for (const d of CT.list({ relationsAvailable: true })) {
+    for (const d of CT.list({ relationsAvailable: true, mirrorConfig: true })) {
       for (const k of ["id", "label", "icon", "category", "keywords", "description", "createPayload", "defaultValue", "settings", "actions", "renderer", "editor", "validate"]) assert.ok(k in d, `${d.id}.${k}`);
       assert.ok(Object.isFrozen(d) && Object.isFrozen(d.actions) && Object.isFrozen(d.keywords));
       for (const s of d.settings) assert.ok(["labels", "options", "default", "numberFormat", "dateFormat", "textFormat"].includes(s));
@@ -199,9 +201,10 @@ describe("the picker contract", () => {
 
   test("today's Add column chooser filter is reproduced by the optional ctx flags", () => {
     // AppView.showColumnChooser (mode add): files when filesAvailable(); connect when relations; mirror also needs a Connect column.
-    for (const relationsAvailable of [true, false]) for (const filesAvailable of [true, false]) for (const hasConnectColumn of [true, false]) {
-      const today = CT.chooserEntries().filter((t) => t.type === "files" ? filesAvailable : ["connect", "mirror"].includes(t.type) ? relationsAvailable && (t.type === "connect" || hasConnectColumn) : true).map((t) => t.type).sort();
-      assert.deepEqual(ids(CT.list({ relationsAvailable, filesAvailable, hasConnectColumn })).sort(), today);
+    // D-35-1: mirrorConfig false (R7) never offers Mirror; true reproduces the chooser as it was.
+    for (const mirrorConfig of [true, false]) for (const relationsAvailable of [true, false]) for (const filesAvailable of [true, false]) for (const hasConnectColumn of [true, false]) {
+      const today = CT.chooserEntries().filter((t) => t.type === "files" ? filesAvailable : ["connect", "mirror"].includes(t.type) ? relationsAvailable && (t.type === "connect" || (mirrorConfig && hasConnectColumn)) : true).map((t) => t.type).sort();
+      assert.deepEqual(ids(CT.list({ relationsAvailable, filesAvailable, hasConnectColumn, mirrorConfig })).sort(), today);
     }
   });
 

@@ -78,15 +78,22 @@ function createDataLayer({ connection, logger = console, fileStore = new GridFsF
   const limits = { gridfs: maxFileStorageBytes || undefined, ...(s3 ? { s3: attachments?.s3?.maxTotalBytes ?? s3Store?.maxTotalBytes } : {}), ...(drive ? { gdrive: googleDrive.maxTotalBytes } : {}) };
   const searchIndex = new RecordSearchIndex({ repos, logger, mode: recordSearch });
   const deps = { repos, connection, logger, searchIndex };
-  const records = new RecordService(deps), boards = new BoardService(deps);
+  const records = new RecordService(deps), boards = new BoardService(deps), workspaces = new WorkspaceService(deps), schema = new BoardSchemaService(deps);
   const files = new FileService({ repos, storage, logger, ...(maxFileStorageBytes ? { maxTotalBytes: maxFileStorageBytes } : {}), limits: Object.fromEntries(Object.entries(limits).filter(([, v]) => v)) });
   const { mondayFetch, ...runOptions } = midAttachmentsOptions;
   const midRun = midAttachments?.enabled && drive ? new MidAttachmentRun({ connection, repos, drive, files, config: midAttachments, maxFileBytes: attachments?.migrationMaxFileBytes ?? 20 * 1024 * 1024, logger, fetch: mondayFetch || fetch, environment, ...runOptions }) : null;
+  const importJobs = new ImportJobService({ boards, repos, connection, logger, searchIndex });
+  const comments = new CommentService({ repos, connection, logger });
   return {
     connection,
     repos,
     searchIndex,
-    services: { workspaces: new WorkspaceService(deps), boards, records, imports: new ImportService(deps), schema: new BoardSchemaService(deps), members: new MembershipService(deps),
+    // Connect deletion cleanup (doc 25 §19, C3.1-4): createApp attaches the one RecordLinkService ONLY while JARC_FEATURE_CONNECT_BOARDS
+    // is on; every deletion path (records, bulk, board, workspace, Connect column, import removal) then cleans links through it.
+    // Never attached while the switch is off: nothing of it runs and its collections are never touched.
+    // comments: an update posted while Connect is on guards its record (review 32 M-3: it conflicts with a server move of it).
+    attachRecordLinks(links) { for (const s of [records, boards, workspaces, schema, importJobs, comments]) s.recordLinks = links || null; },
+    services: { workspaces, boards, records, imports: new ImportService(deps), schema, members: new MembershipService(deps),
       // Account Management (Phase M4.3); unused while ACCOUNT_MANAGEMENT=off.
       accounts: new AccountService(deps),
       // API tokens; unused unless the app is given their key (JARC_FEATURE_API_TOKENS).
@@ -95,9 +102,9 @@ function createDataLayer({ connection, logger = console, fileStore = new GridFsF
       idempotency: new ApiIdempotencyService({ repos, logger }),
       search: new SearchService({ repos, index: searchIndex, engine: createRecordSearchEngine({ repos, logger, config: recordSearchEngine }) }),
       // access is attached when the routes are mounted (it depends on the access policy).
-      comments: new CommentService({ repos, connection, logger }),
+      comments,
       forms: new FormService({ repos, connection, logger, records }),
-      importJobs: new ImportJobService({ boards, repos, connection, logger, searchIndex }),
+      importJobs,
       integration: new MondayIntegration({ repos, connection, config: monday, fetch, logger, searchIndex }),
       ...(drive ? { googleDrive: drive } : {}),
       ...(midRun ? { midAttachments: midRun } : {}),
