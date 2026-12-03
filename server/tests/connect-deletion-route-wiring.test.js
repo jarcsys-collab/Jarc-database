@@ -15,6 +15,8 @@ const { createTokenIssuer } = require("./support/entra-tokens");
 const W = require("./support/connect-cleanup-world");
 const { RecordLinkService, RecordLinkStatus, ensureRecordLinks, COLLECTION } = require("../src/relations/record-links");
 const LC = require("../src/relations/link-cleanup");
+const { writeMetrics } = require("../src/monitoring/write-metrics");
+const { QUEUE_MAX_WAIT_MS } = require("../src/conversion/write-guard");
 
 const JOBS = LC.CLEANUP_COLLECTION;
 
@@ -138,6 +140,8 @@ describe("C3.1-4 deletion paths through the app: wired while on, untouched while
     assert.equal(await db().collection(COLLECTION).countDocuments({ toRecordId: new ObjectId(w.ts[0]) }), 0);
     // Outside the transaction: exactly ONE Connect command, the G-1 plan read (record-links.js deletionScope: the source boards of
     // links to this record, read before the transaction so their R4 board turns are taken up front in ascending _id). Read-only.
+    // It runs once per plan attempt: a link saved from a board outside the plan meanwhile aborts the attempt (nothing written)
+    // and re-plans with one more read, up to REPLANS (5) attempts under concurrent link writes. Nothing races here: one attempt.
     const outside = connectCommands(seen).filter((c) => !c.txn);
     assert.equal(outside.length, 1, `one Connect command outside the transaction: ${JSON.stringify(outside.map((c) => `${c.name}:${c.coll}`))}`);
     assert.equal(outside[0].coll, COLLECTION);
@@ -170,6 +174,12 @@ describe("C3.1-4 deletion paths through the app: wired while on, untouched while
     const ts0 = new ObjectId(w.ts[0]);
     assert.equal(await db().collection(COLLECTION).countDocuments({ toRecordId: ts0 }), 2, "two links to the record before");
     // The record.deleted entry is the LAST write of the delete transaction (record-service.js delete): fail it, inside the session.
+    // R4's per-board queue (write-guard queueTurn) lets a waiter through after QUEUE_MAX_WAIT_MS even when a turn is never released,
+    // so "the next delete succeeds" alone can't prove the failed delete released its board turns. Its process metrics can: a
+    // waiter let through by the limit counts queue.timeouts; every top-level turn records one queue.wait sample.
+    assert.equal(writeMetrics.enabled, true, "the write metrics are recording");
+    const queueNow = () => { const s = writeMetrics.snapshot(); return { timeouts: s.counters["queue.timeouts"].total, turns: s.timings["queue.wait"].all?.count ?? 0 }; };
+    const q0 = queueNow();
     const activities = on.dataLayer.services.records.repos.activities;
     const append = activities.append, own = Object.prototype.hasOwnProperty.call(activities, "append");
     activities.append = async (entry, options = {}) => {
@@ -197,12 +207,21 @@ describe("C3.1-4 deletion paths through the app: wired while on, untouched while
     assert.equal(await db().collection("activities").countDocuments({ recordId: { $in: w.hs.map((h) => new ObjectId(h)) }, summary: "Linked record deleted" }), 0, "no link activity entry");
     assert.equal(await db().collection("activities").countDocuments({ action: "record.deleted", recordId: ts0 }), 0, "no record.deleted entry");
     assert.equal(await db().collection(JOBS).countDocuments({ "subject.recordIds": ts0 }), 0, "no cleanup job");
-    // Nothing left held (board turns released): the same delete now succeeds and cleans up.
+    const q1 = queueNow();
+    assert.ok(q1.turns - q0.turns >= 2, "the failed delete took its board turns in R4's queue (the target board and the host board)");
+    assert.equal(q1.timeouts, q0.timeouts, "the failed delete waited for no turn past the limit");
+    // Nothing left held (board turns released): the same delete, on the same boards, takes its turns at once and cleans up.
+    const startedAt = Date.now();
     const again = await as(on, people.owner, "DELETE", `/api/v1/records/${w.ts[0]}?expectedVersion=1`);
+    const tookMs = Date.now() - startedAt;
     assert.equal(again.status, 200, JSON.stringify(again.body));
     assert.deepEqual(again.body, { deleted: true, linksRemoved: 2 });
     for (const h of w.hs) assert.deepEqual(await cell(h), [w.ts[1]]);
     assert.equal(await db().collection(COLLECTION).countDocuments({ toRecordId: ts0 }), 0);
+    const q2 = queueNow();
+    assert.ok(q2.turns - q1.turns >= 2, "the follow-up delete went through the same boards' queue turns");
+    assert.equal(q2.timeouts, q0.timeouts, "no queue wait reached QUEUE_MAX_WAIT_MS: the failed delete left no board turn held");
+    assert.ok(tookMs < QUEUE_MAX_WAIT_MS, `the follow-up delete did not wait out the queue limit (${tookMs} ms)`);
   });
 
   test("POST /boards/:id/records/delete (bulk, group delete, move originals): one transaction for the whole batch; > the immediate limit → ONE records job", async () => {
