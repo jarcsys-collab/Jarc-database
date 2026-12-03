@@ -35,7 +35,9 @@ describe("G-1: Connect writes in R4's per-board queue", () => {
 
   test("the cleanup writers use it; board-document writes inside the gate name their session (rule 4)", () => {
     const links = read("relations/record-links.js"), cleanup = read("relations/link-cleanup.js"), move = read("services/record-move.js");
-    assert.match(links, /connectOnlyUpdate\(/, "pullRows");
+    assert.equal((links.match(/connectOnlyUpdate\(\{ \$pull:/g) || []).length, 2, "pullRows and repairDeadCells");
+    // The other Connect-only writers are listed in write-guard's comment (review of e8f9584, item 5).
+    assert.match(read("conversion/write-guard.js"), /setLinks: \$set of ONE cell[\s\S]*the linkGuard guards/);
     assert.match(links, /noteBoardSession\(board\._id, session\)/, "guardColumns");
     assert.match(cleanup, /require\("\.\.\/conversion\/write-guard"\)/);
     assert.match(cleanup, /connectOnlyUpdate\(\{ \$unset:/, "the column final pass");

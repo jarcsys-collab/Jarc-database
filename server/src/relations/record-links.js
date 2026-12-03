@@ -803,7 +803,7 @@ class RecordLinkService {
       const keys = [...dead.keys()].sort(), now = this.now();
       const cas = await this.records.updateOne(
         { _id: fresh._id, boardId: oid(board._id), version: fresh.version ?? null, $or: keys.map((k) => ({ [`values.${k}`]: { $in: [...dead.get(k)] } })) },
-        { $pull: Object.fromEntries(keys.map((k) => [`values.${k}`, { $in: [...dead.get(k)] }])), $inc: { version: 1 }, $set: { updatedAt: now } },
+        connectOnlyUpdate({ $pull: Object.fromEntries(keys.map((k) => [`values.${k}`, { $in: [...dead.get(k)] }])), $inc: { version: 1 }, $set: { updatedAt: now } }, keys),
         { session });
       if (cas.matchedCount !== 1) return { outcome: "conflict", cells: 0 };
       const changes = keys.map((k) => { const cell = idsIn(fresh.values?.[k]); return { field: `values.${k}`, from: cell, to: cell.filter((x) => !dead.get(k).has(x)) }; });

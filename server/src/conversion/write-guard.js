@@ -92,12 +92,18 @@ function countedKeys(board, keys) {
   const byKey = new Map((board?.columns || []).map((c) => [c.key, c]));
   return [...new Set(keys)].filter((k) => { const c = byKey.get(k); return !c || (k !== PRIMARY_COLUMN && !NEVER_CONVERTED_TYPES.has(c.type)); });
 }
-// Connect link cleanup writes (G-1, doc 25 §19.5 G4 rows; relations/record-links.js pullRows, relations/link-cleanup.js column
-// final pass): record updates that touch ONLY Connect cells (a pull from, or unset of, a Connect cell) plus version and updatedAt.
-// Connect is never convertible (NEVER_CONVERTED_TYPES) and never counted, so such a write needs no lock check, no counter and no
-// fence, and it can never be refused 409 COLUMN_CONVERTING by a conversion on another column of the board. This is the one door
-// for those writes: anything else in the update (another column, another field, another operator) throws — a write naming a
-// convertible column here would bypass O9. connectKeys: the Connect column keys the caller pulls (live or retired). → update.
+// Connect link REMOVAL writes (G-1, doc 25 §19.5 G4 rows): record updates that touch ONLY Connect cells (a pull from, or unset of,
+// a Connect cell) plus version and updatedAt — relations/record-links.js pullRows (deletion cascades) and repairDeadCells (I4 cell
+// repair), relations/link-cleanup.js column final pass. They go through this check: anything else in the update (another column,
+// another field, another operator) throws — a write naming a convertible column there would bypass O9.
+// Connect is never convertible (NEVER_CONVERTED_TYPES) and never counted, so a Connect-only write needs no lock check, no counter and
+// no fence, and is never refused 409 COLUMN_CONVERTING by a conversion on another column of the board. The other Connect-only
+// writes do NOT use this helper, and are Connect-only by construction:
+//   - record-links.js setLinks: $set of ONE cell whose key connectColumn() verified is a Connect column (+ version, updatedAt);
+//   - the linkGuard guards (record-links.js guardRecords / guardCarried / repairRecord's CAS, comment-service's record guard, the
+//     board-document guards guardColumns and record-move's destination guard): $inc linkGuard only — no cell, no version.
+// Connect writes that carry other values go through record-service (validated, locks checked, counted). connectKeys: the Connect
+// column keys the caller removes from (live or retired). → update.
 const CONNECT_UPDATE_OPERATORS = new Set(["$pull", "$unset", "$inc", "$set"]);
 function connectOnlyUpdate(update, connectKeys) {
   const allowed = new Set([...connectKeys].map((k) => `values.${k}`));
