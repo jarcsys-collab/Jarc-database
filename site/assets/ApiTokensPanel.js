@@ -259,11 +259,11 @@ class ApiTokensPanel {
     const revoked = t.status === "revoked" && t.revokedBy?.name ? ` <small>by ${this.esc(t.revokedBy.name)}</small>` : "";
     const meta = (term, value) => `<div data-meta="${term}"><dt>${term}</dt><dd>${value}</dd></div>`;
     // Your own key whose every workspace and board you can't see now (members-only): the server names none of them (reach
-    // "none_visible"), so neither does this card. Its owner can always revoke it.
+    // "none_visible"), so neither does this card: only the key's own name, prefix, status, dates and access, and Revoke (its owner
+    // can always revoke it). No board or workspace name, ID, count or placeholder text of any kind (owner decision 2026-12-03).
     if (t.reach === "none_visible") {
-      return `<article class="apikey-card is-reachless" data-id="${id}" data-reach="none_visible" aria-labelledby="apikey-name-${id}">
+      return `<article class="apikey-card" data-id="${id}" data-reach="none_visible" aria-labelledby="apikey-name-${id}">
       <header class="apikey-card-head"><div class="apikey-card-title"><h3 id="apikey-name-${id}">${this.esc(t.name)}</h3><code>${this.esc(t.prefix)}…</code></div><span class="apikey-status">${this.accessBadge(t)}<span class="account-badge is-${tone}">${label}</span>${revoked}</span></header>
-      <p class="account-note apikey-reachless" role="note">This key reaches no boards you can see now.</p>
       <dl class="apikey-meta">${meta("Created", this.date(t.createdAt))}${meta("Expires", t.status === "revoked" ? "—" : this.date(t.expiresAt))}${meta("Last used", this.dateTime(t.lastUsedAt))}${meta("Access", this.esc(ApiTokensPanel.accessLabel(t)))}</dl>
       <div class="apikey-card-actions">${live && t.mine ? btn("apitok-revoke", "Revoke", "danger-text") : ""}</div></article>`;
     }
@@ -282,7 +282,7 @@ class ApiTokensPanel {
     if (state) return state;
     if (!this.items.length) return `<p>Activity appears here once there is an API key.</p><button type="button" class="button secondary" data-action="apitok-tab" data-tab="tokens">API Keys</button>`;
     const time = (t) => (t.lastUsedAt ? new Date(t.lastUsedAt).getTime() : 0);
-    const rows = [...this.items].sort((a, b) => time(b) - time(a)).map((t) => { const [label, tone] = ApiTokensPanel.STATUS[t.status] || ["Unknown", "muted"]; return `<tr><td data-label="Key"><strong>${this.esc(t.name)}</strong><small><code>${this.esc(t.prefix)}…</code></small></td><td data-label="Owner">${this.esc(this.ownerName(t))}</td><td data-label="Status"><span class="account-badge is-${tone}">${label}</span></td><td data-label="Last used">${this.dateTime(t.lastUsedAt)}</td><td data-label="Requests">${Number(t.requestCount || 0).toLocaleString()}</td><td data-label="Boards">${ApiTokensPanel.shownBoards(t).length}</td></tr>`; }).join("");
+    const rows = [...this.items].sort((a, b) => time(b) - time(a)).map((t) => { const [label, tone] = ApiTokensPanel.STATUS[t.status] || ["Unknown", "muted"]; return `<tr><td data-label="Key"><strong>${this.esc(t.name)}</strong><small><code>${this.esc(t.prefix)}…</code></small></td><td data-label="Owner">${this.esc(this.ownerName(t))}</td><td data-label="Status"><span class="account-badge is-${tone}">${label}</span></td><td data-label="Last used">${this.dateTime(t.lastUsedAt)}</td><td data-label="Requests">${Number(t.requestCount || 0).toLocaleString()}</td><td data-label="Boards">${t.reach === "none_visible" ? "—" : ApiTokensPanel.shownBoards(t).length}</td></tr>`; }).join("");
     return `<h3>Key usage</h3><p>${this.admin() ? "Every key's use (you are an API administrator)" : "Your keys' use"}, most recent first. Counts are saved about once a minute, so the latest requests can take a moment to appear.</p><table class="account-table apitok-table apitok-activity"><thead><tr><th>Key</th><th>Owner</th><th>Status</th><th>Last used</th><th>Requests</th><th>Boards</th></tr></thead><tbody>${rows}</tbody></table>
       ${this.eventsHtml()}`;
   }
@@ -619,7 +619,8 @@ class ApiTokensPanel {
     const ex = this.ex, option = (o, current) => `<option value="${this.esc(o.id)}" ${o.id === current ? "selected" : ""}>${this.esc(o.name)}</option>`;
     const key = this.exKey(), spaces = this.exKeySpaces();
     // The scope reference: any board this administrator can see, or one API key's boards. The two ways of calling are labelled.
-    const keys = (this.items || []).filter((t) => ApiTokensPanel.live(t) || t.id === ex.tokenId);
+    // A key that reaches no board this person can see (reach "none_visible") offers nothing to explore and isn't listed.
+    const keys = (this.items || []).filter((t) => t.reach !== "none_visible" && (ApiTokensPanel.live(t) || t.id === ex.tokenId));
     const scope = `<div class="apikey-scope"><label>Scope reference<select data-action="apitok-ex-key"><option value="">Every board you can see (no API key)</option>${keys.map((t) => `<option value="${this.esc(t.id)}" ${t.id === ex.tokenId ? "selected" : ""}>${this.esc(t.name)} (${this.esc(t.prefix)}…, ${ApiTokensPanel.shownBoards(t).length} board${ApiTokensPanel.shownBoards(t).length === 1 ? "" : "s"})</option>`).join("")}</select></label>
       <div class="apikey-modes"><div class="apikey-mode"><span class="account-badge is-ok">Preview</span><span>Uses <strong>your signed-in administrator session</strong>. No API key or secret is used here.</span></div><div class="apikey-mode"><span class="account-badge is-warn">Integration</span><span>Calls the same URL with <code>Authorization: Bearer YOUR_JARC_API_TOKEN</code>. The server allows only the key's own boards.</span></div></div>
       ${key ? `<p class="account-note">Showing the ${ApiTokensPanel.shownBoards(key).length} board${ApiTokensPanel.shownBoards(key).length === 1 ? "" : "s"} of <strong>${this.esc(key.name)}</strong>.</p>` : ""}</div>`;

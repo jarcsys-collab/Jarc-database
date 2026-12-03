@@ -1,7 +1,11 @@
 // "My keys": the owner's OWN key whose every workspace and board they can't see now (members-only, MO1). The server lists it with
 // reach: "none_visible" and no workspace or board at all (services/api-token-service.js hiddenOwnKey; tests/api-write-auth-privacy).
-// The card (site/assets/ApiTokensPanel.js) must say "This key reaches no boards you can see now", name no workspace or board, and
-// offer Revoke while the key is live. Loaded in a VM with a minimal view (no browser); the real app is in tests/api-tokens-ui.test.js.
+// The card (site/assets/ApiTokensPanel.js) shows only the key's own name, prefix, status, dates and access, and Revoke while the key
+// is live: no workspace or board name, ID or count, and no hidden-scope placeholder text at all (owner decision 2026-12-03). Loaded in
+// a VM with a minimal view (no browser); the real app is in tests/api-tokens-ui.test.js.
+// (The status badge, e.g. "Access not visible to you" for access_unknown, is the key's status as for every key; it is allowed.)
+const PLACEHOLDER = /reaches no boards|can't see|cannot see|hidden|no boards|no workspaces/i;
+const visibleText = (html) => html.replace(/<[^>]*>/g, " ");
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("fs"), path = require("path"), vm = require("vm");
@@ -18,23 +22,27 @@ function panel({ admin = false } = {}) {
   Object.assign(p, { isKeyAdmin: admin, canCreateKeys: true, c: { view: { escape }, model: { features: { apiTokens: true }, storage: { adapter: { request() {} } } } } });
   return p;
 }
-const key = (over = {}) => ({ id: "6b10cbe44be14a9da03ab77f", name: "Olive <hidden> key", description: "", prefix: "jarc_0a1b2c3d", status: "access_unknown", canRotate: false, mine: true, scopes: ["read", "records.write"], access: "read_write", reach: "none_visible", owner: { id: "6b10cbe44be14a9da03ab700", name: "Olive Owner" }, workspace: { id: null, name: null }, workspaces: [], boards: [], createdAt: "2026-12-01T00:00:00.000Z", expiresAt: "2027-01-01T00:00:00.000Z", lastUsedAt: null, revokedAt: null, requestCount: 3, revokedBy: null, rotatedFromId: null, rotatedToId: null, ...over });
+const key = (over = {}) => ({ id: "6b10cbe44be14a9da03ab77f", name: "Olive <sync> key", description: "", prefix: "jarc_0a1b2c3d", status: "access_unknown", canRotate: false, mine: true, scopes: ["read", "records.write"], access: "read_write", reach: "none_visible", owner: { id: "6b10cbe44be14a9da03ab700", name: "Olive Owner" }, workspace: { id: null, name: null }, workspaces: [], boards: [], createdAt: "2026-12-01T00:00:00.000Z", expiresAt: "2027-01-01T00:00:00.000Z", lastUsedAt: null, revokedAt: null, requestCount: 3, revokedBy: null, rotatedFromId: null, rotatedToId: null, ...over });
 
-test("a reach-less own key: the message, its own name and access, Revoke only; no workspace, board, count or other action", () => {
+test("a reach-less own key: its own name, prefix, status, expiry and access, Revoke only; no placeholder, workspace, board, count or other action", () => {
   const html = panel().card(key());
-  assert.match(html, /This key reaches no boards you can see now\./);
+  assert.doesNotMatch(visibleText(html), PLACEHOLDER, "no hidden-scope placeholder text");
   assert.match(html, /data-reach="none_visible"/);
-  assert.match(html, /Olive &lt;hidden&gt; key/, "the key's own name, escaped");
+  assert.match(html, /Olive &lt;sync&gt; key/, "the key's own name, escaped");
+  assert.match(html, /jarc_0a1b2c3d…/, "its prefix");
+  assert.match(html, /data-meta="Expires"/);
+  assert.match(html, /Access not visible to you/, "its status");
+  assert.doesNotMatch(html, /6b10cbe44be14a9da03ab700|Olive Owner/, "no owner block (it's the viewer's own key)");
   assert.match(html, /data-action="apitok-revoke"/);
   for (const action of ["apitok-details", "apitok-key-activity", "apitok-key-explorer", "apitok-rotate"]) assert.ok(!html.includes(`data-action="${action}"`), action);
   for (const term of ["Boards", "Workspace", "Workspaces", "Requests", "Owner"]) assert.ok(!html.includes(`data-meta="${term}"`), term);
   assert.match(html, /data-access="read_write"/);
 });
 
-test("revoked or expired: still listed with the message, no Revoke; an administrator viewing it gets no Revoke for someone else's", () => {
+test("revoked or expired: still listed, no placeholder, no Revoke; an administrator viewing it gets no Revoke for someone else's", () => {
   for (const status of ["revoked", "expired"]) {
     const html = panel().card(key({ status }));
-    assert.match(html, /This key reaches no boards you can see now\./, status);
+    assert.doesNotMatch(visibleText(html), PLACEHOLDER, status);
     assert.ok(!html.includes('data-action="apitok-revoke"'), status);
   }
   assert.ok(!panel({ admin: true }).card(key({ mine: false })).includes('data-action="apitok-revoke"'), "never shown for another person's key (the server doesn't list one)");
