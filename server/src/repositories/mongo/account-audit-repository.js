@@ -5,7 +5,7 @@
 const { COLLECTIONS } = require("../../db/bootstrap");
 const { ACCOUNT_EPOCH, QUIET_AUDIT, bump } = require("../../realtime/access-epoch");
 
-const ACCOUNT_ACTIONS = ["account.created", "account.signed_in", "account.approved", "account.role_changed", "account.blocked", "account.reactivated", "account.workspace_assigned", "account.workspace_role_changed", "account.workspace_removed", "account.super_admin_bootstrapped"];
+const ACCOUNT_ACTIONS = ["account.created", "account.signed_in", "account.approved", "account.role_changed", "account.blocked", "account.reactivated", "account.workspace_assigned", "account.workspace_role_changed", "account.workspace_removed", "account.super_admin_bootstrapped", "account.api_keys_changed"];
 // Employee Management P3 (Access Administration, employees/access-admin.js): the owner's account and membership actions, and
 // every refused P3 write (employee.access.rejected). P4-0 O5: employee.sessions.ended (End sessions: the count in changes, no
 // session IDs or tokens).

@@ -9,6 +9,9 @@
 //   POST   /accounts/:userId/role        { role, expectedVersion, confirm? }   (confirm "GRANT SUPER ADMIN" for SUPER_ADMIN)
 //   POST   /accounts/:userId/block       { expectedVersion, confirm: "BLOCK" }
 //   POST   /accounts/:userId/reactivate  { role?, expectedVersion, confirm? }
+//   POST   /accounts/:userId/api-keys    { apiKeys: true | false, expectedVersion }  "May create API keys" (doc 03 §9); also on
+//                                        the Super Admin's own account; granting needs an active account (409 ACCOUNT_NOT_ACTIVE);
+//                                        removing never revokes existing keys
 //   PUT    /accounts/:userId/workspaces/:workspaceId   { role: VIEWER | MEMBER | WORKSPACE_ADMIN }
 //   DELETE /accounts/:userId/workspaces/:workspaceId
 //   POST   /accounts/bootstrap           { confirm: "I AM THE SUPER ADMIN" }  the configured administrator claims the
@@ -45,7 +48,7 @@ function accountRoutes({ services, repos }) {
     admin(req); noQuery(req);
     send(res, 200, await accounts.detail(userId(req)));
   });
-  for (const [path, method] of [["approve", "approve"], ["role", "changeRole"], ["block", "block"], ["reactivate", "reactivate"]]) {
+  for (const [path, method] of [["approve", "approve"], ["role", "changeRole"], ["block", "block"], ["reactivate", "reactivate"], ["api-keys", "setApiKeys"]]) {
     router.post(`/accounts/:userId/${path}`, async (req, res) => {
       admin(req); noQuery(req);
       send(res, 200, { account: await accounts[method](req.actor, userId(req), req.body) });
