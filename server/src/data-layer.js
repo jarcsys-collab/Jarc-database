@@ -31,6 +31,8 @@ const { MembershipService } = require("./services/membership-service");
 const { AccountAuditRepository } = require("./repositories/mongo/account-audit-repository");
 const { AccountService } = require("./services/account-service");
 const { ApiTokenRepository } = require("./repositories/mongo/api-token-repository");
+const { ApiIdempotencyRepository } = require("./repositories/mongo/api-idempotency-repository");
+const { ApiIdempotencyService } = require("./services/api-idempotency-service");
 const { PersonalViewRepository } = require("./repositories/mongo/personal-view-repository");
 const { FabricSavedFilterRepository } = require("./repositories/mongo/fabric-saved-filter-repository");
 const { EmployeeSavedFilterRepository } = require("./repositories/mongo/employee-saved-filter-repository");
@@ -63,6 +65,7 @@ function createDataLayer({ connection, logger = console, fileStore = new GridFsF
     storageUsage: new StorageUsageRepository(db),
     accountAudit: new AccountAuditRepository(db),
     apiTokens: new ApiTokenRepository(db),
+    apiIdempotency: new ApiIdempotencyRepository(db),
     personalViews: new PersonalViewRepository(db),
     // Fabric Data saved filters (routes/fabric-saved-filters.js); JARC's database, never Fabric's. Used only while Fabric Data is on.
     fabricSavedFilters: new FabricSavedFilterRepository(db),
@@ -88,6 +91,8 @@ function createDataLayer({ connection, logger = console, fileStore = new GridFsF
       accounts: new AccountService(deps),
       // API tokens; unused unless the app is given their key (JARC_FEATURE_API_TOKENS).
       apiTokens: new ApiTokenService(deps),
+      // Idempotency-Key handling for external API record creates; unused unless API write access is on.
+      idempotency: new ApiIdempotencyService({ repos, logger }),
       search: new SearchService({ repos, index: searchIndex, engine: createRecordSearchEngine({ repos, logger, config: recordSearchEngine }) }),
       // access is attached when the routes are mounted (it depends on the access policy).
       comments: new CommentService({ repos, connection, logger }),
