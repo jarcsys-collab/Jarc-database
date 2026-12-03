@@ -136,7 +136,7 @@ describe("external API x Connect", () => {
     try {
       const before = await records(on).countDocuments({ boardId: new ObjectId(ctx.host.id) });
       const res = await create(on, ctx.full, ctx.host.id, { serial: "Synthetic to archived", client: [ctx.client.id] });
-      assert.ok(res.status >= 400 && res.status < 500, res.text);
+      assert.deepEqual([res.status, res.body?.error?.code, res.body?.error?.details?.reason, res.body?.error?.details?.column], [400, "VALIDATION_ERROR", "connect-archived", "client"], res.text);
       assert.equal(await records(on).countDocuments({ boardId: new ObjectId(ctx.host.id) }), before);
     } finally {
       const now = (await b.request("GET", `/api/v1/boards/${ctx.target.id}?includeArchived=true`)).body.board;
