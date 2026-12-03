@@ -5,7 +5,10 @@
 const { COLLECTIONS } = require("../../db/bootstrap");
 const { ACCOUNT_EPOCH, QUIET_AUDIT, bump } = require("../../realtime/access-epoch");
 
-const ACCOUNT_ACTIONS = ["account.created", "account.signed_in", "account.approved", "account.role_changed", "account.blocked", "account.reactivated", "account.workspace_assigned", "account.workspace_role_changed", "account.workspace_removed", "account.super_admin_bootstrapped", "account.api_keys_changed"];
+const ACCOUNT_ACTIONS = ["account.created", "account.signed_in", "account.approved", "account.role_changed", "account.blocked", "account.reactivated", "account.workspace_assigned", "account.workspace_role_changed", "account.workspace_removed", "account.super_admin_bootstrapped", "account.api_keys_changed",
+  // Operator recovery (scripts/account-recovery.js, 04 §9): a wrongly claimed Super Admin removed by an approved operator run
+  // (actorUserId null, actorName = the operator, source "operator_script", reason). Increments the account epoch like any change.
+  "account.super_admin_removed_by_operator"];
 // Employee Management P3 (Access Administration, employees/access-admin.js): the owner's account and membership actions, and
 // every refused P3 write (employee.access.rejected). P4-0 O5: employee.sessions.ended (End sessions: the count in changes, no
 // session IDs or tokens).
@@ -21,7 +24,7 @@ const HISTORY_MAX_TIME_MS = 5000; // listForTarget with excluded workspaces: a s
 //   result     "ok" | "rejected"
 //   reason     the administrator's reason text (at most 500 characters, no control characters)
 //   code       a rejection code (A–Z and "_")
-//   source     "employee_management"
+//   source     "employee_management" | "operator_script" (account-recovery.js only)
 //   targetRef  the opaque directory profile ID (employees/ids.js), for someone who may not have a users document yet
 //   attempted  the action that was refused (grant | suspend | restore | revoke | membership_add | membership_role | membership_remove
 //              | end_sessions)
@@ -30,7 +33,7 @@ const P3_FIELDS = Object.freeze({
   result: (v) => v === "ok" || v === "rejected",
   reason: (v) => typeof v === "string" && v.length >= 1 && v.length <= 500 && !/[\u0000-\u001f\u007f]/.test(v),
   code: (v) => typeof v === "string" && /^[A-Z_]{1,40}$/.test(v),
-  source: (v) => v === "employee_management",
+  source: (v) => v === "employee_management" || v === "operator_script",
   targetRef: (v) => typeof v === "string" && /^[A-Za-z0-9_-]{22}$/.test(v),
   attempted: (v) => ATTEMPTS.includes(v)
 });
