@@ -19,11 +19,12 @@ class ApiTokensPanel {
   static ACCESS = { read: ["Read only", "muted"], read_write: ["Read and write records", "warn"] };
   static accessOf(t) { return t?.access === "read_write" || (t?.access === undefined && Array.isArray(t?.scopes) && t.scopes.includes("records.write")) ? "read_write" : "read"; }
   static accessLabel(t) { return ApiTokensPanel.ACCESS[ApiTokensPanel.accessOf(t)][0]; }
-  // Whether write keys may be created now, and their limits: /options `writeAvailable`, `writeReason` (the server's own words,
-  // shown as escaped text, or null) and `write: { ratePerMinute, maxBodyBytes }`.
+  // Whether write keys may be created now, and their limits: /options `writeAvailable`, `writeReason` (a refusal code such as
+  // WRITE_DISABLED, which the wizard writes out in words, or other text shown escaped; or null), `write: { ratePerMinute,
+  // maxBodyBytes }` and `writeBoardsRestricted` (JARC_FEATURE_API_WRITE=restricted).
   static writeInfo(o) {
     const reason = typeof o?.writeReason === "string" ? o.writeReason.trim().slice(0, 300) : "";
-    return { available: o?.writeAvailable === true, known: typeof o?.writeAvailable === "boolean", limits: o?.write && typeof o.write === "object" ? o.write : null, reason };
+    return { available: o?.writeAvailable === true, known: typeof o?.writeAvailable === "boolean", limits: o?.write && typeof o.write === "object" ? o.write : null, reason, restricted: o?.writeBoardsRestricted === true };
   }
   // Members-only privacy: a key's boards and workspaces are shown, named and counted only as the server returns them visibly (named
   // and available). Nothing else is drawn: no placeholder rows ("not available", "unknown workspace") and no counts or totals that

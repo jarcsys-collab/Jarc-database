@@ -10,7 +10,7 @@ const SITE = process.env.WIZARD_SITE_DIR || path.join(__dirname, "..", "..", "si
 const read = (file) => fs.readFileSync(path.join(SITE, file), "utf8");
 const visibleText = (html) => html.replace(/<[^>]*>/g, " ").replace(/\s+/g, " ");
 
-function wizard({ access = "read_write", options = OPTIONS, writeAvailable = true, writeReason = null } = {}) {
+function wizard({ access = "read_write", options = OPTIONS, writeAvailable = true, writeReason = null, restricted = false } = {}) {
   const context = { window: {}, document: { querySelector: () => null, querySelectorAll: () => [] }, console, icon: (name) => `<i data-icon="${name}"></i>`, CSS: { escape: (v) => v } };
   vm.createContext(context);
   vm.runInContext(read("ApiTokensPanel.js"), context);
@@ -20,7 +20,8 @@ function wizard({ access = "read_write", options = OPTIONS, writeAvailable = tru
   const p = Object.create(P.prototype);
   const escape = (v) => String(v).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;", "'": "&#39;" })[c]);
   Object.assign(p, { isKeyAdmin: false, canCreateKeys: true, c: { view: { escape }, model: { features: { apiTokens: true }, storage: { adapter: { request() {} } } } } });
-  p.readOptions({ workspaces: options, limits: { boardsPerToken: 100, maxLifetimeYears: 5 }, canCreateKeys: true, isKeyAdmin: false, writeAvailable, writeReason, ...(writeAvailable ? { write: { ratePerMinute: 30, maxBodyBytes: 32768 } } : {}) });
+  p.readOptions({ workspaces: options, limits: { boardsPerToken: 100, maxLifetimeYears: 5 }, canCreateKeys: true, isKeyAdmin: false, writeAvailable, writeReason, ...(restricted ? { writeBoardsRestricted: true } : {}), ...(writeAvailable ? { write: { ratePerMinute: 30, maxBodyBytes: 32768 } } : {}) });
+  Object.defineProperty(p, "testDocument", { value: context.document });
   p.wiz = { gen: 1, step: 1, name: "Synthetic", description: "", expires: "", access, selected: new Map(), expanded: new Set(), shown: new Map(), query: "", loadError: "", error: "", busy: false, confirmed: false, dropped: 0 };
   return p;
 }
@@ -63,4 +64,69 @@ test("the write choice explains a server refusal code in words (writeReason is a
   assert.match(off.reason, /^Not available: write access is switched off/i);
   const other = wizard({ writeAvailable: false, writeReason: "Write access is paused while a synthetic review is under way." }).writeState();
   assert.match(other.reason, /^Not available: Write access is paused/, "prose from the server is still shown as it is");
+  const noCreate = wizard({ writeAvailable: false, writeReason: "API_KEY_CREATION_NOT_PERMITTED" });
+  assert.equal(noCreate.writeState().reason, `Not available: ${Object.getPrototypeOf(noCreate).constructor.CODES.API_KEY_CREATION_NOT_PERMITTED.replace(/^Y/, "y")}`, "the same wording as the panel's message");
+  assert.match(wizard({ writeAvailable: false, writeReason: "toString" }).writeState().reason, /^Not available: toString$/, "no inherited property is used as a reason");
+});
+
+// A refused create after the list changed: Review must never keep a confirmation for boards that were removed.
+const refusedWith = (p, nextOptions) => {
+  p.wiz.step = 2; p.wiz.confirmed = true; p.wiz.selected.set(EDIT, WS); p.wiz.selected.set(SYNCED, WS);
+  let rendered = 0;
+  p.renderWizard = () => { rendered += 1; };
+  p.refreshOptions = async () => p.readOptions({ workspaces: nextOptions, canCreateKeys: true, isKeyAdmin: false, writeAvailable: true, writeReason: null, write: { ratePerMinute: 30, maxBodyBytes: 32768 } });
+  return () => rendered;
+};
+
+test("WRITE_NOT_PERMITTED on Review: the list is read again, a now non-writable board is removed and named, Review is left and its confirmation cleared", async () => {
+  const p = wizard();
+  const renders = refusedWith(p, [{ ...OPTIONS[0], boards: [OPTIONS[0].boards[0], { ...OPTIONS[0].boards[1], canWrite: false }] }]);
+  await p.refreshAfterRefusal(1);
+  assert.deepEqual([p.wiz.step, p.wiz.confirmed, [...p.wiz.selected.keys()]], [1, false, [EDIT]]);
+  assert.match(p.wiz.error, /Synchronized Board/, "the removed board is named");
+  assert.equal(renders(), 1, "Boards is drawn again");
+  assert.deepEqual([...p.wiz.notWritableNames], ["Synchronized Board"]);
+});
+
+test("VALIDATION_ERROR on Review: a board that disappeared is removed and named from the earlier list; nothing removed keeps Review as it was", async () => {
+  const p = wizard({ options: [{ ...OPTIONS[0], boards: [OPTIONS[0].boards[0], { ...OPTIONS[0].boards[1], canWrite: true }] }] });
+  refusedWith(p, [{ ...OPTIONS[0], boards: [OPTIONS[0].boards[0]] }]);
+  await p.refreshAfterRefusal(1);
+  assert.deepEqual([p.wiz.step, p.wiz.confirmed, [...p.wiz.selected.keys()]], [1, false, [EDIT]]);
+  assert.match(p.wiz.error, /Synchronized Board/);
+  assert.deepEqual([...p.wiz.droppedNames], ["Synchronized Board"]);
+
+  const same = wizard({ options: [{ ...OPTIONS[0], boards: [OPTIONS[0].boards[0], { ...OPTIONS[0].boards[1], canWrite: true }] }] });
+  const renders = refusedWith(same, [{ ...OPTIONS[0], boards: [OPTIONS[0].boards[0], { ...OPTIONS[0].boards[1], canWrite: true }] }]);
+  await same.refreshAfterRefusal(1);
+  assert.deepEqual([same.wiz.step, same.wiz.confirmed, same.wiz.selected.size, renders()], [2, true, 2, 0], "an unchanged selection stays confirmed on Review");
+  const closed = wizard();
+  refusedWith(closed, [{ ...OPTIONS[0], boards: [OPTIONS[0].boards[0]] }]);
+  closed.wiz.gen = 2; // the window was opened again meanwhile
+  await closed.refreshAfterRefusal(1);
+  assert.equal(closed.wiz.selected.size, 2, "a late answer for an earlier window changes nothing");
+});
+
+test("restricted writes: boards outside the list are marked with general wording, never 'Read only for you'", () => {
+  const p = wizard({ restricted: true });
+  const synced = boxFor(p.workspaceSectionHtml(OPTIONS[0], OPTIONS[0].boards, true), SYNCED);
+  assert.match(synced, /\sdisabled/);
+  assert.match(visibleText(synced), /API writes are limited to specific boards right now/);
+  assert.doesNotMatch(visibleText(synced), /Read only for you/);
+  assert.match(visibleText(p.pickerHtml()), /API writes are limited to specific boards right now/);
+  assert.doesNotMatch(visibleText(p.pickerHtml()), /Read only for you/);
+  assert.match(visibleText(wizard().pickerHtml()), /Read only for you/, "unrestricted wording unchanged");
+});
+
+test("the pruning notice names the removed boards (escaped)", () => {
+  const p = wizard({ options: [{ ...OPTIONS[0], boards: [OPTIONS[0].boards[0], { id: SYNCED, name: "Sync <b>", archived: false, canWrite: false }] }] });
+  p.wiz.selected.set(SYNCED, WS);
+  p.pruneSelection();
+  let html = "";
+  const area = { setAttribute() {}, querySelectorAll: () => [], set innerHTML(v) { html = v; } };
+  p.updateNav = () => {}; p.drawCounts = () => {};
+  // drawPicker reads the area through document.querySelector: give the VM document that one element.
+  p.testDocument.querySelector = (selector) => (selector === "#apikey-workspaces" ? area : null);
+  p.drawPicker();
+  assert.match(html, /removed from this write key's selection: “Sync &lt;b&gt;”/);
 });
