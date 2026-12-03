@@ -18,7 +18,7 @@
 //   --remote-confirm <name> required, and equal to --db, unless the string (parsed by the driver's own parser) names exactly ONE
 //                           host, 127.0.0.1, localhost or [::1] (optional port 1–65535), with directConnection=true (every value)
 //                           and no proxy option or loadBalanced=true; any mongodb+srv:// string counts as remote. That guarantees
-//                           one direct connection to the named loopback address (the driver's Single topology never adds the
+//                           connections only to that one named loopback address (the driver's Single topology never adds the
 //                           members a server reports). NOT guaranteed: a hosts-file / DNS remap of "localhost", or a proxy or port
 //                           forward listening on the loopback address itself.
 // Output names the collection, indexes and reasons only; the connection string is never printed.
@@ -96,7 +96,7 @@ const PROXY_OPTIONS = ["proxyhost", "proxyport", "proxyusername", "proxypassword
 // description is returned before the replica-set paths that add members a server reports (sdam/topology_description.js:158-161 vs
 // 181-206, 334, 367), and servers are only created for addresses in the description (sdam/topology.js:506-537). The parser also
 // refuses it with more than one host (connection_string.js:374-375), with SRV (352-353) and with loadBalanced (427-428).
-// GUARANTEED: one direct connection to the named loopback address, no discovery of other hosts. NOT guaranteed (outside this
+// GUARANTEED: connections only to that one named loopback address, no discovery of other hosts. NOT guaranteed (outside this
 // check): a hosts-file / DNS remap of "localhost", or a proxy / port forward listening on the loopback address itself.
 function connectionHosts(uri) {
   const none = { readable: false, srv: false, hosts: [], proxied: false, loadBalanced: false, directConnection: false, loopback: false };

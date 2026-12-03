@@ -30,7 +30,7 @@
 // --local: the local test instance (.env.migration-test) with a throwaway test database (jarc_migration_test_t<12 hex>), and only
 // when its string is loopback: parsed by the driver's own parser (record-links-collection.js connectionHosts), exactly ONE host,
 // 127.0.0.1 / localhost / [::1] with an optional port 1–65535, directConnection=true (every value), no +srv, no proxy option, no
-// loadBalanced=true. GUARANTEED: one direct connection (driver topology Single) to that named loopback address; the driver never
+// loadBalanced=true. GUARANTEED: connections only to that one named loopback address (driver topology Single); the driver never
 // discovers or connects to replica-set members the server reports (driver evidence cited at connectionHosts). NOT guaranteed: a
 // hosts-file / DNS remap of "localhost", or a proxy / port forward listening on the loopback address itself. The same loopback rule
 // decides when --remote-confirm may be skipped. The configuration preflight also runs before any connection. Refusals print
