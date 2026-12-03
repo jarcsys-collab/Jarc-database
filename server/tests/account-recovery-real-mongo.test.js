@@ -106,11 +106,20 @@ describe("account-recovery on the local test MongoDB", { concurrency: false }, a
     const others = JSON.stringify(await db.collection(COLLECTIONS.users).find({ _id: { $ne: ids.wrong } }).sort({ _id: 1 }).toArray());
     const tokens = JSON.stringify(await db.collection(COLLECTIONS.apiTokens).find({}).toArray());
     const e0 = await epoch();
-    const argv = ["--user", ids.wrong.toHexString(), "--expect-role", "SUPER_ADMIN", "--operator", "Synthetic Operator", "--reason", REASON, "--account-management", "staged", "--configured-identity", `${TENANT}:${oid(2)}`, "--entra-admin-role-removed", "--uri-env", "RECOVERY_TEST_URI", "--db", dbName, "--remote-confirm", dbName];
+    const common = ["--user", ids.wrong.toHexString(), "--expect-role", "SUPER_ADMIN", "--operator", "Synthetic Operator", "--reason", REASON, "--account-management", "staged", "--configured-identity", `${TENANT}:${oid(2)}`, "--entra-admin-role-removed"];
+    const argv = [...common, "--local", "--db", dbName];
     const lines = [];
+    // A throwaway database is reachable only through --local (the local test instance, loopback only). --uri-env is bound to the
+    // environment's own MONGODB_URI / MONGODB_DB_NAME and refuses it before connecting (nothing written).
     const env = { ...ENV, RECOVERY_TEST_URI: uri };
-    assert.equal(await recovery.main([...argv, "--apply", "--expected-version", "4", "--confirm", recovery.confirmPhrase(ids.wrong.toHexString())], (s) => lines.push(s), env), 0, lines.join("\n"));
+    const local = () => uri;
+    const before0 = await snapshot();
+    assert.equal(await recovery.main([...common, "--uri-env", "RECOVERY_TEST_URI", "--db", dbName, "--remote-confirm", dbName, "--apply", "--expected-version", "4", "--confirm", recovery.confirmPhrase(ids.wrong.toHexString())], (s) => lines.push(s), env, local), 1);
+    assert.deepEqual(JSON.parse(lines.pop()).refusals, ["CONNECTION_DIFFERS_FROM_CONFIG", "DATABASE_DIFFERS_FROM_CONFIG", "REMOTE_CONFIRM_MISMATCH"]);
+    assert.equal(await snapshot(), before0, "refused: nothing written");
+    assert.equal(await recovery.main([...argv, "--apply", "--expected-version", "4", "--confirm", recovery.confirmPhrase(ids.wrong.toHexString())], (s) => lines.push(s), env, local), 0, lines.join("\n"));
     const out = JSON.parse(lines.pop());
+    assert.deepEqual(out.connection, { local: true, mongodbConfigured: false, connectionMatchesConfig: false, databaseMatchesConfig: false, loopback: true, remoteConfirmed: false });
     assert.deepEqual([out.applied, out.sessionsEnded, out.adminRoleObservationCleared, out.auditEntriesWritten], [true, 2, true, 1]);
     assert.ok(!JSON.stringify(out).includes(ids.wrong.toHexString()) && !JSON.stringify(out).includes("Synthetic Wrong"), "no IDs or names");
     const u = await db.collection(COLLECTIONS.users).findOne({ _id: ids.wrong });
@@ -127,7 +136,7 @@ describe("account-recovery on the local test MongoDB", { concurrency: false }, a
     // Rerun (dry run and apply): already removed, nothing written.
     const before = await snapshot();
     for (const extra of [[], ["--apply", "--expected-version", "4", "--confirm", recovery.confirmPhrase(ids.wrong.toHexString())]]) {
-      assert.equal(await recovery.main([...argv, ...extra], (s) => lines.push(s), env), 0);
+      assert.equal(await recovery.main([...argv, ...extra], (s) => lines.push(s), env, local), 0);
       assert.equal(JSON.parse(lines.pop()).alreadyRemoved, true);
     }
     assert.equal(await snapshot(), before);
