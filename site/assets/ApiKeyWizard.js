@@ -41,8 +41,26 @@
       const w = this.wiz;
       if (!w || w.gen !== gen || !this.wizardForm()) return; // closed, or opened again meanwhile: a late answer changes nothing
       w.loadError = failed;
-      if (!failed) this.pruneSelection(before);
+      // The panel's earlier list lets the person reach Review before this fresh one arrives: a selection it changes is handled
+      // exactly as after a refused create (selectionChanged), never silently.
+      const removed = failed ? [] : this.pruneSelection(before);
+      if (this.selectionChanged(removed)) return;
       if (w.step === 1) this.drawPicker(); else if (w.step === 0) { this.updateNav(); this.drawAccess(); }
+    },
+    // Boards were just removed from the selection (pruneSelection's result). On Review, what the person confirmed is no longer what
+    // would be created: back to Boards, confirmation cleared, the removed boards named. On Boards: drawn again, so they no longer
+    // show as ticked. Returns whether it acted (false: nothing removed, or on Details, where Boards shows the notice later).
+    selectionChanged(removed) {
+      const w = this.wiz;
+      if (!w || !removed.length) return false;
+      if (w.step === 2) {
+        w.confirmed = false; w.step = 1;
+        w.error = `Your selection changed: ${nameList(removed.map((r) => r.name), (v) => v)} ${removed.length === 1 ? "was" : "were"} removed. Check the boards, then continue to Review again.`;
+        this.renderWizard();
+        return true;
+      }
+      if (w.step === 1) { this.drawPicker(); return true; }
+      return false;
     },
     // Boards that disappeared since they were chosen are dropped (the server would refuse them anyway), and the person is told.
     // For a write key, boards the server says they can't give write access to (canWrite false) are taken out too, and counted.
@@ -63,16 +81,14 @@
     // After the server refused the create (VALIDATION_ERROR, WRITE_NOT_PERMITTED): read the list again and prune the selection.
     // If that changed the selection while the person is on Review, what they confirmed is no longer what would be created: they
     // are sent back to Boards, the confirmation is cleared, and the removed boards are named.
-    refreshAfterRefusal(gen) {
+    // unchanged: what to say when the fresh list removes nothing (optional; the current message stays otherwise).
+    refreshAfterRefusal(gen, { unchanged = "" } = {}) {
       const before = this.options;
       return this.refreshOptions().then(() => {
         const w = this.wiz;
         if (!w || w.gen !== gen) return;
         const removed = this.pruneSelection(before);
-        if (!removed.length || w.step !== 2) return;
-        w.confirmed = false; w.step = 1;
-        w.error = `Your selection changed: ${nameList(removed.map((r) => r.name), (v) => v)} ${removed.length === 1 ? "was" : "were"} removed. Check the boards, then continue to Review again.`;
-        this.renderWizard();
+        if (!this.selectionChanged(removed) && !removed.length && unchanged) this.say(unchanged);
       }).catch(() => {});
     },
     // JARC_FEATURE_API_WRITE=restricted: /options writeBoardsRestricted. A board outside the server's list is canWrite false too,
@@ -291,8 +307,8 @@
         // The server's own code (cause.serverCode; the HTTP client reports a 403 as FORBIDDEN): ApiTokensPanel.serverCode.
         const code = ApiTokensPanel.serverCode(error);
         if (code === "VALIDATION_ERROR") {
-          this.say("A selected board is no longer available, or you can no longer create keys for it. Go Back to Boards: the list has been refreshed.");
-          this.refreshAfterRefusal(gen);
+          this.say("A selected board is no longer available, or you can no longer create keys for it. Checking the list of boards again…");
+          this.refreshAfterRefusal(gen, { unchanged: "A selected board was refused, but the list of boards, read again just now, still offers every board you chose. Try again, or go Back to Boards and check your selection." });
         } else {
           // Write refused: WRITE_DISABLED (switched off meanwhile: read again, so Back shows the choice disabled) or
           // WRITE_NOT_PERMITTED (the issuer can't edit records on a chosen board). Read only, or other boards, still work.

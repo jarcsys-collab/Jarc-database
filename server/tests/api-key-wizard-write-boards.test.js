@@ -107,6 +107,37 @@ test("VALIDATION_ERROR on Review: a board that disappeared is removed and named 
   assert.equal(closed.wiz.selected.size, 2, "a late answer for an earlier window changes nothing");
 });
 
+test("the fresh list on opening arrives after Review was confirmed (earlier list): back to Boards, confirmation cleared, boards named", async () => {
+  const p = wizard();
+  const renders = refusedWith(p, [{ ...OPTIONS[0], boards: [OPTIONS[0].boards[0]] }]);
+  p.wizardForm = () => ({});
+  await p.refreshWizard(1);
+  assert.deepEqual([p.wiz.step, p.wiz.confirmed, [...p.wiz.selected.keys()], renders()], [1, false, [EDIT], 1]);
+  assert.match(p.wiz.error, /Your selection changed: “Synchronized Board” was removed/);
+  // Nothing removed: Review and its confirmation stay.
+  const same = wizard({ options: [{ ...OPTIONS[0], boards: [OPTIONS[0].boards[0], { ...OPTIONS[0].boards[1], canWrite: true }] }] });
+  const sameRenders = refusedWith(same, [{ ...OPTIONS[0], boards: [OPTIONS[0].boards[0], { ...OPTIONS[0].boards[1], canWrite: true }] }]);
+  same.wizardForm = () => ({});
+  await same.refreshWizard(1);
+  assert.deepEqual([same.wiz.step, same.wiz.confirmed, same.wiz.selected.size, sameRenders()], [2, true, 2, 0]);
+});
+
+test("a refusal while on Boards: removed boards are drawn again (no longer ticked); unchanged list after VALIDATION_ERROR is worded accurately", async () => {
+  const p = wizard();
+  refusedWith(p, [{ ...OPTIONS[0], boards: [OPTIONS[0].boards[0]] }]);
+  p.wiz.step = 1;
+  let drawn = 0; p.drawPicker = () => { drawn += 1; };
+  await p.refreshAfterRefusal(1);
+  assert.deepEqual([p.wiz.step, [...p.wiz.selected.keys()], drawn], [1, [EDIT], 1]);
+
+  const same = wizard({ options: [{ ...OPTIONS[0], boards: [OPTIONS[0].boards[0], { ...OPTIONS[0].boards[1], canWrite: true }] }] });
+  refusedWith(same, [{ ...OPTIONS[0], boards: [OPTIONS[0].boards[0], { ...OPTIONS[0].boards[1], canWrite: true }] }]);
+  same.wiz.error = "Checking…";
+  await same.refreshAfterRefusal(1, { unchanged: "still offers every board you chose" });
+  assert.equal(same.wiz.error, "still offers every board you chose");
+  assert.doesNotMatch(same.wiz.error, /has been refreshed/);
+});
+
 test("restricted writes: boards outside the list are marked with general wording, never 'Read only for you'", () => {
   const p = wizard({ restricted: true });
   const synced = boxFor(p.workspaceSectionHtml(OPTIONS[0], OPTIONS[0].boards, true), SYNCED);
