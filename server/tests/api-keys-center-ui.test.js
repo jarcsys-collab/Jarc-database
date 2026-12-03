@@ -207,9 +207,9 @@ describe("Create API key: accessibility, large workspaces and limits (real app)"
       return { legend: fs_?.querySelector("legend")?.textContent, read: box("read").checked, write: box("read_write").checked, writeDisabled: box("read_write").disabled, reason: f.querySelector("#apikey-write-reason")?.textContent || "", titles: fs_.querySelectorAll("[title]").length + (fs_.hasAttribute("title") ? 1 : 0), type: box("read").type }; })()`);
     // 1. Write switched off: the choice is visible, disabled, with the server's reason written out; Read only stays chosen.
     await openDeveloper();
-    await steer({ options: { canCreateKeys: true, isKeyAdmin: true, writeAvailable: false, writeReason: "Write access is paused while the Microsoft account check is being set up." } });
+    await steer({ options: { canCreateKeys: true, isKeyAdmin: true, writeAvailable: false, writeReason: "Write access is paused while a synthetic review is under way." } });
     await wz.open();
-    assert.ok(await wait(`/Microsoft account check/.test(document.querySelector("#apikey-write-reason")?.textContent || "")`, 5000), "the server's reason is shown");
+    assert.ok(await wait(`/synthetic review/.test(document.querySelector("#apikey-write-reason")?.textContent || "")`, 5000), "the server's reason is shown");
     let a = await access();
     assert.deepEqual([a.legend, a.type, a.read, a.write, a.writeDisabled, a.titles], ["Access", "radio", true, false, true, 0], "a radio group, Read only preselected, write disabled, no hover text");
     assert.match(a.reason, /^Not available: Write access is paused/);
@@ -222,8 +222,8 @@ describe("Create API key: accessibility, large workspaces and limits (real app)"
     assert.ok(await wait(`document.querySelector('form.apikey-wizard input[name="access"][value="read_write"]')?.disabled === false`, 5000), "enabled once the answer arrives");
     a = await access();
     assert.deepEqual([a.read, a.write], [true, false], "still Read only until chosen");
-    assert.match(a.reason, /30 writes a minute[\s\S]*Microsoft account is still enabled/);
-    assert.doesNotMatch(a.reason, /sign in|days/, "no periodic sign-in rule");
+    assert.match(a.reason, /30 writes a minute[\s\S]*you can still edit the board/);
+    assert.doesNotMatch(a.reason, /Microsoft|sign in|days|minutes/, "no Microsoft account check, no periodic sign-in rule");
     await b.evaluate(`document.querySelector('form.apikey-wizard input[name="access"][value="read"]').focus()`);
     await b.key("ArrowDown");
     a = await access();
@@ -302,7 +302,7 @@ describe("Create API key: accessibility, large workspaces and limits (real app)"
       A.request = function (m, p, ...rest) { const path = String(p), real = () => A.__real.call(this, m, p, ...rest);
         if (m === "GET" && path.endsWith("/me/api-tokens/options")) return real().then((r) => ({ ...r, ...o }));
         if (m === "GET" && /\\/me\\/api-tokens$/.test(path)) return real().then((r) => ({ ...r, items: [...r.items, { ...r.items[0], id: "0000000000000000000c0ffe", name: "Synthetic colleague key", prefix: "jarc_0000", mine: false, canRotate: false, status: "active", owner: { id: "0000000000000000000000aa", name: "Synthetic Colleague" } }] }));
-        if (m === "GET" && path.endsWith("/me/api-tokens/activity")) return real().then((r) => ({ ...r, items: [{ action: "api_token.write.record_created", at: new Date().toISOString(), token: { id: r.items[0]?.token?.id || "x", name: "Synthetic write key", prefix: "jarc_1111" } }, { action: "api_token.write.refused", reason: "OWNER_STATUS_UNAVAILABLE", at: new Date().toISOString(), token: { id: "y", name: "Synthetic write key", prefix: "jarc_1111" } }, ...r.items] }));
+        if (m === "GET" && path.endsWith("/me/api-tokens/activity")) return real().then((r) => ({ ...r, items: [{ action: "api_token.write.record_created", at: new Date().toISOString(), token: { id: r.items[0]?.token?.id || "x", name: "Synthetic write key", prefix: "jarc_1111" } }, { action: "api_token.write.refused", reason: "WRITE_NOT_PERMITTED", at: new Date().toISOString(), token: { id: "y", name: "Synthetic write key", prefix: "jarc_1111" } }, ...r.items] }));
         return real(); }; })()`);
     const reopen = async () => {
       await b.key("Escape"); assert.ok(await wait("!document.querySelector('.developer-window')", 3000));
@@ -343,6 +343,51 @@ describe("Create API key: accessibility, large workspaces and limits (real app)"
     assert.ok(colleague && colleague.revoke && !colleague.rotate, "an administrator revokes, the owner rotates");
     assert.ok(shown.some((c) => c.rotate), "their own keys can be rotated");
     await shot("self-03-all-keys-admin");
+    await b.evaluate(`(() => { const A = ResourceApiAdapter.prototype; if (A.__real) A.request = A.__real; })()`);
+  });
+
+  // Members-only (MO1) privacy: the page draws only what the server returns visibly. A key whose list entry also carries a board
+  // and a workspace without a name (not available to the viewer) shows no placeholder for them and leaves them out of every count;
+  // the Owner filter lists only owners of listed keys; an event's unnamed workspace is not drawn as "Unknown workspace".
+  test("My keys / All keys: no placeholders or counts beyond the visible items (members-only privacy)", async () => {
+    await openDeveloper();
+    await b.evaluate(`(() => { const A = ResourceApiAdapter.prototype; A.__real = A.__real || A.request;
+      A.request = function (m, p, ...rest) { const path = String(p), real = () => A.__real.call(this, m, p, ...rest);
+        if (m === "GET" && path.endsWith("/me/api-tokens/options")) return real().then((r) => ({ ...r, canCreateKeys: true, isKeyAdmin: true }));
+        if (m === "GET" && /\\/me\\/api-tokens$/.test(path)) return real().then((r) => { const base = r.items.find((t) => t.boards?.some((x) => x.available !== false && x.name)) || r.items[0]; const vb = base.boards.find((x) => x.available !== false && x.name); const vw = (base.workspaces || [base.workspace]).find((w) => w.id === vb.workspaceId);
+          return { ...r, items: [...r.items, { ...base, id: "0000000000000000000c0ff1", name: "Synthetic restricted key", prefix: "jarc_0001", mine: false, canRotate: false, status: "active", owner: { id: "0000000000000000000000ab", name: "Synthetic Owner" },
+            workspace: vw, workspaces: [vw, { id: "0000000000000000000000f1", name: null, available: false, boardCount: 4 }],
+            boards: [vb, { id: "0000000000000000000000b1", name: null, workspaceId: null, archived: false, available: false }, { id: "0000000000000000000000b2", name: null, workspaceId: null, archived: false, available: false }] }] }; });
+        if (m === "GET" && path.endsWith("/me/api-tokens/activity")) return real().then((r) => ({ ...r, items: [{ action: "api_token.created", at: new Date().toISOString(), token: { id: "0000000000000000000c0ff1", name: "Synthetic restricted key", prefix: "jarc_0001" }, owner: { id: "0000000000000000000000ab", name: "Synthetic Owner" }, workspaces: [{ id: "0000000000000000000000f1", name: null }] }, ...r.items] }));
+        return real(); }; })()`);
+    await b.key("Escape"); assert.ok(await wait("!document.querySelector('.developer-window')", 3000));
+    await click('[data-action="profile-menu"]'); await wait("!!document.querySelector('.profile-popover [data-action=\"developer\"]')", 3000); await click('.profile-popover [data-action="developer"]');
+    assert.ok(await wait("!!document.querySelector('.developer-window #apitok-root')", 5000));
+    await click('.developer-window .settings-nav [data-action="apitok-tab"][data-tab="tokens"]');
+    assert.ok(await wait("!!document.querySelector('[data-action=\"apitok-keys-view\"][data-view=\"all\"]')", 8000));
+    await click('[data-action="apitok-keys-view"][data-view="all"]');
+    const card = await b.evaluate(`(() => { const c = document.querySelector('#apikey-list .apikey-card[data-id="0000000000000000000c0ff1"]'); const m = (t) => [...c.querySelectorAll(".apikey-meta > div")].find((d) => d.dataset.meta.startsWith(t))?.querySelector("dd").textContent.trim(); return c && { boards: m("Boards"), spaces: m("Workspace"), text: c.textContent }; })()`);
+    assert.ok(card, "the key is listed");
+    assert.equal(card.boards, "1", "only the visible board is counted");
+    assert.match(card.spaces, /^1\b/, "only the visible workspace is counted");
+    const owners = await b.evaluate(`[...document.querySelectorAll('select[data-filter="owner"] option')].map((o) => o.value).filter(Boolean)`);
+    const listed = await b.evaluate(`document.querySelectorAll('#apikey-list .apikey-card').length`);
+    assert.ok(owners.includes("0000000000000000000000ab") && owners.length <= listed, "owner choices come from listed keys only");
+    const placeholders = /not available|Unknown workspace|hidden workspace|Not available now|\+\s*\d+\s+more/i;
+    assert.doesNotMatch(await text("#apitok-root"), placeholders, "no placeholders on the key list");
+    await click('#apikey-list .apikey-card[data-id="0000000000000000000c0ff1"] [data-action="apitok-details"]');
+    assert.ok(await wait("!!document.querySelector('.apikey-details .apikey-conn')", 5000));
+    const conn = await b.evaluate(`(() => { const s = document.querySelector(".apikey-details .apikey-conn"); return { boards: s.querySelectorAll(".apikey-conn-board").length, heads: [...s.querySelectorAll("h4")].map((h) => h.textContent), text: s.textContent, copy: s.querySelector('[data-action="apitok-copy-all"]').dataset.copy }; })()`);
+    assert.equal(conn.boards, 1, "Connection details list only the visible board");
+    assert.equal(conn.heads.length, 1); assert.match(conn.heads[0], /1 board$/);
+    assert.doesNotMatch(conn.text, placeholders); assert.doesNotMatch(conn.copy, /0000000000000000000000b[12]/, "hidden board IDs are not copied");
+    assert.doesNotMatch(conn.text, /0000000000000000000000b[12]/, "hidden board IDs are not shown");
+    await shot("mo1-01-connection-details-visible-only");
+    await click('.apikey-details [data-action="apitok-conn-close"]');
+    assert.ok(await wait("!document.querySelector('.apikey-details')", 3000));
+    await click('.developer-window [data-action="apitok-tab"][data-tab="activity"]');
+    assert.ok(await wait("!!document.querySelector('#apikey-events')", 5000));
+    assert.doesNotMatch(await text("#apitok-root"), placeholders, "no placeholder workspace in activity");
     await b.evaluate(`(() => { const A = ResourceApiAdapter.prototype; if (A.__real) A.request = A.__real; })()`);
   });
 

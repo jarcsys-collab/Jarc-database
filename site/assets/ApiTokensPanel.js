@@ -21,6 +21,11 @@ class ApiTokensPanel {
     const reason = typeof o?.writeReason === "string" ? o.writeReason.trim().slice(0, 300) : "";
     return { available: o?.writeAvailable === true, known: typeof o?.writeAvailable === "boolean", limits: o?.write && typeof o.write === "object" ? o.write : null, reason };
   }
+  // Members-only privacy: a key's boards and workspaces are shown, named and counted only as the server returns them visibly (named
+  // and available). Nothing else is drawn: no placeholder rows ("not available", "unknown workspace") and no counts or totals that
+  // include entries the viewer can't see.
+  static shownBoards(t) { return (Array.isArray(t?.boards) ? t.boards : []).filter((b) => b && b.available !== false && b.name); }
+  static shownSpaces(t) { return (Array.isArray(t?.workspaces) ? t.workspaces : t?.workspace ? [t.workspace] : []).filter((w) => w && w.available !== false && w.name); }
   static NOT_PERMITTED = "Your account isn't permitted to create API keys. Ask the JARC Super Admin to allow it in Account Management.";
   static SECTIONS = [["overview", "Overview", "home"], ["tokens", "API Keys", "lock"], ["explorer", "API Explorer", "search"], ["directory", "Boards & Columns", "board"], ["docs", "Documentation", "records"], ["activity", "API Activity", "refresh"]];
   // Events that are part of a key's normal life, and events about a request that was refused (the Activity outcome filter).
@@ -171,8 +176,8 @@ class ApiTokensPanel {
   overviewHtml() {
     const items = this.items ? this.shownKeys() : [];
     const live = items.filter(ApiTokensPanel.live);
-    const boards = new Set(live.flatMap((t) => t.boards.filter((b) => b.available !== false).map((b) => b.id)));
-    const spaces = new Set(live.flatMap((t) => (t.workspaces || [t.workspace]).filter((w) => w.available !== false && w.name).map((w) => w.id)));
+    const boards = new Set(live.flatMap((t) => ApiTokensPanel.shownBoards(t).map((b) => b.id)));
+    const spaces = new Set(live.flatMap((t) => ApiTokensPanel.shownSpaces(t).map((w) => w.id)));
     const stat = (label, value, tone = "") => `<div class="${tone}"><span>${label}</span><strong>${value}</strong></div>`;
     const create = this.canCreate() ? `<button type="button" class="button primary apikey-cta" data-action="apitok-new">${icon("plus")}<span>Create API key</span></button>` : "";
     const status = !this.items ? this.loadState() : `<div class="apitok-stats apikey-stats">${stat("Active keys", live.length)}${stat("Expired keys", items.filter((t) => t.status === "expired").length)}${stat("Revoked keys", items.filter((t) => t.status === "revoked").length)}${stat("Authorized boards", boards.size)}${stat("Workspaces covered", spaces.size)}</div>${this.blockedHtml()}`;
@@ -206,7 +211,7 @@ class ApiTokensPanel {
   ownerName(t) { return t.mine ? "You" : t.owner?.name || "A former user"; }
   // "Read only" or "Read and write records", as a badge (cards, Connection details, the one-time screen).
   accessBadge(t) { const [label, tone] = ApiTokensPanel.ACCESS[ApiTokensPanel.accessOf(t)]; return `<span class="account-badge is-${tone}" data-access="${ApiTokensPanel.accessOf(t)}">${label}</span>`; }
-  keyWorkspaces(t) { return t.workspaces || [t.workspace]; }
+  keyWorkspaces(t) { return ApiTokensPanel.shownSpaces(t); }
   // Distinct values for the filter menus, from the keys themselves.
   static distinct(pairs) { const seen = new Map(); for (const [id, name] of pairs) if (id && !seen.has(id)) seen.set(id, name); return [...seen].sort((a, b) => String(a[1]).localeCompare(String(b[1]))); }
   filterSelect(kind, name, label, choices, current) { return `<label>${label}<select data-action="${kind}" data-filter="${name}"><option value="">All</option>${choices.map(([v, l]) => `<option value="${this.esc(v)}" ${v === current ? "selected" : ""}>${this.esc(l)}</option>`).join("")}</select></label>`; }
@@ -222,7 +227,7 @@ class ApiTokensPanel {
     return this.shownKeys().filter((t) => (!f.q || this.matches(t.name, f.q) || this.matches(t.prefix, f.q) || this.matches(t.description, f.q))
       && (!all || !f.owner || t.owner?.id === f.owner) && (!f.status || t.status === f.status)
       && (!f.workspace || this.keyWorkspaces(t).some((w) => w.id === f.workspace))
-      && (!f.board || t.boards.some((b) => this.matches(b.name, f.board) || b.id === f.board.trim().toLowerCase())));
+      && (!f.board || ApiTokensPanel.shownBoards(t).some((b) => this.matches(b.name, f.board) || b.id === f.board.trim().toLowerCase())));
   }
   keyResultsText() { const shown = this.filteredKeys().length, all = this.shownKeys().length; return shown === all ? `${all} key${all === 1 ? "" : "s"}` : `${shown} of ${all} keys`; }
   keyCardsHtml() {
@@ -236,7 +241,7 @@ class ApiTokensPanel {
   }
   card(t) {
     const [label, tone] = ApiTokensPanel.STATUS[t.status] || ["Unknown", "muted"];
-    const spaces = this.keyWorkspaces(t), named = spaces.filter((w) => w.name).map((w) => w.name);
+    const spaces = this.keyWorkspaces(t), named = spaces.map((w) => w.name), boardCount = ApiTokensPanel.shownBoards(t).length;
     const live = t.status === "active" || t.status === "rotating" || t.status === "no_access" || t.status === "access_unknown";
     const id = this.esc(t.id), btn = (action, text, extra = "") => `<button type="button" class="button secondary small ${extra}" data-action="${action}" data-id="${id}">${text}</button>`;
     // Rotate: the owner only. Revoke: the owner, or any API administrator. The API Explorer is for administrators.
@@ -246,7 +251,7 @@ class ApiTokensPanel {
     return `<article class="apikey-card" data-id="${id}" aria-labelledby="apikey-name-${id}">
       <header class="apikey-card-head"><div class="apikey-card-title"><h3 id="apikey-name-${id}">${this.esc(t.name)}</h3><code>${this.esc(t.prefix)}…</code></div><span class="apikey-status">${this.accessBadge(t)}<span class="account-badge is-${tone}">${label}</span>${revoked}</span></header>
       ${t.description ? `<p class="apikey-desc">${this.esc(t.description)}</p>` : ""}
-      <dl class="apikey-meta">${meta("Owner", this.esc(this.ownerName(t)))}${meta("Boards", `${t.boards.length}`)}${meta(`Workspace${spaces.length === 1 ? "" : "s"}`, `${spaces.length}${named.length ? ` <small>${this.esc(named.join(", "))}</small>` : ""}`)}${meta("Created", this.date(t.createdAt))}${meta("Expires", t.status === "revoked" ? "—" : this.date(t.expiresAt))}${meta("Last used", this.dateTime(t.lastUsedAt))}${meta("Requests", Number(t.requestCount || 0).toLocaleString())}${meta("Access", this.esc(ApiTokensPanel.accessLabel(t)))}</dl>
+      <dl class="apikey-meta">${meta("Owner", this.esc(this.ownerName(t)))}${meta("Boards", `${boardCount}`)}${meta(`Workspace${spaces.length === 1 ? "" : "s"}`, `${spaces.length}${named.length ? ` <small>${this.esc(named.join(", "))}</small>` : ""}`)}${meta("Created", this.date(t.createdAt))}${meta("Expires", t.status === "revoked" ? "—" : this.date(t.expiresAt))}${meta("Last used", this.dateTime(t.lastUsedAt))}${meta("Requests", Number(t.requestCount || 0).toLocaleString())}${meta("Access", this.esc(ApiTokensPanel.accessLabel(t)))}</dl>
       <div class="apikey-card-actions">${actions}</div></article>`;
   }
 
@@ -256,7 +261,7 @@ class ApiTokensPanel {
     if (state) return state;
     if (!this.items.length) return `<p>Activity appears here once there is an API key.</p><button type="button" class="button secondary" data-action="apitok-tab" data-tab="tokens">API Keys</button>`;
     const time = (t) => (t.lastUsedAt ? new Date(t.lastUsedAt).getTime() : 0);
-    const rows = [...this.items].sort((a, b) => time(b) - time(a)).map((t) => { const [label, tone] = ApiTokensPanel.STATUS[t.status] || ["Unknown", "muted"]; return `<tr><td data-label="Key"><strong>${this.esc(t.name)}</strong><small><code>${this.esc(t.prefix)}…</code></small></td><td data-label="Owner">${this.esc(this.ownerName(t))}</td><td data-label="Status"><span class="account-badge is-${tone}">${label}</span></td><td data-label="Last used">${this.dateTime(t.lastUsedAt)}</td><td data-label="Requests">${Number(t.requestCount || 0).toLocaleString()}</td><td data-label="Boards">${t.boards.length}</td></tr>`; }).join("");
+    const rows = [...this.items].sort((a, b) => time(b) - time(a)).map((t) => { const [label, tone] = ApiTokensPanel.STATUS[t.status] || ["Unknown", "muted"]; return `<tr><td data-label="Key"><strong>${this.esc(t.name)}</strong><small><code>${this.esc(t.prefix)}…</code></small></td><td data-label="Owner">${this.esc(this.ownerName(t))}</td><td data-label="Status"><span class="account-badge is-${tone}">${label}</span></td><td data-label="Last used">${this.dateTime(t.lastUsedAt)}</td><td data-label="Requests">${Number(t.requestCount || 0).toLocaleString()}</td><td data-label="Boards">${ApiTokensPanel.shownBoards(t).length}</td></tr>`; }).join("");
     return `<h3>Key usage</h3><p>${this.admin() ? "Every key's use (you are an API administrator)" : "Your keys' use"}, most recent first. Counts are saved about once a minute, so the latest requests can take a moment to appear.</p><table class="account-table apitok-table apitok-activity"><thead><tr><th>Key</th><th>Owner</th><th>Status</th><th>Last used</th><th>Requests</th><th>Boards</th></tr></thead><tbody>${rows}</tbody></table>
       ${this.eventsHtml()}`;
   }
@@ -268,7 +273,7 @@ class ApiTokensPanel {
     const f = this.actFilters;
     const tokens = ApiTokensPanel.distinct(events.filter((e) => e.token).map((e) => [e.token.id, `${e.token.name || "Unknown key"}${e.token.prefix ? ` (${e.token.prefix}…)` : ""}`]));
     const owners = ApiTokensPanel.distinct(events.filter((e) => e.owner).map((e) => [e.owner.id, e.owner.name || "A former user"]));
-    const spaces = ApiTokensPanel.distinct(events.flatMap((e) => (e.workspaces?.length ? e.workspaces : e.workspace ? [e.workspace] : []).map((w) => [w.id, w.name || "Unknown workspace"])));
+    const spaces = ApiTokensPanel.distinct(events.flatMap((e) => (e.workspaces?.length ? e.workspaces : e.workspace ? [e.workspace] : []).filter((w) => w?.name).map((w) => [w.id, w.name])));
     const boardNames = new Map((this.items || []).flatMap((t) => t.boards.filter((b) => b.name).map((b) => [b.id, b.name])));
     const boards = ApiTokensPanel.distinct(events.flatMap((e) => (e.token?.boardIds || []).map((id) => [id, boardNames.get(id) || id])));
     const types = Object.entries(ApiTokensPanel.EVENTS);
@@ -289,7 +294,7 @@ class ApiTokensPanel {
   eventsCountText() { const shown = this.filteredEvents().length, all = (this.events || []).length; return shown === all ? `${all} event${all === 1 ? "" : "s"}` : `${shown} of ${all} events`; }
   eventRowsHtml() {
     const who = (p, fallback) => (p ? this.esc(p.name || "A former user") : fallback);
-    const rows = this.filteredEvents().map((e) => { const spaces = e.workspaces?.length ? e.workspaces : e.workspace ? [e.workspace] : []; return `<tr><td data-label="When">${this.dateTime(e.at)}</td><td data-label="Event"><span class="account-badge is-${ApiTokensPanel.FAILURES.has(e.action) ? "warn" : "ok"}">${this.esc(ApiTokensPanel.EVENTS[e.action] || e.action)}</span>${e.reason ? ` <small class="muted">(${this.esc(e.reason)})</small>` : ""}</td><td data-label="Key">${e.token ? `<strong>${this.esc(e.token.name || "Unknown key")}</strong>${e.token.prefix ? `<small><code>${this.esc(e.token.prefix)}…</code></small>` : ""}` : "—"}</td><td data-label="By">${who(e.actor, '<span class="muted">An integration</span>')}</td><td data-label="Owner">${who(e.owner, "—")}</td><td data-label="Workspace">${this.esc(spaces.map((w) => w.name || "Unknown workspace").join(", ") || "—")}</td></tr>`; }).join("");
+    const rows = this.filteredEvents().map((e) => { const spaces = e.workspaces?.length ? e.workspaces : e.workspace ? [e.workspace] : []; return `<tr><td data-label="When">${this.dateTime(e.at)}</td><td data-label="Event"><span class="account-badge is-${ApiTokensPanel.FAILURES.has(e.action) ? "warn" : "ok"}">${this.esc(ApiTokensPanel.EVENTS[e.action] || e.action)}</span>${e.reason ? ` <small class="muted">(${this.esc(e.reason)})</small>` : ""}</td><td data-label="Key">${e.token ? `<strong>${this.esc(e.token.name || "Unknown key")}</strong>${e.token.prefix ? `<small><code>${this.esc(e.token.prefix)}…</code></small>` : ""}` : "—"}</td><td data-label="By">${who(e.actor, '<span class="muted">An integration</span>')}</td><td data-label="Owner">${who(e.owner, "—")}</td><td data-label="Workspace">${this.esc(spaces.filter((w) => w?.name).map((w) => w.name).join(", ") || "—")}</td></tr>`; }).join("");
     return rows || `<tr><td colspan="6" class="muted">No events match these filters.</td></tr>`;
   }
   redrawEvents() {
@@ -520,8 +525,8 @@ class ApiTokensPanel {
   // The API key chosen as the Explorer's scope reference, or null. It only narrows what is offered: previews still use the
   // administrator's own session, and the key's secret is never used or needed here.
   exKey() { return this.ex.tokenId ? (this.items || []).find((t) => t.id === this.ex.tokenId) || null : null; }
-  exKeyBoards() { const key = this.exKey(); return key ? new Set(key.boards.filter((b) => b.available !== false).map((b) => b.id)) : null; }
-  exKeySpaces() { const key = this.exKey(); return key ? new Set(key.boards.filter((b) => b.available !== false && b.workspaceId).map((b) => b.workspaceId)) : null; }
+  exKeyBoards() { const key = this.exKey(); return key ? new Set(ApiTokensPanel.shownBoards(key).map((b) => b.id)) : null; }
+  exKeySpaces() { const key = this.exKey(); return key ? new Set(ApiTokensPanel.shownBoards(key).filter((b) => b.workspaceId).map((b) => b.workspaceId)) : null; }
   exBoards(list) { const only = this.exKeyBoards(); return only ? (list || []).filter((b) => only.has(b.id)) : (list || []); }
   async presetNow() {
     const ex = this.ex, preset = ex.preset;
@@ -594,9 +599,9 @@ class ApiTokensPanel {
     const key = this.exKey(), spaces = this.exKeySpaces();
     // The scope reference: any board this administrator can see, or one API key's boards. The two ways of calling are labelled.
     const keys = (this.items || []).filter((t) => ApiTokensPanel.live(t) || t.id === ex.tokenId);
-    const scope = `<div class="apikey-scope"><label>Scope reference<select data-action="apitok-ex-key"><option value="">Every board you can see (no API key)</option>${keys.map((t) => `<option value="${this.esc(t.id)}" ${t.id === ex.tokenId ? "selected" : ""}>${this.esc(t.name)} (${this.esc(t.prefix)}…, ${t.boards.length} board${t.boards.length === 1 ? "" : "s"})</option>`).join("")}</select></label>
+    const scope = `<div class="apikey-scope"><label>Scope reference<select data-action="apitok-ex-key"><option value="">Every board you can see (no API key)</option>${keys.map((t) => `<option value="${this.esc(t.id)}" ${t.id === ex.tokenId ? "selected" : ""}>${this.esc(t.name)} (${this.esc(t.prefix)}…, ${ApiTokensPanel.shownBoards(t).length} board${ApiTokensPanel.shownBoards(t).length === 1 ? "" : "s"})</option>`).join("")}</select></label>
       <div class="apikey-modes"><div class="apikey-mode"><span class="account-badge is-ok">Preview</span><span>Uses <strong>your signed-in administrator session</strong>. No API key or secret is used here.</span></div><div class="apikey-mode"><span class="account-badge is-warn">Integration</span><span>Calls the same URL with <code>Authorization: Bearer YOUR_JARC_API_TOKEN</code>. The server allows only the key's own boards.</span></div></div>
-      ${key ? `<p class="account-note">Showing the ${key.boards.length} board${key.boards.length === 1 ? "" : "s"} of <strong>${this.esc(key.name)}</strong>${key.boards.some((b) => b.available === false) ? ", except those no longer available" : ""}.</p>` : ""}</div>`;
+      ${key ? `<p class="account-note">Showing the ${ApiTokensPanel.shownBoards(key).length} board${ApiTokensPanel.shownBoards(key).length === 1 ? "" : "s"} of <strong>${this.esc(key.name)}</strong>.</p>` : ""}</div>`;
     if (key && !spaces.size) return `${scope}<p class="account-empty">None of this key's boards are available.</p>`;
     if (!ex.workspaceId) { setTimeout(() => this.explorerChange(() => this.applyPreset()), 0); return `${scope}<p class="account-empty" aria-busy="true">Loading boards…</p>`; }
     const boards = this.exBoards(this.catalog.boards.get(ex.workspaceId));

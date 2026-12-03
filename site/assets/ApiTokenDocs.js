@@ -42,7 +42,8 @@ const ApiTokenDocs = {
       <li>Review the list and create the key. The next screen shows the secret <strong>once</strong>, and every board's endpoints with copy buttons, including <em>Copy all endpoints</em>.</li></ol>
       <p>Later, <strong>Connection details</strong> on the key's card lists the same boards and endpoints again, without the secret. Each board is read with its own address, such as ${c("GET /boards/:boardId/records")}: there is no single request that returns the records of several boards, so an integration makes one request (or one paged series) per board, all with the same key. ${c("GET /workspaces")} lists every workspace of the key, and ${c("GET /workspaces/:workspaceId/boards")} the key's boards in one of them.</p>
       <p>JARC checks the owner's access on every request. If the owner loses access to the workspace or their JARC account is suspended or disabled, their tokens stop working from the next request. You can always revoke your own keys; an API administrator can revoke anyone's, and JARC records who did it.</p>
-      <p>A key with <strong>Read and write records</strong> is checked further before every write (reads are unaffected): JARC asks Microsoft whether the owner's Microsoft account is still enabled, and checks that the owner can still edit the board. While the account status can't be confirmed, writes are paused with ${c("503 OWNER_STATUS_UNAVAILABLE")} (${c("Retry-After: 10")}) and resume by themselves. A disabled Microsoft account stops the owner's write keys within about 5 minutes plus the time Microsoft itself takes to report the change: not instantly. Suspending the owner in JARC, or revoking the key, takes effect on the next request; when someone leaves, do that as well. Integrations never need the owner to sign in to JARC periodically.</p>
+      <p>Every request checks that the key is still valid (not expired or revoked) and that its owner is still active in JARC. A key with <strong>Read and write records</strong> is also checked before every write against the owner's current permission: they must still be able to edit records on that board, or the write is refused (reads are unaffected).</p>
+      <p id="apitok-offboarding"><strong>When someone leaves:</strong> Disabling someone in Microsoft Entra does not by itself stop their JARC API keys. When someone leaves, also block or suspend them in JARC (Account Management or Employee Management → Manage access) or revoke their keys; each of these stops the keys on their next request.</p>
 
       <h3>Board and column IDs</h3>
       <p>Every board and column has a permanent ID, the same for everyone in the company. Copy a board's from its menu and a column's from its header menu (each also has <strong>API Information</strong>), or look them up under <strong>Developer → Boards &amp; Columns</strong>. An ID stays the same when something is renamed, moved, reordered or hidden, and isn't used again after deletion. A column ID is unique within its board, so identify a column by its board ID and column ID together.</p>
@@ -148,13 +149,13 @@ const ApiTokenDocs = {
       <h3>What the status codes mean</h3>
       <ul><li>${c("400")}: the request itself is wrong: an unknown or invalid query parameter, ID, body field or value, or a missing ${c("Idempotency-Key")}. Fix it; sending it again unchanged fails again.</li>
       <li>${c("401")}: the request has no valid key. It is missing, mistyped, expired (${c("TOKEN_EXPIRED")}) or revoked (${c("TOKEN_REVOKED")}).</li>
-      <li>${c("403")}: the key is valid, but it may not do this: a Read only key tried to write, its owner can no longer read or edit the board, writes are switched off or paused for its owner, or plain http was used.</li>
+      <li>${c("403")}: the key is valid, but it may not do this: a Read only key tried to write, its owner can no longer read or edit the board or use JARC, writes are switched off, or plain http was used.</li>
       <li>${c("404")}: the board, record or column doesn't exist, <em>or</em> isn't one of the key's boards. JARC answers both the same way, so nothing outside the key can be discovered.</li>
       <li>${c("405")}: this method isn't allowed on this path (reads are ${c("GET")} and ${c("HEAD")}; writes only on the three write paths).</li>
       <li>${c("409")}: a write conflicted: the record changed since you read it, it is already archived, or an ${c("Idempotency-Key")} is in use or was used for another request.</li>
       <li>${c("413")} / ${c("415")}: the body is larger than 32 KB, or isn't ${c("application/json")}.</li>
       <li>${c("429")}: too many requests. Wait the number of seconds in ${c("Retry-After")}.</li>
-      <li>${c("503")}: JARC (or, for writes, the check of the key owner's account status) is briefly unavailable. Wait and retry; for a create, use the same ${c("Idempotency-Key")}.</li></ul>
+      <li>${c("503")}: JARC is briefly unavailable. Wait and retry; for a create, use the same ${c("Idempotency-Key")}.</li></ul>
 
       <h3>Common errors</h3>
       ${code("errors", "Every error has this shape", errors)}
@@ -170,8 +171,6 @@ const ApiTokenDocs = {
         ["403", c("INSUFFICIENT_SCOPE"), "The key doesn't allow this, such as a Read only key trying to write. Create a key with Read and write records access."],
         ["403", c("WRITE_NOT_PERMITTED"), "The key's owner can't edit records on this board in JARC now (or the board can't be edited)."],
         ["403", c("WRITE_DISABLED"), "Write access is switched off in JARC. Reads still work."],
-        ["403", c("OWNER_DISABLED_IN_ENTRA"), "Microsoft reports the key owner's account as disabled or deleted. The key can't write; revoke it and use a key of someone still with the company."],
-        ["403", c("OWNER_STATUS_UNVERIFIED"), "The key owner's Microsoft account status couldn't be verified (for example another tenant). The key can't write; ask an API administrator."],
         ["403", c("TOKEN_ACCESS_REVOKED"), "The token's creator no longer has access to the workspace."],
         ["403", c("TOKEN_OWNER_DISABLED"), "The token's creator can no longer use JARC."],
         ["403", c("HTTPS_REQUIRED"), "Use an https:// address."],
@@ -184,7 +183,6 @@ const ApiTokenDocs = {
         ["413", c("PAYLOAD_TOO_LARGE"), "The body is over 32 KB. Send fewer or shorter values."],
         ["415", c("UNSUPPORTED_MEDIA_TYPE"), "Send Content-Type: application/json."],
         ["429", c("RATE_LIMITED"), "Wait for the time in Retry-After (a minute when it is missing)."],
-        ["503", c("OWNER_STATUS_UNAVAILABLE"), "Writes are paused because the key owner's Microsoft account status can't be confirmed right now. Wait Retry-After (10 s) and retry (a create with the same Idempotency-Key); reads still work."],
         ["503", c("SERVICE_UNAVAILABLE"), "Try again shortly."]
       ])}
 

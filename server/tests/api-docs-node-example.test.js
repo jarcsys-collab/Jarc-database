@@ -35,6 +35,17 @@ function load(id, names, { fetch, setTimeout, require: req = require }) {
   return new Function("process", "fetch", "URL", "setTimeout", "require", `${code}\nreturn { ${names.join(", ")} };`)({ env: { JARC_API_TOKEN: "placeholder-not-a-key" } }, fetch, URL, setTimeout, req);
 }
 
+describe("Documentation: key owner checks", () => {
+  test("offboarding is documented honestly; no Microsoft account-status check or timing is promised", () => {
+    const source = fs.readFileSync(path.resolve(__dirname, "..", "..", "site", "assets", "ApiTokenDocs.js"), "utf8");
+    const sandbox = { window: {} };
+    vm.runInNewContext(source, sandbox);
+    const html = sandbox.window.ApiTokenDocs.html((v) => String(v ?? ""), BASE);
+    assert.ok(html.includes("Disabling someone in Microsoft Entra does not by itself stop their JARC API keys. When someone leaves, also block or suspend them in JARC (Account Management or Employee Management → Manage access) or revoke their keys; each of these stops the keys on their next request."));
+    assert.doesNotMatch(html, /OWNER_(DISABLED_IN_ENTRA|STATUS_UNVERIFIED|STATUS_UNAVAILABLE|SIGNIN_STALE|STATUS_STALE)|5 minutes|account status|sign in to JARC periodically/);
+  });
+});
+
 describe("Documentation: Node.js read example", () => {
   test("a 429 on the FIRST page is waited out and retried, and every page's records are returned", async () => {
     const calls = [], timers = fakeTimers();
