@@ -238,13 +238,15 @@
         // The browser reads only the error's code, never the server's text (StorageService.js). Name, description and expiry were
         // checked here already, so a refusal means a selected board is no longer available: the list is read again, and boards that
         // disappeared are taken out of the selection (shown on the Boards step).
-        if (error?.code === "VALIDATION_ERROR") {
+        // The server's own code (cause.serverCode; the HTTP client reports a 403 as FORBIDDEN): ApiTokensPanel.serverCode.
+        const code = ApiTokensPanel.serverCode(error);
+        if (code === "VALIDATION_ERROR") {
           this.say("A selected board is no longer available, or you can no longer create keys for it. Go Back to Boards: the list has been refreshed.");
           this.refreshOptions().then(() => { if (this.wiz?.gen === gen) this.pruneSelection(); }).catch(() => {});
         } else {
           // Write refused: WRITE_DISABLED (switched off meanwhile: read again, so Back shows the choice disabled) or
           // WRITE_NOT_PERMITTED (the issuer can't edit records on a chosen board). Read only, or other boards, still work.
-          if (error?.code === "WRITE_DISABLED") this.refreshOptions().catch(() => {});
+          if (code === "WRITE_DISABLED") this.refreshOptions().catch(() => {});
           this.say(this.message(error));
         }
         if (button) { button.disabled = !w.confirmed; button.textContent = "Create API key"; }

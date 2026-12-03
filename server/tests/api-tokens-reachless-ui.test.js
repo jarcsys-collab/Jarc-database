@@ -40,6 +40,18 @@ test("revoked or expired: still listed with the message, no Revoke; an administr
   assert.ok(!panel({ admin: true }).card(key({ mine: false })).includes('data-action="apitok-revoke"'), "never shown for another person's key (the server doesn't list one)");
 });
 
+test("messages use the server's own code (cause.serverCode), as the app's HTTP client reports a 403 as FORBIDDEN", () => {
+  const p = panel(), P = Object.getPrototypeOf(p).constructor;
+  const refused = (serverCode) => Object.assign(new Error("x"), { code: "FORBIDDEN", cause: { status: 403, serverCode } });
+  for (const code of ["WRITE_NOT_PERMITTED", "WRITE_DISABLED", "API_KEY_CREATION_NOT_PERMITTED", "INSUFFICIENT_SCOPE", "API_ADMIN_REQUIRED"]) {
+    assert.equal(p.message(refused(code)), P.CODES[code], code);
+    assert.notEqual(p.message(refused(code)), P.CODES.FORBIDDEN, code);
+  }
+  assert.equal(p.message(refused("FORBIDDEN")), P.CODES.FORBIDDEN, "a plain FORBIDDEN keeps its text");
+  assert.equal(p.message({ code: "WRITE_DISABLED" }), P.CODES.WRITE_DISABLED, "a bare code still works");
+  assert.equal(P.serverCode(null), null);
+});
+
 test("an ordinary key is unchanged: no reach-less message, its boards counted", () => {
   const html = panel().card(key({ reach: undefined, status: "active", workspaces: [{ id: "a".repeat(24), name: "Open WS", available: true, boardCount: 1 }], boards: [{ id: "b".repeat(24), name: "Open Board", workspaceId: "a".repeat(24), available: true }] }));
   assert.ok(!html.includes("reaches no boards"));

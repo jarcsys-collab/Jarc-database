@@ -198,10 +198,12 @@ describe("Create API key: accessibility, large workspaces and limits (real app)"
   // for in the page: /options with writeAvailable (and a reason), the key list with an access field, and the create request,
   // which is captured and refused (WRITE_NOT_PERMITTED) so nothing is created.
   test("access: Read only preselected; Read and write records disabled with the server's reason, or chosen from the keyboard and stated in the review", async () => {
+    // A refused create is rejected exactly as the app's HTTP client does (StorageService.js): a StorageError coded by HTTP status
+    // (403 → FORBIDDEN) with the server's own code in cause.serverCode.
     const steer = (opts) => b.evaluate(`(() => { const A = ResourceApiAdapter.prototype; A.__real = A.__real || A.request; const o = ${q(opts)}; window.__sent = [];
       A.request = function (m, p, body, ...rest) { const path = String(p);
         if (o && m === "GET" && path.endsWith("/me/api-tokens/options")) return A.__real.call(this, m, p, body, ...rest).then((r) => ({ ...r, ...o.options }));
-        if (o && m === "POST" && /\\/me\\/api-tokens$/.test(path)) { window.__sent.push(JSON.parse(JSON.stringify(body))); return Promise.reject(Object.assign(new Error("refused"), { code: "WRITE_NOT_PERMITTED", status: 403 })); }
+        if (o && m === "POST" && /\\/me\\/api-tokens$/.test(path)) { window.__sent.push(JSON.parse(JSON.stringify(body))); return Promise.reject(new StorageError("FORBIDDEN", "You don't have permission to do that.", { status: 403, serverCode: "WRITE_NOT_PERMITTED" })); }
         return A.__real.call(this, m, p, body, ...rest); }; })()`);
     const access = () => b.evaluate(`(() => { const f = document.querySelector("form.apikey-wizard"); const box = (v) => f.querySelector('input[name="access"][value="' + v + '"]'); const fs_ = f.querySelector("fieldset.apikey-access");
       return { legend: fs_?.querySelector("legend")?.textContent, read: box("read").checked, write: box("read_write").checked, writeDisabled: box("read_write").disabled, reason: f.querySelector("#apikey-write-reason")?.textContent || "", titles: fs_.querySelectorAll("[title]").length + (fs_.hasAttribute("title") ? 1 : 0), type: box("read").type }; })()`);

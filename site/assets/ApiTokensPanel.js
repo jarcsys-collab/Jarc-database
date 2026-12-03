@@ -9,7 +9,11 @@
 class ApiTokensPanel {
   static STATUS = { active: ["Active", "ok"], rotating: ["Being replaced", "warn"], expired: ["Expired", "muted"], revoked: ["Revoked", "muted"], no_access: ["No access", "danger"], access_unknown: ["Access not visible to you", "warn"] };
   static GRACE = [[0, "End it immediately"], [1, "Keep working for 1 hour"], [24, "Keep working for 24 hours"], [168, "Keep working for 7 days"]];
-  static CODES = { API_ADMIN_REQUIRED: "Only JARC API administrators can see or revoke other people's API keys.", API_KEY_CREATION_NOT_PERMITTED: "Your account isn't permitted to create API keys. Ask the JARC Super Admin to allow it in Account Management.", FORBIDDEN: "You need access to this workspace to create its tokens. Ask a workspace admin to add you to its members.", TOKEN_LIMIT_REACHED: "You've reached the limit of 25 active tokens. Revoke one you no longer need.", TOKEN_ALREADY_ROTATED: "This token was already rotated. Rotate its replacement instead.", TOKEN_NOT_ACTIVE: "This token has ended. Create a new one instead.", TOKEN_NO_BOARDS: "None of this token's boards are available any more. Create a new token instead.", RATE_LIMITED: "Too many new tokens in the last hour. Try again later.", WRITE_DISABLED: "Write access is switched off on this server, so only Read only keys can be created. Go Back and choose Read only.", WRITE_NOT_PERMITTED: "You can't give this key write access: you need to be able to edit records on every chosen board yourself. Go Back and choose Read only, or remove those boards." };
+  static CODES = { API_ADMIN_REQUIRED: "Only JARC API administrators can see or revoke other people's API keys.", API_KEY_CREATION_NOT_PERMITTED: "Your account isn't permitted to create API keys. Ask the JARC Super Admin to allow it in Account Management.", FORBIDDEN: "You need access to this workspace to create its tokens. Ask a workspace admin to add you to its members.", TOKEN_LIMIT_REACHED: "You've reached the limit of 25 active tokens. Revoke one you no longer need.", TOKEN_ALREADY_ROTATED: "This token was already rotated. Rotate its replacement instead.", TOKEN_NOT_ACTIVE: "This token has ended. Create a new one instead.", TOKEN_NO_BOARDS: "None of this token's boards are available any more. Create a new token instead.", RATE_LIMITED: "Too many new tokens in the last hour. Try again later.", WRITE_DISABLED: "Write access is switched off on this server, so only Read only keys can be created. Go Back and choose Read only.", WRITE_NOT_PERMITTED: "You can't give this key write access: you need to be able to edit records on every chosen board yourself. Go Back and choose Read only, or remove those boards.", INSUFFICIENT_SCOPE: "This key is Read only, so it can't change records. Create a key with Read and write records to change records." };
+  // The server's own error code. The app's HTTP client (StorageService.js) reports a failure by its HTTP status (a 403 is
+  // FORBIDDEN, a 409 CONFLICT…) and keeps the server's code in cause.serverCode; that one tells WRITE_NOT_PERMITTED from
+  // WRITE_DISABLED, API_KEY_CREATION_NOT_PERMITTED, INSUFFICIENT_SCOPE and a plain FORBIDDEN.
+  static serverCode(error) { return error?.cause?.serverCode ?? error?.code ?? null; }
   // A key's access: "read" (every key issued before write access existed, and every key since unless chosen otherwise) or
   // "read_write" (scopes ["read", "records.write"]). The server reports it as `access`; `scopes` is the fallback.
   static ACCESS = { read: ["Read only", "muted"], read_write: ["Read and write records", "warn"] };
@@ -89,7 +93,7 @@ class ApiTokensPanel {
   api(method, path, body) { return this.adapter.request(method, `/me/api-tokens${path}`, body); }
   date(iso, fallback = "Never") { if (!iso) return fallback; const d = new Date(iso); return Number.isNaN(d.getTime()) ? "—" : this.esc(d.toLocaleDateString(undefined, { dateStyle: "medium" })); }
   dateTime(iso) { if (!iso) return "Never"; const d = new Date(iso); return Number.isNaN(d.getTime()) ? "—" : this.esc(d.toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" })); }
-  message(error) { return ApiTokensPanel.CODES[error?.code] || (typeof StorageError !== "undefined" ? StorageError.describe(error) : error)?.message || "That didn't work."; }
+  message(error) { return ApiTokensPanel.CODES[ApiTokensPanel.serverCode(error)] || ApiTokensPanel.CODES[error?.code] || (typeof StorageError !== "undefined" ? StorageError.describe(error) : error)?.message || "That didn't work."; }
   typeLabel(type) { return this.c.model.columnType?.(type)?.label || type; }
   withArchived(item) { return `${item.name}${item.archived ? " (archived)" : ""}`; }
 
@@ -133,8 +137,7 @@ class ApiTokensPanel {
     const wasAdmin = this.admin();
     // /options needs the create permission (403 API_KEY_CREATION_NOT_PERMITTED otherwise); My keys and their activity don't, so
     // that refusal only means "nothing to create" and the list still loads. isKeyAdmin and canCreateKeys also come with the list.
-    // (The app's HTTP client reports a 403 as FORBIDDEN and keeps the server's own code in cause.serverCode.)
-    const noCreate = (error) => { if ((error?.cause?.serverCode || error?.code) === "API_KEY_CREATION_NOT_PERMITTED") return { workspaces: [], canCreateKeys: false, writeAvailable: false, writeReason: "API_KEY_CREATION_NOT_PERMITTED" }; throw error; };
+    const noCreate = (error) => { if (ApiTokensPanel.serverCode(error) === "API_KEY_CREATION_NOT_PERMITTED") return { workspaces: [], canCreateKeys: false, writeAvailable: false, writeReason: "API_KEY_CREATION_NOT_PERMITTED" }; throw error; };
     try {
       const [list, options, activity] = await Promise.all([this.api("GET", ""), this.api("GET", "/options").catch(noCreate), this.api("GET", "/activity")]);
       this.items = list.items;
