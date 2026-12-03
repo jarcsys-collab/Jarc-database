@@ -30,7 +30,12 @@ describe("Create API key: accessibility, large workspaces and limits (real app)"
   const text = (sel) => b.evaluate(`document.querySelector(${q(sel)})?.textContent || ""`);
   const click = (sel) => b.evaluate(`(() => { const el = document.querySelector(${q(sel)}); if (!el) return false; el.click(); return true; })()`);
   const wait = (expr, ms = 10000) => b.waitFor(expr, ms);
-  const focused = () => b.evaluate(`(() => { const a = document.activeElement; return a ? { tag: a.tagName, action: a.dataset?.action || "", value: a.value || "", ws: a.dataset?.ws || "" } : null; })()`);
+  // When a window is drawn (#overlay-root replaced), AppController.enhanceOverlay places its first focus in the NEXT animation
+  // frame (requestAnimationFrame: [autofocus], else the first input, else the first button). A focus the test sets before that
+  // frame is moved away by it. Animation frame callbacks run in the order they were requested, so waiting for one requested now
+  // waits for that pending focus too: then the window's focus has settled, and what the test focuses stays focused.
+  const focusSettled = () => b.evaluate(`new Promise((resolve) => requestAnimationFrame(() => resolve(true)))`);
+  const focused =() => b.evaluate(`(() => { const a = document.activeElement; return a ? { tag: a.tagName, action: a.dataset?.action || "", value: a.value || "", ws: a.dataset?.ws || "" } : null; })()`);
   const steerOptions = (body) => b.evaluate(`(() => { const A = ResourceApiAdapter.prototype; A.__real = A.__real || A.request; const body = ${q(body)};
     A.request = function (m, p, ...rest) { if (body && m === "GET" && String(p).endsWith("/me/api-tokens/options")) return Promise.resolve(JSON.parse(JSON.stringify(body))); return A.__real.call(this, m, p, ...rest); }; })()`);
   // Milliseconds from running `action` in the page until `until` holds, plus the frame that paints it.
@@ -226,6 +231,7 @@ describe("Create API key: accessibility, large workspaces and limits (real app)"
     assert.deepEqual([a.read, a.write], [true, false], "still Read only until chosen");
     assert.match(a.reason, /30 writes a minute[\s\S]*you can still edit the board/);
     assert.doesNotMatch(a.reason, /Microsoft|sign in|days|minutes/, "no Microsoft account check, no periodic sign-in rule");
+    await focusSettled();
     await b.evaluate(`document.querySelector('form.apikey-wizard input[name="access"][value="read"]').focus()`);
     await b.key("ArrowDown");
     a = await access();
@@ -254,8 +260,11 @@ describe("Create API key: accessibility, large workspaces and limits (real app)"
     await wz.back(); await wz.back();
     assert.equal(await wz.step(), "details");
     assert.equal((await access()).write, true, "the choice is kept");
+    await focusSettled(); // Back drew the window again: its own first focus (the name) is placed before the test moves it
     await b.evaluate(`document.querySelector('form.apikey-wizard input[name="access"][value="read_write"]').focus()`);
+    assert.equal(await b.evaluate(`document.activeElement?.value`), "read_write", "the write choice has the focus");
     await b.key("ArrowUp");
+    assert.ok(await wait(`(() => { const a = document.activeElement; return !!a?.matches('form.apikey-wizard input[name="access"][value="read"]') && a.checked; })()`, 3000), "ArrowUp chooses Read only, and the focus moves with it");
     assert.equal((await access()).read, true);
     await wz.next(); assert.ok(await wz.listed()); await wz.next();
     assert.ok(await wait("document.querySelector('form.apikey-wizard')?.dataset.step === 'review'"));
@@ -312,6 +321,9 @@ describe("Create API key: accessibility, large workspaces and limits (real app)"
       assert.ok(await wait("!!document.querySelector('.developer-window #apitok-root')", 5000));
       await click('.developer-window .settings-nav [data-action="apitok-tab"][data-tab="tokens"]');
       assert.ok(await wait("!!document.querySelector('#apikey-list') || !!document.querySelector('#apitok-root .apitok-intro')", 8000));
+      // When the list's answer changes whether this person is a key administrator, the whole window is drawn again
+      // (ApiTokensPanel.load → open), which places its own first focus in the next frame.
+      await focusSettled();
     };
     const cards = () => b.evaluate(`[...document.querySelectorAll("#apikey-list .apikey-card")].map((c) => ({ name: c.querySelector("h3").textContent, rotate: !!c.querySelector('[data-action="apitok-rotate"]'), revoke: !!c.querySelector('[data-action="apitok-revoke"]') }))`);
     // 1. An employee who may not create keys: their own keys (view, revoke, activity), no Create, the reason, no All keys.
@@ -339,6 +351,7 @@ describe("Create API key: accessibility, large workspaces and limits (real app)"
     assert.equal(await b.evaluate(`document.querySelector('[data-action="apitok-keys-view"][data-view="mine"]').getAttribute("aria-pressed")`), "true");
     assert.ok(!(await cards()).some((c) => c.name === "Synthetic colleague key"), "My keys first");
     await click('[data-action="apitok-keys-view"][data-view="all"]');
+    assert.ok(await wait(`(() => { const a = document.activeElement; return !!a?.matches('#apitok-root [data-action="apitok-keys-view"][data-view="all"]') && a.getAttribute("aria-pressed") === "true"; })()`, 3000), "All keys is chosen and keeps the focus");
     assert.equal(await b.evaluate(`document.activeElement?.dataset.view`), "all", "focus stays on the switch");
     shown = await cards();
     const colleague = shown.find((c) => c.name === "Synthetic colleague key");
