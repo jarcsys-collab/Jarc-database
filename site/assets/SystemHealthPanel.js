@@ -127,7 +127,9 @@ class SystemHealthPanel {
   }
 
   // Column conversions (G4): administrators get the full summary (active jobs by board), viewers the counts. Never values.
+  // Switched off and never used on this database (dormant): one row, nothing else to show.
   conversionRows(c) {
+    if (c?.dormant) return [["Column conversions", "switched off", ""]];
     if (!c || c.unavailable) return c?.unavailable ? [["Column conversions", "Unavailable right now", "warn"]] : [];
     const counts = c.counts || { active: c.active, running: c.running, paused: c.paused, failed: c.failed, lockedColumns: c.lockedColumns };
     const rec = c.recovery || (c.recoveryAt ? { at: c.recoveryAt, ok: c.recoveryOk } : null);

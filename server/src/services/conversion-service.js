@@ -71,6 +71,7 @@ class ConversionService {
     });
     this.ready = null; this.problems = []; this.timer = null; this.running = false; this.stopping = false;
     this.checkedAt = null; this.recovery = null; // last self-check time; last recovery { at, ok, repaired, released, error }
+    this.dormant = false; this.starting = null; // see startWorker
   }
 
   enabled() { return this.switch() === true; }
@@ -221,13 +222,34 @@ class ConversionService {
 
   // ---- Worker: one job at a time per instance; started with the server, runs whether the switch is on or off (off: it
   // pauses convert jobs, finishes cancellations and undos, repairs orphan locks and schedules backup retention).
+  //
+  // Dormant: switched off AND neither conversion collection exists (no job can ever have run on this database). Then nothing
+  // runs: no tick, no self-check every 30 s, no "missing collection" warning, and System Health gets { enabled: false,
+  // dormant: true } without a database call. One listCollections at start-up decides it. If the collections exist (an earlier
+  // job may need recovery), the worker runs exactly as before even while off: the switch only stops NEW conversions.
+  // A switch turned on needs a restart (it is an environment variable), which runs this decision again.
+  // → Promise<{ dormant }> (server.js logs one line from it; the decision never blocks start-up).
   startWorker({ intervalMs = 30000 } = {}) {
-    if (this.timer) return;
+    if (this.timer || this.starting) return this.starting || Promise.resolve({ dormant: false });
     this.stopping = false; this.engine.stopRequested = false;
-    this.timer = setInterval(() => this.tickSafe(), intervalMs);
-    this.timer.unref?.();
-    setImmediate(() => this.tickSafe());
+    const begin = () => {
+      if (this.stopping || this.timer) return;
+      this.timer = setInterval(() => this.tickSafe(), intervalMs);
+      this.timer.unref?.();
+      setImmediate(() => this.tickSafe());
+    };
+    if (this.enabled()) { this.dormant = false; begin(); return Promise.resolve({ dormant: false }); }
+    this.starting = this.collectionsExist()
+      .then((exist) => { this.dormant = !exist; if (exist) begin(); return { dormant: this.dormant }; })
+      .catch(() => { this.dormant = false; begin(); return { dormant: false }; }) // undecided: behave as before
+      .finally(() => { this.starting = null; });
+    return this.starting;
   }
+  async collectionsExist() {
+    const names = new Set((await this.connection.db.listCollections({}, { nameOnly: true }).toArray()).map((c) => c.name));
+    return names.has(CC.jobs) || names.has(CC.backups);
+  }
+  isDormant() { return this.dormant === true && !this.enabled(); }
   stopWorker() { this.stopping = true; this.engine.stopRequested = true; if (this.timer) clearInterval(this.timer); this.timer = null; }
   wake() { if (this.timer) setImmediate(() => this.tickSafe()); }
   tickSafe() { return this.tick().catch((error) => this.logger.error?.(`[conversion] worker: ${error?.codeName || error?.code || error?.name || "Error"}`)); }
@@ -274,6 +296,7 @@ class ConversionService {
   //   held     backups still kept with no expiry: summed from the job documents' counters (no backup scan)
   //   backups  estimatedDocumentCount (collection metadata, no scan) and the collection's storage from collStats
   async healthSummary() {
+    if (this.isDormant()) return { enabled: false, dormant: true }; // switched off, never used here: no database call
     const now = this.now();
     const active = await this.jobs.find({ active: true }, { hint: "uniq_active_board", projection: { boardId: 1, columnKey: 1, kind: 1, state: 1, counts: 1, lockedAt: 1, lastError: 1, target: 1, pendingDefaults: 1 }, limit: 200 }).toArray();
     // Terminal jobs whose backups have no expiry yet (cancelled with conflicts, or awaiting retention): their counters say how many.

@@ -112,9 +112,11 @@ async function main() {
 
   // Column conversions (G4): the worker runs with the switch on OR off — off, it pauses convert jobs between batches and still
   // finishes cancellations and undos, repairs orphan locks and schedules backup retention (recovery never depends on the switch).
+  // Off with no conversion collections on this database (never used): dormant, nothing runs and one info line is logged.
   const conversions = dataLayer?.services.conversions || null;
-  conversions?.startWorker();
-  if (conversions) console.log(`Column conversions ${config.columnConversion.enabled ? "on" : "off (JARC_FEATURE_COLUMN_CONVERSION is not \"true\": no new conversion starts; recovery still runs)"}.`);
+  if (conversions) {
+    conversions.startWorker().then(({ dormant }) => console.log(dormant ? "Column conversions: off." : `Column conversions ${config.columnConversion.enabled ? "on" : "off (JARC_FEATURE_COLUMN_CONVERSION is not \"true\": no new conversion starts; recovery still runs)"}.`));
+  }
 
   let stopping = false;
   const shutdown = () => {

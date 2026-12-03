@@ -72,5 +72,62 @@ describe("conversion health (System Health)", () => {
     const viewer = self.conversionRows({ enabled: false, ready: true, active: 0, running: 0, paused: 0, failed: 0, lockedColumns: 0, recoveryAt: null, recoveryOk: null, backupDocuments: 0, backupsHeld: 0, backupStorageBytes: null });
     assert.equal(viewer.length, 3); assert.match(viewer[0][1], /^switched off/);
     assert.equal(self.conversionRows(null).length, 0);
+    assert.deepEqual(JSON.parse(JSON.stringify(self.conversionRows({ enabled: false, dormant: true }))), [["Column conversions", "switched off", ""]], "dormant: one row");
+  });
+});
+
+// The switch unset (production default): what the worker and System Health do, with and without the conversion collections.
+describe("conversion worker while switched off (JARC_FEATURE_COLUMN_CONVERSION unset)", () => {
+  // Counts every database call the service makes from here on (collection reads, commands, listCollections) and its log lines.
+  function instrument(app, svc) {
+    const calls = [], logs = [];
+    const db = app.db;
+    // Commands: the conversion ones only (hello = the self-check's clock, collStats on the backups); System Health's own ping is not ours.
+    const realCommand = db.command.bind(db);
+    db.command = (cmd, ...rest) => { if (cmd?.hello || cmd?.collStats === CC.backups) calls.push(`command:${Object.keys(cmd)[0]}`); return realCommand(cmd, ...rest); };
+    const realList = db.listCollections.bind(db);
+    db.listCollections = (...args) => { calls.push("listCollections"); return realList(...args); };
+    for (const coll of [svc.jobs, db.collection(CC.backups)]) for (const name of ["find", "estimatedDocumentCount", "findOne", "updateOne"]) { if (typeof coll[name] !== "function") continue; const real = coll[name].bind(coll); coll[name] = (...args) => { calls.push(`${coll.collectionName || "coll"}.${name}`); return real(...args); }; }
+    svc.logger = { warn: (m) => logs.push(["warn", m]), error: (m) => logs.push(["error", m]), info: (m) => logs.push(["info", m]), log: (m) => logs.push(["log", m]) };
+    const realCheck = svc.selfCheck.bind(svc); svc.selfCheck = (...a) => { calls.push("selfCheck"); return realCheck(...a); };
+    return { calls, logs };
+  }
+  const health = async (app) => (await api(app.url, "GET", "/api/v1/admin/system-health")).body;
+
+  test("no conversion collections: dormant — no worker, no self-check, no warning; System Health shows one row with no database call", async () => {
+    const app = await startMongoApp();
+    const svc = app.dataLayer.services.conversions;
+    try {
+      assert.equal(svc.enabled(), false);
+      const { calls, logs } = instrument(app, svc);
+      assert.deepEqual(await svc.startWorker({ intervalMs: 20 }), { dormant: true });
+      assert.deepEqual(calls, ["listCollections"], "one listCollections decides it");
+      assert.equal(svc.timer, null, "no periodic tick");
+      await new Promise((r) => setTimeout(r, 80));
+      calls.length = 0;
+      const h = await health(app);
+      assert.deepEqual(h.jobs.conversions, { enabled: false, dormant: true });
+      assert.deepEqual(calls, [], "no conversion database call for System Health (and nothing ran in the meantime)");
+      assert.deepEqual(viewerView(h).jobs.conversions, { enabled: false, dormant: true }, "viewers: the same single fact");
+      assert.deepEqual(logs, [], "no self-check warning");
+      assert.equal(svc.recovery, null);
+    } finally { svc.stopWorker(); await app.close(); }
+  });
+
+  test("conversion collections present (an earlier job may need recovery): the worker runs as before while off", async () => {
+    const app = await startMongoApp();
+    const svc = app.dataLayer.services.conversions;
+    await ensureConversionCollections(app.db);
+    try {
+      const { calls } = instrument(app, svc);
+      assert.deepEqual(await svc.startWorker({ intervalMs: 20 }), { dormant: false });
+      assert.ok(svc.timer, "the worker runs");
+      for (let i = 0; i < 50 && !svc.recovery; i += 1) await new Promise((r) => setTimeout(r, 10));
+      assert.ok(svc.recovery?.ok, "recovery ran with the switch off");
+      assert.ok(calls.includes("selfCheck"));
+      const c = (await health(app)).jobs.conversions;
+      assert.equal(c.enabled, false); assert.equal(c.dormant, undefined);
+      assert.equal(c.counts.active, 0); assert.equal(c.recovery.ok, true);
+    } finally { svc.stopWorker(); await app.close(); }
   });
 });
