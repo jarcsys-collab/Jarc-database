@@ -44,7 +44,7 @@ const { groupColumnOf, OPTION_TYPES, USER_REF, effectiveOptions } = require("../
 const { ApiError, sendError, apiNotFound } = require("../middleware/errors");
 const { hex, iso, connectRestrictions } = require("../api/serialize");
 const { LOOKS_LIKE_TOKEN } = require("../auth/api-token");
-const { recordWrites } = require("../services/record-writes");
+const { recordWrites, connectLinkWriter } = require("../services/record-writes");
 // "read" | "read_write" for a key's scopes (/me shows it next to the scopes, as the key lists do).
 const { accessOf } = require("../services/api-token-service");
 const { RelatedService } = require("../services/related-service");
@@ -259,8 +259,14 @@ function externalApiRoutes({ tokens, repos, environment = "development", rate = 
   const writesOn = () => Boolean(writeConfig.enabled && services?.records && access);
   const writeLimiter = windowLimiter({ perWindow: writeConfig.ratePerMinute, windowMs: 60 * 1000 });
   const running = writeRunning || inFlightLimiter({ perKey: writeConfig.inFlightPerKey, global: 200, queueMs: 0, maxQueuedPerKey: 0, maxQueued: 0 });
-  const related = services?.records ? new RelatedService({ repos: services.records.repos, access, relations }) : null;
-  const writes = services?.records && access ? recordWrites({ services, access, related, features: { connectBoards: Boolean(features?.connectBoards) } }) : null;
+  // R7 integration: the same Connect rules as the session API (routes/resources.js): C3.0-a broken and C3.0-b archived (no NEW link
+  // to an archived board or record) only while Connect is on; and the same single link writer (services/record-writes.js
+  // connectLinkWriter), so a link written through a key updates the recordLinks index in the record's own transaction, in the
+  // board's turn of R4's queue. With Connect off: no writer, and Connect values are refused before (checkValues).
+  const connectOn = Boolean(features?.connectBoards);
+  const related = services?.records ? new RelatedService({ repos: services.records.repos, access, relations, broken: connectOn, archived: connectOn }) : null;
+  const linkWriter = connectLinkWriter({ services, features: { connectBoards: connectOn }, relations });
+  const writes = services?.records && access ? recordWrites({ services, access, related, features: { connectBoards: connectOn }, linkWriter }) : null;
   const writeParser = express.json({ limit: writeConfig.maxBodyBytes, strict: true, inflate: false, type: "application/json" });
 
   router.use(readOnlyGuard({ environment, writeMethodOf }));
