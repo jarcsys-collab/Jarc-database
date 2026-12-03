@@ -118,7 +118,12 @@ describe("R7: Mirror configuration refused while Connect is on (D-35-1)", () => 
 
   test("other creation paths never make Mirror columns: token API is GET-only, imports take text / number / date, legacy import and the monday migration refuse or snapshot Mirror", () => {
     const ext = read(SRC, "routes", "external-api.js");
-    assert.doesNotMatch(ext, /router\.(post|put|patch|delete)\(/, "token API: no write route");
+    // Production 629315f added the external API's three RECORD write routes (records.write keys): they write cell values only,
+    // never columns or boards, and never a Mirror cell (not in WRITABLE_TYPES). No other write route exists on the token API.
+    const writeRoutes = [...ext.matchAll(/router\.(post|put|patch|delete)\("([^"]+)"/g)].map((m) => `${m[1].toUpperCase()} ${m[2]}`).sort();
+    assert.deepEqual(writeRoutes, ["PATCH /records/:recordId", "POST /boards/:boardId/records", "POST /records/:recordId/archive"], "token API: record writes only");
+    const writable = ext.match(/const WRITABLE_TYPES = new Set\(\[([^\]]*)\]\)/);
+    assert.ok(writable && !/"mirror"/.test(writable[1]), "token API: never writes a Mirror cell");
     assert.match(read(SRC, "services", "import-job-service.js"), /COLUMN_TYPES = new Set\(\["text", "number", "date"\]\)/);
     assert.match(read(SRC, "migration", "legacy-import.js"), /c\.type === "connect" \|\| c\.type === "mirror"\)\) fail\(/);
     assert.match(read(SRC, "migration", "monday", "columns.js"), /c\.type === "mirror" \|\| c\.type === "lookup"\) \{[\s\S]{0,200}type: "text"/);
@@ -377,7 +382,10 @@ describe("/related byte budget (doc 35 F4, D-35-7)", () => {
     assert.match(model, /mirrorQueryOff\(column\)\{return this\.connectOn===true&&column\?\.type==="mirror";\}/);
     assert.match(menu, /this\.can\(c, "sort"\) && !model\.mirrorQueryOff\?\.\(c\)/);
     assert.match(menu, /!this\.can\(c, "filter"\) \|\| model\.mirrorQueryOff\?\.\(c\)/);
-    assert.match(view, /model\.board\.columns\.filter\(c=>!model\.mirrorQueryOff\?\.\(c\)\)\.map\(c=>`<option/, "Sort dialog");
+    // Sort dialog (T3, multi-level since 629315f): it lists model.sortableColumns, which never contains a Mirror (stricter than R7's
+    // "while Connect is on").
+    assert.match(view, /const cols=model\.sortableColumns,/, "Sort dialog");
+    assert.match(model, /get sortableColumns\(\)\{return \(this\.board\?\.columns\|\|\[\]\)\.filter\(\(c\)=>c\.type!=="group"&&c\.type!=="mirror"\);\}/, "Sort dialog: no Mirror");
     assert.match(view, /const cols=model\.board\.columns\.filter\(\(c\)=>c\.type!=="mirror"\)/, "view filter builder (no Mirror)");
     assert.match(ctl, /Mirror columns can't be sorted/);
     assert.match(ctl, /Mirror columns can't be filtered/);
