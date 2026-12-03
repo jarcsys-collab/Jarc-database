@@ -188,9 +188,10 @@ describe("board move: bounded, idempotent, resumable alignment", () => {
 describe("concurrent move and create", () => {
   test("the move commits between the create's board read and its insert: the record follows the board", async () => {
     const w = await world();
-    const insert = w.repos.records.insert.bind(w.repos.records);
-    w.repos.records.insert = async (doc, o) => {
-      w.repos.records.insert = insert;
+    // R4 creates through insertCounted → records.insertMany (inside the write's transaction), not records.insert.
+    const insert = w.repos.records.insertMany.bind(w.repos.records);
+    w.repos.records.insertMany = async (doc, o) => {
+      w.repos.records.insertMany = insert;
       await w.services.schema.moveBoard(w.board._id, { expectedVersion: 1, workspaceId: w.wsB._id.toHexString() }, w.admin);
       return insert(doc, o); // still carries A, read before the move
     };
@@ -202,9 +203,9 @@ describe("concurrent move and create", () => {
 
   test("the move commits right after the insert: its alignment finds the record", async () => {
     const w = await world();
-    const insert = w.repos.records.insert.bind(w.repos.records);
-    w.repos.records.insert = async (doc, o) => {
-      w.repos.records.insert = insert;
+    const insert = w.repos.records.insertMany.bind(w.repos.records);
+    w.repos.records.insertMany = async (doc, o) => {
+      w.repos.records.insertMany = insert;
       const out = await insert(doc, o);
       await w.services.schema.moveBoard(w.board._id, { expectedVersion: 1, workspaceId: w.wsB._id.toHexString() }, w.admin);
       return out;
