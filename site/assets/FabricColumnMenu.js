@@ -223,7 +223,7 @@ class FabricColumnMenu {
   static triggerHtml(x, field) {
     const ds = FabricColumnMenu.esc(x?.ds || ""), f = FabricColumnMenu.esc(field), meta = FabricColumnMenu.meta(x, field), label = FabricColumnMenu.esc(meta?.label || field);
     const filtered = FabricColumnMenu.hasField(FabricColumnMenu.state(x).filter, field);
-    return `<button type="button" class="fx-colmenu__btn${filtered ? " is-filtered" : ""}" data-action="fabric-c-menu" data-ds="${ds}" data-field="${f}" data-focus-key="cmenu-${f}" aria-haspopup="dialog" aria-expanded="false" aria-label="Column options: ${label}${filtered ? " (filtered)" : ""}" title="Column options"><span aria-hidden="true">${filtered ? "⧩" : "▾"}</span></button>`;
+    return `<button type="button" class="fx-colmenu__btn${filtered ? " is-filtered" : ""}" data-action="fabric-c-menu" data-ds="${ds}" data-field="${f}" data-focus-key="cmenu-${f}" aria-haspopup="dialog" aria-expanded="false" aria-label="Column options: ${label}${filtered ? " (filtered)" : ""}"><span aria-hidden="true">${filtered ? "⧩" : "▾"}</span></button>`;
   }
   // Names used by the explorer (02 §3 / FabricExplorer.js header): headerHtml = the trigger, cellMenu = open the cell menu.
   static headerHtml(x, field) { return FabricColumnMenu.triggerHtml(x, field); }

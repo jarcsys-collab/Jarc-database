@@ -32,7 +32,7 @@ describe("Board scrolling (real app, headless browser)", { timeout: 300000, skip
     const wrap = document.querySelector('.board-view-region .table-wrap'), r = (el) => el ? el.getBoundingClientRect() : null;
     const head = document.querySelector('.board-view-region thead th[data-column-key="c5"]') || document.querySelector('.board-view-region thead th');
     const tools = r(document.querySelector('.board-tools')), title = r(document.querySelector('.board-title-input')), tabs = r(document.querySelector('.view-tabs'));
-    return { inner: innerHeight, width: innerWidth, docScroll: document.documentElement.scrollHeight - innerHeight, sideways: document.documentElement.scrollWidth > innerWidth, scrollY,
+    return { inner: innerHeight, width: innerWidth, docScroll: document.documentElement.scrollHeight - innerHeight, docOver: document.documentElement.scrollHeight - document.documentElement.clientHeight, announcer: !!document.querySelector("body > .xt-announce"), sideways: document.documentElement.scrollWidth > innerWidth, scrollY,
       wrap: { top: r(wrap).top, bottom: r(wrap).bottom, scrollTop: wrap.scrollTop, scrollLeft: wrap.scrollLeft, scrolls: wrap.scrollHeight > wrap.clientHeight + 1, hbar: wrap.offsetHeight - wrap.clientHeight },
       headTop: r(head).top, toolsTop: tools.top, toolsBottom: tools.bottom, titleTop: title?.top ?? null, tabsTop: tabs?.top ?? null,
       rows: document.querySelectorAll('tr[data-record-context]').length, loaded: document.querySelector('.fvp')?.fvp?.model?.rows?.length ?? null };
@@ -83,6 +83,9 @@ describe("Board scrolling (real app, headless browser)", { timeout: 300000, skip
       const a = await measure();
       await shot(`scroll-${width}-top.png`);
       assert.ok(a.docScroll <= 1, `no outer page scrolling (${a.docScroll}px)`);
+      // Exactly: no pixel of page scroll, with the import announcer (appended to body after the app) present.
+      assert.equal(a.announcer, true, "the import announcer is in the page");
+      assert.ok(a.docOver <= 0, `the page is not even 1px taller than the window (scrollHeight - clientHeight = ${a.docOver})`);
       assert.equal(a.sideways, false, "no sideways page scrolling");
       assert.ok(a.wrap.scrolls, "the record list scrolls");
       assert.ok(a.wrap.bottom <= a.inner + 1, `the list (and its horizontal scrollbar) ends inside the window (${a.wrap.bottom} > ${a.inner})`);
@@ -91,6 +94,7 @@ describe("Board scrolling (real app, headless browser)", { timeout: 300000, skip
       await shot(`scroll-${width}-scrolled.png`);
       assert.ok(m.wrap.scrollTop > 300, `the wheel moved the rows (${m.wrap.scrollTop})`);
       assert.equal(m.scrollY, 0, "the page didn't move");
+      assert.ok(m.docOver <= 0, `scrolled: still no page scroll (${m.docOver})`);
       for (const k of ["toolsTop", "titleTop", "tabsTop"]) assert.ok(Math.abs(m[k] - a[k]) <= 1, `${k} stayed (${a[k]} → ${m[k]})`);
       // Sticky: the headings sit at the list's top edge (they start a few pixels lower, under the list's own top padding).
       assert.ok(Math.abs(m.headTop - m.wrap.top) <= 2 && Math.abs(m.headTop - a.headTop) <= 6, `headings stay on top (${a.headTop} → ${m.headTop}, list top ${m.wrap.top})`);

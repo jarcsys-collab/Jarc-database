@@ -27,7 +27,8 @@ async function model({ empty = false, screen = "home" } = {}) {
   return m;
 }
 // fabric: the Fabric Data app module open (AppModules.js), for a Fabric reader; no request ever answers (loading state).
-function markup(m, { fabric = false } = {}) {
+// settings: the Settings window drawn over the page, as AppView.showSettings puts it in #overlay-root.
+function markup(m, { fabric = false, settings = false } = {}) {
   const document = { documentElement: { dataset: {}, style: { setProperty() {} } }, querySelector: () => null };
   const context = vm.createContext({ window: {}, document, console, Intl, Date, URL, URLSearchParams, encodeURIComponent, decodeURIComponent, setTimeout: () => 0, clearTimeout() {} });
   const files = ["AppView.js", "IconLibrary.js", "Appearance.js", "BoardGroups.js", "CommentsPanel.js", ...(fabric ? ["AppModules.js", "FabricExplorer.js", "FabricObjects.js", "FabricDataPanel.js"] : [])];
@@ -39,6 +40,7 @@ function markup(m, { fabric = false } = {}) {
     view.fabricPanel = new context.window.FabricDataPanel({ model: m, view });
   }
   view.render(m);
+  if (settings) { let over = ""; view.overlay = (html, className = "") => { over = `<div class="overlay ${className}" data-action="close-overlay">${html}</div>`; }; view.showSettings(m); return `${root.innerHTML}<div id="overlay-root">${over}</div>`; }
   return root.innerHTML;
 }
 
@@ -64,6 +66,7 @@ describe("Responsive layout (headless browser)", { skip: BROWSER ? false : "no C
     };
     const empty = markup(await model({ empty: true })), home = markup(await model()), board = markup(await model({ screen: "board" }));
     write("empty", empty); write("empty-light", empty, "light"); write("home", home); write("board", board);
+    write("settings", markup(await model(), { settings: true }));
     write("empty-drawer", empty.replace('class="sidebar" id="sidebar"', 'class="sidebar open" id="sidebar"'));
     write("home-drawer", home.replace('class="sidebar" id="sidebar"', 'class="sidebar open" id="sidebar"'));
     const fabric = markup(await model(), { fabric: true });
@@ -120,8 +123,29 @@ describe("Responsive layout (headless browser)", { skip: BROWSER ? false : "no C
     }
     await browser.open(pages.home, { width: 768 });
     assert.equal(await browser.evaluate(labelState('#sidebar .tree-item .nav-text')), "visually-hidden", "board links keep their names");
+    // The rail's icon buttons are named by aria-label (their text is hidden) and carry no native title (no hover text).
+    const named = (selector) => `(() => { const el = document.querySelector(${JSON.stringify(selector)}); return el ? { name: (el.getAttribute("aria-label") || "").trim(), title: el.getAttribute("title") } : null; })()`;
+    for (const [page, selector, name] of [["home", '#sidebar [data-screen="home"]', /^Home$/], ["home", '#sidebar [data-screen="mywork"]', /^My work$/], ["home", '#sidebar [data-action="settings"]', /^Settings$/], ["home", "#sidebar .workspace-switch", /^.+, \d+ boards$/], ["home", "#sidebar .tree-item", /\S/], ["empty", '.nav-empty-workspaces [data-action="create-workspace"]', /^Create workspace$/]]) {
+      await browser.open(pages[page], { width: 768 });
+      const s = await browser.evaluate(named(selector));
+      assert.ok(s, `768px rail: ${selector} present`);
+      assert.match(s.name, name, `768px rail: ${selector} accessible name "${s.name}"`);
+      assert.equal(s.title, null, `768px rail: ${selector} has no title`);
+    }
     await browser.open(pages.empty, { width: 1440 });
     assert.equal(await browser.evaluate(labelState('#sidebar [data-screen="home"] .nav-text')), "visible");
+  });
+
+  test("Settings window on a phone (390 px): each section button keeps a name though its label is hidden; no title", async () => {
+    await browser.open(pages.settings, { width: 390 });
+    const s = await browser.evaluate(`[...document.querySelectorAll('[data-action="settings-section"]')].map((el) => ({ name: (el.getAttribute("aria-label") || el.innerText || "").trim(), title: el.getAttribute("title"), text: (el.innerText || "").trim(), shown: el.getBoundingClientRect().width > 0 }))`);
+    assert.ok(s.length >= 8, `the section buttons (${s.length})`);
+    for (const x of s) {
+      assert.ok(x.shown, `${x.name}: drawn`);
+      assert.ok(x.name.length > 1, `a section button has an accessible name (${JSON.stringify(x)})`);
+      assert.equal(x.title, null, `${x.name}: no title`);
+    }
+    assert.ok(s.some((x) => x.text === ""), "at 390 px the labels are hidden (the case the aria-label covers)");
   });
 
   test("app module (Fabric Data): no workspace tree; no sideways or page scroll; Back, menu, search, notifications, profile and Objects navigation reachable", async () => {

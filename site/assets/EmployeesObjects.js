@@ -83,7 +83,7 @@ class EmployeesObjects {
   // ---- Drawing (FabricObjects' classes: fabric-objects.css applies under .fx-app)
   static toggleHtml(panel) {
     const s = EmployeesObjects.state(panel), open = EmployeesObjects.narrow() ? s.drawer : !s.collapsed;
-    return `<button type="button" id="employees-objects-toggle" class="fx-btn fx-btn--icon fx-appbar__objects" data-action="emp-o-panel" data-focus-key="emp-objects-toggle" aria-controls="employees-objects" aria-expanded="${open}" aria-label="Directory navigation" title="Directory navigation">${icon("list")}</button>`;
+    return `<button type="button" id="employees-objects-toggle" class="fx-btn fx-btn--icon fx-appbar__objects" data-action="emp-o-panel" data-focus-key="emp-objects-toggle" aria-controls="employees-objects" aria-expanded="${open}" aria-label="Directory navigation">${icon("list")}</button>`;
   }
   static html(panel) {
     const s = EmployeesObjects.state(panel), nodes = EmployeesObjects.nodes(panel), current = EmployeesObjects.currentId(panel, nodes);
@@ -95,7 +95,7 @@ class EmployeesObjects {
     const tree = nodes.map((n, i) => (i === firstAdmin ? `<li class="fx-objects__node emp-objects__sep" role="none"><span class="emp-objects__caption" id="employees-objects-admin">Administrators only</span></li>` : "") + EmployeesObjects.nodeHtml(ctx, n, 1)).join("");
     const cls = `fx-objects emp-objects${s.collapsed ? " is-collapsed" : ""}${drawer ? " is-drawer-open" : ""}`;
     const dialog = drawer ? ' role="dialog" aria-modal="true" aria-labelledby="employees-objects-title"' : ' aria-labelledby="employees-objects-title"';
-    const collapse = `<button type="button" class="fx-btn fx-btn--icon fx-objects__collapse" data-action="emp-o-collapse" data-focus-key="emp-objects-collapse" aria-controls="employees-objects-tree" aria-expanded="${!s.collapsed}" aria-label="${s.collapsed ? "Show" : "Hide"} the directory navigation" title="${s.collapsed ? "Show" : "Hide"} the directory navigation">${icon(s.collapsed ? "right" : "left")}</button>`;
+    const collapse = `<button type="button" class="fx-btn fx-btn--icon fx-objects__collapse" data-action="emp-o-collapse" data-focus-key="emp-objects-collapse" aria-controls="employees-objects-tree" aria-expanded="${!s.collapsed}" aria-label="${s.collapsed ? "Show" : "Hide"} the directory navigation">${icon(s.collapsed ? "right" : "left")}</button>`;
     const close = `<button type="button" class="fx-btn fx-btn--icon fx-objects__close" data-action="emp-o-close" data-focus-key="emp-objects-close" aria-label="Close the directory navigation">${icon("close")}</button>`;
     return `<aside id="employees-objects" class="${cls}"${dialog}><div class="fx-objects__caption"><span class="fx-objects__title" id="employees-objects-title">Directory</span>${collapse}${close}</div><ul id="employees-objects-tree" class="fx-objects__tree" role="tree" aria-labelledby="employees-objects-title">${tree}</ul></aside><div class="fx-objects__backdrop" data-action="emp-o-close" aria-hidden="true"${drawer ? "" : " hidden"}></div>`;
   }
