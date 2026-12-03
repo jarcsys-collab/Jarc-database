@@ -116,14 +116,16 @@ describe("Staged recovery (04 §7–§8): stored Super Admin, End sessions, key 
       const r = await row(S.root, name);
       ok(await S.root.request("POST", `/api/v1/accounts/${r.id}/approve`, { role: "EDITOR", expectedVersion: r.version }), `approve ${name}`);
     }
-    // Keys: two for root (D: each is checked), one each for blk and sus (E/F).
+    // Keys: two read-only keys and one read/write key for root (D: each is checked), one each for blk and sus (E/F).
     S.keys = {};
-    for (const [k, c, name] of [["root1", S.root, "Root key 1"], ["root2", S.root, "Root key 2"], ["blk", S.blk, "Blk key"], ["sus", S.sus, "Sus key"]]) {
-      const res = await c.request("POST", "/api/v1/me/api-tokens", { name, workspaceId: S.ws.id, boardIds: [S.board.id], scopes: ["read"], expiresAt: inDays(30) });
+    for (const [k, c, name, scopes] of [["root1", S.root, "Root key 1"], ["root2", S.root, "Root key 2"], ["rootW", S.root, "Root write key", ["read", "records.write"]], ["blk", S.blk, "Blk key"], ["sus", S.sus, "Sus key"]]) {
+      const res = await c.request("POST", "/api/v1/me/api-tokens", { name, workspaceId: S.ws.id, boardIds: [S.board.id], scopes: scopes || ["read"], expiresAt: inDays(30) });
       assert.equal(res.status, 201, `${name}: ${res.text}`);
       S.keys[k] = { id: res.body.token.id, secret: res.body.secret };
     }
-    for (const k of ["root1", "root2", "blk", "sus"]) assert.equal((await read(k)).status, 200, `${k} reads before anything`);
+    for (const k of ["root1", "root2", "rootW", "blk", "sus"]) assert.equal((await read(k)).status, 200, `${k} reads before anything`);
+    const first = await write("rootW");
+    assert.equal(first.status, 201, `the read/write key writes before anything: ${first.text}`);
     // Block blk and sus (Account Management, staged).
     S.blkOld = S.blk;
     for (const name of ["Synthetic Blk", "Synthetic Sus"]) {
@@ -201,22 +203,29 @@ describe("Staged recovery (04 §7–§8): stored Super Admin, End sessions, key 
     S.root2 = fresh.c;
     assert.equal((await S.root2.request("GET", "/api/v1/accounts")).status, 200, "and the stored Super Admin manages accounts again");
     for (const k of ["root1", "root2"]) assert.equal((await read(k)).status, 200, `${k} still reads after End sessions`);
-    for (const k of ["root1", "root2"]) assert.equal(code(await write(k)), "INSUFFICIENT_SCOPE", `${k} write: authenticated, refused only for scope (read-only keys)`);
+    for (const k of ["root1", "root2"]) {
+      const w = await write(k);
+      assert.deepEqual([w.status, code(w)], [403, "INSUFFICIENT_SCOPE"], `${k} write: authenticated, refused only for scope (read-only keys)`);
+    }
+    const w = await write("rootW");
+    assert.equal(w.status, 201, `the read/write key still writes after End sessions (sessions and keys are separate): ${w.text}`);
     await assertBlkOut("C");
   });
 
   test("D: an API administrator revokes the Super Admin's keys: the next read and write with each key are refused (401 TOKEN_REVOKED)", async () => {
     const owner = moved(S.owner, app);
-    for (const k of ["root1", "root2"]) {
+    for (const k of ["root1", "root2", "rootW"]) {
       const res = await owner.request("POST", `/api/v1/me/api-tokens/${S.keys[k].id}/revoke`);
       assert.equal(res.status, 200, res.text);
       assert.equal(res.body.token.status, "revoked");
     }
-    for (const k of ["root1", "root2"]) {
+    const written = await app.db.collection("records").countDocuments({ "values.serial": "via key" });
+    for (const k of ["root1", "root2", "rootW"]) {
       const r = await read(k), w = await write(k);
       assert.deepEqual([r.status, code(r)], [401, "TOKEN_REVOKED"], `${k} read`);
       assert.deepEqual([w.status, code(w)], [401, "TOKEN_REVOKED"], `${k} write`);
     }
+    assert.equal(await app.db.collection("records").countDocuments({ "values.serial": "via key" }), written, "the revoked read/write key wrote nothing");
     assert.equal((await S.root2.request("GET", "/api/v1/accounts")).status, 200, "revoking keys doesn't touch the session");
     await assertBlkOut("D");
   });
