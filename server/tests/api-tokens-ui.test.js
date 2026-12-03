@@ -534,12 +534,20 @@ describe("API Tokens and the profile menu (real app)", { skip: BROWSER ? false :
     const nav = JSON.parse(await b.evaluate(`JSON.stringify([...document.querySelectorAll('.developer-window .settings-nav [data-action="apitok-tab"]')].map((x) => x.dataset.tab))`));
     assert.deepEqual(nav, ["overview", "tokens", "directory", "docs", "activity"], "My keys and their activity, no API Explorer, even with the JARC.Admin role");
     assert.equal(await has('[data-action="apitok-new"]'), false, "no permission to create keys (not granted in Account Management)");
+    // My keys loads (the /options refusal only means nothing to create): no load error, and the reason creation isn't offered.
+    await click('.developer-window .settings-nav [data-action="apitok-tab"][data-tab="tokens"]');
+    assert.ok(await wait("!!document.querySelector('#apitok-root .apitok-intro')"), `My keys loaded: ${await text("#apitok-root")}`);
+    assert.equal(await has('#apitok-root [data-action="apitok-refresh"]'), false, "no load error (Try again)");
+    await click('.developer-window [data-action="apitok-tab"][data-tab="overview"]');
+    assert.ok(await wait("/You can't create API keys/.test(document.querySelector('#apitok-root')?.textContent || '')"), "told why creation isn't offered");
     await click('.developer-window [data-action="apitok-tab"][data-tab="directory"]');
     assert.ok(await wait("!!document.querySelector('.apitok-dir-columns')", 8000), "Boards & Columns still lists the boards");
     assert.equal(await has('#apitok-root [data-action="apitok-open-explorer"]'), false, "no Explorer buttons");
     // Asking the server directly is refused, while the boards stay readable.
     const statuses = JSON.parse(await b.evaluate(`Promise.all(["/api/v1/me/api-tokens", "/api/v1/me/api-tokens/options", "/api/v1/me/api-tokens/activity", "/api/v1/me/api-explorer/boards/${boardId}", "/api/v1/workspaces"].map((u) => fetch(u).then((r) => r.status))).then(JSON.stringify)`));
-    assert.deepEqual(statuses.slice(0, 4), [200, 200, 200, 403], "own keys, options and activity; the Explorer stays admin-only");
+    // Own keys and activity (self-service); /options needs the create permission (403 API_KEY_CREATION_NOT_PERMITTED, the server
+    // contract in tests/api-write-auth.test.js and api-tokens.test.js); the Explorer stays admin-only.
+    assert.deepEqual(statuses.slice(0, 4), [200, 403, 200, 403], "own keys and activity; no options without the create permission; no Explorer");
     assert.equal(statuses[4], 200);
   });
 

@@ -131,7 +131,16 @@ class ApiTokensPanel {
     if (this.loading) return;
     this.loading = true;
     const wasAdmin = this.admin();
-    try { const [list, options, activity] = await Promise.all([this.api("GET", ""), this.api("GET", "/options"), this.api("GET", "/activity")]); this.items = list.items; this.readOptions(options); this.events = activity.items || []; this.error = ""; }
+    // /options needs the create permission (403 API_KEY_CREATION_NOT_PERMITTED otherwise); My keys and their activity don't, so
+    // that refusal only means "nothing to create" and the list still loads. isKeyAdmin and canCreateKeys also come with the list.
+    // (The app's HTTP client reports a 403 as FORBIDDEN and keeps the server's own code in cause.serverCode.)
+    const noCreate = (error) => { if ((error?.cause?.serverCode || error?.code) === "API_KEY_CREATION_NOT_PERMITTED") return { workspaces: [], canCreateKeys: false, writeAvailable: false, writeReason: "API_KEY_CREATION_NOT_PERMITTED" }; throw error; };
+    try {
+      const [list, options, activity] = await Promise.all([this.api("GET", ""), this.api("GET", "/options").catch(noCreate), this.api("GET", "/activity")]);
+      this.items = list.items;
+      this.readOptions({ ...(typeof list.isKeyAdmin === "boolean" ? { isKeyAdmin: list.isKeyAdmin } : {}), ...(typeof list.canCreateKeys === "boolean" ? { canCreateKeys: list.canCreateKeys } : {}), ...options });
+      this.events = activity.items || []; this.error = "";
+    }
     catch (error) { this.error = this.message(error); }
     // If /options says otherwise than /features about being a key administrator, the navigation (API Explorer) is drawn again.
     finally { this.loading = false; if (this.admin() !== wasAdmin && document.querySelector(".developer-window")) this.open(this.tab, { fresh: false }); else this.redraw(); }
