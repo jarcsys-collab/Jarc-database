@@ -73,20 +73,19 @@ class AppController {
     // not only the rows drawn near the viewport: the board is drawn in full for the print, then as before.
     window.addEventListener("beforeprint",()=>{if(this.signedIn&&this.model.screen==="board"&&this.view.virtual&&!this.view.printAll){this.view.printAll=true;this.update();this.watchPrintEnd();}});
     window.addEventListener("afterprint",()=>this.endPrintAll());
-    // The app's own hover text: exactly one hint, only where it adds something. Never on a button with a native title (the
-    // browser shows that one). A button with no visible words (an icon, ×, ⋯, or only a count) shows its data-tooltip or aria-label; a button with
-    // visible words shows nothing, unless its data-tooltip names something cut short (a long workspace or board name). It no
-    // longer repeats the name of a labelled action such as Group by (that drew a second bubble over the browser's own).
+    // The app's own hover text is only for text that is cut short: a button whose explicit data-tooltip names what its visible
+    // words show truncated (a long workspace, board or group name). Ordinary action controls (icon-only ones included) show
+    // their hover state and no text bubble; their names stay in aria-label or visible text. The aria-label is never shown as
+    // hover text, and a button with a native title is left to the browser.
     root.addEventListener("pointerover",e=>{
       // data-no-hint: an ordinary action that never gets hover text, whatever its label shows (Hide).
       const target=e.target.closest('button');if(!target||target.hasAttribute("title")||target.hasAttribute("data-no-hint"))return;
-      // Letters only (a count badge or a symbol doesn't name the action), and only what is seen: text for screen readers
-      // (.sr-only, .visually-hidden) is left out here; the button's accessible name is unchanged.
+      const label=target.dataset.tooltip;if(!label)return;
+      // Only what is seen: letters (a count badge or a symbol is not cut-short text), leaving out text for screen readers
+      // (.sr-only, .visually-hidden). Text that is hidden altogether (a collapsed sidebar) is not truncated: no bubble.
       let seen=target.innerText||"";for(const h of target.querySelectorAll(".sr-only,.visually-hidden"))seen=seen.replace(h.innerText||h.textContent||"","");
-      const words=/\p{L}/u.test(seen);
-      const label=words?target.dataset.tooltip:(target.dataset.tooltip||target.getAttribute("aria-label"));
-      if(!label)return;
-      if(words&&![target,...target.querySelectorAll("*")].some((el)=>el.scrollWidth>el.clientWidth+1))return;
+      if(!/\p{L}/u.test(seen))return;
+      if(![target,...target.querySelectorAll("*")].some((el)=>el.scrollWidth>el.clientWidth+1))return;
       clearTimeout(this.tooltipTimer);document.querySelector('.ui-tooltip')?.remove();
       this.tooltipTimer=setTimeout(()=>{if(!target.isConnected)return;const r=target.getBoundingClientRect();const tip=document.createElement('div');tip.className='ui-tooltip';tip.textContent=label;tip.setAttribute('role','tooltip');document.body.append(tip);tip.style.left=Math.max(8,Math.min(r.left,innerWidth-tip.offsetWidth-8))+'px';tip.style.top=Math.min(innerHeight-tip.offsetHeight-8,r.bottom+7)+'px';},450);
     });

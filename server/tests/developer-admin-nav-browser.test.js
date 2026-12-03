@@ -150,7 +150,8 @@ describe("Developer → Administration (real app, headless browser)", { skip: BR
     await developer();
     await click('.developer-window [data-action="apitok-admin"][data-target="employees"]');
     assert.ok(await wait(`!document.querySelector(".developer-window") && document.querySelector(".app-shell")?.getAttribute("data-module") === "employees" && location.pathname === "/admin/employees/active"`), "the module, not the modal");
-    assert.equal(await b.evaluate(`document.querySelector(".module-exit")?.getAttribute("title")`), `Back to ${board.name}`);
+    assert.equal(await b.evaluate(`document.querySelector(".module-exit .module-exit-label")?.textContent`), `Back to ${board.name}`);
+    assert.equal(await b.evaluate(`document.querySelector(".module-exit").getAttribute("title")`), null, "no hover title on Back");
     assert.ok(await wait(`document.activeElement?.id === "employees-title"`), "focus on the directory heading");
     await shot("dev-after-4-people-module");
     await click(".module-exit");

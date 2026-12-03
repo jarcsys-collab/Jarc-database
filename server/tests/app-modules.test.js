@@ -90,7 +90,7 @@ describe("App modules: the module layout", () => {
     assert.doesNotMatch(side, /nav-tree|workspace-switch|workspace-heading|favorite-nav/);
     for (const s of ['data-screen="home"', 'data-screen="mywork"', 'data-screen="integrations"', 'data-action="command-palette"', 'data-action="settings"', 'nav-fabric active']) assert.ok(side.includes(s), s);
     assert.match(side, /id="sidebar"/);
-    assert.match(top, /<button type="button" class="module-exit" data-action="module-exit" data-module="fabric" title="Back to Synthetic board one">/);
+    assert.match(top, /<button type="button" class="module-exit" data-action="module-exit" data-module="fabric" data-tooltip="Back to Synthetic board one">.*?<span class="module-exit-label">Back to Synthetic board one<\/span>/);
     assert.match(top, /<strong class="module-title">Fabric Data<\/strong>/);
     for (const s of ['data-action="toggle-nav"', 'data-action="command-palette" data-place="topbar"', 'data-action="notifications"', 'data-action="profile-menu"']) assert.ok(top.includes(s), s);
     assert.match(body, /^<div class="module-body" data-module-body="fabric"><div class="fx-app"/);

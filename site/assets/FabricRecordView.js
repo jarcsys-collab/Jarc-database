@@ -78,7 +78,7 @@ class FabricRecordView {
     const step = (dir, label, glyph) => {
       const item = at < 0 ? null : items[at + (dir === "prev" ? -1 : 1)];
       const inner = dir === "prev" ? `<span aria-hidden="true">${glyph}</span> ${label}` : `${label} <span aria-hidden="true">${glyph}</span>`;
-      return item ? `<a class="fx-btn" href="${a(explorer.recordHref(item.id))}" data-action="fabric-r-open" data-ds="${ds}" data-id="${a(item.id)}" data-focus-key="record-${dir}" title="${a(`${label} row on this page`)}">${inner}</a>` : `<button type="button" class="fx-btn" disabled data-focus-key="record-${dir}" title="${a(at < 0 ? "This record isn't on the loaded page" : `No ${label.toLowerCase()} row on this page`)}">${inner}</button>`;
+      return item ? `<a class="fx-btn" href="${a(explorer.recordHref(item.id))}" data-action="fabric-r-open" data-ds="${ds}" data-id="${a(item.id)}" data-focus-key="record-${dir}" aria-description="${a(`${label} row on this page`)}">${inner}</a>` : `<button type="button" class="fx-btn" disabled data-focus-key="record-${dir}" title="${a(at < 0 ? "This record isn't on the loaded page" : `No ${label.toLowerCase()} row on this page`)}">${inner}</button>`;
     };
     const position = at < 0 ? "" : `<span class="fx-object__pos" aria-label="${a(`Row ${at + 1} of ${items.length} on this page`)}">${at + 1} / ${items.length}</span>`;
     const actions = `${back}<span class="fx-sep" aria-hidden="true"></span>${step("prev", "Previous", "‹")}${position}${step("next", "Next", "›")}<span class="fx-sep" aria-hidden="true"></span><button type="button" class="fx-btn" data-action="fabric-r-refresh" data-ds="${ds}" data-focus-key="record-refresh" ${s.loading ? 'aria-busy="true"' : ""}><span aria-hidden="true">↻</span> Refresh</button>`;

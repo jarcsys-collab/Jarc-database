@@ -481,7 +481,7 @@ describe("Fabric saved filters UI", () => {
     b.lists.set("u1:inventory", [{ id: "00000000000000d6", name: "Weekly", state: {} }]);
     const { x, view } = await withList(S, b);
     const bar = un(S.toolbarHtml(x));
-    assert.match(bar, /<button type="button" class="fx-btn fx-sf-bar__manage" data-action="fabric-s-manage"[^>]*aria-label="Manage saved filters…"[^>]*title="Manage saved filters"[^>]*><svg[^>]*>.*?<\/svg><span>Manage…<\/span><\/button>/);
+    assert.match(bar, /<button type="button" class="fx-btn fx-sf-bar__manage" data-action="fabric-s-manage"[^>]*aria-label="Manage saved filters…"(?![^>]*title=)[^>]*><svg[^>]*>.*?<\/svg><span>Manage…<\/span><\/button>/);
     assert.match(bar, /class="fx-btn fx-sf-bar__save"[^>]*><svg[^>]*>.*?<\/svg><span>Save filter…<\/span>/);
     S.onAction(x, "fabric-s-manage", { dataset: {} });
     assert.match(un(view.html), /<form class="fx-dialog fx-sf-dialog"[^>]*>.*<div class="fx-dialog__body"><ul class="fx-sf-manage"/);

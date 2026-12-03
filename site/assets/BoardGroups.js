@@ -29,10 +29,10 @@ Object.assign(AppView.prototype, {
     const span = model.visibleColumns.length + model.systemColumnCount + 3;
     return `<tr class="group-header-row"><th colspan="${span}" scope="rowgroup"><div class="group-header">
       ${toggle ? `<button type="button" class="group-toggle" data-action="group-toggle" data-group="${this.attr(name)}" aria-expanded="${!collapsed}" aria-label="${collapsed ? "Expand" : "Collapse"} ${this.attr(label)}" ${loose ? "disabled" : ""}>${icon("chevron")}</button>` : `<span class="group-toggle is-static" aria-hidden="true">${icon("group")}</span>`}
-      <h3 class="group-name">${!loose && editable && toggle ? `<button type="button" data-action="group-rename" data-group="${this.attr(name)}" title="Rename group">${this.escape(label)}</button>` : `<span>${this.escape(label)}</span>`}</h3>
+      <h3 class="group-name">${!loose && editable && toggle ? `<button type="button" data-action="group-rename" data-group="${this.attr(name)}" aria-description="Rename group" data-tooltip="${this.attr(label)}">${this.escape(label)}</button>` : `<span>${this.escape(label)}</span>`}</h3>
       <span class="group-count">${count} record${count === 1 ? "" : "s"}</span>${note ? `<small class="group-note">${note}</small>` : ""}
       ${loose && editable && count && model.activeGroups.length ? `<button type="button" class="button secondary small loose-move" data-action="group-pick" data-ids="${this.attr(ids.join(","))}" title="Records saved without a group. Choose where they belong — nothing moves until you pick a group.">${icon("group")} Move to a group…</button>` : ""}
-      ${!loose && toggle ? `<button type="button" class="icon-button group-menu-button" data-action="group-menu" data-group="${this.attr(name)}" aria-haspopup="menu" aria-label="Actions for group ${this.attr(label)}" title="Group actions">${icon("more")}</button>` : ""}
+      ${!loose && toggle ? `<button type="button" class="icon-button group-menu-button" data-action="group-menu" data-group="${this.attr(name)}" aria-haspopup="menu" aria-label="Actions for group ${this.attr(label)}">${icon("more")}</button>` : ""}
     </div></th></tr>`;
   },
   // The rows of a group that are near the viewport, between spacers that keep the scroll height right. The controller moves
@@ -160,7 +160,7 @@ Object.assign(AppView.prototype, {
     const q = model.quickProjection || { rules: [], advanced: 0, readOnly: false }, server = model.serverView, shown = model.visibleRows?.length ?? 0;
     const total = server ? null : model.rows.filter((r) => (model.showArchived ? r.archived : !r.archived)).length;
     const count = server ? (Number.isFinite(server.total) ? `${server.total.toLocaleString()} record${server.total === 1 ? "" : "s"} match` : "Counting records…") : `Showing ${shown.toLocaleString()} of ${total.toLocaleString()} records`;
-    const chips = q.rules.map((r, i) => `<button role="menuitem" class="quick-chip" data-action="remove-filter" data-key="rule" data-index="${i}" title="Remove this condition">${this.filterRuleText(model, r)} ${icon("close")}</button>`).join("");
+    const chips = q.rules.map((r, i) => `<button role="menuitem" class="quick-chip" data-action="remove-filter" data-key="rule" data-index="${i}" aria-description="Remove this condition">${this.filterRuleText(model, r)} ${icon("close")}</button>`).join("");
     const more = q.advanced ? `<button role="menuitem" class="quick-chip quick-chip-advanced" data-action="view-filter">${q.readOnly ? `${q.advanced} condition${q.advanced === 1 ? "" : "s"} joined by “any of these”` : `+ ${q.advanced} advanced condition${q.advanced === 1 ? "" : "s"}`} · Edit in advanced</button>` : "";
     const note = q.readOnly ? `<p class="menu-note" role="note">These conditions match any of them, so they can only be changed in Advanced filters.</p>` : "";
     return `<div class="quick-filter-head" role="presentation"><strong>Quick filters</strong><small class="quick-filter-count" role="status">${count}</small></div>${chips || more ? `<div class="quick-chips" role="presentation">${chips}${more}</div>` : ""}${note}`;

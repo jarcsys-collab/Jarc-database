@@ -1,8 +1,10 @@
 // Board controls show their hover state, not a text bubble repeating the action (REAL app, headless browser, fake MongoDB):
 // with a real pointer over Person, Filter, Sort, Hide, Group by and the view controls, no app tooltip (.ui-tooltip) appears and
 // none of them carries a native title (the browser's own bubble, which a DOM-only check of custom tooltips would miss); each
-// keeps an accessible name; keyboard focus shows no bubble either; clicks and Enter still open their menus. Icon-only buttons
-// keep one hint (a native title) and never two. The collapsed sidebar still names its icons. Synthetic data only.
+// keeps an accessible name; keyboard focus shows no bubble either; clicks and Enter still open their menus. Icon-only action
+// buttons (bell, ⋯, star, ×, prev/next, delete, remove, toggles, collapsed sidebar icons, nav toggle) get no hover text either
+// and keep their names (aria-label). Only visible text that is cut short (a long board name) shows its full text in the app's
+// tooltip. Synthetic data only.
 const { test, describe, before, after } = require("node:test");
 const assert = require("node:assert/strict");
 const path = require("path");
@@ -13,6 +15,7 @@ const { checkInteractable, realClick, realKey, summary } = require("./support/in
 const BROWSER = findBrowser();
 const ADMIN = "0d0d0d0d-0000-4000-8000-0000000000d1";
 const COLUMNS = [{ key: "serial", label: "Name", type: "text", required: true }, { key: "state", label: "Status", type: "status", options: ["Open", "Done"] }, { key: "who", label: "Owner", type: "owner" }];
+const LONG = "Long synthetic board name that cannot fit in the sidebar width at all";
 const LABELLED = ['[data-menu="people"]', '[data-menu="filter"]', '[data-action="sort"]', '[data-action="column-picker"]', '[data-menu="groupby"]'];
 
 describe("Board controls: no duplicate hover labels (real app, headless browser)", { timeout: 180000, skip: BROWSER ? false : "no Chrome or Edge installed" }, () => {
@@ -31,6 +34,7 @@ describe("Board controls: no duplicate hover labels (real app, headless browser)
     await b.open(`${base}/api/v1/health`, { width: 1440 });
     await b.evaluate(`(async () => { const start = await (await fetch("/api/v1/auth/sign-in/start", { method: "POST" })).json(); const { token } = await (await fetch("/__test/id-token?oid=${ADMIN}&name=tara&email=tara@example.invalid&admin=1&nonce=" + start.nonce)).json(); await fetch("/api/v1/auth/session", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ idToken: token }) }); })()`);
     const ws = (await api("POST", "/workspaces", { name: "Hover" })).body.workspace;
+    await api("POST", `/workspaces/${ws.id}/boards`, { name: LONG, columns: COLUMNS });
     board = (await api("POST", `/workspaces/${ws.id}/boards`, { name: "Hover board", columns: COLUMNS })).body.board;
     await api("POST", `/boards/${board.id}/records/batch`, { records: [{ values: { serial: "Job 1", state: "Open" } }] });
     board = (await api("GET", `/boards/${board.id}`)).body.board;
@@ -61,10 +65,11 @@ describe("Board controls: no duplicate hover labels (real app, headless browser)
     assert.equal(tab.title, null, "no title on the view tab");
     if (tab.personal) assert.match(tab.text, /Only you/, "a personal view says so in its tab");
     await hover(".view-tabs [data-action=main-table]"); assert.equal(await tooltips(), 0, "Main Table: no bubble"); await away();
-    // Icon-only controls: one hint each (their title), never the app tooltip on top of it.
+    // Icon-only controls: named by aria-label, no title, no bubble (more of them in the next test).
     for (const sel of ['.board-tools [data-action="view-filter"]', '.board-tools [data-action="view-overflow"]']) {
       assert.ok(await b.evaluate(`!!document.querySelector(${JSON.stringify(sel)}).getAttribute('aria-label')`), `${sel}: named`);
-      await hover(sel); assert.equal(await tooltips(), 0, `${sel}: no second bubble`); await away();
+      assert.equal(await b.evaluate(`document.querySelector(${JSON.stringify(sel)}).getAttribute('title')`), null, `${sel}: no title`);
+      await hover(sel); assert.equal(await tooltips(), 0, `${sel}: no bubble`); await away();
     }
     // Keyboard focus: no bubble; Enter opens Group by; a real click opens Sort.
     await b.evaluate("document.querySelector('.board-tools [data-menu=groupby]').focus()"); await sleep(600);
@@ -77,30 +82,106 @@ describe("Board controls: no duplicate hover labels (real app, headless browser)
     await realKey(b, "Escape"); await sleep(150);
   });
 
-  test("icon-only buttons named only by aria-label keep exactly one hint (e.g. remove condition)", async () => {
+  // One control as the app draws it: present and drawn, under the pointer at its centre, no native title (on it or inside it),
+  // a non-empty accessible name (aria-label, else its visible text), and no app tooltip after a real pointer hover.
+  const noHint = async (sel, what, name) => {
+    const p = await b.evaluate(`(() => { const el = document.querySelector(${JSON.stringify(sel)}); if (!el) return null; el.scrollIntoView({ block: "nearest", inline: "nearest" }); const r = el.getBoundingClientRect(), x = r.left + r.width / 2, y = r.top + r.height / 2;
+      return { title: el.getAttribute("title"), nested: el.querySelectorAll("[title]").length, name: (el.getAttribute("aria-label") || el.innerText || "").trim(), x, y, w: r.width, hit: el.contains(document.elementFromPoint(x, y)), at: (document.elementFromPoint(x, y)?.outerHTML || "").slice(0, 120) }; })()`);
+    assert.ok(p, `${what}: present`); assert.ok(p.w > 0, `${what}: drawn`); assert.ok(p.hit, `${what}: under the pointer (${Math.round(p.x)},${Math.round(p.y)} is ${p.at})`);
+    assert.equal(p.title, null, `${what}: no native title`); assert.equal(p.nested, 0, `${what}: no title inside it`);
+    if (name) assert.match(p.name, name, `${what}: accessible name "${p.name}"`); else assert.ok(p.name.length > 1, `${what}: accessible name "${p.name}"`);
+    await b.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: p.x, y: p.y, button: "none" }); await sleep(700);
+    assert.deepEqual(await b.evaluate("[...document.querySelectorAll('.ui-tooltip')].map((t) => t.textContent)"), [], `${what}: no hover text`);
+    await away();
+  };
+
+  test("icon-only action buttons named by aria-label get no hover text (board header, toolbar, groups, filters)", async () => {
+    await b.viewport({ width: 1440, height: 860 }); await sleep(200);
+    // The bell with an unread count (only a number is visible).
+    await b.evaluate(`(() => { const bell = document.querySelector('[data-action="notifications"]'); if (!bell.querySelector('b')) { const n = document.createElement('b'); n.textContent = '3'; bell.append(n); } })()`);
+    await noHint('[data-action="notifications"]', "Notifications bell", /^Notifications$/);
+    await noHint('.board-actions [data-action="board-menu"]', "board ⋯ Actions", /^More board actions$/);
+    await noHint('.board-actions [data-action="toggle-favorite"]', "Favorite star", /^Favorite board$/);
+    await noHint('.board-actions [data-action="copy-board-link"]', "Copy board link", /^Copy board link$/);
+    await noHint('.board-tools [data-action="toolbar-menu"][data-menu="new"]', "New-record ▾", /^More ways to create$/);
+    await noHint('.board-tools [data-action="view-filter"]', "Advanced filters ▾", /^Advanced filters/);
+    await noHint('.board-tools [data-action="view-overflow"]', "More view options ⋯", /^More view options$/);
+    await noHint(".group-toggle", "group toggle", /^(Collapse|Expand) /);
+    // The view-tab menu (on the open saved view).
+    await b.evaluate(`[...document.querySelectorAll('.view-tabs [role=tab]')].find((x) => x.textContent.includes("Narrow"))?.click()`); await sleep(400);
+    await noHint(".view-tabs .view-tab-menu[data-action=view-menu]", "view-tab menu", /^Options for the Narrow view$/);
+    // Advanced filters: remove condition and remove group.
+    await b.evaluate("document.querySelector('.view-tabs [data-action=main-table]').click()"); await sleep(400);
     const r = await checkInteractable(b, '.board-tools [data-action="view-filter"]'); await realClick(b, r.center.x, r.center.y);
     assert.ok(await b.waitFor("!!document.querySelector('form.view-filter-panel')", 3000));
     const add = await checkInteractable(b, "form.view-filter-panel [data-action=view-filter-add][data-path=r]"); await realClick(b, add.center.x, add.center.y); await sleep(200);
-    const sel = "form.view-filter-panel [data-action=view-filter-remove]";
-    assert.deepEqual(await b.evaluate(`(() => { const x = document.querySelector(${JSON.stringify(sel)}); return [x.getAttribute('title'), x.getAttribute('aria-label'), /[\\p{L}\\p{N}]/u.test(x.innerText)]; })()`), [null, "Remove this condition", false], "icon-only, aria-label only");
-    await hover(sel);
-    assert.deepEqual(await b.evaluate("[...document.querySelectorAll('.ui-tooltip')].map((t) => t.textContent)"), ["Remove this condition"], "one hint");
-    await away();
-    await realKey(b, "Escape"); await sleep(150);
-    // And the labelled controls still show none (checked again after the panel closed).
-    await hover('.board-tools [data-menu="groupby"]'); assert.equal(await tooltips(), 0, "Group by: no bubble"); await away();
+    const addGroup = await checkInteractable(b, "form.view-filter-panel [data-action=view-filter-add-group][data-path=r]"); await realClick(b, addGroup.center.x, addGroup.center.y); await sleep(200);
+    await noHint("form.view-filter-panel [data-action=view-filter-remove]", "Remove condition", /^Remove this condition$/);
+    await noHint("form.view-filter-panel [data-action=view-filter-remove-group]", "Remove group", /^Remove this group$/);
+    await realKey(b, "Escape"); await sleep(200);
+    // Back to Main Table from the archived records (the × on the Archived tab).
+    await b.evaluate("(() => { const x = document.createElement('button'); x.type = 'button'; x.id = 'probe-archived'; x.dataset.action = 'archived-view'; x.hidden = true; document.querySelector('#app').append(x); x.click(); x.remove(); })()");
+    assert.ok(await b.waitFor("!!document.querySelector('.archived-tab [data-action=main-table]')", 3000), "archived records open");
+    await noHint(".archived-tab [data-action=main-table]", "Back to Main Table ×", /^Close archived records$/);
+    await b.evaluate("document.querySelector('.archived-tab [data-action=main-table]').click()"); await sleep(400);
   });
 
-  test("a visible count is not a name: the bell with unread (an icon-only button) gets one hint", async () => {
-    // An unread count on the real bell. (Toolbar actions such as Sort and Hide get no hover text at all: see the next test.)
-    await b.evaluate(`(() => { const bell = document.querySelector('[data-action="notifications"]'); if (!bell.querySelector('b')) { const n = document.createElement('b'); n.textContent = '3'; bell.append(n); } })()`);
-    for (const [sel, name] of [['[data-action="notifications"]', /^Notifications/]]) {
-      assert.match(await b.evaluate(`document.querySelector(${JSON.stringify(sel)}).innerText.trim()`), /^\d+$/, `${sel}: only a count is visible`);
-      await hover(sel);
-      const tips = await b.evaluate("[...document.querySelectorAll('.ui-tooltip')].map((t) => t.textContent)");
-      assert.equal(tips.length, 1, `${sel}: one hint (${JSON.stringify(tips)})`); assert.match(tips[0], name);
-      await away();
+  test("record drawer (Prev/Next, Delete, Close ×) and Home (Pin star, Dismiss tip): no hover text", async () => {
+    await b.evaluate("document.querySelector('.row-open-button[data-action=edit]').click()");
+    assert.ok(await b.waitFor("!!document.querySelector('[data-action=adjacent-record][data-direction=\"1\"]')", 5000), "the record opens");
+    await noHint('[data-action=adjacent-record][data-direction="-1"]', "Previous record", /^Previous record$/);
+    await noHint('[data-action=adjacent-record][data-direction="1"]', "Next record", /^Next record$/);
+    await noHint('[data-action=delete][aria-label="Delete record"]', "Delete record", /^Delete record$/);
+    const close = await b.evaluate("(() => { const all = [...document.querySelectorAll('[data-action=close-overlay][aria-label=Close]')].filter((x) => x.getBoundingClientRect().width > 0); if (!all.length) return false; all.at(-1).id = 'probe-close'; return true; })()");
+    assert.ok(close, "the drawer's Close ×");
+    await noHint("#probe-close", "Close ×", /^Close$/);
+    await realKey(b, "Escape"); await sleep(300);
+    await b.evaluate("document.querySelector('[data-action=nav][data-screen=home]').click()");
+    assert.ok(await b.waitFor("!!document.querySelector('.home-content')", 5000), "Home opens");
+    await noHint('[data-action="favorite-board"]', "Pin star", /^(Pin|Unpin) /);
+    if (await b.evaluate("!!document.querySelector('[data-action=dismiss-hint]')")) await noHint("[data-action=dismiss-hint]", "Dismiss tip", /^Dismiss keyboard tip$/);
+    else assert.fail("the keyboard tip is shown to a new user");
+    await b.evaluate(`[...document.querySelectorAll('#sidebar .tree-item')].find((el) => el.getAttribute("data-tooltip") === "Hover board")?.click()`);
+    assert.ok(await b.waitFor("!!document.querySelector('.board-tools [data-menu=groupby]')", 10000), "back on the board");
+    await sleep(300);
+  });
+
+  test("collapsed sidebar icons and the phone nav toggle: names kept, no hover text; a cut-short board name still shows in full", async () => {
+    await b.viewport({ width: 1440, height: 860 }); await sleep(200);
+    // A long board name in the expanded sidebar is cut short: its explicit data-tooltip still shows the full name (once).
+    const tree = `#sidebar .tree-item[data-tooltip="${LONG}"]`;
+    assert.ok(await b.evaluate(`(() => { const t = document.querySelector(${JSON.stringify(tree)}); return !!t && [t, ...t.querySelectorAll("*")].some((el) => el.scrollWidth > el.clientWidth + 1); })()`), "the long name is cut short");
+    await hover(tree);
+    assert.deepEqual(await b.evaluate("[...document.querySelectorAll('.ui-tooltip')].map((t) => t.textContent)"), [LONG], "the full name, once");
+    await away(); assert.equal(await tooltips(), 0, "gone when the pointer leaves");
+    // A short name that fits: nothing.
+    await hover(`#sidebar .tree-item[data-tooltip="Hover board"]`); assert.equal(await tooltips(), 0, "a name that fits: no bubble"); await away();
+    await noHint('[data-action="collapse-nav"]', "Collapse sidebar", /^Collapse sidebar$/);
+    await b.evaluate("document.querySelector('[data-action=collapse-nav]').click()");
+    assert.ok(await b.waitFor("document.body.classList.contains('nav-collapsed')", 3000), "the sidebar collapses");
+    await sleep(400);
+    // Collapsed on a desktop, the sidebar slides away (no icon rail) and the top bar's menu button brings it back.
+    await noHint(".topbar .nav-toggle", "nav toggle (collapsed sidebar)", /^(Open|Close) navigation$/);
+    await b.evaluate("document.querySelector('.topbar .nav-toggle').click()");
+    assert.ok(await b.waitFor("!document.body.classList.contains('nav-collapsed')", 3000), "the sidebar expands again");
+    await sleep(400);
+    // The sidebar's icon buttons, named by aria-label now that no title or bubble names them.
+    for (const [sel, name] of [['[data-action=nav][data-screen=home]', /^Home$/], ['[data-action=nav][data-screen=mywork]', /^My work$/], ['[data-action=nav][data-screen=integrations]', /^Integrations$/], ['.sidebar-settings[data-action=settings]', /^Settings$/], ['.sidebar-settings[data-action=shortcuts]', /^Keyboard shortcuts$/], ['.workspace-heading [data-action=create-workspace]', /^Create workspace$/]]) {
+      await noHint(sel, `sidebar ${sel}`, name);
     }
+    await b.viewport({ width: 390, height: 800 }); await sleep(400);
+    await noHint(".topbar .nav-toggle", "nav toggle", /^(Open|Close) navigation$/);
+    await b.viewport({ width: 1440, height: 860 }); await sleep(300);
+  });
+
+  test("the hover rule itself: an icon-only button named only by aria-label gets nothing (as Fabric Clear search and API-key Remove)", async () => {
+    // Fabric Data and the API-key wizard aren't open in this suite: two probes in the app's root, drawn as those buttons are
+    // (icon only, aria-label, no title), check the one rule both now follow.
+    await b.evaluate(`(() => { for (const [id, cls, label, top] of [["probe-fx-clear", "fx-btn fx-btn--icon fx-search__clear", "Clear search", 380], ["probe-key-remove", "icon-button apikey-remove", "Remove Synthetic board", 440]]) {
+      const x = document.createElement("button"); x.type = "button"; x.id = id; x.className = cls; x.setAttribute("aria-label", label); x.style.cssText = "position:fixed;left:600px;top:" + top + "px;width:40px;height:40px;z-index:9999"; x.innerHTML = '<svg width="16" height="16" aria-hidden="true"><path d="M2 2l12 12"/></svg>'; document.querySelector("#app").append(x); } })()`);
+    await noHint("#probe-fx-clear", "Clear search (Fabric) probe", /^Clear search$/);
+    await noHint("#probe-key-remove", "API-key Remove probe", /^Remove Synthetic board$/);
+    await b.evaluate("document.querySelector('#probe-fx-clear').remove(); document.querySelector('#probe-key-remove').remove();");
   });
 
   // Hide and Sort as the app draws them, expanded and collapsed (the toolbar's container query), with 0 and with N: the icon,
@@ -153,16 +234,18 @@ describe("Board controls: no duplicate hover labels (real app, headless browser)
     await b.viewport({ width: 1440, height: 860 });
   });
 
-  test("an icon whose text isn't visible (data-tooltip, as the collapsed sidebar's) still gets its one bubble", async () => {
-    // A probe in the app's root, shaped as a collapsed sidebar item: an icon, its text hidden, a data-tooltip, no title.
+  test("data-tooltip shows only for visible text that is cut short: hidden text or text that fits gets nothing", async () => {
+    // A probe in the app's root: an icon, its text hidden, a data-tooltip, no title (as a collapsed sidebar item): no bubble.
     await b.evaluate("(() => { const x = document.createElement('button'); x.id = 'probe-tip'; x.type = 'button'; x.dataset.tooltip = 'Home'; x.setAttribute('aria-label', 'Home'); x.style.cssText = 'position:fixed;left:600px;top:400px;width:40px;height:40px;z-index:9999'; x.innerHTML = '<span style=\"display:none\">Home</span>'; document.querySelector('#app').append(x); })()");
-    await hover("#probe-tip");
-    assert.deepEqual(await b.evaluate("[...document.querySelectorAll('.ui-tooltip')].map((t) => t.textContent)"), ["Home"]);
-    await away();
-    assert.equal(await tooltips(), 0, "gone when the pointer leaves");
-    // The same button with visible text: no bubble (nothing to add).
+    await hover("#probe-tip"); assert.equal(await tooltips(), 0, "hidden text: no bubble"); await away();
+    // Visible text that fits: no bubble.
     await b.evaluate("(() => { const x = document.querySelector('#probe-tip'); x.innerHTML = 'Home'; x.style.width = '80px'; })()");
     await hover("#probe-tip"); assert.equal(await tooltips(), 0, "visible text: no bubble"); await away();
+    // Visible text cut short (ellipsis): the full text, once.
+    await b.evaluate("(() => { const x = document.querySelector('#probe-tip'); x.dataset.tooltip = 'A synthetic name far too long for this button'; x.innerHTML = '<span style=\"display:block;overflow:hidden;white-space:nowrap;text-overflow:ellipsis\">A synthetic name far too long for this button</span>'; })()");
+    await hover("#probe-tip");
+    assert.deepEqual(await b.evaluate("[...document.querySelectorAll('.ui-tooltip')].map((t) => t.textContent)"), ["A synthetic name far too long for this button"]);
+    await away(); assert.equal(await tooltips(), 0, "gone when the pointer leaves");
     await b.evaluate("document.querySelector('#probe-tip').remove()");
   });
 });

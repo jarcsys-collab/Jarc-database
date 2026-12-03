@@ -145,7 +145,7 @@ describe("API Tokens and the profile menu (real app)", { skip: BROWSER ? false :
     test(`Developer Center (${label}): every section opens, fits the screen and shows no token`, async () => {
       await reload(viewport, "overview");
       assert.ok(await wait("!!document.querySelector('.apitok-overview .apitok-stats')", 8000), "overview");
-      const nav = JSON.parse(await b.evaluate(`JSON.stringify([...document.querySelectorAll('.developer-window .settings-nav [data-action="apitok-tab"]')].map((x) => x.title))`));
+      const nav = JSON.parse(await b.evaluate(`JSON.stringify([...document.querySelectorAll('.developer-window .settings-nav [data-action="apitok-tab"]')].map((x) => x.getAttribute("aria-label")))`));
       assert.deepEqual(nav, ["Overview", "API Keys", "API Explorer", "Boards & Columns", "Documentation", "API Activity"]);
       assert.match(await text(".apitok-overview"), /IDs aren't secrets/);
       assert.ok((await text(".apitok-overview")).includes(`${base}/api/v1/external`));

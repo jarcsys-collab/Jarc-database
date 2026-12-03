@@ -113,7 +113,7 @@ class FabricObjects {
     const cls = `fx-objects${s.collapsed ? " is-collapsed" : ""}${drawer ? " is-drawer-open" : ""}`;
     const dialog = drawer ? ' role="dialog" aria-modal="true" aria-labelledby="fabric-objects-title"' : ' aria-labelledby="fabric-objects-title"';
     const collapse = `<button type="button" class="fx-btn fx-btn--icon fx-objects__collapse" data-action="fabric-o-collapse" data-focus-key="objects-collapse" aria-controls="fabric-objects-tree" aria-expanded="${!s.collapsed}" aria-label="${s.collapsed ? "Show" : "Hide"} the Objects panel" title="${s.collapsed ? "Show" : "Hide"} the Objects panel">${icon(s.collapsed ? "right" : "left")}</button>`;
-    const close = `<button type="button" class="fx-btn fx-btn--icon fx-objects__close" data-action="fabric-o-close" data-focus-key="objects-close" aria-label="Close Objects" title="Close">${icon("close")}</button>`;
+    const close = `<button type="button" class="fx-btn fx-btn--icon fx-objects__close" data-action="fabric-o-close" data-focus-key="objects-close" aria-label="Close Objects">${icon("close")}</button>`;
     return `<aside id="fabric-objects" class="${cls}"${dialog}><div class="fx-objects__caption"><span class="fx-objects__title" id="fabric-objects-title">Objects</span>${collapse}${close}</div><ul id="fabric-objects-tree" class="fx-objects__tree" role="tree" aria-labelledby="fabric-objects-title">${tree}</ul></aside><div class="fx-objects__backdrop" data-action="fabric-o-close" aria-hidden="true"${drawer ? "" : " hidden"}></div>`;
   }
   // The treeitems shown now (expanded parents' children included), in order: for the roving tab stop and the arrow keys.
