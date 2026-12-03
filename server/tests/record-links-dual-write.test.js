@@ -299,9 +299,43 @@ describe("C3.1-1 single relationship writer: dual-write on real MongoDB", { conc
     assert.equal(calls.length, 5, "a write without a Connect key doesn't enter the gate");
   });
 
-  test("G4: relationship writes go through R4's per-board queue (onBoardQueue) and fenced update helper, and a converting board refuses the write before any row", { todo: "R4 / R5 not in production or on this branch: replace DIRECT_GATE with the R4 gate (onBoardQueue + GuardedRecordWriter) when R4 merges; doc 25 §20 shared files" }, () => {
-    const guard = (() => { try { return require("../src/services/write-guard"); } catch { return null; } })();
-    assert.ok(guard, "R4 write-guard.js is not on this branch");
+  // G-1 (R4 merged): the app's RecordLinkService takes write-guard boardGate. Here a spy wraps it to see the board turns.
+  test("G4: relationship writes take the board's turn in R4's per-board queue; a value for a converting column refuses the write before any row (409 COLUMN_CONVERTING); a link-only write proceeds and is never counted", async () => {
+    const guard = require("../src/conversion/write-guard");
+    assert.equal(on.app.locals.recordLinks?.gate, guard.boardGate, "the app's single writer uses R4's gate");
+    const entered = [];
+    const gate = {
+      kind: "r4-spy",
+      onBoard: (b, fn, o) => guard.boardGate.onBoard(b, () => { entered.push(guard.heldBoardIds()); return fn(); }, o),
+      onBoards: (ids, fn, o) => guard.boardGate.onBoards(ids, () => { entered.push(guard.heldBoardIds()); return fn(); }, o)
+    };
+    const links = new RecordLinkService({ db: db(), connection: on.connection, gate });
+    const actor = { userId: new ObjectId(), displayName: "Synthetic" };
+    const records = on.dataLayer.services.records;
+    const hostId = new ObjectId(host.id);
+    const made = await records.create(hostId, { values: { serial: "R4", client: [targets[94]] } }, actor, { everyone: true }, { links, report: {} });
+    assert.deepEqual(entered, [[host.id]], "one turn of the host board's R4 queue");
+    const jobId = new ObjectId();
+    await db().collection(guard.CONVERSION_JOBS).insertOne({ _id: jobId, boardId: hostId, columnKey: "note", active: true, state: "applying", pendingDefaults: [] });
+    await db().collection("boards").updateOne({ _id: hostId }, { $set: { "columnMeta.note.lock": { jobId, kind: "convert", since: new Date(), to: "number", writes: 0 } } });
+    try {
+      const rowsBefore = await rows({ fromRecordId: made._id });
+      await assert.rejects(records.update(made._id, { expectedVersion: 1, values: { client: [targets[95]], note: "x" } }, actor, { everyone: true }, { links, report: {} }), (e) => e.code === "COLUMN_CONVERTING");
+      assert.equal(await rows({ fromRecordId: made._id }), rowsBefore, "no recordLinks row written");
+      assert.equal(await rows({ toRecordId: new ObjectId(targets[95]) }), 0);
+      const kept = await recordDoc(made._id.toHexString());
+      assert.deepEqual([kept.version, kept.values.client], [1, [targets[94]]], "nothing written");
+      // Connect is never locked or counted: a link-only write proceeds while Note converts.
+      const ok = await records.update(made._id, { expectedVersion: 1, values: { client: [targets[96]] } }, actor, { everyone: true }, { links, report: {} });
+      assert.equal(ok.version, 2);
+      assert.equal(await rows({ toRecordId: new ObjectId(targets[96]) }), 1);
+      const meta = (await hostBoard()).columnMeta || {};
+      assert.equal(meta.note.lock.writes, 0, "the converting column's counter never moves");
+      assert.equal(meta.client, undefined, "a Connect cell is never counted");
+    } finally {
+      await db().collection("boards").updateOne({ _id: hostId }, { $unset: { "columnMeta.note.lock": "" } });
+      await db().collection(guard.CONVERSION_JOBS).updateOne({ _id: jobId }, { $set: { active: false, state: "done" } });
+    }
   });
 
   // ---- Static: one writer ----------------------------------------------------------------------------------------------------------
@@ -314,6 +348,9 @@ describe("C3.1-1 single relationship writer: dual-write on real MongoDB", { conc
     assert.equal((rs.match(/links\.stageCells\(/g) || []).length, 4, "create, update, createMany, updateMany");
     assert.equal((rs.match(/links\.syncRecords\(/g) || []).length, 4);
     const routes = fs.readFileSync(path.join(SRC, "routes", "resources.js"), "utf8");
-    assert.equal((routes.match(/authorizeOnly: Boolean\(linkOpts\.links\)/g) || []).length, 4, "the four write routes authorize only when the writer runs");
+    // 629315f: the single create / PATCH routes moved into services/record-writes.js (shared with the external API): 2 + 2.
+    const shared = fs.readFileSync(path.join(SRC, "services", "record-writes.js"), "utf8");
+    assert.equal((routes.match(/authorizeOnly: Boolean\(linkOpts\.links\)/g) || []).length, 2, "batch create / bulk update routes");
+    assert.equal((shared.match(/authorizeOnly: Boolean\(linkOpts\.links\)/g) || []).length, 2, "single create / update (session and external API)");
   });
 });
