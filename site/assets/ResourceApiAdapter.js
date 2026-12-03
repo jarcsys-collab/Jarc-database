@@ -219,7 +219,7 @@ class ResourceApiAdapter {
     return { ...body, ...(Array.isArray(body.columns) ? { columns: body.columns.map(strip) } : {}), ...(body.column ? { column: strip(body.column) } : {}) };
   }
   // The app's own refreshes (feed, people, live updates): authenticated as usual, but not counted as activity.
-  background(path) { return this.http.request("GET", path, undefined, { background: true }); }
+  background(path, { signal = null } = {}) { return this.http.request("GET", path, undefined, signal ? { background: true, signal } : { background: true }); }
   noteBoardCount(boardId, count) { const board = this.boards.get(boardId); if (board) board.recordCount = count; }
   resolve(id) { return id === null || id === undefined ? id : this.aliases.has(String(id)) ? this.aliases.get(String(id)) : id; }
   alias(from, to, reconcile) { if (String(from) === String(to)) return; this.aliases.set(String(from), to); reconcile.mapId(from, to); }
@@ -426,7 +426,8 @@ class ResourceApiAdapter {
   }
   // T2 Quick filter counts: GET /boards/:id/records/facets for up to 8 columns. → { total, facets: { key: { values: [{ value,
   // count }], more } }, today }. Group values are group names ("" = no group), as the filter's group conditions use.
-  async facets(boardId, { keys, filter = null, also = null, q = null, archived = false, search = null, limit = null } = {}) {
+  // signal (Advanced filters value list): an obsolete search that is still waiting for a slot or a budget token is dropped.
+  async facets(boardId, { keys, filter = null, also = null, q = null, archived = false, search = null, limit = null, signal = null } = {}) {
     // Never sent without real column keys (an empty key is refused by the server for the whole request): refused here, no request.
     if (!Array.isArray(keys) || !keys.length || keys.some((k) => typeof k !== "string" || !k.trim())) throw new StorageError(StorageError.CODES.VALIDATION_ERROR, "No column to count.");
     const board = this.boards.get(this.resolve(boardId));
@@ -438,7 +439,11 @@ class ResourceApiAdapter {
     if (archived) query.set("archived", "true");
     if (search) query.set("search", search);
     if (limit) query.set("limit", String(limit));
-    const r = await this.budgeted("facets", () => this.background(`/boards/${board.id}/records/facets?${query}`));
+    // The signal stops a search that hasn't been sent (no slot, no budget token, no request). One already sent is NOT cut off:
+    // aborting the browser's request wouldn't stop the server's query, so the one facets slot stays taken until the answer
+    // settles (or the request's own time-out), and never more than the allowed queries run at once. The caller ignores the late
+    // answer (FilterValuePicker's sequence check).
+    const r = await this.budgeted("facets", () => { if (signal?.aborted) throw ResourceApiAdapter.cancelled(); return this.background(`/boards/${board.id}/records/facets?${query}`); }, signal ? { signal } : {});
     return { total: r.total, facets: r.facets || {}, today: r.today || null };
   }
   // T3 (T2 risk): the server limits counts to 120 and Quick filter counts to 40 per person per 10 s (routes/resources.js). This tab
@@ -450,16 +455,29 @@ class ResourceApiAdapter {
   // Review 12 I3: the server runs at most 4 counts and 2 Quick counts per person at once (routes/in-flight.js); this tab keeps to
   // half of that, so two tabs fit too. A request past it waits here until one finishes.
   static IN_FLIGHT = Object.freeze({ count: 2, facets: 1 });
+  static cancelled() { const e = new Error("The request was cancelled."); e.name = "AbortError"; return e; }
+  // options.signal (an obsolete value search): refused before it takes a slot or a budget token; one waiting in line leaves the
+  // line at once when aborted; one that was woken after its abort hands the slot straight on.
   async budgeted(kind, send, options = {}) {
-    const cap = ResourceApiAdapter.IN_FLIGHT[kind] || 1, slots = ((this.inFlight ||= {})[kind] ||= { n: 0, line: [] });
-    if (slots.n >= cap) await new Promise((resolve) => slots.line.push(resolve));
+    const signal = options.signal || null, cap = ResourceApiAdapter.IN_FLIGHT[kind] || 1, slots = ((this.inFlight ||= {})[kind] ||= { n: 0, line: [] });
+    if (signal?.aborted) throw ResourceApiAdapter.cancelled();
+    if (slots.n >= cap) {
+      await new Promise((resolve, reject) => {
+        const drop = () => { const i = slots.line.indexOf(wake); if (i >= 0) slots.line.splice(i, 1); reject(ResourceApiAdapter.cancelled()); };
+        const wake = () => { signal?.removeEventListener?.("abort", drop); resolve(); };
+        slots.line.push(wake);
+        signal?.addEventListener?.("abort", drop, { once: true });
+      });
+      if (signal?.aborted) { slots.line.shift()?.(); throw ResourceApiAdapter.cancelled(); }
+    }
     slots.n += 1;
     try { return await this.budgetedSend(kind, send, options); }
     finally { slots.n -= 1; slots.line.shift()?.(); }
   }
-  async budgetedSend(kind, send, { now = () => Date.now(), wait = (ms) => new Promise((r) => setTimeout(r, ms)) } = {}) {
+  async budgetedSend(kind, send, { now = () => Date.now(), wait = (ms) => new Promise((r) => setTimeout(r, ms)), signal = null } = {}) {
     const budget = ResourceApiAdapter.BUDGETS[kind], times = ((this.budgetTimes ||= {})[kind] ||= []);
     for (;;) {
+      if (signal?.aborted) throw ResourceApiAdapter.cancelled(); // no budget token for a search nobody wants any more
       const t = now(); while (times.length && t - times[0] >= budget.windowMs) times.shift();
       if (times.length < budget.per) { times.push(t); break; }
       await wait(Math.max(5, budget.windowMs - (t - times[0]) + 5));
@@ -533,6 +551,11 @@ class ResourceApiAdapter {
         assigned: (e.changes || []).filter((c) => { const col = board?.columns.find((k) => `values.${k.key}` === c.field); return col?.type === "owner" && Array.isArray(c.to); }).map((c) => ({ to: c.to, from: Array.isArray(c.from) ? c.from : [] }))
       };
     });
+  }
+  // Who made a change, for the record's Activity: the person, and "via API key <name>" when one of their API keys made it.
+  static activityBy(e) {
+    const who = e.actorName || "Unknown user";
+    return e.via?.kind === "api_token" ? `${who} via API key ${e.via.tokenName || "(unnamed)"}` : who;
   }
   static activityText(e, board) {
     const label = (field) => (field.startsWith("values.") ? board?.columns.find((c) => c.key === field.slice(7))?.label || field.slice(7) : field === "groupId" ? "Group" : field.charAt(0).toUpperCase() + field.slice(1));
@@ -695,7 +718,7 @@ class ResourceApiAdapter {
       const text = (e) => (e.action === "attachment.added" ? `Added file ${e.summary}` : e.action === "attachment.removed" ? `Removed file ${e.summary}` : "") || e.summary || ({ "record.created": "Record created", "record.deleted": "Record deleted", "record.updated": e.changes.length ? `Changed ${e.changes.map((c) => label(c.field)).join(", ")}` : "Record updated" })[e.action] || e.action.replace(/[._]/g, " ");
       board.load.activity = items.map((e) => ({ id: e.id, text: text(e), at: e.createdAt }));
       board.load.recordActivity = {};
-      for (const e of [...items].reverse()) if (e.recordId) (board.load.recordActivity[e.recordId] ||= []).push({ at: e.createdAt, text: text(e), by: e.actorName || "Unknown user" });
+      for (const e of [...items].reverse()) if (e.recordId) (board.load.recordActivity[e.recordId] ||= []).push({ at: e.createdAt, text: text(e), by: ResourceApiAdapter.activityBy(e) });
     } catch (error) { if (!(error instanceof StorageError)) throw error; }
   }
   async loadBoardRecords(boardId, { more = false } = {}) {

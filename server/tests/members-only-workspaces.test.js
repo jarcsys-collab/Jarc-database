@@ -191,7 +191,10 @@ describe("Members-only workspace under shared access (session API)", () => {
     assert.ok(!JSON.stringify(await feed(people.nora)).includes(listed.id), "no listed id anywhere in the feed");
   });
 
-  test("live updates: a non-member gets no event of the listed workspace, unattributed board events are withheld, global ones pass", async () => {
+  // live-release (plan 56 §13): an event WITHOUT a workspace must pass BOTH MO1's rule and the live-auth rule (only global subscribers,
+  // or the named board's current workspace). A restricted non-member is not a global subscriber, so the stricter rule withholds
+  // even a "genuinely global" notice (none is written by the code; system administrators still receive it: live-revocation test 3).
+  test("live updates: a non-member gets no event of the listed workspace, unattributed board events and workspace-less notices are withheld", async () => {
     const nora = await browser(app, people.nora), mia = await browser(app, people.mia);
     const sNora = await openStream(`${app.url}/api/v1/events`, { headers: { Cookie: cookieOf(nora) } });
     const sMia = await openStream(`${app.url}/api/v1/events`, { headers: { Cookie: cookieOf(mia) } });
@@ -207,11 +210,11 @@ describe("Members-only workspace under shared access (session API)", () => {
       await activities.insertOne(orphan); await activities.insertOne(global);
       assert.ok(await sMia.waitFor((m) => m.event === "change" && m.data.recordId === rec.id), "the member gets it");
       assert.ok(await sNora.waitFor((m) => m.event === "change" && m.data.recordId === open1.id), "unlisted events still flow");
-      assert.ok(await sNora.waitFor((m) => m.event === "change" && m.data.id === global._id.toHexString()), "a genuinely global event is delivered");
       await new Promise((r) => setTimeout(r, 400));
       const seen = sNora.messages.filter((m) => m.event === "change");
       assert.ok(seen.every((m) => m.data.workspaceId !== listed.id && m.data.boardId !== gBoard.id), "nothing of the listed workspace");
       assert.ok(!seen.some((m) => m.data.id === orphan._id.toHexString()), "an unattributed board event is withheld");
+      assert.ok(!seen.some((m) => m.data.id === global._id.toHexString()), "a workspace-less notice is withheld from a restricted non-member (stricter rule)");
       assert.ok(!JSON.stringify(sNora.messages).includes(listed.id));
     } finally { await sNora.close(); await sMia.close(); }
   });

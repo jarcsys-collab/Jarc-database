@@ -820,9 +820,9 @@ class FabricExplorer {
     const ob = q.orderBy, custom = ob.length ? `<option value="" selected>${this.esc(`Columns: ${ob.map(([f]) => this.fieldLabel(f)).join(", ")}`)}</option>` : "";
     const active = ob.length ? null : this.activeSort(), dir = (ob.length ? ob[0][1] : q.dir) === "asc" ? "asc" : "desc", legend = this.attr(this.sortLegend());
     const sort = info.sorts.length > 1 || (ob.length && info.sorts.length) ? `<label class="fx-toolbar__field" title="${legend}">Sort<select id="fabric-${ds}-sort" data-action="fabric-x-sort-select" data-ds="${ds}">${custom}${info.sorts.map((s) => `<option value="${this.attr(s.name)}" ${active?.name === s.name ? "selected" : ""}>${this.esc(this.sortLabel(s))}</option>`).join("")}</select></label>` : active ? `<span class="fx-toolbar__text" title="${legend}">Sort <strong>${this.esc(this.sortLabel(active))}</strong></span>` : "";
-    const order = info.sorts.length ? `<button type="button" class="fx-btn fx-btn--icon fx-explorer__dir" data-action="fabric-x-dir-toggle" data-ds="${ds}" data-focus-key="dir" aria-label="${dir === "asc" ? "Ascending. Switch to descending" : "Descending. Switch to ascending"}" title="${dir === "asc" ? "Ascending" : "Descending"}"><span aria-hidden="true">${dir === "asc" ? "▲" : "▼"}</span></button>` : "";
+    const order = info.sorts.length ? `<button type="button" class="fx-btn fx-btn--icon fx-explorer__dir" data-action="fabric-x-dir-toggle" data-ds="${ds}" data-focus-key="dir" aria-label="${dir === "asc" ? "Ascending. Switch to descending" : "Descending. Switch to ascending"}"><span aria-hidden="true">${dir === "asc" ? "▲" : "▼"}</span></button>` : "";
     return `<div class="fx-toolbar fx-explorer__toolbar" role="group" aria-label="${this.attr(this.label)} list tools">
-      <button type="button" class="fx-btn" data-action="fabric-refresh" data-focus-key="x-refresh" title="Load this page again">${icon("refresh")}<span>Refresh</span></button><span class="fx-sep" aria-hidden="true"></span>
+      <button type="button" class="fx-btn" data-action="fabric-refresh" data-focus-key="x-refresh" aria-description="Load this page again">${icon("refresh")}<span>Refresh</span></button><span class="fx-sep" aria-hidden="true"></span>
       ${search}
       <span class="fx-fbpop"><button type="button" class="fx-btn" data-action="fabric-x-filters" data-ds="${ds}" data-focus-key="filters" aria-haspopup="dialog" aria-expanded="${open}" aria-controls="fabric-${ds}-fb"${n ? ` title="${n} condition${n === 1 ? "" : "s"} applied"` : ""}>${icon("filter")}<span>Filters</span>${badge}</button>${open ? B.html(this) : ""}</span>
       ${this.savedHtml("toolbarHtml")}
@@ -944,7 +944,7 @@ class FabricExplorer {
       const on = Boolean(id) && id === this.selectedId;
       return `<tr${id ? ` data-action="fabric-x-select" data-ds="${ds}" data-id="${id}"` : ""}${on ? ' class="is-selected" aria-selected="true"' : ""}>${meta.map((c, i) => {
         const v = Object.hasOwn(values, c.name) ? values[c.name] : null, empty = v === null || v === undefined || v === "", shown = this.gridCell(v, c.type, c.name);
-        const inner = i === 0 && id ? `<a class="fx-link fabric-link" href="${this.attr(this.recordHref(id))}" data-action="fabric-x-open" data-ds="${ds}" data-id="${id}" title="Open the record">${empty ? "Open" : shown.html}</a>` : shown.html;
+        const inner = i === 0 && id ? `<a class="fx-link fabric-link" href="${this.attr(this.recordHref(id))}" data-action="fabric-x-open" data-ds="${ds}" data-id="${id}">${empty ? "Open" : shown.html}</a>` : shown.html;
         const cls = [i === 0 ? "fx-grid__frozen" : "", c.num, shown.cls].filter(Boolean).join(" "), title = shown.title ? ` title="${this.attr(shown.title)}"` : "";
         return i === 0 ? `<th scope="row" class="${this.attr(cls)}" data-label="${c.label}"${title}>${inner}</th>` : `<td data-label="${c.label}"${cls ? ` class="${this.attr(cls)}"` : ""}${title}>${inner}</td>`;
       }).join("")}</tr>`;

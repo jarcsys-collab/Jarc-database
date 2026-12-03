@@ -32,7 +32,8 @@ class SessionRepository {
     return doc;
   }
 
-  findBySecret(sessionSecret) { return this.sessions.findOne({ _id: hash(sessionSecret) }); }
+  // readPreference (optional): the live stream's session check pins "primary" (routes/events.js, plan 56 §12).
+  findBySecret(sessionSecret, { readPreference } = {}) { return this.sessions.findOne({ _id: hash(sessionSecret) }, readPreference ? { readPreference } : {}); }
   findById(id) { return this.sessions.findOne({ _id: id }); }
   // Employee Management P2 (employees/jarc-access.js, read-only): sessions that haven't reached their absolute expiry, only
   // what the access index needs to mirror auth/session.js (user, identity, JARC.Admin at sign-in, idle expiry, last activity).
@@ -57,7 +58,8 @@ class SessionRepository {
 
   async remove(id) { await this.sessions.deleteOne({ _id: id }); }
 
-  async removeBySecret(sessionSecret) { await this.sessions.deleteOne({ _id: hash(sessionSecret) }); }
+  // → how many sessions were deleted (0 or 1).
+  async removeBySecret(sessionSecret) { const { deletedCount } = await this.sessions.deleteOne({ _id: hash(sessionSecret) }); return deletedCount || 0; }
 
   // P4-0 (O5 End sessions): the live sessions that carried JARC.Admin at their sign-in (whose user, and the identity each is bound
   // to), inside the caller's transaction when given. _id (the secret's hash) is never read. At most 500.

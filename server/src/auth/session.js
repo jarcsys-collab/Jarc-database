@@ -184,6 +184,9 @@ function sessionAuthentication({ sessions, users, entra, accountMode = "off", ad
     // tenantId / entraObjectId: the identity verified at sign-in, checked against the stored user just above.
     req.actor = Object.freeze({ userId: user._id, kind: "entra", isSystemAdmin, hasAdminAppRole, account, sessionId: session._id, tenantId: session.tenantId, entraObjectId: session.objectId, displayName: user.displayName || user.email || null });
     req.sessionSecret = secret;
+    // live-auth-fix: when this session ends by itself as read here (before any touch: never later than the real end). The live
+    // stream runs its session check at that moment instead of up to 30 s later.
+    req.sessionEndsAt = new Date(Math.min(session.expiresAt.getTime(), session.idleExpiresAt.getTime()));
     return next();
   };
 }

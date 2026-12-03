@@ -1360,7 +1360,10 @@ tr.row-exit > td { animation: jarc-row-exit var(--dur-base) var(--ease-in) forwa
   /* Records: close to the toolbar, full width, the table scrolls inside the board (sticky header). */
   .data-region { padding: 0 20px 14px; }
   .group-title { padding: 2px 0 6px; font-size: var(--fs-sm); }
-  .table-wrap { max-height: calc(100vh - var(--table-top, 240px) - 14px); }
+  /* The list is the one vertical scrolling surface: it takes the window's height less what is above it (--table-top) and
+     what the board still shows below it (--table-below, AppView.fitBoard), so the page itself doesn't scroll too. A very
+     short window keeps at least 240px of list (the page then scrolls, so nothing becomes unreachable). */
+  .table-wrap { max-height: max(240px, calc(100vh - var(--table-top, 240px) - var(--table-below, 14px))); }
   /* Columns keep exactly the widths set for them (by type, or by resizing); long headers and values truncate. Spare
      width goes to the trailing "add column" cell; wider boards scroll sideways inside the board. */
   .editable-table { table-layout: fixed; width: 100%; }
@@ -1955,3 +1958,26 @@ tr:hover .record-id-copy, .record-id-copy:focus-visible { opacity: 1; }
 }
 /* A stored link with a scheme JARC never opens: shown as text with this small, non-clickable flag. */
 .cell-link-unsafe { position: absolute; right: 6px; top: 50%; transform: translateY(-50%); padding: 1px 6px; border-radius: 999px; font-size: 10px; font-weight: 600; line-height: 16px; white-space: nowrap; cursor: help; color: var(--danger); background: color-mix(in srgb, var(--danger) 10%, var(--surface)); border: 1px solid color-mix(in srgb, var(--danger) 30%, var(--line)); }
+/* Account Management: "May create API keys" switch (AccountsPanel.apiKeysHtml). A real button (role="switch"), visible focus ring. */
+.account-apikeys { display: grid; gap: 6px; }
+.account-switch { display: inline-flex; align-items: center; gap: 10px; justify-self: start; min-height: 36px; padding: 4px 8px 4px 4px; border: 1px solid transparent; border-radius: 10px; background: transparent; color: var(--text); font: inherit; font-weight: 600; cursor: pointer; }
+.account-switch:hover { background: var(--surface-2); }
+.account-switch:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+.account-switch-track { position: relative; flex: none; width: 36px; height: 20px; border-radius: 999px; background: var(--line-strong, var(--line)); transition: background-color .15s ease; }
+.account-switch-thumb { position: absolute; top: 2px; left: 2px; width: 16px; height: 16px; border-radius: 50%; background: var(--surface); box-shadow: 0 1px 2px rgb(0 0 0 / 25%); transition: transform .15s ease; }
+.account-switch[aria-checked="true"] .account-switch-track { background: var(--accent); }
+.account-switch[aria-checked="true"] .account-switch-thumb { transform: translateX(16px); }
+@media (prefers-reduced-motion: reduce) { .account-switch-track, .account-switch-thumb { transition: none; } }
+@media (forced-colors: active) { .account-switch-track { border: 1px solid ButtonText; } .account-switch[aria-checked="true"] .account-switch-thumb { background: Highlight; } }
+/* API key access (Create API key, step 1): a radio group with a written explanation; a disabled choice says why underneath. */
+.apikey-access{border:1px solid var(--line);border-radius:10px;padding:8px 12px 10px;margin:0;min-width:0;display:grid;gap:4px}
+.apikey-access legend{padding:0 4px;font-size:13px;font-weight:600;color:var(--text)}
+.form-grid .apikey-access .apikey-access-option{display:flex;flex-direction:row;align-items:flex-start;gap:10px;padding:8px 4px;border-radius:8px;font-weight:400;color:var(--text);cursor:pointer}
+.apikey-access-option input{width:auto;flex:none;margin-top:3px}
+.apikey-access-option span{display:grid;gap:2px;min-width:0}
+.apikey-access-option strong{font-size:13px;font-weight:600}
+.apikey-access-option small{font-size:12px;color:var(--muted);overflow-wrap:anywhere}
+.apikey-access-option:has(input:focus-visible){outline:2px solid var(--focus);outline-offset:-2px}
+.form-grid .apikey-access .apikey-access-option.is-disabled{cursor:not-allowed;color:var(--muted)}
+.apikey-access-reason{margin:0 4px;font-size:12px;color:var(--muted)}
+.apikey-status .account-badge+.account-badge{margin-left:6px}

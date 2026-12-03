@@ -2,7 +2,8 @@
 // and explicit workspace memberships, blocks and reactivates. Rules (auth/accounts.js for the model):
 //
 //   who        only an active Super Admin account, re-checked inside each change's transaction
-//   self       nobody changes their own role or status (no self-demotion, no self-block)
+//   self       nobody changes their own role or status (no self-demotion, no self-block); the one exception is "May create
+//              API keys" (setApiKeys), which a Super Admin may set on their own account (not an escalation; audited)
 //   last       the last USABLE Super Admin (account active and users.status active, P4-0 D-H1) can't be demoted or blocked; the
 //              last usable Workspace admin of a workspace can't be blocked (or, enforced, given a role capped below
 //              WORKSPACE_ADMIN): 409 LAST_USABLE_WORKSPACE_ADMIN (P4-0)
@@ -26,6 +27,7 @@ const { requireBody, allowOnly, parseId, fail } = require("../validation/common"
 const { ROLES: WORKSPACE_ROLES } = require("../repositories/mongo/membership-repository");
 const { ACCOUNT_ROLES, WORKSPACE_CAP, WORKSPACE_RANK, accountOf, isActiveSuperAdmin, capWorkspaceRole, superAdminEligibility, usableWorkspaceAdmin, jarcAdminStatus, jarcAdminRefusal, jarcAdminMessage, CONFIRM } = require("../auth/accounts");
 const { adminFlags, listedIdentity } = require("../auth/admin-policy");
+const { accessTransaction } = require("../auth/access-change");
 
 const forbidden = (message) => new ApiError(403, "FORBIDDEN", message);
 const notFound = () => new ApiError(404, "NOT_FOUND", "This account doesn't exist.");
@@ -92,7 +94,7 @@ class AccountService {
       const memberships = await this.repos.memberships.listForUser(u._id);
       rows.push({
         id: hex(u._id), displayName: u.displayName || u.email || "Unnamed user", email: u.email ?? null,
-        status: account.legacy ? "legacy" : account.status, role: account.role, disabled: u.status !== "active", version: account.version,
+        status: account.legacy ? "legacy" : account.status, role: account.role, disabled: u.status !== "active", version: account.version, apiKeys: u.account?.apiKeys === true,
         firstLoginAt: iso(u.firstLoginAt) ?? iso(u.createdAt), lastLoginAt: iso(u.lastLoginAt),
         approvedBy: u.account?.approvedBy ? { id: hex(u.account.approvedBy), name: u.account.approvedByName ?? approvers.get(hex(u.account.approvedBy))?.displayName ?? null } : null,
         approvedAt: iso(u.account?.approvedAt), updatedAt: iso(u.account?.updatedAt),
@@ -148,6 +150,27 @@ class AccountService {
     });
   }
 
+  // External API (doc 03 §9): "May create API keys" (users.account.apiKeys). Same rules as every account change (an active Super
+  // Admin re-checked in the transaction, expectedVersion, audit in the same transaction), with two deliberate differences:
+  //   - granting needs an APPROVED, ACTIVE account whose user is not disabled (409 ACCOUNT_NOT_ACTIVE for pending, legacy, blocked
+  //     or disabled); removing is allowed in any state (it only reduces what the person can do, e.g. after a block).
+  //   - a Super Admin may set it on their OWN account: it adds no JARC access (keys never exceed the owner's own permissions and
+  //     this never makes anyone an API administrator), so it isn't an escalation; it is audited like any other change.
+  // Removing it never revokes existing keys: they keep working (bounded per request by the owner's status and permissions) until
+  // the owner or an API administrator revokes them in Developer → API Keys.
+  async setApiKeys(actor, userId, raw) {
+    const body = requireBody(raw); allowOnly(body, ["apiKeys", "expectedVersion"], "the API key permission");
+    if (typeof body.apiKeys !== "boolean") fail("apiKeys must be true or false.");
+    const allow = body.apiKeys;
+    return this.change(actor, userId, version(body.expectedVersion), "account.api_keys_changed", (target) => {
+      const current = target.account.apiKeys === true;
+      if (current === allow) fail(allow ? "This account may already create API keys." : "This account isn't allowed to create API keys.");
+      if (allow && target.account.status !== "active") throw new ApiError(409, "ACCOUNT_NOT_ACTIVE", target.account.status === "blocked" ? "This account is blocked. Reactivate it before allowing it to create API keys." : "Approve this account before allowing it to create API keys.");
+      if (allow && target.status !== "active") throw new ApiError(409, "ACCOUNT_NOT_ACTIVE", "This user is disabled, so it can't be allowed to create API keys.");
+      return { apiKeys: allow };
+    }, { allowSelf: true });
+  }
+
   // Granting SUPER_ADMIN is the one escalation possible here: it needs the existing JARC administrator authorization
   // (the JARC.Admin app role on this sign-in) and a typed confirmation.
   checkGrant(actor, newRole, confirm) {
@@ -158,12 +181,13 @@ class AccountService {
 
   // One account change: re-checks the administrator, refuses self-changes and losing the last Super Admin, applies the
   // change only at the expected version and records it, all in one transaction.
-  async change(actor, userId, expectedVersion, action, plan, { approval = false } = {}) {
+  // allowSelf: only setApiKeys (never a status or role change).
+  async change(actor, userId, expectedVersion, action, plan, { approval = false, allowSelf = false } = {}) {
     this.requireSuperAdmin(actor);
     const id = userId instanceof ObjectId ? userId : parseId(userId, "userId");
-    if (id.equals(actor.userId)) throw forbidden("You can't change your own account. Another Super Admin has to do it.");
+    if (!allowSelf && id.equals(actor.userId)) throw forbidden("You can't change your own account. Another Super Admin has to do it.");
     const now = new Date();
-    const updated = await this.connection.withTransaction(async (session) => {
+    const updated = await accessTransaction(this.connection, this.logger, "account change", async (session) => {
       const me = await this.repos.users.findByIdIn(actor.userId, { session });
       if (!me || me.status !== "active" || !isActiveSuperAdmin(accountOf(me))) throw forbidden("Only the JARC Super Admin can manage accounts.");
       await this.repos.users.touchAccountActor(actor.userId, now, { session });
@@ -171,9 +195,10 @@ class AccountService {
       if (!doc || doc.source !== "entra") throw notFound();
       const account = accountOf(doc);
       if (account.version !== expectedVersion) throw conflict();
-      const before = { status: account.legacy ? "legacy" : account.status, role: account.role };
-      const target = { ...doc, account: { ...account, status: account.legacy ? "pending" : account.status } };
+      const before = { status: account.legacy ? "legacy" : account.status, role: account.role, apiKeys: doc.account?.apiKeys === true };
+      const target = { ...doc, account: { ...account, status: account.legacy ? "pending" : account.status, apiKeys: before.apiKeys } };
       const fields = plan(target);
+      if (allowSelf && (fields.status !== undefined || fields.role !== undefined)) throw forbidden("You can't change your own account. Another Super Admin has to do it.");
       const losesSuperAdmin = before.status === "active" && before.role === "SUPER_ADMIN" && (fields.status && fields.status !== "active" || fields.role && fields.role !== "SUPER_ADMIN");
       if (losesSuperAdmin && await this.repos.users.countUsableSuperAdmins({ exceptId: id, session }) < 1) throw new ApiError(400, "VALIDATION_ERROR", "JARC needs at least one Super Admin. Make someone else Super Admin first.");
       // P4-0 (D-H2 d): blocking someone whose JARC access works today: never a recognised JARC administrator, never an unknown status.
@@ -189,7 +214,7 @@ class AccountService {
       // P4-0: a change that makes the person no longer a usable Workspace admin (blocked, or under enforced a role capped below
       // WORKSPACE_ADMIN) is refused where no other usable admin would remain (the transaction rolls back).
       if (usableWorkspaceAdmin(doc, this.mode) && !usableWorkspaceAdmin(next, this.mode)) await this.keepUsableAdmins(id, session);
-      const changes = ["status", "role"].filter((f) => fields[f] !== undefined && fields[f] !== before[f]).map((f) => ({ field: f, from: before[f], to: fields[f] }));
+      const changes = ["status", "role", "apiKeys"].filter((f) => fields[f] !== undefined && fields[f] !== before[f]).map((f) => ({ field: f, from: before[f], to: fields[f] }));
       await this.repos.accountAudit.append({ action, targetUserId: id, actorUserId: actor.userId, actorName: actor.displayName ?? null, changes, at: now }, { session });
       return next;
     });
@@ -226,14 +251,18 @@ class AccountService {
     if (!account.legacy && WORKSPACE_RANK[body.role] > WORKSPACE_RANK[WORKSPACE_CAP[account.role]]) fail(`A ${account.role} account can be at most ${WORKSPACE_CAP[account.role]} in a workspace.`);
     const current = await this.repos.memberships.findActive(workspace._id, user._id);
     const now = new Date();
-    if (current) {
-      if (current.role === body.role) return this.detail(user._id);
-      await members.changeRole(workspace._id, current._id, { role: body.role }, actor);
-      await this.repos.accountAudit.append({ action: "account.workspace_role_changed", targetUserId: user._id, actorUserId: actor.userId, actorName: actor.displayName ?? null, workspaceId: workspace._id, changes: [{ field: "workspaceRole", from: current.role, to: body.role }], at: now });
-    } else {
-      await members.add(workspace._id, { userId: user._id.toHexString(), role: body.role }, actor);
-      await this.repos.accountAudit.append({ action: "account.workspace_assigned", targetUserId: user._id, actorUserId: actor.userId, actorName: actor.displayName ?? null, workspaceId: workspace._id, changes: [{ field: "workspaceRole", from: null, to: body.role }], at: now });
-    }
+    if (current && current.role === body.role) return this.detail(user._id);
+    // live-auth (plan 56 §13): the membership change and its audit entry (which increments the account epoch) commit together, so a
+    // failed audit/epoch write can no longer answer 500 after the access change was already saved: both happen, or neither.
+    await accessTransaction(this.connection, this.logger, "workspace access assignment", async (session) => {
+      if (current) {
+        await members.changeRole(workspace._id, current._id, { role: body.role }, actor, { session });
+        await this.repos.accountAudit.append({ action: "account.workspace_role_changed", targetUserId: user._id, actorUserId: actor.userId, actorName: actor.displayName ?? null, workspaceId: workspace._id, changes: [{ field: "workspaceRole", from: current.role, to: body.role }], at: now }, { session });
+      } else {
+        await members.add(workspace._id, { userId: user._id.toHexString(), role: body.role }, actor, { session });
+        await this.repos.accountAudit.append({ action: "account.workspace_assigned", targetUserId: user._id, actorUserId: actor.userId, actorName: actor.displayName ?? null, workspaceId: workspace._id, changes: [{ field: "workspaceRole", from: null, to: body.role }], at: now }, { session });
+      }
+    });
     return this.detail(user._id);
   }
 
@@ -242,8 +271,11 @@ class AccountService {
     const { user, workspace } = await this.workspaceTarget(userId, workspaceId);
     const current = await this.repos.memberships.findActive(workspace._id, user._id);
     if (!current) throw new ApiError(404, "NOT_FOUND", "This person has no access to that workspace.");
-    await members.remove(workspace._id, current._id, actor); // refuses removing a workspace's last admin
-    await this.repos.accountAudit.append({ action: "account.workspace_removed", targetUserId: user._id, actorUserId: actor.userId, actorName: actor.displayName ?? null, workspaceId: workspace._id, changes: [{ field: "workspaceRole", from: current.role, to: null }], at: new Date() });
+    // live-auth (plan 56 §13): removal + audit entry (+ account epoch) in ONE transaction: no 500 after a committed removal.
+    await accessTransaction(this.connection, this.logger, "workspace access removal", async (session) => {
+      await members.remove(workspace._id, current._id, actor, { session }); // refuses removing a workspace's last admin
+      await this.repos.accountAudit.append({ action: "account.workspace_removed", targetUserId: user._id, actorUserId: actor.userId, actorName: actor.displayName ?? null, workspaceId: workspace._id, changes: [{ field: "workspaceRole", from: current.role, to: null }], at: new Date() }, { session });
+    });
     return this.detail(user._id);
   }
 

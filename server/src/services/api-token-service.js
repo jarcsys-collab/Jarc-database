@@ -1,8 +1,8 @@
 // JARC API tokens: who may issue them, what they may reach, and whether one may be used right now.
 //
 // A token never carries authority of its own. It is a narrowing of its owner's CURRENT access: a chosen list of boards, from one
-// workspace or several (see SCOPE below), read-only. Every request checks the token and then the owner, so disabling or blocking the person, or removing their
-// membership, stops the token on its very next use.
+// workspace or several (see SCOPE below), read-only unless write was chosen (EXTERNAL WRITE ACCESS below). Every request checks the
+// token and then the owner, so disabling or blocking the person, or removing their membership, stops the token on its very next use.
 //
 // Authority comes from the stored person (an active user of the configured tenant, not blocked) and their access to the token's
 // workspace, worked out the same way as for the app's own workspace list (roleOf):
@@ -14,23 +14,35 @@
 //     leaves memberships deciding again, and a token whose owner has no membership stops on its next request.
 // The JARC.Admin app role and the Super Admin account role add nothing here (they exist only in a session, which a token outlives).
 //
-// MANAGING tokens is a separate right from reading boards: only the JARC API ADMINISTRATORS may do it, the Microsoft Entra object
-// IDs in JARC_API_ADMIN_OIDS within this tenant, matched against the identity verified at sign-in (isAdmin). Open access, workspace
-// roles and JARC.Admin never grant it, so every employee keeps seeing every shared board while only these people handle tokens.
-// An empty list means nobody (fails closed). Everyone else gets 403 API_ADMIN_REQUIRED from every route below.
+// WHO MAY DO WHAT (owner decisions 2026-12-03, 03-OFFBOARDING-DESIGN.md §9). Three rights:
+//   ELIGIBLE OWNER     the person who can sign in to JARC today (eligibleOwner/ownerRecord: an active user of the configured
+//                      tenant, not blocked, signed in with Microsoft Entra; eligibility is not broadened). Enough to list, view,
+//                      revoke and see the activity of their OWN keys, and for their existing keys to keep working.
+//   mayCreateKeys      an eligible owner AND [an API administrator OR accountPermissions.mayCreateApiKeys(user) is true (Account
+//                      Management: tracked, active, "May create API keys" granted by the Super Admin)]. Not injected = nobody but
+//                      the API administrators. Needed for options, create and rotate (else 403 API_KEY_CREATION_NOT_PERMITTED,
+//                      also through the API directly). Losing it never affects existing keys: they keep working and stay revocable.
+//   mayAdministerKeys  the JARC API ADMINISTRATORS only: the Microsoft Entra object IDs in JARC_API_ADMIN_OIDS within this tenant,
+//                      matched against the identity verified at sign-in (isAdmin). Every owner's keys: list, revoke anyone's, all
+//                      activity. Open access, workspace roles and JARC.Admin never grant it; an empty list means nobody.
 //
-//   list              API administrators: every owner's tokens (never a digest or a secret)
-//   create or rotate  API administrators, with read access to the token's workspace (VIEWER or above, as above: every shared
-//                     workspace, whoever created or imported its boards); rotate only your own tokens. A read-only token never
-//                     reads more than its owner already can.
-//   revoke            API administrators, anyone's token; the administrator who did it is recorded on the token and in the audit
-//   activity          API administrators: the audit entries (created, rotated, revoked, refused use)
-//   use               read access to the token's workspace, right now (a read-only token is never more than a VIEWER can do). It
-//                     doesn't depend on the owner still being an API administrator: existing tokens keep working until revoked.
+//   list              own keys; an API administrator: every owner's keys (never a digest or a secret). Each item says mine,
+//                     scopes and access; the response says isKeyAdmin and canCreateKeys (listResponse).
+//   options           mayCreateKeys: the workspaces and boards they could issue a key for (as below), canCreateKeys, isKeyAdmin,
+//                     writeAvailable, writeReason, write { ratePerMinute, maxBodyBytes }
+//   create or rotate  mayCreateKeys, for themselves only, with read access to the token's workspace (VIEWER or above, as
+//                     above: every shared workspace, whoever created or imported its boards); rotate only your own keys (another
+//                     person's key: 404, administrators included). A read-only key never reads more than its owner already can.
+//   revoke            an eligible owner: their own keys (another person's key: 404); an API administrator: anyone's key. Whoever
+//                     did it is recorded on the token and in the audit.
+//   activity          an eligible owner: the audit entries of their own keys; an API administrator: every entry
+//   use               read access to the token's workspace, right now (a read-only key is never more than a VIEWER can do). It
+//                     doesn't depend on the owner being an API administrator.
+// Anyone else (not an eligible owner) gets 403 FORBIDDEN. The API Explorer stays for API administrators (403 API_ADMIN_REQUIRED).
 // MEMBERS-ONLY WORKSPACES (JARC_MEMBERS_ONLY_WORKSPACE_IDS, auth/access.js; owner decision, EM plan 53): shared organizational
 // access never applies to a listed workspace, so only the owner's REAL membership there gives a token read access (use, list,
 // describe, the external API). Issuing (create or rotate) for a listed workspace additionally follows
-// JARC_MEMBERS_ONLY_TOKEN_ISSUANCE: off (default, G4) = nobody; workspace_admins = only an API administrator whose own active
+// JARC_MEMBERS_ONLY_TOKEN_ISSUANCE: off (default, G4) = nobody; workspace_admins = only an issuer whose own active
 // membership there is WORKSPACE_ADMIN (account-capped). Viewer / Member memberships, shared access and JARC.Admin never issue.
 // A non-member gets the same 404 as for a workspace that doesn't exist; listed workspaces they can't issue for are absent from
 // the options. A token's reach is always the intersection of its scope ("read"), its boards and workspaces, the owner's CURRENT
@@ -46,8 +58,53 @@ const { allowOnly, parseId, requireBody, text, fail } = require("../validation/c
 const { generateToken, digestOf, publicIdOf, sameDigest, displayPrefix } = require("../auth/api-token");
 const { hex, iso } = require("../api/serialize");
 const { FABRIC_PRODUCT } = require("../repositories/mongo/api-token-repository");
+const { TOKEN_WRITE_SCOPE } = require("../auth/capabilities");
 
+// The read-only scope list (every key issued before write access, and every new key unless write is chosen).
 const SCOPES = Object.freeze(["read"]);
+
+// ---- EXTERNAL WRITE ACCESS (design contract 02-WRITE-API-DESIGN.md §1, §3)
+// A board key has exactly one of two scope lists: ["read"] (read only) or ["read", "records.write"] (read and write records).
+// "records.write" alone, any other string, a different order or a repeat is refused (400). Existing keys are never upgraded and
+// rotation copies the scopes exactly. Fabric keys never carry records.write (their own scopes only).
+// ISSUING records.write (create, and rotating a write key): the flag JARC_FEATURE_API_WRITE is on (else 403 WRITE_DISABLED), the
+// issuer is an eligible owner issuing for themselves, the issuer has write on EVERY chosen board now: the same check the session's
+// record-create route makes (access.board(actor, boardId, "MEMBER") and not a read-only synchronized board), made for the issuer
+// as their key will act (never as a system administrator: a key never is one), else 403 WRITE_NOT_PERMITTED. Rotation re-checks
+// all of this: refused, never silently downgraded. MO1 (JARC_MEMBERS_ONLY_TOKEN_ISSUANCE) and the ZZ-SYNTH prohibition apply
+// first, exactly as for read keys.
+// USING it (authorizeWrite, on every write request), in this order: the key (scope, not revoked, not expired, flag, board in the
+// key) → the owner is an eligible JARC user now (ownerRecord: users.status active, this tenant, not blocked in Account
+// Management; Employee Management suspend/revoke set users.status) → the owner's CURRENT write permission on the board
+// (validation workspaces closed, members-only rules, access.board MEMBER for the owner, board writable).
+// No Microsoft Graph account-status check in this release (owner decision 2026-12-03). Reads (authorize) are unchanged.
+const WRITE_SCOPE = TOKEN_WRITE_SCOPE;
+const READ_WRITE_SCOPES = Object.freeze(["read", WRITE_SCOPE]);
+const WRITE_OPERATIONS = Object.freeze(["record.create", "record.edit", "record.archive"]);
+// The role an issuer and a key's owner need on a board to write records there (the session's record-create minimum).
+const WRITER_ROLE = "MEMBER";
+const WRITE_DEFAULTS = Object.freeze({ enabled: false, ratePerMinute: 30, maxBodyBytes: 32 * 1024, boardIds: null });
+// JARC_FEATURE_API_WRITE=restricted (config/index.js loadApiWriteConfig): writes only on the listed boards, for everyone.
+const boardNotAllowed = (details) => new ApiError(403, "WRITE_BOARD_NOT_ALLOWED", "Writes through the API are limited to specific boards right now, and this board isn't one of them.", details);
+// write.boardIds → null (every board) or { objectIds: Set<hex>, publicIds: Set<number> }; anything malformed is refused.
+function writeBoardsOf(write) {
+  const list = write?.boardIds;
+  if (list === null || list === undefined) return null;
+  const okIds = Array.isArray(list.objectIds) && list.objectIds.every((id) => typeof id === "string" && /^[0-9a-f]{24}$/.test(id));
+  const okNumbers = Array.isArray(list.publicIds) && list.publicIds.every((n) => Number.isSafeInteger(n) && n >= 0);
+  if (!okIds || !okNumbers || list.objectIds.length + list.publicIds.length === 0) throw new Error("API tokens: write.boardIds must be config.apiTokens.write.boardIds.");
+  return Object.freeze({ objectIds: new Set(list.objectIds), publicIds: new Set(list.publicIds) });
+}
+// "read" | "read_write": what a key's scopes allow, as the lists, details and /external/me show it.
+const accessOf = (scopes) => (Array.isArray(scopes) && scopes.includes(WRITE_SCOPE) ? "read_write" : "read");
+const isWriteKey = (doc) => Boolean(doc && doc.product !== FABRIC_PRODUCT && Array.isArray(doc.scopes) && doc.scopes.includes("read") && doc.scopes.includes(WRITE_SCOPE));
+// The scopes a create request asks for (a copy), or a 400.
+function parseBoardScopes(scopes) {
+  const same = (list) => Array.isArray(scopes) && scopes.length === list.length && list.every((s, i) => scopes[i] === s);
+  if (same(SCOPES)) return [...SCOPES];
+  if (same(READ_WRITE_SCOPES)) return [...READ_WRITE_SCOPES];
+  return fail('scopes must be ["read"] (read-only) or ["read", "records.write"] (read and write records).');
+}
 // The least real membership that may issue a read-only token.
 const ISSUER_ROLE = "VIEWER";
 // maxLifetimeYears: a token expires at most 5 CALENDAR years after it is created (latestExpiry). Every token expires: there is no
@@ -98,11 +155,22 @@ const conflict = (code, message) => new ApiError(409, code, message);
 class ApiTokenService {
   constructor({ repos, connection, logger }) {
     this.repos = repos; this.connection = connection; this.logger = logger; this.key = null; this.access = null; this.tenantId = null;
-    this.uses = new Map(); this.audited = new Map();
+    this.uses = new Map(); this.audited = new Map(); this.write = WRITE_DEFAULTS; this.writeBoards = null; this.accountPermissions = null;
   }
 
   // Attached when the routes are mounted, like Account Management: the access rules and the key come from the app's settings.
-  configure({ key, access, tenantId, adminObjectIds = [], maxActive = LIMITS.activePerOwner }) {
+  // write: config.apiTokens.write ({ enabled, ratePerMinute, maxBodyBytes, boardIds }); omitted = write off. boardIds: null (every
+  // board) or { objectIds, publicIds } (JARC_FEATURE_API_WRITE=restricted), used only while enabled.
+  // accountPermissions: { mayCreateApiKeys(user) → boolean } (auth/accounts.js mayCreateApiKeys(user, mode) bound to the configured
+  // account mode: staged/enforced, users.status active, account active, account.apiKeys true); omitted = nobody but the API
+  // administrators may create keys.
+  configure({ key, access, tenantId, adminObjectIds = [], maxActive = LIMITS.activePerOwner, write = null, accountPermissions = null }) {
+    if (write !== null && (typeof write !== "object" || typeof write.enabled !== "boolean")) throw new Error("API tokens: write must be config.apiTokens.write.");
+    if (accountPermissions !== null && typeof accountPermissions?.mayCreateApiKeys !== "function") throw new Error("API tokens: accountPermissions must offer mayCreateApiKeys(user).");
+    this.write = Object.freeze({ ...WRITE_DEFAULTS, ...(write || {}) });
+    // Only while write is on: a list with write off is inert (as configuration makes it).
+    this.writeBoards = this.write.enabled ? writeBoardsOf(this.write) : null;
+    this.accountPermissions = accountPermissions;
     if (!Buffer.isBuffer(key) || key.length !== 32) throw new Error("API tokens need a 32-byte key.");
     if (!(access instanceof Access)) throw new Error("API tokens need the access rules.");
     if (!Array.isArray(adminObjectIds) || adminObjectIds.some((id) => typeof id !== "string")) throw new Error("API tokens need the administrators' object IDs as a list.");
@@ -122,6 +190,46 @@ class ApiTokenService {
   }
   requireAdmin(sessionActor) {
     if (!this.isAdmin(sessionActor)) throw new ApiError(403, "API_ADMIN_REQUIRED", "Only JARC API administrators can manage API tokens.");
+  }
+  // mayAdministerKeys: every owner's keys (list, revoke anyone's, all activity). The API administrators only, and only ever asked
+  // after the person passed eligibleOwner (requireOwner / requireCreator / requireKeyAdmin): no administrator bypasses JARC
+  // suspension, Account Management blocking or the tenant check.
+  mayAdministerKeys(sessionActor) { return this.isAdmin(sessionActor); }
+  // The API Explorer: an eligible owner who is an API administrator.
+  async requireKeyAdmin(sessionActor) {
+    const owner = await this.requireOwner(sessionActor);
+    this.requireAdmin(sessionActor);
+    return owner;
+  }
+
+  // ---- Key OWNERS (03-OFFBOARDING-DESIGN.md §9)
+  // An ELIGIBLE OWNER: a signed-in Microsoft Entra session whose stored person may hold keys now (ownerRecord: active, this tenant,
+  // not blocked). → { actor, user } or null. Eligibility is exactly the existing one: never broadened.
+  async eligibleOwner(sessionActor) {
+    if (sessionActor?.kind !== "entra" || !sessionActor.userId) return null;
+    const owner = await this.ownerRecord(sessionActor.userId);
+    if (!owner) return null;
+    const { user, account } = owner;
+    return { user, actor: Object.freeze({ userId: user._id, kind: "api_token_owner", isSystemAdmin: false, account, displayName: user.displayName || user.email || null }) };
+  }
+  async requireOwner(sessionActor) {
+    const owner = await this.eligibleOwner(sessionActor);
+    if (!owner) throw new ApiError(403, "FORBIDDEN", "Your JARC account can't use API keys.");
+    return owner;
+  }
+  // mayCreateKeys: an eligible owner AND [an API administrator OR accountPermissions.mayCreateApiKeys(user) — Account Management
+  // tracking, account active, "May create API keys" granted by the Super Admin]. Needed to create, rotate and see the options;
+  // never needed to use, list, view or revoke one's own existing keys.
+  async creatorPermission(sessionActor, owner) {
+    if (!owner) return false;
+    if (this.isAdmin(sessionActor)) return true;
+    try { return this.accountPermissions?.mayCreateApiKeys(owner.user) === true; } catch { return false; }
+  }
+  async mayCreateKeys(sessionActor) { return this.creatorPermission(sessionActor, await this.eligibleOwner(sessionActor)); }
+  async requireCreator(sessionActor) {
+    const owner = await this.eligibleOwner(sessionActor);
+    if (!await this.creatorPermission(sessionActor, owner)) throw new ApiError(403, "API_KEY_CREATION_NOT_PERMITTED", "Your JARC account isn't allowed to create API keys. Ask a JARC administrator.");
+    return owner;
   }
 
   // The listed (members-only) workspaces among these IDs whose metadata this signed-in viewer may not see (Access
@@ -181,9 +289,7 @@ class ApiTokenService {
   // The right to create or rotate a token here. Someone who can't see the workspace at all can't tell whether it exists,
   // unless it's named by a token of their own (ownToken).
   async requireIssuer(sessionActor, workspaceId, { ownToken = false } = {}) {
-    this.requireAdmin(sessionActor);
-    const actor = await this.ownerActor(sessionActor.userId);
-    if (!actor) throw new ApiError(403, "FORBIDDEN", "Your JARC account can't manage API tokens.");
+    const { actor } = await this.requireCreator(sessionActor);
     const real = await this.access.roleIn(actor, workspaceId, { membershipOnly: true });
     const role = real || (this.access.membersOnlyWorkspace(workspaceId) ? null : this.sharedRole());
     if (!role && !ownToken && !await this.access.roleIn(sessionActor, workspaceId)) throw new ApiError(404, "NOT_FOUND", "This workspace doesn't exist or you don't have access to it.");
@@ -198,10 +304,12 @@ class ApiTokenService {
   // ---- Managing tokens (a signed-in session; CSRF is checked by the session middleware)
   // What this person could issue a token for: the workspaces they have read access to (their memberships, or every workspace
   // while shared organizational access is in effect), and those workspaces' current boards, read afresh on every call.
+  // Response (names pinned for the UI): { workspaces, limits, canCreateKeys, isKeyAdmin, writeAvailable, writeReason, write }.
+  //   canCreateKeys  always true here (anyone else gets 403 API_KEY_CREATION_NOT_PERMITTED); isKeyAdmin  mayAdministerKeys
+  //   writeAvailable JARC_FEATURE_API_WRITE on AND canCreateKeys
+  //   writeReason    null, or "WRITE_DISABLED"; write { ratePerMinute, maxBodyBytes }
   async options(sessionActor) {
-    this.requireAdmin(sessionActor);
-    const actor = await this.ownerActor(sessionActor.userId);
-    if (!actor) return { workspaces: [] };
+    const { actor } = await this.requireCreator(sessionActor);
     const roles = new Map((await this.repos.memberships.listForUser(actor.userId)).map((m) => [m.workspaceId.toHexString(), this.access.effective(actor, m.role)]));
     const all = (await this.repos.workspaces.list()).filter((w) => {
       const id = w._id.toHexString(), real = roles.get(id) || null;
@@ -209,8 +317,69 @@ class ApiTokenService {
       return Access.atLeast(real || this.sharedRole(), ISSUER_ROLE);
     });
     // Only each board's ID, name and archived flag: the columns and views of every board aren't read for a list to choose from.
-    const workspaces = await Promise.all(all.map(async (w) => ({ id: hex(w._id), name: w.name, archived: Boolean(w.archived), boards: (await this.repos.boards.listSummariesByWorkspace(w._id)).map((b) => ({ id: hex(b._id), name: b.name, archived: Boolean(b.archived) })) })));
-    return { workspaces, limits: { boardsPerToken: LIMITS.boardsPerToken, maxLifetimeYears: LIMITS.maxLifetimeYears } };
+    // While write is available each board also says whether this person could give a key write on it now (canWrite: the issuance
+    // check, from their workspace role as a key would act and whether the board is a read-only synchronized one). Nothing extra is
+    // read while write is unavailable.
+    // Restricted writes (JARC_FEATURE_API_WRITE=restricted): writeBoardsRestricted: true is added, and canWrite is false on every
+    // board outside JARC_API_WRITE_BOARD_IDS. Nothing else about the list is sent: only boards this person can already see in this
+    // answer show whether they are writable, and the list itself (and its size) never leaves the server.
+    const writeReason = this.writeUnavailableReason(true);
+    const writeAvailable = !writeReason;
+    const restricted = writeAvailable && Boolean(this.writeBoards);
+    const writerIn = writeAvailable ? new Map(await Promise.all(all.map(async (w) => [hex(w._id), Access.atLeast(await this.access.roleIn(actor, w._id), WRITER_ROLE)]))) : null;
+    const index = writeAvailable && [...writerIn.values()].some(Boolean) ? await this.repos.boards.listForAccessIndex() : null;
+    const readOnly = index ? new Set(index.filter((b) => b.source?.readOnly).map((b) => hex(b._id))) : null;
+    const listed = restricted && index ? new Set(index.filter((b) => this.writeBoards.objectIds.has(hex(b._id)) || this.writeBoards.publicIds.has(b.publicId)).map((b) => hex(b._id))) : null;
+    const writable = (w, b) => Boolean(writerIn.get(hex(w._id)) && !readOnly?.has(hex(b._id)) && (!restricted || listed?.has(hex(b._id))));
+    const workspaces = await Promise.all(all.map(async (w) => ({ id: hex(w._id), name: w.name, archived: Boolean(w.archived), boards: (await this.repos.boards.listSummariesByWorkspace(w._id)).map((b) => ({ id: hex(b._id), name: b.name, archived: Boolean(b.archived), ...(writeAvailable ? { canWrite: writable(w, b) } : {}) })) })));
+    // limits stays exactly as before.
+    return { workspaces, limits: { boardsPerToken: LIMITS.boardsPerToken, maxLifetimeYears: LIMITS.maxLifetimeYears }, canCreateKeys: true, isKeyAdmin: this.mayAdministerKeys(sessionActor), writeAvailable, writeReason, ...(restricted ? { writeBoardsRestricted: true } : {}), write: { ratePerMinute: this.write.ratePerMinute, maxBodyBytes: this.write.maxBodyBytes } };
+  }
+  // Why this person can't issue write keys right now, or null: writeAvailable = JARC_FEATURE_API_WRITE on && canCreateKeys.
+  writeUnavailableReason(canCreateKeys) {
+    if (!this.write.enabled) return "WRITE_DISABLED";
+    if (!canCreateKeys) return "API_KEY_CREATION_NOT_PERMITTED";
+    return null;
+  }
+
+  // ---- Restricted writes (JARC_FEATURE_API_WRITE=restricted)
+  // The given boards (IDs) that are NOT in JARC_API_WRITE_BOARD_IDS, as hex; [] while writes are on for every board. A board
+  // matches by its _id or by its number (publicId, read now); a board that doesn't exist matches nothing. boardIds: ObjectIds.
+  async boardsOutsideWriteList(boardIds) {
+    const allowed = this.writeBoards;
+    if (!allowed) return [];
+    const pending = boardIds.filter((id) => !allowed.objectIds.has(hex(id)));
+    if (!pending.length || !allowed.publicIds.size) return pending.map(hex);
+    const numbers = new Map((await this.repos.boards.findManyByIds(pending, { _id: 1, publicId: 1 })).map((b) => [hex(b._id), b.publicId]));
+    return pending.map(hex).filter((id) => !allowed.publicIds.has(numbers.get(id)));
+  }
+  // 403 WRITE_BOARD_NOT_ALLOWED unless writes may land on this board: the board a write actually targets, re-read at the write
+  // point (services/record-writes.js update → afterLinks). Nothing is read and nothing refused while writes aren't restricted.
+  async requireWriteBoard(board) {
+    if (!this.writeBoards) return;
+    if (!(board?._id instanceof ObjectId) || (await this.boardsOutsideWriteList([board._id])).length) throw boardNotAllowed();
+  }
+
+  // ---- Write access at issuance (create, rotate)
+  // The chosen boards (IDs) on which this person, acting as their key would (actor from ownerActor: never a system administrator),
+  // may NOT write records now: access.board(actor, id, "MEMBER") refuses, or the board is a read-only synchronized board. The
+  // same check as the session's record-create route. [] when every board is writable.
+  async boardsWithoutWrite(actor, boardIds) {
+    const refused = await Promise.all(boardIds.map(async (id) => {
+      try { const { board } = await this.access.board(actor, id, "MEMBER"); return board?.source?.readOnly ? hex(id) : null; }
+      catch (error) { if (error instanceof ApiError && (error.status === 403 || error.status === 404)) return hex(id); throw error; }
+    }));
+    return refused.filter(Boolean);
+  }
+  // 403 unless records.write may be issued on these boards now: the flag is on and the issuer (an eligible owner allowed to create
+  // keys, checked by the caller) can write on every board.
+  async requireWriteIssuance(actor, boardIds) {
+    if (!this.write.enabled) throw new ApiError(403, "WRITE_DISABLED", "Write access for API keys is turned off in JARC. Create a read-only key instead.");
+    // Restricted writes: every chosen board must be a listed one (the IDs echoed are the issuer's own choice).
+    const outside = await this.boardsOutsideWriteList(boardIds);
+    if (outside.length) throw boardNotAllowed({ boardIds: outside });
+    const refused = await this.boardsWithoutWrite(actor, boardIds);
+    if (refused.length) throw new ApiError(403, "WRITE_NOT_PERMITTED", "You can give a key write access only to boards where you can add and edit records yourself (Member or above, not a read-only synchronized board). Remove those boards or create a read-only key.", { boardIds: refused });
   }
 
   // An ISO 8601 date and time with its offset (as toISOString() writes it), on a calendar date that exists: JavaScript would
@@ -228,11 +397,12 @@ class ApiTokenService {
 
   // { name, description?, boardIds, scopes: ["read"], expiresAt } and, from clients that choose one workspace, workspaceId.
   // With workspaceId every board must be in that workspace (as before). Without it the boards may come from several
-  // workspaces: each board is looked up in the database, its workspace is the one it is stored in, and this administrator must
+  // workspaces: each board is looked up in the database, its workspace is the one it is stored in, and this person must
   // be able to issue tokens in every one of them. A board ID that doesn't exist, or that they can't reach, refuses the whole
   // request, and naming a board twice is refused too, so the token holds exactly the boards that were reviewed.
+  // Only for someone who mayCreateKeys (403 API_KEY_CREATION_NOT_PERMITTED first, before the body is read); always for themselves.
   async create(sessionActor, raw) {
-    this.requireAdmin(sessionActor);
+    await this.requireCreator(sessionActor);
     const body = requireBody(raw);
     allowOnly(body, ["name", "description", "workspaceId", "boardIds", "scopes", "expiresAt"], "the token");
     const name = text(body.name, "name", { max: 100, required: true });
@@ -241,15 +411,20 @@ class ApiTokenService {
     if (!Array.isArray(body.boardIds) || !body.boardIds.length || body.boardIds.length > LIMITS.boardsPerToken) fail(`boardIds must list 1 to ${LIMITS.boardsPerToken} boards.`);
     const boardIds = body.boardIds.map((id) => parseId(id, "boardIds"));
     if (new Set(boardIds.map(hex)).size !== boardIds.length) fail("boardIds lists the same board more than once.");
-    if (!Array.isArray(body.scopes) || body.scopes.length !== 1 || !SCOPES.includes(body.scopes[0])) fail('scopes must be ["read"]: API tokens are read-only.');
+    const scopes = parseBoardScopes(body.scopes);
+    const writing = scopes.includes(WRITE_SCOPE);
+    // Write keys: refused at once while the flag is off (before anything is read).
+    if (writing && !this.write.enabled) throw new ApiError(403, "WRITE_DISABLED", "Write access for API keys is turned off in JARC. Create a read-only key instead.");
     const now = new Date();
     const expiresAt = this.parseExpiry(body.expiresAt, now);
     const { actor, workspaceIds, boards } = workspaceId ? await this.oneWorkspaceScope(sessionActor, workspaceId, boardIds) : await this.boardScope(sessionActor, boardIds);
+    if (writing) await this.requireWriteIssuance(actor, boards);
     if (await this.repos.apiTokens.countActive(actor.userId, now) >= this.maxActive) throw conflict("TOKEN_LIMIT_REACHED", `You can have ${this.maxActive} active tokens. Revoke one you no longer need.`);
-    const { doc, token } = this.newDocument({ name, description, ownerUserId: actor.userId, workspaceIds, boardIds: boards, expiresAt, now });
+    const { doc, token } = this.newDocument({ name, description, ownerUserId: actor.userId, workspaceIds, boardIds: boards, expiresAt, now, scopes });
     await this.connection.withTransaction(async (session) => {
       await this.repos.apiTokens.insert(doc, { session });
-      await this.repos.apiTokens.appendAudit({ action: "token.created", tokenId: doc._id, ownerUserId: actor.userId, actorUserId: actor.userId, actorName: actor.displayName, workspaceId: doc.workspaceId, workspaceIds: doc.workspaceIds, at: now }, { session });
+      // scopes and access: what was issued (a write key is visible in API Activity as such).
+      await this.repos.apiTokens.appendAudit({ action: "token.created", tokenId: doc._id, ownerUserId: actor.userId, actorUserId: actor.userId, actorName: actor.displayName, workspaceId: doc.workspaceId, workspaceIds: doc.workspaceIds, scopes: [...doc.scopes], access: accessOf(doc.scopes), at: now }, { session });
     });
     return { token: await this.describe(doc, actor), secret: token };
   }
@@ -267,9 +442,7 @@ class ApiTokenService {
   // Boards from anywhere: their workspaces are read from the database. Any board that doesn't exist, or whose workspace this
   // person can't issue tokens for, gets the same answer, so a guessed ID tells them nothing.
   async boardScope(sessionActor, boardIds) {
-    this.requireAdmin(sessionActor);
-    const actor = await this.ownerActor(sessionActor.userId);
-    if (!actor) throw new ApiError(403, "FORBIDDEN", "Your JARC account can't manage API tokens.");
+    const { actor } = await this.requireCreator(sessionActor);
     const boards = await this.repos.boards.findSummariesByIds(boardIds);
     const unreachable = () => fail("A selected board doesn't exist or you can't create tokens for it. Refresh the list and choose again.");
     if (boards.length !== boardIds.length) unreachable();
@@ -279,16 +452,23 @@ class ApiTokenService {
     return { actor, workspaceIds, boards: boardIds };
   }
 
-  newDocument({ name, description = "", ownerUserId, workspaceIds, boardIds, expiresAt, now, rotatedFromId = null }) {
+  // scopes: ["read"] (default) or ["read", "records.write"], already validated (create) or copied exactly (rotate).
+  newDocument({ name, description = "", ownerUserId, workspaceIds, boardIds, expiresAt, now, rotatedFromId = null, scopes = SCOPES }) {
     const { publicId, token, digest } = generateToken(this.key);
-    return { token, doc: { _id: new ObjectId(), publicId, digest, name, ...(description ? { description } : {}), ownerUserId, ...scopeFields(workspaceIds), boardIds, scopes: [...SCOPES], createdAt: now, expiresAt, revokedAt: null, lastUsedAt: null, requestCount: 0, rotatedFromId, rotatedToId: null } };
+    return { token, doc: { _id: new ObjectId(), publicId, digest, name, ...(description ? { description } : {}), ownerUserId, ...scopeFields(workspaceIds), boardIds, scopes: [...scopes], createdAt: now, expiresAt, revokedAt: null, lastUsedAt: null, requestCount: 0, rotatedFromId, rotatedToId: null } };
   }
 
-  // Every owner's tokens, for an API administrator. Each token's status and names follow its OWNER's current access (that is
-  // what the token can reach), and the people involved are named.
+  // An eligible owner's own keys, or every owner's keys for an API administrator (mayAdministerKeys). Each token's status and names
+  // follow its OWNER's current access (that is what the token can reach), and the people involved are named. Members-only
+  // metadata privacy applies to every viewer and every key, their own included: a workspace (and its boards) the viewer may not
+  // see is left out, and ANOTHER person's key entirely in such workspaces isn't listed. The viewer's OWN key entirely in such
+  // workspaces is listed in the reach-less form (hiddenOwnKey: its own name, status and dates, no workspace or board at all), so
+  // its owner can always revoke it (owner requirement 2026-12-03).
   async list(sessionActor) {
-    this.requireAdmin(sessionActor);
-    const docs = await this.repos.apiTokens.listAll();
+    const owner = await this.requireOwner(sessionActor);
+    const admin = this.mayAdministerKeys(sessionActor);
+    const docs = admin ? await this.repos.apiTokens.listAll() : await this.repos.apiTokens.listForOwner(owner.actor.userId, { limit: 500 });
+    const mayCreate = await this.creatorPermission(sessionActor, owner);
     const people = await this.peopleNamed(docs.flatMap((d) => [d.ownerUserId, d.revokedByUserId]));
     const owners = new Map(), roles = new Map();
     await Promise.all([...new Set(docs.map((d) => hex(d.ownerUserId)))].map(async (id) => owners.set(id, await this.ownerActor(new ObjectId(id)))));
@@ -300,7 +480,32 @@ class ApiTokenService {
     const context = await this.scopeContext(docs);
     const hidden = await this.hiddenIn(sessionActor, docs, context);
     const restricted = await this.restrictedViewer(sessionActor);
-    return Promise.all(docs.filter((doc) => !ApiTokenService.allHidden(doc, hidden)).map((doc) => this.describe(doc, owners.get(hex(doc.ownerUserId)), new Map(workspacesOf(doc).map((w) => [hex(w), roles.get(`${hex(doc.ownerUserId)}:${hex(w)}`) ?? null])), { viewerUserId: sessionActor.userId, people, context, hidden, restricted })));
+    const own = (doc) => Boolean(sessionActor.userId && doc.ownerUserId?.equals?.(sessionActor.userId));
+    return Promise.all(docs.filter((doc) => own(doc) || !ApiTokenService.allHidden(doc, hidden)).map((doc) => (ApiTokenService.allHidden(doc, hidden)
+      ? this.hiddenOwnKey(doc, people)
+      : this.describe(doc, owners.get(hex(doc.ownerUserId)), new Map(workspacesOf(doc).map((w) => [hex(w), roles.get(`${hex(doc.ownerUserId)}:${hex(w)}`) ?? null])), { viewerUserId: sessionActor.userId, people, context, hidden, restricted, mayCreate }))));
+  }
+  // The viewer's OWN key whose every workspace the viewer may not see now (members-only, MO1): only what the key itself is, never
+  // where it reaches. No workspace or board name, ID, placeholder or count; status never tells whether it still reaches anything
+  // ("access_unknown" while live; "revoked" / "expired" are the key's own state). It can't be rotated (that would need its scope),
+  // only revoked. reach: "none_visible" (absent on every other key).
+  hiddenOwnKey(doc, people) {
+    const now = new Date();
+    const status = doc.revokedAt ? "revoked" : doc.expiresAt <= now ? "expired" : "access_unknown";
+    return {
+      id: hex(doc._id), name: doc.name, description: doc.description || "", prefix: displayPrefix(doc.publicId), status, canRotate: false, mine: true, scopes: [...doc.scopes], access: accessOf(doc.scopes),
+      reach: "none_visible",
+      owner: { id: hex(doc.ownerUserId), name: people.get(hex(doc.ownerUserId)) ?? null },
+      workspace: { id: null, name: null }, workspaces: [], boards: [],
+      createdAt: iso(doc.createdAt), expiresAt: iso(doc.expiresAt), lastUsedAt: iso(doc.lastUsedAt), revokedAt: iso(doc.revokedAt), requestCount: doc.requestCount || 0,
+      revokedBy: doc.revokedByUserId ? { id: hex(doc.revokedByUserId), name: people.get(hex(doc.revokedByUserId)) ?? null } : null,
+      rotatedFromId: null, rotatedToId: null
+    };
+  }
+  // The list response: { items, isKeyAdmin, canCreateKeys } (routes/api-tokens.js).
+  async listResponse(sessionActor) {
+    const items = await this.list(sessionActor);
+    return { items, isKeyAdmin: this.mayAdministerKeys(sessionActor), canCreateKeys: await this.mayCreateKeys(sessionActor) };
   }
 
   // The workspaces and boards these tokens name, as they are now: { workspaces: Map(id → doc), boards: Map(id → summary) }.
@@ -329,7 +534,8 @@ class ApiTokenService {
   // restricted: the viewer can't see every listed workspace (restrictedViewer). Then a live key the viewer sees no working access
   // for is "access_unknown", never "no_access" (it may still read a hidden workspace) and never "active" through a hidden
   // workspace alone (that would link the key to it): the same answer whether or not hidden access exists.
-  async describe(doc, actor, knownRoles, { viewerUserId = actor?.userId ?? null, people = null, context = null, hidden = null, restricted = false } = {}) {
+  // mayCreate: the viewer may create keys now (rotation issues a new secret, so canRotate needs it too).
+  async describe(doc, actor, knownRoles, { viewerUserId = actor?.userId ?? null, people = null, context = null, hidden = null, restricted = false, mayCreate = true } = {}) {
     const spaces = workspacesOf(doc);
     const roles = knownRoles instanceof Map ? knownRoles : new Map(await Promise.all(spaces.map(async (w) => [hex(w), actor ? await this.roleOf(actor, w) : null])));
     const readable = spaces.filter((w) => roles.get(hex(w)));
@@ -339,7 +545,7 @@ class ApiTokenService {
     const shownReadable = restricted && hidden?.size ? readable.filter((w) => !hidden.has(hex(w))) : readable;
     const status = doc.revokedAt ? "revoked" : doc.expiresAt <= now ? "expired" : shownReadable.length ? (doc.rotatedToId ? "rotating" : "active") : restricted ? "access_unknown" : "no_access";
     const mine = Boolean(viewerUserId && doc.ownerUserId?.equals?.(viewerUserId));
-    const canRotate = mine && readable.length === spaces.length && spaces.every((w) => Access.atLeast(roles.get(hex(w)), ISSUER_ROLE) && !this.issuanceRefusal(w, roles.get(hex(w)), ctx.workspaces.get(hex(w)) || null));
+    const canRotate = mine && mayCreate && readable.length === spaces.length && spaces.every((w) => Access.atLeast(roles.get(hex(w)), ISSUER_ROLE) && !this.issuanceRefusal(w, roles.get(hex(w)), ctx.workspaces.get(hex(w)) || null));
     const inScope = new Set(spaces.map(hex)), canRead = new Set(readable.map(hex));
     const boardOf = (id) => { const b = ctx.boards.get(hex(id)); return b && inScope.has(hex(b.workspaceId)) && canRead.has(hex(b.workspaceId)) ? b : null; };
     const workspaceName = (id) => (canRead.has(hex(id)) ? ctx.workspaces.get(hex(id))?.name ?? null : null);
@@ -351,7 +557,7 @@ class ApiTokenService {
     const boards = all.filter((b, i) => !boardHidden(doc.boardIds[i]));
     const first = hides(hex(doc.workspaceId)) ? spaces.find((w) => !hides(hex(w))) ?? null : doc.workspaceId;
     return {
-      id: hex(doc._id), name: doc.name, description: doc.description || "", prefix: displayPrefix(doc.publicId), status, canRotate, mine, scopes: [...doc.scopes],
+      id: hex(doc._id), name: doc.name, description: doc.description || "", prefix: displayPrefix(doc.publicId), status, canRotate, mine, scopes: [...doc.scopes], access: accessOf(doc.scopes),
       owner: { id: hex(doc.ownerUserId), name: named.get(hex(doc.ownerUserId)) ?? null },
       // (review nit: always the { id, name } shape, as before, also for a key without workspaceId.)
       workspace: { id: first === null ? null : hex(first), name: first === null ? null : workspaceName(first) },
@@ -364,9 +570,10 @@ class ApiTokenService {
   }
 
   // A new token with the same scope; the old one keeps working for the grace period so its integration can be updated without
-  // an outage. No other token is touched. graceHours 0 ends the old one immediately.
+  // an outage. No other token is touched. graceHours 0 ends the old one immediately. Own keys only (another person's: 404, for
+  // administrators too), and only for someone who mayCreateKeys (it issues a new secret).
   async rotate(sessionActor, tokenId, raw) {
-    this.requireAdmin(sessionActor);
+    await this.requireCreator(sessionActor);
     const body = requireBody(raw ?? {});
     allowOnly(body, ["expiresAt", "graceHours"], "the rotation");
     const graceHours = body.graceHours === undefined ? LIMITS.defaultGraceHours : body.graceHours;
@@ -387,18 +594,22 @@ class ApiTokenService {
     const still = new Set(current.map((b) => hex(b._id)));
     const boards = old.boardIds.filter((id) => still.has(hex(id)));
     if (!boards.length) throw conflict("TOKEN_NO_BOARDS", "None of this token's boards are available any more. Create a new token instead.");
+    // The replacement has exactly the old key's scopes. A write key is re-checked as at issuance (flag on, write on every board it
+    // keeps): refused, never silently turned into a read-only key and never kept going by rotation alone.
+    const scopes = [...old.scopes];
+    if (scopes.includes(WRITE_SCOPE)) await this.requireWriteIssuance(actor, boards);
     const lifetime = Math.min(old.expiresAt.getTime() - old.createdAt.getTime(), latestExpiry(now).getTime() - now.getTime());
     const expiresAt = body.expiresAt === undefined ? new Date(now.getTime() + lifetime) : this.parseExpiry(body.expiresAt, now);
     // The workspaces that still hold one of its boards, in the token's own order (never one it didn't have).
     const holding = new Set(current.map((b) => hex(b.workspaceId)));
     const remaining = workspacesOf(old).filter((w) => holding.has(hex(w)));
-    const { doc, token } = this.newDocument({ name: old.name, description: old.description || "", ownerUserId: actor.userId, workspaceIds: remaining, boardIds: boards, expiresAt, now, rotatedFromId: old._id });
+    const { doc, token } = this.newDocument({ name: old.name, description: old.description || "", ownerUserId: actor.userId, workspaceIds: remaining, boardIds: boards, expiresAt, now, rotatedFromId: old._id, scopes });
     const graceEnds = new Date(now.getTime() + graceHours * 60 * 60 * 1000);
     const change = { rotatedToId: doc._id, expiresAt: graceEnds < old.expiresAt ? graceEnds : old.expiresAt, ...(graceHours === 0 ? { revokedAt: now } : {}) };
     await this.connection.withTransaction(async (session) => {
       if (!await this.repos.apiTokens.markRotated(old._id, actor.userId, change, { session })) throw conflict("TOKEN_ALREADY_ROTATED", "This token was already rotated or revoked.");
       await this.repos.apiTokens.insert(doc, { session });
-      await this.repos.apiTokens.appendAudit({ action: "token.rotated", tokenId: old._id, ownerUserId: actor.userId, actorUserId: actor.userId, actorName: actor.displayName, workspaceId: old.workspaceId, workspaceIds: old.workspaceIds, at: now }, { session });
+      await this.repos.apiTokens.appendAudit({ action: "token.rotated", tokenId: old._id, ownerUserId: actor.userId, actorUserId: actor.userId, actorName: actor.displayName, workspaceId: old.workspaceId, workspaceIds: old.workspaceIds, scopes: [...doc.scopes], access: accessOf(doc.scopes), at: now }, { session });
     });
     return { token: await this.describe(doc, actor), secret: token, previous: await this.describe({ ...old, ...change }, actor) };
   }
@@ -406,28 +617,40 @@ class ApiTokenService {
   // An API administrator may end ANY token, whoever owns it and whatever anyone's role is now: it only ever removes access. The
   // administrator is recorded on the token (revokedByUserId) and in the audit, next to the owner. The token stops on its very next
   // request (verify reads it on every use). Repeating it changes nothing.
+  // An eligible owner who isn't an API administrator may revoke only their OWN keys (another person's key: 404, as if it didn't
+  // exist); this never needs mayCreateKeys (revoking only removes access).
   async revoke(sessionActor, tokenId) {
-    this.requireAdmin(sessionActor);
+    const owner = await this.requireOwner(sessionActor);
+    const admin = this.mayAdministerKeys(sessionActor);
     const now = new Date();
-    // Members-only metadata privacy: a key entirely in workspaces this viewer may not see answers exactly like an unknown key (and is
-    // not revoked by them). Only while something is listed (one read of the key first).
-    if (this.access.membersOnlyIds?.size > 0) {
+    const listed = this.access.membersOnlyIds?.size > 0;
+    let hiddenOwn = false;
+    if (!admin || listed) {
       const existing = await this.repos.apiTokens.findById(tokenId);
-      if (existing && ApiTokenService.allHidden(existing, await this.hiddenFrom(sessionActor, workspacesOf(existing)))) throw new ApiError(404, "NOT_FOUND", "This token doesn't exist.");
+      const own = Boolean(existing?.ownerUserId?.equals?.(owner.actor.userId));
+      if (!admin && !own) throw new ApiError(404, "NOT_FOUND", "This token doesn't exist.");
+      // Members-only metadata privacy (as the list): ANOTHER person's key entirely in workspaces this viewer may not see answers
+      // exactly like an unknown key and is not revoked by them (administrators included). The viewer's OWN such key is always
+      // revocable by its owner; the answer then names no workspace or board (hiddenOwnKey). Only while something is listed.
+      const allHidden = listed && existing && ApiTokenService.allHidden(existing, await this.hiddenFrom(sessionActor, workspacesOf(existing)));
+      if (allHidden && !own) throw new ApiError(404, "NOT_FOUND", "This token doesn't exist.");
+      hiddenOwn = Boolean(allHidden && own);
     }
     const revoked = await this.repos.apiTokens.revokeAny(tokenId, sessionActor.userId, now);
     if (revoked) await this.repos.apiTokens.appendAudit({ action: "token.revoked", tokenId, ownerUserId: revoked.ownerUserId, actorUserId: sessionActor.userId, actorName: sessionActor.displayName ?? null, workspaceId: revoked.workspaceId, workspaceIds: revoked.workspaceIds, at: now });
     const doc = revoked || await this.repos.apiTokens.findById(tokenId);
     if (!doc) throw new ApiError(404, "NOT_FOUND", "This token doesn't exist.");
+    if (hiddenOwn) return { token: this.hiddenOwnKey(doc, await this.peopleNamed([doc.ownerUserId, doc.revokedByUserId])) };
     const context = await this.scopeContext([doc]);
     return { token: await this.describe(doc, await this.ownerActor(doc.ownerUserId), undefined, { viewerUserId: sessionActor.userId, context, hidden: await this.hiddenIn(sessionActor, [doc], context), restricted: await this.restrictedViewer(sessionActor) }) };
   }
 
   // API Activity: the newest audit entries (created, rotated, revoked, refused or failed use), with the token's safe label (name and
   // prefix, never its secret or digest) and the people involved. Each entry is what the audit stored; nothing is worked out again.
+  // An eligible owner sees the entries about their own keys only; an API administrator every entry.
   async activity(sessionActor) {
-    this.requireAdmin(sessionActor);
-    const entries = await this.repos.apiTokens.listAudit({ limit: 200, all: true });
+    const owner = await this.requireOwner(sessionActor);
+    const entries = await this.repos.apiTokens.listAudit(this.mayAdministerKeys(sessionActor) ? { limit: 200, all: true } : { limit: 200, ownerUserId: owner.actor.userId });
     const tokens = new Map((await this.repos.apiTokens.findManyByIds([...new Set(entries.map((e) => hex(e.tokenId)).filter(Boolean))].map((id) => new ObjectId(id)))).map((t) => [hex(t._id), t]));
     const people = await this.peopleNamed(entries.flatMap((e) => [e.ownerUserId, e.actorUserId]));
     const workspaces = new Map((await this.repos.workspaces.list()).map((w) => [hex(w._id), w.name]));
@@ -450,6 +673,8 @@ class ApiTokenService {
     return {
       items: entries.filter(shownEntry).map((e) => { const t = tokens.get(hex(e.tokenId)); const first = e.workspaceId && !shows(e.workspaceId) ? spacesOf(e).find(shows) ?? null : e.workspaceId; return {
         action: e.action, at: iso(e.at), reason: e.reason || null,
+        // Issuance entries (created, rotated) since write access: the scopes issued and "read" | "read_write"; absent on others.
+        ...(Array.isArray(e.scopes) ? { scopes: [...e.scopes], access: accessOf(e.scopes) } : {}),
         // boardIds: the token's boards (identifiers, not secrets), so Activity can be filtered by board. Requests aren't logged per board.
         token: e.tokenId ? { id: hex(e.tokenId), name: t?.name ?? null, prefix: t ? displayPrefix(t.publicId) : null, boardIds: (t?.boardIds || []).filter(shownBoard).map(hex) } : null,
         actor: person(e.actorUserId, e.actorName || null), owner: person(e.ownerUserId),
@@ -491,6 +716,69 @@ class ApiTokenService {
     const readable = spaces.filter((_, i) => roles[i]);
     if (!readable.length) { this.auditOnce(doc, "token.use_refused", closed.some(Boolean) ? "validation workspace" : "owner lost access"); throw new ApiError(403, "TOKEN_ACCESS_REVOKED", "The person who created this API token no longer has access to its workspace."); }
     return { actor, role: roles.find(Boolean), workspaceIds: readable };
+  }
+
+  // ---- Writing with a key (external write API; contract §3). EVERY write request, after verify():
+  //   authorizeWrite(doc, board, operation) → { actor, board, role }
+  //     doc        the verified key document (verify)
+  //     board      the target board as the route found it (at least { _id }); for an existing record, ITS board
+  //     operation  "record.create" | "record.edit" | "record.archive"
+  //   actor      the owner as an employee session of theirs would act on this board now: { userId, kind: "api_token_owner",
+  //              isSystemAdmin: false, account, displayName, via: { kind: "api_token", tokenId, tokenName } } (frozen). Never a
+  //              system administrator, never the JARC.Admin app role, and kind is not "entra", so no Entra-identity permission
+  //              (API, Fabric, Employee or Drive administration) can ever be derived from it.
+  //   board      the board read again now (access.board), role the owner's workspace role there (MEMBER or above).
+  // Refusals (ApiError), checked in this order (key → owner eligible → board permission):
+  //   401 TOKEN_REVOKED / TOKEN_EXPIRED  (verify refuses these first; repeated here so this check stands on its own)
+  //   403 WRITE_DISABLED        JARC_FEATURE_API_WRITE is off
+  //   403 INSUFFICIENT_SCOPE    the key has no records.write (every read-only key, every Fabric key)
+  //   403 WRITE_BOARD_NOT_ALLOWED  JARC_FEATURE_API_WRITE=restricted and the board isn't in JARC_API_WRITE_BOARD_IDS (by _id or
+  //                             number); nobody is exempt
+  //   404 NOT_FOUND            the board isn't one of the key's boards, no longer exists, is no longer in one of the key's
+  //                             workspaces, or the owner can't see it now (out of scope = missing)
+  //   403 TOKEN_OWNER_DISABLED  the owner isn't an active user of this tenant (Employee Management suspend/revoke, disabled), or
+  //                             their account is blocked in Account Management (as reads)
+  //   403 WRITE_NOT_PERMITTED   a members-only validation workspace (never reachable with any key, as for reads), the owner's
+  //                             current role there is below MEMBER, or the board is a read-only synchronized board
+  // Nothing is audited here (the write routes audit their refusals). Being an API administrator or allowed to create keys plays no
+  // part. JARC suspension, key revocation and a removed board permission act on the next request.
+  async authorizeWrite(doc, board, operation) {
+    if (!WRITE_OPERATIONS.includes(operation)) throw new Error(`authorizeWrite: unknown operation ${operation}.`);
+    if (!doc || doc.revokedAt) throw new ApiError(401, "TOKEN_REVOKED", "This API token has been revoked.");
+    if (!(doc.expiresAt instanceof Date) || doc.expiresAt <= new Date()) throw new ApiError(401, "TOKEN_EXPIRED", "This API token has expired. Create or rotate a token in JARC.");
+    if (!this.write.enabled) throw new ApiError(403, "WRITE_DISABLED", "Write access for API keys is turned off in JARC.");
+    if (!isWriteKey(doc)) throw new ApiError(403, "INSUFFICIENT_SCOPE", "This API key is read-only. Create a key with \"Read and write records\" to change records.");
+    const notFound = () => new ApiError(404, "NOT_FOUND", "This board doesn't exist or this API key can't reach it.");
+    const boardId = board?._id;
+    // Restricted writes: only the listed boards, for every key and owner (API administrators included), before anything else
+    // about the owner or the board is read. A board that isn't an ObjectId falls through to NOT_FOUND below.
+    if (this.writeBoards && boardId instanceof ObjectId && (await this.boardsOutsideWriteList([boardId])).length) throw boardNotAllowed();
+    if (!(boardId instanceof ObjectId) || !(doc.boardIds || []).some((id) => hex(id) === hex(boardId))) throw notFound();
+    // Where the board is NOW (a moved board leaves the key's reach, as for reads).
+    const where = await this.repos.boards.workspaceOf(boardId);
+    if (!where?.workspaceId || !workspacesOf(doc).some((w) => hex(w) === hex(where.workspaceId))) throw notFound();
+    const owner = await this.ownerRecord(doc.ownerUserId);
+    if (!owner) throw new ApiError(403, "TOKEN_OWNER_DISABLED", "The person who created this API token can no longer use JARC.");
+    const { user, account } = owner;
+    // Members-only validation workspace: closed to every key, whoever owns it (as authorize() for reads).
+    if (this.access.membersOnlyWorkspace(where.workspaceId) && this.access.validationWorkspace(await this.repos.workspaces.findById(where.workspaceId) || { _id: where.workspaceId })) {
+      throw new ApiError(403, "WRITE_NOT_PERMITTED", "API keys can't change records in this validation workspace.");
+    }
+    const actor = Object.freeze({ userId: user._id, kind: "api_token_owner", isSystemAdmin: false, account, displayName: user.displayName || user.email || null, via: Object.freeze({ kind: "api_token", tokenId: doc._id, tokenName: doc.name }) });
+    // The owner's CURRENT role, exactly as their own session's record-create check (minus any system administrator status): open
+    // access gives every employee write on every unlisted workspace; a members-only workspace needs a real membership.
+    let found;
+    try { found = await this.access.board(actor, boardId, "MEMBER"); } // WRITER_ROLE, literal for the authz-parity inventory
+    catch (error) {
+      if (!(error instanceof ApiError)) throw error;
+      if (error.status === 404) throw notFound();
+      if (error.status === 403) throw new ApiError(403, "WRITE_NOT_PERMITTED", "The person who created this API key can't add or edit records on this board now.");
+      throw error;
+    }
+    if (found.board?.source?.readOnly) throw new ApiError(403, "WRITE_NOT_PERMITTED", "This board is synchronized from monday.com and is read-only in JARC.");
+    // Moved between the two reads: still only within the key's workspaces.
+    if (!found.board?.workspaceId || !workspacesOf(doc).some((w) => hex(w) === hex(found.board.workspaceId))) throw notFound();
+    return { actor, board: found.board, role: found.role };
   }
 
   // lastUsedAt and a request count, at most once a minute per token. Failing to record it never fails the request.
@@ -711,4 +999,4 @@ class FabricTokenService {
   }
 }
 
-module.exports = { ApiTokenService, FabricTokenService, SCOPES, FABRIC_SCOPES, FABRIC_DATASET_SCOPES, LIMITS, ISSUER_ROLE, addUtcYears, latestExpiry, workspacesOf };
+module.exports = { ApiTokenService, FabricTokenService, SCOPES, READ_WRITE_SCOPES, WRITE_SCOPE, WRITE_OPERATIONS, WRITER_ROLE, accessOf, isWriteKey, FABRIC_SCOPES, FABRIC_DATASET_SCOPES, LIMITS, ISSUER_ROLE, addUtcYears, latestExpiry, workspacesOf };

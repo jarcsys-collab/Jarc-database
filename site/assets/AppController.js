@@ -26,6 +26,9 @@ class AppController {
     if (this.command) { const open = this.command.open.bind(this.command); this.command.open = (query = "") => { if (this.shellOnly) { this.loadJarc().then((ok) => { if (ok) { this.update(); open(query); } }); return; } open(query); }; }
     root.addEventListener("click", (event) => this.guard(()=>this.onClick(event)));
     root.addEventListener("input", (event) => this.onInput(event));
+    // Advanced filters: a date box typed only in part fires no input event (its value stays ""), so its row is also checked as
+    // keys are released and when it loses the focus.
+    for (const type of ["keyup", "focusout"]) root.addEventListener(type, (event) => { if (event.target.matches?.('.view-filter-rule input[type="date"]')) this.syncDateRow(event.target); });
     root.addEventListener("change", (event) => this.guard(()=>this.onChange(event)));
     root.addEventListener("submit", (event) => { if(this.busy)event.preventDefault(); this.guard(()=>this.onSubmit(event)); }); // never a native submit, even while busy
     root.addEventListener("pointerdown", () => this.auth.touch());
@@ -70,10 +73,20 @@ class AppController {
     // not only the rows drawn near the viewport: the board is drawn in full for the print, then as before.
     window.addEventListener("beforeprint",()=>{if(this.signedIn&&this.model.screen==="board"&&this.view.virtual&&!this.view.printAll){this.view.printAll=true;this.update();this.watchPrintEnd();}});
     window.addEventListener("afterprint",()=>this.endPrintAll());
+    // The app's own hover text is only for text that is cut short: a button whose explicit data-tooltip names what its visible
+    // words show truncated (a long workspace, board or group name). Ordinary action controls (icon-only ones included) show
+    // their hover state and no text bubble; their names stay in aria-label or visible text. The aria-label is never shown as
+    // hover text, and a button with a native title is left to the browser.
     root.addEventListener("pointerover",e=>{
-      const target=e.target.closest('button');if(!target)return;
-      const label=target.getAttribute("aria-label")||target.dataset.tooltip||target.title;
-      if(!label)return;clearTimeout(this.tooltipTimer);document.querySelector('.ui-tooltip')?.remove();
+      // data-no-hint: an ordinary action that never gets hover text, whatever its label shows (Hide).
+      const target=e.target.closest('button');if(!target||target.hasAttribute("title")||target.hasAttribute("data-no-hint"))return;
+      const label=target.dataset.tooltip;if(!label)return;
+      // Only what is seen: letters (a count badge or a symbol is not cut-short text), leaving out text for screen readers
+      // (.sr-only, .visually-hidden). Text that is hidden altogether (a collapsed sidebar) is not truncated: no bubble.
+      let seen=target.innerText||"";for(const h of target.querySelectorAll(".sr-only,.visually-hidden"))seen=seen.replace(h.innerText||h.textContent||"","");
+      if(!/\p{L}/u.test(seen))return;
+      if(![target,...target.querySelectorAll("*")].some((el)=>el.scrollWidth>el.clientWidth+1))return;
+      clearTimeout(this.tooltipTimer);document.querySelector('.ui-tooltip')?.remove();
       this.tooltipTimer=setTimeout(()=>{if(!target.isConnected)return;const r=target.getBoundingClientRect();const tip=document.createElement('div');tip.className='ui-tooltip';tip.textContent=label;tip.setAttribute('role','tooltip');document.body.append(tip);tip.style.left=Math.max(8,Math.min(r.left,innerWidth-tip.offsetWidth-8))+'px';tip.style.top=Math.min(innerHeight-tip.offsetHeight-8,r.bottom+7)+'px';},450);
     });
     root.addEventListener("pointerout",()=>{clearTimeout(this.tooltipTimer);document.querySelector('.ui-tooltip')?.remove();});
@@ -302,21 +315,26 @@ class AppController {
         if (comments.length) this.comments?.onRemote(comments);
         const files = events.filter((e) => /^attachment\./.test(e.action)), rest = events.filter((e) => !/^(attachment|comment)\./.test(e.action));
         if (files.length) this.applyRemoteFiles(files);
-        if (rest.length) { this.remoteQueue.push(...rest); this.processRemote(); }
+        if (rest.length) { if (typeof FilterValuePicker === "function") FilterValuePicker.forgetChanges(rest); this.remoteQueue.push(...rest); this.processRemote(); }
         this.scheduleFeed();
       },
       onResync: () => this.resync(),
       onSessionEnded: () => { this.stopLive(); window.dispatchEvent(new CustomEvent("jarc-session-expired")); },
-      onState: (state) => { this.liveState = state; this.saveFeedback(); if (state === "live" && this.needsResync) { this.needsResync = false; this.resync(); } }
+      // connectAt: when this connection attempt began. A refresh asked for because something failed while disconnected (needsResync)
+      // needs data from no earlier than that moment, which the server's own resync fetch already provides (D5 coalescing).
+      onState: (state) => { if (state === "connecting" || state === "reconnecting") this.connectAt = performance.now(); this.liveState = state; this.saveFeedback(); if (state === "live" && this.needsResync) { this.needsResync = false; this.resync(this.connectAt); } }
     }).start();
     window.addEventListener("pagehide", () => this.stopLive(), { once: true });
   }
   stopLive() { this.live?.stop(); this.live = null; this.liveState = null; clearTimeout(this.remoteTimer); }
-  // Reload everything this tab shows (after a gap the server couldn't replay).
-  resync() {
+  // Reload everything this tab shows (after a gap the server couldn't replay). gapAt (performance.now() time): the data must be
+  // fresh from that moment on; processRemote skips a board (or the workspace list) whose full fetch already STARTED at or after it,
+  // so two resync requests for the same gap fetch once (live-auth D5). A request no fetch has covered yet is always fetched.
+  resync(gapAt = performance.now()) {
+    if (typeof FilterValuePicker === "function") FilterValuePicker.cache.clear(); // value suggestions are asked again after a gap
     this.model.attachmentBoards.clear(); this.ensureAttachments();
-    const events = [{ action: "workspace.updated", workspaceId: null }];
-    for (const w of this.model.workspaces) for (const b of w.boards) if (this.model.boardLoadState(b.id).state !== "none") events.push({ action: "board.updated", boardId: b.id, workspaceId: w.id });
+    const events = [{ action: "workspace.updated", workspaceId: null, gapAt }];
+    for (const w of this.model.workspaces) for (const b of w.boards) if (this.model.boardLoadState(b.id).state !== "none") events.push({ action: "board.updated", boardId: b.id, workspaceId: w.id, gapAt });
     this.remoteQueue.push(...events); this.processRemote(); this.scheduleFeed();
   }
   scheduleFeed() { clearTimeout(this.feedTimerSoon); this.feedTimerSoon = setTimeout(() => this.loadFeed(), Math.max(0, 1500 - (Date.now() - (this.feedAt || 0)))); }
@@ -343,12 +361,17 @@ class AppController {
     if (saving()) { clearTimeout(this.remoteTimer); this.remoteTimer = setTimeout(() => this.processRemote(), 300); return; }
     this.remoteBusy = true;
     // dataSaves: saves that change shared data (BoardModel.save) — a per-user save (selection, last view) never makes an answer stale.
-    const events = this.remoteQueue.splice(0), adapter = this.model.storage.adapter, seq = this.model.dataSaves;
+    // D5: resync refreshes already covered by a full fetch that started at or after their gap moment are dropped (never fetched twice).
+    const fullAt = (this.fullFetchAt ||= new Map()), keyOf = (e) => (e.action === "workspace.updated" ? "*workspaces" : e.action === "board.updated" && e.boardId ? String(e.boardId) : null);
+    const events = this.remoteQueue.splice(0).filter((e) => e.gapAt === undefined || !keyOf(e) || !((fullAt.get(keyOf(e)) ?? -Infinity) >= e.gapAt)), adapter = this.model.storage.adapter, seq = this.model.dataSaves;
+    if (!events.length) { this.remoteBusy = false; return; }
+    const startedAt = performance.now(); // recorded as covering only once this fetch has been applied (a failed or discarded one covers nothing)
     try {
       const plan = await adapter.fetchRemote(events);
       // A save started (and maybe even finished) while fetching: what was fetched may predate it. Fetch again.
       if (saving() || this.model.dataSaves !== seq) { this.remoteQueue.unshift(...events); return; }
       const { reconcile, summary } = adapter.commitRemote(plan);
+      for (const e of events) { const k = keyOf(e); if (k && !((fullAt.get(k) ?? -Infinity) > startedAt)) fullAt.set(k, startedAt); }
       const before = this.remoteSnapshot(summary);
       if (this.model.applyRemote(reconcile)) this.renderRemote(summary, before, events);
       const boardId = this.model.board?.id, reloaded = boardId && [...summary.boards].some((id) => String(id) === String(this.model.serverId?.(boardId) ?? boardId));
@@ -657,7 +680,7 @@ class AppController {
   // Inside OneJarc's frame a screen that offers "Sign in with Microsoft" also gets that sign-in ready (EntraAuth.prepareFrameSignIn),
   // so the click can open the pop-up at once; options.prepare === false skips it (an automatic sign-in is starting).
   showEntraGate(state, options = {}) {
-    this.entraGate = state; this.command?.reset(); this.fabric?.forget(); this.employees?.forget(); this.clearModuleReturn?.(); this.navOpen = false; this.applyNav(); this.view.renderEntraGate(state, this.model, options);
+    this.entraGate = state; this.command?.reset(); this.fabric?.forget(); this.employees?.forget(); if (typeof FilterValuePicker === "function") FilterValuePicker.forget(); this.clearModuleReturn?.(); this.navOpen = false; this.applyNav(); this.view.renderEntraGate(state, this.model, options);
     if (options.prepare !== false && ["signed-out", "expired", "error"].includes(state)) this.entra?.prepareFrameSignIn?.();
   }
   // Inside OneJarc's frame signIn resolves with an outcome instead of leaving the page (EntraAuth.signInInFrame): Microsoft needs
@@ -830,6 +853,7 @@ class AppController {
     if(action==="view-filter-clear"){this.readFilterDraft();this.filterDraft={op:this.filterDraft?.op==="or"?"or":"and",rules:[]};this.view.showViewFilter(this.model,this.filterDraft);return;}
     // Apply (and then save, or switch to the quick filters): the same checks as the Apply button.
     if(action==="view-filter-save"||action==="view-filter-quick"){
+      if(!this.checkFilterRows())return; // a value that can't be applied: the row says why, the panel stays open
       this.readFilterDraft();const done=this.finishFilterDraft();
       if(done.error){this.view.showViewFilter(this.model,this.filterDraft,{error:done.error});return;}
       this.model.setViewFilter(done.filter);this.view.closeOverlay();this.update();
@@ -841,7 +865,9 @@ class AppController {
     if(["view-filter-add","view-filter-remove","view-filter-add-group","view-filter-remove-group"].includes(action)){
       this.readFilterDraft();
       const path=(target.dataset.path||"r").split(".").slice(1).map(Number),at=(p)=>p.reduce((n,i)=>n?.groups?.[i],this.filterDraft),node=at(path);
-      const first=this.model.board.columns.find((c)=>c.type!=="group"&&c.type!=="mirror"),fresh=()=>({key:first?.key,cmp:first&&first.type!=="text"?this.view.constructor.filterCmpsFor(first.type)[0]:"in",values:[""]});
+      // A new condition starts with nothing chosen: a list condition ("is", "includes") shows an empty Value list (Apply leaves an
+      // untouched one out, as it does an empty text), never a preselected "(empty)".
+      const first=this.model.board.columns.find((c)=>c.type!=="group"&&c.type!=="mirror"),fresh=()=>{const cmp=first&&first.type!=="text"?this.view.constructor.filterCmpsFor(first.type)[0]:"in";return {key:first?.key,cmp,values:this.view.constructor.filterValueSource(first,cmp)?[]:[""]};};
       if(node&&action==="view-filter-add")(node.rules||=[]).push(fresh());
       if(node&&action==="view-filter-remove")node.rules.splice(Number(target.dataset.index),1);
       if(node&&action==="view-filter-add-group")(node.groups||=[]).push({op:"and",rules:[fresh()]});
@@ -1079,6 +1105,7 @@ class AppController {
   }
 
   onInput(event) {
+    if (event.target.matches?.('.view-filter-rule input[type="date"]')) this.syncDateRow(event.target);
     if (this.appearance?.onInput(event.target)) return;
     if (event.target.closest?.(".form-wizard")) { this.forms?.onInput?.(event.target); return; }
     if (event.target.dataset?.action === "comment-input") { this.comments?.onInput(event.target); return; }
@@ -1230,8 +1257,8 @@ class AppController {
     if(input&&document.activeElement===input&&!document.querySelector("#overlay-root")?.children.length){const at=input.selectionStart;this.update();const next=document.querySelector('[data-action="search"]');next?.focus();next?.setSelectionRange(at,at);return;}
     this.refreshWhenIdle();
   }
-  // The editor's conditions as a filter, read from the form (groups nested as drawn). A row whose column or comparison was
-  // just changed keeps what it can of its values; one with nothing typed yet keeps [""] so it stays on screen.
+  // The editor's conditions as a filter, read from the form (groups nested as drawn). Every row stays in the draft whatever its
+  // values; finishFilterDraft (Apply / Save) leaves out a list condition with nothing chosen, as it does an empty text.
   readFilterDraft(){
     const form=document.querySelector(".view-filter-form"); if(!form)return;
     const noValue=this.view.constructor.FILTER_NO_VALUE;
@@ -1240,15 +1267,59 @@ class AppController {
       if(noValue.has(cmp))return {key,cmp};
       if(cmp==="datePreset"){const preset=q("preset")?.value||"today";return {key,cmp,values:preset==="pastDays"||preset==="nextDays"?[preset,String(q("days")?.value||"7").trim()]:[preset]};}
       if(q("from")||q("to"))return {key,cmp,values:[String(q("from")?.value??"").trim(),String(q("to")?.value??"").trim()]};
-      const one=q("value"); if(one)return {key,cmp,values:[String(one.value).trim()]};
-      const box=q("values"),list=!box?[]:box.tagName==="SELECT"?[...box.selectedOptions].map((o)=>o.value):box.value.split("\n").map((v)=>v.trim()).filter(Boolean);
-      return {key,cmp,values:list.length?list:[""]};
+      // The value list (FilterValuePicker): text typed and not chosen is committed first (never dropped), then the chosen values
+      // exactly as stored (spaces kept), [] when none is chosen.
+      // Text that can't be committed (not a choice / person) stays in the draft as `pending`, drawn back into the box on a redraw;
+      // checkFilterRows stops Apply on it, and finishFilterDraft never sends it.
+      const json=q("values-json"); if(json){const p=row.querySelector(".fvp")?.fvp,typed=p?.commitTyped?.();let list=[];try{list=JSON.parse(json.value);}catch{list=[];}const values=Array.isArray(list)?list.filter((x)=>typeof x==="string"):[];return typed&&!typed.ok?{key,cmp,values,pending:p.text()}:{key,cmp,values};}
+      const one=q("value");
+      // An empty date box on "is" / "is not" is nothing chosen (left out on Apply), never "is (empty)" by accident.
+      if(one&&one.type==="date"&&!one.value&&["in","notIn"].includes(cmp))return {key,cmp,values:[]};
+      if(one)return {key,cmp,values:[String(one.value).trim()]};
+      return {key,cmp,values:[""]};
     };
     const nodeOf=(el)=>{
       const groups=[...el.querySelector(":scope > .view-filter-groups").children].filter((g)=>g.classList.contains("view-filter-node")).map(nodeOf);
       return {op:el.querySelector(":scope > .field [name='op'], :scope > .view-filter-group-head [name='op']")?.value==="or"?"or":"and",rules:[...el.querySelector(":scope > .view-filter-rules").querySelectorAll(":scope > .view-filter-rule")].map(ruleOf),...(groups.length?{groups}:{})};
     };
     const root=form.querySelector(".view-filter-node"); if(root)this.filterDraft=nodeOf(root);
+  }
+  // Before Apply / Save: every value typed but not yet applied must be one the condition can use. Typed list text is committed
+  // (exact text, or the one choice / person it names); a person, label, number or date that can't be used marks its row with
+  // the reason, focuses it and stops Apply (the panel stays open with what was typed). → true when everything can be applied.
+  checkFilterRows(){
+    const form=document.querySelector(".view-filter-form"); if(!form)return true;
+    let first=null;
+    for(const row of form.querySelectorAll(".view-filter-rule")){const at=this.checkFilterRow(row,{commit:true});if(at&&!first)first=at;}
+    // The first refused value gets the focus WITHOUT opening its suggestion list, so the row's reason stays in view.
+    if(first){const p=first.closest?.(".fvp")?.fvp;if(p)p.focusQuietly();else first.focus();return false;}
+    return true;
+  }
+  // A date box's row, one message at a time: empty → the removal hint only ("is" / "is not"); typed but incomplete or not a
+  // date (the browser then reports "" with badInput) → the date error only; a valid date → neither.
+  syncDateRow(input){
+    const row=input.closest?.(".view-filter-rule");if(!row)return;
+    const bad=Boolean(input.validity?.badInput),hint=input.parentElement?.querySelector(".date-removal");
+    if(hint)hint.hidden=Boolean(input.value)||bad;
+    this.checkFilterRow(row);
+  }
+  // One row's check (Apply, and again as a marked number / date is corrected, so a fixed value loses its message at once).
+  // → the element to focus when something can't be used, else null.
+  checkFilterRow(row,{commit=false}={}){
+    let bad="",at=null;
+    const p=row.querySelector(".fvp")?.fvp;
+    if(p&&commit){const r=p.commitTyped();p.showError(r.ok?"":r.error);if(!r.ok){bad=r.error;at=p.input;}}
+    for(const input of row.querySelectorAll('input[type="number"],input[type="date"]')){
+      const wrong=input.validity?.badInput||(input.type==="number"&&input.value!==""&&!Number.isFinite(Number(input.value)));
+      input.toggleAttribute("aria-invalid",Boolean(wrong));
+      if(wrong&&input.type==="date"){const h=input.parentElement?.querySelector(".date-removal");if(h)h.hidden=true;} // the error, not also the hint
+      if(wrong&&!bad){bad=input.type==="number"?"Enter a number here (digits, an optional decimal point and minus sign).":"Enter a complete date here, or clear it.";at=input;}
+      if(wrong&&!input.dataset.recheck){input.dataset.recheck="1";const again=()=>this.checkFilterRow(row);input.addEventListener("input",again);input.addEventListener("change",again);}
+    }
+    let note=row.querySelector(":scope > .view-filter-row-error");
+    if(!p){if(bad&&!note){note=document.createElement("p");note.className="view-filter-row-error field-error";note.setAttribute("role","alert");row.append(note);}if(note){note.textContent=bad;note.hidden=!bad;}}
+    row.classList.toggle("is-invalid",Boolean(bad)||Boolean(p?.root.classList.contains("is-invalid")));
+    return at;
   }
   // The draft cleaned for saving: rules without a value dropped (as before), empty groups dropped. Returns { filter } or
   // { error } with the first problem a person can fix (the server checks the same and refuses anything else).
@@ -1257,8 +1328,9 @@ class AppController {
     const check=(r)=>{
       const v=r.values||[];
       if(noValue.has(r.cmp))return {key:r.key,cmp:r.cmp};
-      // "is" / "is not" / "includes" with nothing chosen keep [""] = "(empty)", as the editor always did.
-      if(["in","notIn","anyToken","noToken"].includes(r.cmp))return v.length?r:null;
+      // "is" / "is not" / "includes": the values chosen (a saved [""] = "(empty)" stays); with nothing chosen (an untouched new
+      // condition, or every chip removed) the condition is left out.
+      if(["in","notIn","anyToken","noToken"].includes(r.cmp))return v.length?{key:r.key,cmp:r.cmp,values:v}:null;
       if(r.cmp==="datePreset"){if(v.length===2&&!(/^\d{1,4}$/.test(v[1])&&Number(v[1])>=1&&Number(v[1])<=3650))error||="Enter a number of days from 1 to 3650.";return r;}
       if(r.cmp==="between"||r.cmp==="dateRange"){
         if(v[0]===""&&v[1]==="")return null;
@@ -1287,8 +1359,10 @@ class AppController {
       const row=event.target.closest(".view-filter-rule"),path=(row.dataset.path||"r").split(".").slice(1).map(Number),index=Number(row.dataset.index);
       this.readFilterDraft();
       const node=path.reduce((n,i)=>n?.groups?.[i],this.filterDraft),r=node?.rules?.[index];
-      if(r&&event.target.name==="key"){const c=this.model.board.columns.find((x)=>x.key===r.key),cmps=this.view.constructor.filterCmpsFor(c?.type);node.rules[index]={key:r.key,cmp:cmps.includes(r.cmp)?r.cmp:cmps[0],values:[""]};}
-      if(r&&event.target.name==="cmp")node.rules[index]={key:r.key,cmp:r.cmp,values:r.cmp==="datePreset"?["today"]:[""]};
+      // A new column or comparison clears the draft's values (they may not fit it); nothing is applied or saved until Apply / Save.
+      const V=this.view.constructor,cleared=(c,cmp)=>cmp==="datePreset"?["today"]:V.filterValueSource(c,cmp)?[]:[""];
+      if(r&&event.target.name==="key"){const c=this.model.board.columns.find((x)=>x.key===r.key),cmps=V.filterCmpsFor(c?.type),cmp=cmps.includes(r.cmp)?r.cmp:cmps[0];node.rules[index]={key:r.key,cmp,values:cleared(c,cmp)};}
+      if(r&&event.target.name==="cmp")node.rules[index]={key:r.key,cmp:r.cmp,values:cleared(this.model.board.columns.find((x)=>x.key===r.key),r.cmp)};
       this.view.showViewFilter(this.model,this.filterDraft);
       document.querySelector(`.view-filter-rule[data-path="${row.dataset.path}"][data-index="${index}"] [name="${event.target.name}"]`)?.focus();
       return;
@@ -1360,6 +1434,7 @@ class AppController {
     if (action === "add-group-form") { if (this.model.addGroup(data.name)) { this.view.showGroupManager(this.model); this.view.toast("Group added"); } else this.view.showMessage("Group not added","Use a unique, non-empty group name."); }
     if (action === "connect-picker-form") { this.saveConnect(); return; }
     if (action === "view-filter-form") {
+      if (!this.checkFilterRows()) return; // a value that can't be applied: the row says why, the panel stays open
       this.readFilterDraft();
       const done=this.finishFilterDraft();
       if(done.error){this.view.showViewFilter(this.model,this.filterDraft,{error:done.error});return;}

@@ -19,6 +19,7 @@ const ADMIN_IDENTITY = Object.freeze({ tenantId: "7c1e2d3a-4b5f-4a68-9c77-0a1b2c
 const ENTRA_ENV = { DATA_STORE: "mongodb", MONGODB_URI: "mongodb://fake.invalid", MONGODB_DB_NAME: "jarc_database", AUTH_MODE: "entra", ENTRA_TENANT_ID: ADMIN_IDENTITY.tenantId, ENTRA_SPA_CLIENT_ID: "22222222-2222-2222-2222-222222222222", ENTRA_REDIRECT_URI: "https://jarc.example.invalid/" };
 const COLUMNS = [{ key: "serial", label: "Item", type: "text", required: true }, { key: "docs", label: "Documents", type: "files" }, { key: "notes", label: "Notes", type: "text" }];
 const PNG = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.from("png-body-".repeat(50))]);
+const NOT_SAVED = "Access was NOT changed: nothing was saved. Try again; if it keeps failing, follow the access-escalation procedure."; // live-auth D3 (src/auth/access-change.js)
 const ok = (res, label) => assert.ok(res.status < 400, `${label}: expected success, got ${res.status} ${res.text?.slice(0, 200)}`);
 
 describe("ACCOUNT_MANAGEMENT configuration", () => {
@@ -328,6 +329,49 @@ describe("Account Management (ACCOUNT_MANAGEMENT=enforced, with ACCESS_POLICY=de
     assert.equal((await as(P.root, "DELETE", `/accounts/${root.id}/workspaces/${ws2.id}`)).status, 400, "last workspace admin");
     ok(await as(P.root, "PUT", `/accounts/${viewer.id}/workspaces/${ws1.id}`, { role: "VIEWER" }), "re-assign");
     assert.ok(adminAccount.workspaces.length >= 1);
+  });
+
+  test("live-auth (plan 56 §13): workspace removal / assignment and its audit entry (+ account epoch) are ONE transaction: a failed epoch write leaves no committed change behind a 500", async () => {
+    const viewer = await account(P.viewer);
+    const members = () => app.db.collection("workspaceMembers").find({ workspaceId: new ObjectId(ws1.id), userId: new ObjectId(viewer.id), status: "active" }).toArray();
+    assert.equal((await members()).length, 1, "assigned (previous test)");
+    const audits = async () => (await app.db.collection("accountAudit").find({ targetUserId: new ObjectId(viewer.id) }).toArray()).length;
+    const before = await audits();
+    // skip: the removal itself bumps liveAccessEpoch first (its own entry); the ACCOUNT epoch write after it is the one that fails.
+    const failCounter = (skip = 0) => app.fake.failNext({ collection: "counters", op: "updateOne", skip, error: Object.assign(new Error("simulated counter write failure"), { name: "MongoServerError" }) });
+    failCounter(1);
+    { const r = await as(P.root, "DELETE", `/accounts/${viewer.id}/workspaces/${ws1.id}`); assert.deepEqual([r.status, r.body.error], [503, { code: "ACCESS_CHANGE_NOT_SAVED", message: NOT_SAVED }], "D3: says access was NOT changed"); }
+    assert.equal((await members()).length, 1, "removal rolled back with the failed epoch write (no committed change behind the 500)");
+    assert.equal(await audits(), before, "no audit entry either");
+    ok(await as(P.root, "DELETE", `/accounts/${viewer.id}/workspaces/${ws1.id}`), "succeeds once the counter is writable");
+    assert.equal((await members()).length, 0);
+    assert.equal(await audits(), before + 1);
+    failCounter();
+    { const r = await as(P.root, "PUT", `/accounts/${viewer.id}/workspaces/${ws1.id}`, { role: "VIEWER" }); assert.deepEqual([r.status, r.body.error.code], [503, "ACCESS_CHANGE_NOT_SAVED"]); }
+    assert.equal((await members()).length, 0, "assignment rolled back too");
+    assert.equal(await audits(), before + 1);
+    ok(await as(P.root, "PUT", `/accounts/${viewer.id}/workspaces/${ws1.id}`, { role: "VIEWER" }), "re-assign");
+    assert.equal(await audits(), before + 2);
+    assert.ok(app.logger.errors.some((l) => /\[access\] workspace access removal: ACCESS_CHANGE_NOT_SAVED \(MongoServerError\)/.test(l)), "logged neutrally");
+  });
+
+  test("D3: BLOCK with the epoch write failing → 503 ACCESS_CHANGE_NOT_SAVED; account, sessions and audit unchanged; the person still works", async () => {
+    const target = await account(P.editor);
+    const uid = new ObjectId(target.id);
+    const u0 = await app.db.collection("users").findOne({ _id: uid });
+    const sessions0 = (await app.db.collection("sessions").find({ userId: uid }).toArray()).length;
+    const audits0 = (await app.db.collection("accountAudit").find({ targetUserId: uid }).toArray()).length;
+    assert.ok(sessions0 >= 1, "the person has a session");
+    app.fake.failNext({ collection: "counters", op: "updateOne", error: Object.assign(new Error("simulated counter write failure"), { name: "MongoServerError" }) });
+    const r = await as(P.root, "POST", `/accounts/${target.id}/block`, { expectedVersion: target.version, confirm: "BLOCK" });
+    assert.deepEqual([r.status, r.body.error], [503, { code: "ACCESS_CHANGE_NOT_SAVED", message: NOT_SAVED }]);
+    const u = await app.db.collection("users").findOne({ _id: uid });
+    assert.deepEqual([u.account.status, u.account.role, u.account.version], [u0.account.status, u0.account.role, u0.account.version], "account unchanged");
+    assert.equal((await app.db.collection("sessions").find({ userId: uid }).toArray()).length, sessions0, "no session removed");
+    assert.equal((await app.db.collection("accountAudit").find({ targetUserId: uid }).toArray()).length, audits0, "no audit entry");
+    ok(await as(P.editor, "GET", "/me"), "the person's access is intact");
+    assert.ok(app.logger.errors.some((l) => /\[access\] account change: ACCESS_CHANGE_NOT_SAVED \(MongoServerError\)/.test(l)));
+    assert.ok(!app.logger.errors.some((l) => /\[access\]/.test(l) && (l.includes(target.id) || /simulated/.test(l))), "no ID or driver text in the log line");
   });
 
   test("audit trail: every change with administrator, time and previous/new values — and no tokens", async () => {

@@ -15,6 +15,9 @@ const { createEntraVerifier } = require("../src/auth/entra-token");
 
 const ENV_FILE = path.resolve(__dirname, "..", "..", ".env.migration-test");
 function localUri() {
+  // As tests/api-idempotency-real-mongo.test.js: the local test instance's URI may come from the environment (a Git worktree has
+  // no .env.migration-test of its own). Still only the loopback test instance (checked below).
+  if (process.env.JARC_MIGRATION_TEST_MONGODB_URI) return process.env.JARC_MIGRATION_TEST_MONGODB_URI;
   if (!fs.existsSync(ENV_FILE)) return null;
   const match = /^\s*JARC_MIGRATION_TEST_MONGODB_URI\s*=\s*(\S+)/m.exec(fs.readFileSync(ENV_FILE, "utf8"));
   return match ? match[1] : null;

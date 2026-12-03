@@ -39,6 +39,8 @@ class EmployeeManage {
   static DIALOG_WARNINGS = ["LAST_WORKSPACE_ADMIN_OF", "TARGET_JARC_ADMIN", "ADMIN_STATUS_UNKNOWN", "TARGET_GUEST", "EMPLOYEE_ADMIN", "ENTRA_DISABLED_WITH_ACCESS"];
   static MAX_ITEMS = 500;
   // Server reason / rejection codes → words. Any other code is turned into words from its own letters (it is a code, never a value).
+  // live-auth D3 (same texts as server/src/auth/access-change.js).
+  static ACCESS_CHANGE = { ACCESS_CHANGE_NOT_SAVED: "Access was NOT changed: nothing was saved. Try again; if it keeps failing, follow the access-escalation procedure.", ACCESS_CHANGE_UNKNOWN: "It isn't known whether this access change was saved. Reload and check the current access before trying again; if it is still unclear, follow the access-escalation procedure." };
   static CODES = {
     SELF_LOCKOUT: "You can't suspend or revoke your own account.",
     WORKSPACE_ADMIN_REQUIRED: "You need a Workspace admin membership in this workspace, or the JARC administrator role, to change its members.",
@@ -342,6 +344,8 @@ class EmployeeManage {
     if (st === 413) return { ...base, kind: "generic", message: "The request was too large. Shorten the reason, then try again." };
     if (st === 404) return { ...base, kind: "record", message: read ? "Manage access isn't available for this person: they aren't in this list, or the feature was turned off." : `${code === "WORKSPACE_NOT_FOUND" || code === "NOT_MEMBER" ? EmployeeManage.CODES[code] : "This person or workspace isn't available any more, or Manage access was turned off."} Reloaded.` };
     if (st === 429) return { ...base, kind: "generic", message: "Too many requests in a short time. Wait a minute, then try again." };
+    // live-auth D3: the access change itself could not be saved (nothing changed, or unknown): say so, never "unavailable" alone.
+    if (code === "ACCESS_CHANGE_NOT_SAVED" || code === "ACCESS_CHANGE_UNKNOWN") return { ...base, kind: "notSaved", message: EmployeeManage.ACCESS_CHANGE[code] };
     if (st === 503 || code === "SERVICE_UNAVAILABLE" || code === "EMPLOYEES_UNAVAILABLE") return { ...base, kind: "unavailable", message: "JARC access administration is temporarily unavailable. Try again in a few minutes." };
     if (st === 400) return { ...base, kind: "generic", message: "The change wasn't accepted. Check the reason (3 to 500 characters, no line breaks) and the confirmation, then try again." };
     if (st === 409) {

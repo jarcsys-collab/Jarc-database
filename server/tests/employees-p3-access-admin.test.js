@@ -38,7 +38,7 @@ async function boot({ issuer, P, accessAdmin = true, writeLimiter = () => true }
   const config = Object.defineProperty({ enabled: true, collection: COLLECTION, dbName: DB_NAME, tenantId: issuer.config.tenantId, viewerObjectIds: [P.viewer.oid], adminObjectIds: [P.owner.oid, P.admin2.oid], accessAdmin }, "uri", { value: "mongodb://directory.invalid", enumerable: false });
   const employees = createEmployees({ config, createClient: () => new EmployeeFakeClient({ docs }), idKey: TEST_ID_KEY, logger });
   const started = await startApp({ dataLayer, logger, employees, auth: { mode: "entra", entra: issuer.config, verify: createEntraVerifier({ ...issuer.config, keySet: issuer.keySet }) }, accessPolicy: "development_shared", betaOpenEditing: true, apiTokens: { key: Buffer.alloc(32, 9), adminObjectIds: [] }, ...(writeLimiter ? { employeeWriteLimiter: writeLimiter } : {}) });
-  return { ...started, logger, db: connection.db, repos: dataLayer.repos, employees, close: async () => { await started.close(); await employees.close(); } };
+  return { ...started, fake, logger, db: connection.db, repos: dataLayer.repos, employees, close: async () => { await started.close(); await employees.close(); } };
 }
 
 describe("P3 Access Administration (real app)", () => {
@@ -79,6 +79,24 @@ describe("P3 Access Administration (real app)", () => {
     await app.repos.memberships.add({ workspaceId: W["Beta WS"], userId: (await userOf("admin2"))._id, role: "WORKSPACE_ADMIN", now });
   });
   after(async () => { await app?.close(); await off?.close(); });
+
+  // live-auth D3 (plan 56 §14): a suspend whose transaction fails (the live-update epoch write here) answers 503
+  // ACCESS_CHANGE_NOT_SAVED with a message that says access was NOT changed; nothing persists and no session is removed.
+  test("D3: SUSPEND with the epoch write failing → 503 ACCESS_CHANGE_NOT_SAVED; status, sessions and audit unchanged", async () => {
+    const user0 = await userOf("gina");
+    const sessions0 = (await app.db.collection("sessions").find({ userId: user0._id }).toArray()).length;
+    const audits0 = (await audits()).length;
+    assert.ok(sessions0 >= 1, "gina has a session");
+    app.fake.failNext({ collection: "counters", op: "updateOne", error: Object.assign(new Error("simulated counter write failure"), { name: "MongoServerError" }) });
+    const res = await act("gina", "suspend", { reason: "Synthetic D3 reason" });
+    assert.deepEqual([res.status, res.body.error], [503, { code: "ACCESS_CHANGE_NOT_SAVED", message: "Access was NOT changed: nothing was saved. Try again; if it keeps failing, follow the access-escalation procedure." }]);
+    const user = await userOf("gina");
+    assert.deepEqual([user.status, user.account?.status ?? null], [user0.status, user0.account?.status ?? null], "status unchanged");
+    assert.equal((await app.db.collection("sessions").find({ userId: user0._id }).toArray()).length, sessions0, "no session removed");
+    assert.equal((await audits()).length, audits0, "no audit entry");
+    assert.equal((await as("gina", "GET", "/api/v1/me")).status, 200, "gina's access is intact");
+    assert.ok(app.logger.lines.some((l) => /\[access\] employee access change: ACCESS_CHANGE_NOT_SAVED \(MongoServerError\)/.test(l)), "logged neutrally");
+  });
 
   describe("who may use it", () => {
     const paths = () => [
@@ -489,7 +507,9 @@ describe("P3 Access Administration (real app)", () => {
       const log = app.logger.lines.join("\n").toLowerCase();
       for (const f of forbidden) assert.ok(!log.includes(f));
       assert.ok(!/(^|[^0-9a-f])[0-9a-f]{24}([^0-9a-f]|$)/.test(log));
-      assert.ok(!app.logger.lines.some((l) => l.startsWith("error")), app.logger.lines.filter((l) => l.startsWith("error")).join("\n"));
+      // The one deliberate error line: the D3 test's refused suspend (class and code only, checked above like every line).
+      const unexpected = app.logger.lines.filter((l) => l.startsWith("error") && !/^error \[access\] employee access change: ACCESS_CHANGE_NOT_SAVED \(MongoServerError\)$/.test(l));
+      assert.ok(!unexpected.length, unexpected.join("\n"));
     });
   });
 });

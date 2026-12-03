@@ -104,7 +104,7 @@ describe("Developer → Administration (real app, headless browser)", { skip: BR
   // What the Developer window offers.
   const devNav = () => json(`(() => { const n = document.querySelector(".developer-window .settings-nav"); return { tabs: [...n.querySelectorAll('[data-action="apitok-tab"]')].map((x) => x.dataset.tab), admin: [...n.querySelectorAll('[data-action="apitok-admin"]')].map((x) => x.dataset.target), sep: !!n.querySelector(".apitok-nav-sep"), caption: !!n.querySelector(".apitok-nav-caption"), title: document.querySelector("#apitok-title")?.textContent || "", current: n.querySelector('[aria-current="page"]')?.dataset.tab || "" }; })()`);
   const sidebarHasAdmin = () => b.evaluate(`!!document.querySelector('#sidebar [data-screen="system-health"], #sidebar [data-screen="employees"]')`);
-  const ALL_API = ["overview", "tokens", "explorer", "directory", "docs", "activity"], EMPLOYEE_API = ["overview", "directory", "docs"];
+  const ALL_API = ["overview", "tokens", "explorer", "directory", "docs", "activity"], EMPLOYEE_API = ["overview", "tokens", "directory", "docs", "activity"]; // self-service: own keys + own key activity
 
   before(async () => {
     issuer = await createTokenIssuer();
@@ -150,7 +150,8 @@ describe("Developer → Administration (real app, headless browser)", { skip: BR
     await developer();
     await click('.developer-window [data-action="apitok-admin"][data-target="employees"]');
     assert.ok(await wait(`!document.querySelector(".developer-window") && document.querySelector(".app-shell")?.getAttribute("data-module") === "employees" && location.pathname === "/admin/employees/active"`), "the module, not the modal");
-    assert.equal(await b.evaluate(`document.querySelector(".module-exit")?.getAttribute("title")`), `Back to ${board.name}`);
+    assert.equal(await b.evaluate(`document.querySelector(".module-exit .module-exit-label")?.textContent`), `Back to ${board.name}`);
+    assert.equal(await b.evaluate(`document.querySelector(".module-exit").getAttribute("title")`), null, "no hover title on Back");
     assert.ok(await wait(`document.activeElement?.id === "employees-title"`), "focus on the directory heading");
     await shot("dev-after-4-people-module");
     await click(".module-exit");

@@ -47,12 +47,14 @@ const COLLECTIONS = Object.freeze({
   accountAudit: "accountAudit",
   // API tokens for other systems (see repositories/mongo/api-token-repository.js). Digests only, never tokens.
   apiTokens: "apiTokens",
-  apiTokenAudit: "apiTokenAudit"
+  apiTokenAudit: "apiTokenAudit",
+  // Idempotency-Key reservations for external API record creates (see services/api-idempotency-service.js). Kept 24 hours.
+  apiIdempotencyKeys: "apiIdempotencyKeys"
 });
 
 // Collections that belong to one optional feature: left out while it's switched off, so a deployment with the feature off adds
 // nothing to the database. Switching it on (which restarts the server) creates them.
-const FEATURE_COLLECTIONS = Object.freeze({ nativeForms: Object.freeze([COLLECTIONS.forms, COLLECTIONS.formSubmissions]), spreadsheetImports: Object.freeze([COLLECTIONS.importJobs, COLLECTIONS.importBatches]), apiTokens: Object.freeze([COLLECTIONS.apiTokens, COLLECTIONS.apiTokenAudit]) });
+const FEATURE_COLLECTIONS = Object.freeze({ nativeForms: Object.freeze([COLLECTIONS.forms, COLLECTIONS.formSubmissions]), spreadsheetImports: Object.freeze([COLLECTIONS.importJobs, COLLECTIONS.importBatches]), apiTokens: Object.freeze([COLLECTIONS.apiTokens, COLLECTIONS.apiTokenAudit, COLLECTIONS.apiIdempotencyKeys]) });
 // Indexes one optional feature adds to a collection that always exists. Also left out while the feature is off.
 const FEATURE_INDEXES = Object.freeze({ apiTokens: Object.freeze({ records: Object.freeze([{ name: "board_id", key: { boardId: 1, _id: 1 } }]) }) });
 
@@ -186,6 +188,12 @@ const INDEXES = Object.freeze({
     { name: "token_time", key: { tokenId: 1, at: -1 } },
     // Failed and refused use expires; entries about creating, rotating and revoking have no expiresAt and stay.
     { name: "expires", key: { expiresAt: 1 }, expireAfterSeconds: 0 }
+  ],
+  apiIdempotencyKeys: [
+    // One reservation per key and API token: the guard that turns a retried create into a replay.
+    { name: "token_key_unique", key: { tokenId: 1, key: 1 }, unique: true },
+    // Reservations go 24 hours after they were made (expiresAt = createdAt + 24 h).
+    { name: "expires_ttl", key: { expiresAt: 1 }, expireAfterSeconds: 0 }
   ],
   "attachmentFiles.chunks": [
     { name: "files_id_1_n_1", key: { files_id: 1, n: 1 }, unique: true }

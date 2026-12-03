@@ -12,6 +12,7 @@ const { requireBody, allowOnly, parseId, text, fail } = require("../validation/c
 const { ROLES } = require("../repositories/mongo/membership-repository");
 const { ACCOUNT_MODES, usableWorkspaceAdmin } = require("../auth/accounts");
 const { activityEntry, appendActivity } = require("./shared");
+const { accessTransaction } = require("../auth/access-change");
 
 const memberNotFound = () => new ApiError(404, "NOT_FOUND", "This member doesn't exist in the workspace.");
 const lastAdmin = () => new ApiError(400, "VALIDATION_ERROR", "A workspace needs at least one admin. Make someone else an admin first.");
@@ -90,7 +91,7 @@ class MembershipService {
     const mode = ACCOUNT_MODES.includes(accountMode) ? accountMode : this.accountMode;
     const id = memberId instanceof ObjectId ? memberId : parseId(memberId, "memberId");
     const now = new Date();
-    const run = outer ? (fn) => fn(outer) : (fn) => this.connection.withTransaction(fn);
+    const run = outer ? (fn) => fn(outer) : (fn) => accessTransaction(this.connection, this.logger, "membership change", fn); // outermost only (live-auth D3)
     const result = await run(async (session) => {
       const member = await this.repos.memberships.findById(id, { session });
       if (!member || !member.workspaceId.equals(workspaceId)) throw memberNotFound();

@@ -213,7 +213,7 @@ class QuickFilters {
     }).join("");
     const label = this.esc(column.label || column.key);
     return `<section class="quick-col" data-key="${this.attr(column.key)}" aria-label="${this.attr(column.label || column.key)}">
-      <header class="quick-col-head"><strong>${label}</strong>${chosen.length && editable ? `<button type="button" class="icon-button quick-col-clear" data-action="qf-clear" data-key="${this.attr(column.key)}" aria-label="Clear ${this.attr(column.label || column.key)}" title="Clear">${icon("close")}</button>` : ""}</header>
+      <header class="quick-col-head"><strong>${label}</strong>${chosen.length && editable ? `<button type="button" class="icon-button quick-col-clear" data-action="qf-clear" data-key="${this.attr(column.key)}" aria-label="Clear ${this.attr(column.label || column.key)}">${icon("close")}</button>` : ""}</header>
       ${searchable ? `<input type="search" class="quick-search" data-action="qf-search" data-key="${this.attr(column.key)}" value="${this.attr(this.searches[column.key] || "")}" placeholder="Search ${this.attr(column.label || column.key)}" aria-label="Search ${this.attr(column.label || column.key)} values" maxlength="100">` : ""}
       <div class="quick-values" role="group" aria-label="${this.attr(column.label || column.key)} values">${items || '<p class="menu-note">No values.</p>'}</div>
       ${facet?.failed ? `<p class="menu-note quick-failed" role="note">Couldn't load · <button type="button" class="link-button" data-action="qf-retry-col" data-key="${this.attr(column.key)}">Try again</button></p>` : ""}
@@ -280,7 +280,7 @@ class QuickFilters {
     const cols = this.columns();
     // Focus starts on the chosen Show option (enhanceOverlay focuses [autofocus]); read-only, on the first column's first value.
     return `${this.headHtml()}<div class="quick-section-head"><strong>All columns</strong><button type="button" class="link-button" data-action="qf-columns" aria-expanded="${this.columnsOpen}">${icon("columns")} Choose columns</button></div>${this.chooserHtml()}
-      <div class="quick-cols-wrap"><button type="button" class="quick-step" data-action="qf-step" data-dir="-1" aria-label="Scroll columns left" title="Scroll left">‹</button><div class="quick-cols">${cols.map((c, i) => this.columnHtml(c, editable, i === 0)).join("") || '<p class="menu-note">No columns to filter here.</p>'}</div><button type="button" class="quick-step" data-action="qf-step" data-dir="1" aria-label="Scroll columns right" title="Scroll right">›</button></div>
+      <div class="quick-cols-wrap"><button type="button" class="quick-step" data-action="qf-step" data-dir="-1" aria-label="Scroll columns left">‹</button><div class="quick-cols">${cols.map((c, i) => this.columnHtml(c, editable, i === 0)).join("") || '<p class="menu-note">No columns to filter here.</p>'}</div><button type="button" class="quick-step" data-action="qf-step" data-dir="1" aria-label="Scroll columns right">›</button></div>
       <div class="quick-filter-foot"><button type="button" class="link-button quick-switch" data-action="view-filter">Switch to advanced filters</button></div>`;
   }
   open() {

@@ -183,15 +183,20 @@ class RecordService {
 
   // If the board is deleted while the record is being written, the record is removed again (the board delete also
   // sweeps after committing), so a record never outlives its board.
-  async create(boardId, raw, actor, people) { return writeMetrics.timed("write.record", "create", () => this.createOne(boardId, raw, actor, people)); }
-  async createOne(boardId, raw, actor, people) {
+  // id: an optional pre-assigned ObjectId (only the external API passes it: services/api-idempotency-service.js reserves it
+  // with the Idempotency-Key, so MongoDB's _id uniqueness refuses a second record for the same key). Omitted → a new one.
+  async create(boardId, raw, actor, people, options = {}) {
+    return writeMetrics.timed("write.record", "create", () => this.createOne(boardId, raw, actor, people, options));
+  }
+  async createOne(boardId, raw, actor, people, { id } = {}) {
+    if (id !== undefined && !(id instanceof ObjectId)) throw new TypeError("A pre-assigned record id must be an ObjectId.");
     const board = await this.board(boardId);
     const guard = guardedCreate(board, raw);
     const input = validate.recordCreate(guard.raw, board, { skipDefaults: guard.skipDefaults });
     await this.checkPeople(board, [input.values], people);
     const now = new Date();
     const doc = {
-      _id: new ObjectId(), workspaceId: board.workspaceId, boardId, values: input.values, groupId: input.groupId,
+      _id: id ?? new ObjectId(), workspaceId: board.workspaceId, boardId, values: input.values, groupId: input.groupId,
       position: input.position ?? await this.repos.records.firstPosition(boardId), archived: input.archived, pinned: input.pinned,
       createdBy: actor.userId, updatedBy: actor.userId, createdAt: now, updatedAt: now, version: 1
     };

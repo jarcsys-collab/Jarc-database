@@ -161,7 +161,7 @@ describe("Who may issue a token", () => {
       assert.equal((await call(res.body.secret, `/boards/${other.one.board.id}/records`)).status, 404, `${who}: not another workspace`);
     }
     assert.equal((await issue(people.adminOutsider, { ws: f.ws, boards: [f.one] })).status, 404, "an administrator without access can't tell the workspace exists");
-    assert.equal(code(await issue(people.outsider, { ws: f.ws, boards: [f.one] })), "API_ADMIN_REQUIRED", "not an API administrator: refused before anything is looked up");
+    assert.equal(code(await issue(people.outsider, { ws: f.ws, boards: [f.one] })), "API_KEY_CREATION_NOT_PERMITTED", "not allowed to create keys: refused before anything is looked up");
     // A member can't name a board from a workspace they aren't in.
     assert.equal((await issue(people.viewer, { ws: f.ws, boards: [other.one] })).status, 400);
   });
@@ -190,7 +190,7 @@ describe("Who may issue a token", () => {
     assert.ok((await names(people.member)).includes("Options"));
     assert.ok((await names(people.viewer)).includes("Options"));
     assert.ok(!(await names(people.adminOutsider)).includes("Options"));
-    assert.equal(code(await as(people.outsider, "GET", "/api/v1/me/api-tokens/options")), "API_ADMIN_REQUIRED");
+    assert.equal(code(await as(people.outsider, "GET", "/api/v1/me/api-tokens/options")), "API_KEY_CREATION_NOT_PERMITTED");
     const listed = (await as(people.admin, "GET", "/api/v1/me/api-tokens/options")).body.workspaces.find((w) => w.id === f.ws.id);
     assert.deepEqual(listed.boards.map((b) => b.name), ["Alpha", "Beta"]);
   });
@@ -295,10 +295,13 @@ describe("Who may issue a token", () => {
     assert.equal((await as(people.member, "POST", `/api/v1/me/api-tokens/${token.id}/rotate`, {})).status, 404);
     const seen = (await as(people.member, "GET", "/api/v1/me/api-tokens")).body.items.find((t) => t.id === token.id);
     assert.deepEqual([seen.mine, seen.canRotate, seen.owner.name], [false, false, "Wanda Admin"]);
-    // Someone who isn't an API administrator can't list, revoke or rotate anything, however they ask.
+    // Someone who isn't an API administrator sees only their own keys and can't revoke or rotate anyone else's, however they ask
+    // (self-service ownership, 03-OFFBOARDING-DESIGN.md §9).
     for (const [method, url] of [["GET", "/me/api-tokens"], ["GET", "/me/api-tokens/options"], ["GET", "/me/api-tokens/activity"], ["POST", `/me/api-tokens/${token.id}/revoke`], ["POST", `/me/api-tokens/${token.id}/rotate`], ["POST", "/me/api-tokens"]]) {
       const res = await as(people.outsider, method, `/api/v1${url}`, method === "POST" ? {} : undefined);
-      assert.deepEqual([res.status, code(res)], [403, "API_ADMIN_REQUIRED"], `${method} ${url}`);
+      const expected = method === "GET" && !url.endsWith("/options") ? [200, undefined] : url.endsWith("/revoke") ? [404, "NOT_FOUND"] : [403, "API_KEY_CREATION_NOT_PERMITTED"];
+      assert.deepEqual([res.status, code(res)], expected, `${method} ${url}`);
+      if (method === "GET" && url === "/me/api-tokens") assert.equal(res.body.items.find((t) => t.id === token.id), undefined, "not their key: not listed");
     }
     assert.equal((await app.db.collection(COLLECTIONS.apiTokens).findOne({ _id: new ObjectId(token.id) })).revokedAt, null);
     assert.equal((await call(secret, "/workspaces")).status, 200, "still valid after all of that");
@@ -337,13 +340,22 @@ describe("Using a token", () => {
     assert.ok(!app.logger.errors.join(" ").includes(secret));
   });
 
-  test("only GET and HEAD exist: nothing can write", async () => {
+  test("only GET and HEAD exist, besides the three write routes (switched off here): nothing can write", async () => {
     const f = await workspace("Read only");
     const { secret } = (await issue(people.admin, { ws: f.ws, boards: [f.one] })).body;
     const before = await app.db.collection(COLLECTIONS.records).find({ boardId: new ObjectId(f.one.board.id) }).toArray();
-    for (const method of ["POST", "PUT", "PATCH", "DELETE", "OPTIONS"]) {
+    for (const method of ["POST", "PUT", "DELETE", "OPTIONS"]) {
       const res = await call(secret, `/records/${f.one.records[0].id}`, { method });
+      assert.deepEqual([res.status, code(res), res.headers.get("allow")], [405, "METHOD_NOT_ALLOWED", "GET, HEAD, PATCH"], method);
+    }
+    for (const method of ["PUT", "DELETE"]) {
+      const res = await call(secret, `/boards/${f.one.board.id}`, { method });
       assert.deepEqual([res.status, code(res), res.headers.get("allow")], [405, "METHOD_NOT_ALLOWED", "GET, HEAD"], method);
+    }
+    // The write routes exist, and answer 403 WRITE_DISABLED while JARC_FEATURE_API_WRITE is off (this app doesn't configure it).
+    for (const [method, url] of [["PATCH", `/records/${f.one.records[0].id}`], ["POST", `/boards/${f.one.board.id}/records`], ["POST", `/records/${f.one.records[0].id}/archive`]]) {
+      const res = await call(secret, url, { method });
+      assert.deepEqual([res.status, code(res)], [403, "WRITE_DISABLED"], `${method} ${url}`);
     }
     assert.equal((await fetch(`${app.url}/api/v1/external/me`, { method: "HEAD", headers: { Authorization: `Bearer ${secret}` } })).status, 200);
     assert.equal(await fetch(`${app.url}/api/v1/external/me`, { headers: { Authorization: `Bearer ${secret}`, Origin: "https://elsewhere.example" } }).then((r) => r.headers.get("access-control-allow-origin")), null, "no CORS: public web pages can't call it");
@@ -501,7 +513,7 @@ describe("Expiry, revocation and rotation", () => {
       // Not API administrators: an employee, and one with the JARC.Admin app role. Refused, and nothing changes.
       for (const person of [people.outsider, people.appRoleOnly]) {
         const res = await as(person, "POST", `/api/v1/me/api-tokens/${token.id}/revoke`, {});
-        assert.deepEqual([res.status, res.body.error.code], [403, "API_ADMIN_REQUIRED"], person.name);
+        assert.deepEqual([res.status, res.body.error.code], [404, "NOT_FOUND"], `${person.name}: another person's key, as if it didn't exist`);
       }
       assert.equal((await stored(token.id)).revokedAt, null);
       assert.equal((await call(secret, "/me")).status, 200);
@@ -555,7 +567,10 @@ describe("Expiry, revocation and rotation", () => {
     const { token, secret } = (await issue(people.admin, { ws: f.ws, boards: [f.one] })).body;
     for (const [method, url] of [["POST", `/me/api-tokens/${token.id}/revoke`], ["GET", "/me/api-tokens"], ["POST", "/me/api-tokens"], ["GET", `/me/api-explorer/boards/${f.one.board.id}`]]) {
       const res = await as(people.appRoleOnly, method, `/api/v1${url}`, method === "POST" ? {} : undefined);
-      assert.deepEqual([res.status, code(res)], [403, "API_ADMIN_REQUIRED"], `${method} ${url}`);
+      // Self-service (03-OFFBOARDING-DESIGN.md §9): their own list only; another's key 404; no creation; Explorer admins only.
+      const expected = url.includes("/api-explorer") ? [403, "API_ADMIN_REQUIRED"] : method === "GET" ? [200, undefined] : url.endsWith("/revoke") ? [404, "NOT_FOUND"] : [403, "API_KEY_CREATION_NOT_PERMITTED"];
+      assert.deepEqual([res.status, code(res)], expected, `${method} ${url}`);
+      if (method === "GET" && res.status === 200) assert.deepEqual([res.body.isKeyAdmin, res.body.items.some((t) => t.id === token.id)], [false, false], "JARC.Admin alone: no key administration");
     }
     assert.equal((await as(people.appRoleOnly, "GET", "/api/v1/features")).body.features.apiTokenAdmin, false);
     assert.equal((await as(people.admin, "GET", "/api/v1/features")).body.features.apiTokenAdmin, true);

@@ -81,7 +81,7 @@ describe("People directory module layout (real app, headless browser)", { skip: 
     return { layout: s?.getAttribute("data-layout") || "jarc", module: s?.getAttribute("data-module") || "", path: location.pathname,
       sidebarShown: Boolean(side && getComputedStyle(side).visibility !== "hidden" && r.right > 0 && r.width > 0),
       workspaceSwitch: !!document.querySelector(".workspace-switch"), boardTree: !!document.querySelector("#sidebar .nav-tree"),
-      context: ctx?.innerText.replace(/\\s+/g, " ").trim() || "", exit: document.querySelector(".module-exit")?.getAttribute("title") || "",
+      context: ctx?.innerText.replace(/\\s+/g, " ").trim() || "", exit: document.querySelector(".module-exit .module-exit-label")?.textContent || "",
       header: ["command-palette", "notifications", "profile-menu"].every((a) => !!document.querySelector('.topbar [data-action="' + a + '"]')),
       pageScrollY: document.documentElement.scrollHeight - document.documentElement.clientHeight, sideways: document.documentElement.scrollWidth - document.documentElement.clientWidth,
       board: document.querySelector(".board-title-input")?.value ?? null };

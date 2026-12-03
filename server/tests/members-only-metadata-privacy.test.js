@@ -332,9 +332,17 @@ describe("members-only workspace metadata privacy (Employee Management)", () => 
     } finally { repo.listForTarget = original; }
   });
 
+  // External API write access (03-OFFBOARDING-DESIGN.md §9) made "My keys" self-service: every signed-in employee gets 200 with
+  // their OWN keys only (before: 403 API_ADMIN_REQUIRED for non-administrators). Membership still grants no administration.
   test("workspace membership alone never grants API key management", async () => {
-    assert.equal((await as(listed, "emM", "GET", "/api/v1/me/api-tokens")).status, 403);
-    assert.equal((await as(listed, "emM", "GET", "/api/v1/me/api-tokens/activity")).status, 403);
+    const list = await as(listed, "emM", "GET", "/api/v1/me/api-tokens");
+    assert.equal(list.status, 200);
+    assert.equal(list.body.isKeyAdmin, false, "not an API administrator");
+    assert.ok(list.body.items.every((t) => t.mine), "only their own keys");
+    const activity = await as(listed, "emM", "GET", "/api/v1/me/api-tokens/activity");
+    assert.equal(activity.status, 200);
+    const me = (await as(listed, "emM", "GET", "/api/v1/me")).body.user.id;
+    assert.ok(activity.body.items.every((e) => !e.owner || e.owner.id === me), "only their own keys' activity");
   });
 
   test("M-4: access history pages are full until the real end, even behind 150 hidden entries", async () => {

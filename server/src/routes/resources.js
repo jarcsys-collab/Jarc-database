@@ -20,10 +20,9 @@ const { authzFor, recordsOut, activityOut, connectsOf, restrictedFor } = require
 const { searchLimiter } = require("./search");
 const { inFlightLimiter } = require("./in-flight");
 const { sendError } = require("../middleware/errors");
-
-// Boards synchronized from monday.com are read-only here: their records and schema change only through the sync.
-const readOnly = () => new ApiError(403, "READ_ONLY_BOARD", "This board is synchronized from monday.com and is read-only in JARC.");
-const writable = (board) => { if (board?.source?.readOnly) throw readOnly(); };
+// One record's create and update: the same path as the external API's write routes (services/record-writes.js).
+// readOnly / writable: boards synchronized from monday.com are read-only here (their records and schema change only through the sync).
+const { recordWrites, readOnly, writable, createWrites } = require("../services/record-writes");
 
 // features: { personalViews, connectBoards } (config JARC_FEATURE_PERSONAL_VIEWS / JARC_FEATURE_CONNECT_BOARDS). While a switch is off,
 // nothing new of that kind can be made; what already exists keeps working and stays private (see the deployment notes).
@@ -48,7 +47,7 @@ function resourceRoutes({ services, access, features = { personalViews: true, co
   // A deleted record, board or workspace takes its discussion with it (column changes never touch comments).
   const purgeComments = (filter) => services.comments?.repos.comments.purge(filter);
   // Members-only workspaces: never everyone (access.sharedIn), only the workspace's members.
-  const peopleRule = (req, workspaceId) => ({ everyone: access.sharedIn(workspaceId) || req.actor.kind === "development" });
+  const peopleRule = (req, workspaceId) => writes.peopleRule(req.actor, workspaceId);
   // Who is reading, for "@me" filter conditions: only the authenticated actor set by the session middleware (never anything
   // in the request). No valid user → null, and such conditions match no record.
   // A board as the signed-in person receives it: shared views plus their own personal views (stored apart; serialize.js).
@@ -56,13 +55,13 @@ function resourceRoutes({ services, access, features = { personalViews: true, co
   const boardOut = async (req, doc) => boardToApi(doc, { personal: personalRepo && req.actor?.userId ? await personalRepo.get(doc._id, req.actor.userId) : null });
   // Connect / Mirror columns: cross-board checks and lookups, always for the person asking (services/related-service.js).
   const related = new RelatedService({ repos: services?.records?.repos, access, relations }); // services is absent only in start-up checks that fail later
+  const writes = recordWrites({ services, access, related, features });
   // S0-B: one authorization context per request (auth/authz-context.js); records leave through recordsOut (restricted Connect
   // cells left out), activity through activityOut (restricted Connect changes redacted).
   const ctxOf = (req) => authzFor(req, access);
   const out = (req, board, docs) => recordsOut(ctxOf(req), board, docs);
   const withDropped = (body, dropped) => (Object.keys(dropped).length ? { ...body, droppedLinks: dropped } : body);
-  // The writes of a body for checkLinks: create paths carry no stored values; update paths the stored values of each record.
-  const createWrites = (body) => valuesIn(body).map((values) => ({ values, current: null }));
+  // The writes of a body for checkLinks: create paths carry no stored values (createWrites); update paths the stored values of each record.
   const bulkWrites = async (board, body) => {
     const items = isObject(body) && Array.isArray(body.items) ? body.items.filter((i) => isObject(i) && isObject(i.values)) : [];
     const touches = connectsOf(board).some((c) => items.some((i) => Object.prototype.hasOwnProperty.call(i.values, c.key)));
@@ -71,8 +70,6 @@ function resourceRoutes({ services, access, features = { personalViews: true, co
     const stored = new Map(docs.map((d) => [d._id.toHexString(), d.values || {}]));
     return items.map((i) => ({ values: i.values, current: stored.get(String(i.id)) || null }));
   };
-  // Every values object a write carries: one record (values), a batch create (records[].values), a bulk update (items[].values).
-  const valuesIn = (body) => (isObject(body) ? [body.values, ...(Array.isArray(body.records) ? body.records.map((r) => r?.values) : []), ...(Array.isArray(body.items) ? body.items.map((i) => i?.values) : [])].filter(isObject) : []);
   const columnsIn = (body) => (isObject(body) ? [...(Array.isArray(body.columns) ? body.columns : []), ...(isObject(body.column) ? [body.column] : []), ...(body.type === "connect" ? [body] : [])].filter(isObject) : []);
   // Members-only workspaces in activity (roles: access.visibleRoles of the caller). A board moved between a listed workspace and a
   // visible one is listed under the visible one; the other side's ID is left out of its changes for anyone who can't see that
@@ -207,11 +204,8 @@ function resourceRoutes({ services, access, features = { personalViews: true, co
     return oneAtATime(facetRunning, req, res, async () => send(res, 200, await services.records.facets(board._id, req.query, { ...reading(req), restricted, scope })));
   });
   router.post("/boards/:boardId/records", async (req, res) => {
-    const { board } = await access.board(req.actor, boardId(req), "MEMBER");
-    writable(board);
-    noQuery(req);
-    const { dropped } = await related.checkLinks(ctxOf(req), board, createWrites(req.body), { allowWrite: features.connectBoards, mode: "create" });
-    const [record] = await out(req, board, [await services.records.create(board._id, req.body, req.actor, peopleRule(req, board.workspaceId))]);
+    const { board, doc, dropped } = await writes.create({ actor: req.actor, ctx: () => ctxOf(req), boardId: boardId(req), body: req.body, afterWritable: () => noQuery(req) });
+    const [record] = await out(req, board, [doc]);
     send(res, 201, withDropped({ record }, dropped));
   });
   router.post("/boards/:boardId/records/batch", async (req, res) => {
@@ -315,12 +309,8 @@ function resourceRoutes({ services, access, features = { personalViews: true, co
     send(res, 200, { record: (await out(req, recordBoard, [record]))[0] });
   });
   router.patch("/records/:recordId", async (req, res) => {
-    const { record } = await access.record(req.actor, recordId(req), "MEMBER");
-    const recordBoard = await services.records.board(record.boardId);
-    writable(recordBoard);
-    const { dropped } = await related.checkLinks(ctxOf(req), recordBoard, valuesIn(req.body).map((values) => ({ values, current: record.values || {} })), { allowWrite: features.connectBoards, mode: "update" });
-    noQuery(req);
-    const [updated] = await out(req, recordBoard, [await services.records.update(record._id, req.body, req.actor, peopleRule(req, recordBoard.workspaceId))]);
+    const { board: recordBoard, doc, dropped } = await writes.update({ actor: req.actor, ctx: () => ctxOf(req), recordId: recordId(req), body: req.body, afterLinks: () => noQuery(req) });
+    const [updated] = await out(req, recordBoard, [doc]);
     send(res, 200, withDropped({ record: updated }, dropped));
   });
   // Connect / Mirror: for up to 200 records of this board (those on screen), the names of their linked records and their

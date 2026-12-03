@@ -136,7 +136,7 @@ function employeeRoutes({ employees, savedFilterRepo = null, jarcAccess = null, 
     if (res.headersSent) return next(error);
     if (error?.type === "entity.too.large") return sendError(res, 413, "PAYLOAD_TOO_LARGE", "The data is larger than the server accepts.");
     if (error?.type === "entity.parse.failed") return sendError(res, 400, "VALIDATION_ERROR", "The request body is not valid JSON.");
-    if (error?.status && error?.code && error.status < 600 && (error.status < 500 || error.code === "EMPLOYEES_UNAVAILABLE" || error.code === "HISTORY_TIMEOUT")) return sendError(res, error.status, error.code, error.message, error.details);
+    if (error?.status && error?.code && error.status < 600 && (error.status < 500 || error.code === "EMPLOYEES_UNAVAILABLE" || error.code === "HISTORY_TIMEOUT" || error.code === "ACCESS_CHANGE_NOT_SAVED" || error.code === "ACCESS_CHANGE_UNKNOWN")) return sendError(res, error.status, error.code, error.message, error.details);
     logger.error?.(`[employees]${req.requestId ? ` [req ${req.requestId}]` : ""} ${req.method} ${req.route?.path || "route"} failed: ${describe(error)}`);
     return sendError(res, 500, "INTERNAL_ERROR");
   });

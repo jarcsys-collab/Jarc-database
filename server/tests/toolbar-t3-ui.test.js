@@ -146,9 +146,9 @@ describe("T3 toolbar: multi-level sort, Hide, responsive, dark (real app, headle
           const ctl = [...tools.querySelectorAll('.tool-button, .search-field, .compact-primary, .split-toggle, [data-action=view-overflow]')].filter(shown);
           return { rows: new Set(ctl.map((e) => Math.round(e.getBoundingClientRect().top))).size, sideways: document.documentElement.scrollWidth > innerWidth,
             labels: { group: label('.board-tools .groupby-button'), hide: label('.board-tools .hide-button'), sort: label('.board-tools .sort-button') },
-            named: ['.groupby-button', '.hide-button', '.sort-button'].map((s) => { const el = tools.querySelector(s); return !!(el.getAttribute('title') && el.getAttribute('aria-label')); }) }; })()`);
+            named: ['.groupby-button', '.hide-button', '.sort-button'].map((s) => { const el = tools.querySelector(s); return !el.hasAttribute('title') && !!el.getAttribute('aria-label'); }) }; })()`);
         assert.equal(r.rows, 1, `${width} ${t}: one toolbar row`); assert.equal(r.sideways, false, `${width} ${t}: no sideways scroll`);
-        assert.deepEqual(r.named, [true, true, true], `${width}: tooltip and name on Group by, Hide, Sort`);
+        assert.deepEqual(r.named, [true, true, true], `${width}: Group by, Hide, Sort keep an accessible name and no hover bubble (owner's hover-label cleanup)`);
         if (!r.labels.hide) assert.equal(r.labels.group, false, `${width}: Hide collapses only after Group by`);
         if (!r.labels.sort) assert.equal(r.labels.hide, false, `${width}: Sort collapses only after Hide`);
         seen[width] = r.labels;

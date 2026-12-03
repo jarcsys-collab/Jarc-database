@@ -148,7 +148,24 @@ describe(`MO1 metadata privacy, variables unset: the same answers as ${PARITY_RE
 
   test("every read answers 2xx/4xx as before and is deep-equal (times masked)", () => {
     assert.deepEqual(Object.keys(snaps.new), Object.keys(snaps.old));
-    for (const key of Object.keys(snaps.old)) assert.deepEqual(snaps.new[key], snaps.old[key], key);
+    // External API write access (03-OFFBOARDING-DESIGN.md §9) changed key management on purpose: answers gained additive fields
+    // (list: isKeyAdmin, canCreateKeys, each key's access; options: canCreateKeys, isKeyAdmin, writeAvailable, writeReason,
+    // write; activity: an issuance entry's scopes and access), and a non-administrator now gets their OWN keys (200) instead of 403 API_ADMIN_REQUIRED. Those additive fields are
+    // left out here, and a key-management answer that was a refusal before is compared only for what it now leaks (nothing of the
+    // listed workspace: tests/api-write-auth-privacy.test.js). Every other answer must still be deep-equal.
+    const ADDITIVE = new Set(["isKeyAdmin", "canCreateKeys", "access", "scopes", "writeAvailable", "writeReason", "write"]);
+    const strip = (v) => (Array.isArray(v) ? v.map(strip) : v && typeof v === "object" ? Object.fromEntries(Object.entries(v).filter(([k]) => !ADDITIVE.has(k)).map(([k, x]) => [k, strip(x)])) : v);
+    for (const key of Object.keys(snaps.old)) {
+      if (/ \/api\/v1\/me\/api-tokens/.test(key)) {
+        if (snaps.old[key].status === 403 && snaps.old[key].body?.error?.code === "API_ADMIN_REQUIRED") continue;
+        assert.deepEqual(strip(snaps.new[key]), strip(snaps.old[key]), key);
+      } else if (key === "token /me" && snaps.new[key].body?.token) {
+        // /external/me gained one additive field, access ("read" for this read-only key); everything else, scopes included, as before.
+        const { access, ...rest } = snaps.new[key].body.token;
+        assert.equal(access, "read", key);
+        assert.deepEqual({ ...snaps.new[key], body: { ...snaps.new[key].body, token: rest } }, snaps.old[key], key);
+      } else assert.deepEqual(snaps.new[key], snaps.old[key], key);
+    }
   });
 
   test("the comparison is meaningful: the ZZ-SYNTH- workspace is named to the non-member EM administrator on both", () => {

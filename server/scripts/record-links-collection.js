@@ -15,7 +15,12 @@
 //   --local                 the local test instance (.env.migration-test at the repository root, loopback only)
 //   --uri-env <VARIABLE>    the connection string is read from that environment variable (never from a file or the command line)
 //   --db <name>             the database (required with a connection)
-//   --remote-confirm <name> required, and equal to --db, for any host other than 127.0.0.1 / localhost
+//   --remote-confirm <name> required, and equal to --db, unless the string (parsed by the driver's own parser) names exactly ONE
+//                           host, 127.0.0.1, localhost or [::1] (optional port 1–65535), with directConnection=true (every value)
+//                           and no proxy option or loadBalanced=true; any mongodb+srv:// string counts as remote. That guarantees
+//                           connections only to that one named loopback address (the driver's Single topology never adds the
+//                           members a server reports). NOT guaranteed: a hosts-file / DNS remap of "localhost", or a proxy or port
+//                           forward listening on the loopback address itself.
 // Output names the collection, indexes and reasons only; the connection string is never printed.
 "use strict";
 const fs = require("fs");
@@ -75,19 +80,58 @@ function parseArgs(argv) {
   return args;
 }
 
-function connectionString(args, env = process.env) {
+// The installed driver's own connection-string parser (the copy `mongodb` itself uses), so the hosts checked are exactly the hosts
+// the driver would connect to (a "@localhost" in the query, the password or an SRV name can't pass for this machine).
+const { ConnectionString } = require(require.resolve("mongodb-connection-string-url", { paths: [path.dirname(require.resolve("mongodb"))] }));
+const LOOPBACK_HOST = /^(?:127\.0\.0\.1|localhost|\[::1\])(?::(\d{1,5}))?$/;
+const loopbackHost = (h) => { const m = LOOPBACK_HOST.exec(h); return Boolean(m) && (m[1] === undefined || (Number(m[1]) >= 1 && Number(m[1]) <= 65535)); };
+const PROXY_OPTIONS = ["proxyhost", "proxyport", "proxyusername", "proxypassword"];
+
+// → { readable, srv, hosts (lower case), proxied, loadBalanced, directConnection, loopback }. loopback (the ONLY case treated as
+// this machine): a plain mongodb:// string naming exactly ONE host, 127.0.0.1, localhost or [::1] (optional port 1–65535), with
+// directConnection=true (present, and every value exactly "true", the driver's own spelling) and no proxy option (proxyHost /
+// proxyPort / proxyUsername / proxyPassword) or loadBalanced=true. Option names are read case-insensitively from the driver
+// parser's searchParams. Any +srv string (hosts from DNS) and anything the parser rejects are not loopback.
+// Why directConnection=true (installed mongodb 7.7.0, lib/): it makes the topology Single (sdam/topology.js:86, 474-476); a Single
+// description is returned before the replica-set paths that add members a server reports (sdam/topology_description.js:158-161 vs
+// 181-206, 334, 367), and servers are only created for addresses in the description (sdam/topology.js:506-537). The parser also
+// refuses it with more than one host (connection_string.js:374-375), with SRV (352-353) and with loadBalanced (427-428).
+// GUARANTEED: connections only to that one named loopback address, no discovery of other hosts. NOT guaranteed (outside this
+// check): a hosts-file / DNS remap of "localhost", or a proxy / port forward listening on the loopback address itself.
+function connectionHosts(uri) {
+  const none = { readable: false, srv: false, hosts: [], proxied: false, loadBalanced: false, directConnection: false, loopback: false };
+  let parsed;
+  try { parsed = new ConnectionString(String(uri ?? "")); } catch { return none; }
+  const hosts = parsed.hosts.map((h) => String(h).toLowerCase());
+  const options = [...parsed.searchParams.entries()].map(([k, v]) => [String(k).toLowerCase(), String(v)]);
+  const values = (name) => options.filter(([k]) => k === name).map(([, v]) => v);
+  const proxied = options.some(([k]) => PROXY_OPTIONS.includes(k));
+  const loadBalanced = values("loadbalanced").some((v) => v.trim().toLowerCase() === "true");
+  const direct = values("directconnection");
+  const directConnection = direct.length > 0 && direct.every((v) => v === "true");
+  const loopback = !parsed.isSRV && hosts.length === 1 && loopbackHost(hosts[0]) && directConnection && !proxied && !loadBalanced;
+  return { readable: true, srv: Boolean(parsed.isSRV), hosts, proxied, loadBalanced, directConnection, loopback };
+}
+const isLoopback = (uri) => connectionHosts(uri).loopback;
+
+// The local test instance's connection string (.env.migration-test at the repository root); null when there is none.
+function readLocalUri() {
+  const file = path.join(ROOT, ".env.migration-test");
+  if (!fs.existsSync(file)) return null;
+  return (/^\s*JARC_MIGRATION_TEST_MONGODB_URI\s*=\s*(\S+)/m.exec(fs.readFileSync(file, "utf8")) || [])[1] || null;
+}
+
+function connectionString(args, env = process.env, localUri = readLocalUri) {
   let uri;
   if (args.local) {
-    const file = path.join(ROOT, ".env.migration-test");
-    if (!fs.existsSync(file)) throw new Error("No .env.migration-test (node scripts/migration-test-db.js init).");
-    uri = (/^\s*JARC_MIGRATION_TEST_MONGODB_URI\s*=\s*(\S+)/m.exec(fs.readFileSync(file, "utf8")) || [])[1];
+    uri = localUri();
+    if (!uri) throw new Error("No .env.migration-test connection string (node scripts/migration-test-db.js init).");
   } else uri = env[args.uriEnv];
   if (!uri) throw new Error("No connection string found.");
-  let hosts;
-  try { hosts = uri.replace(/^mongodb(\+srv)?:\/\//, "").split("@").pop().split("/")[0].split(",").map((h) => h.split(":")[0].toLowerCase()); } catch { throw new Error("The connection string can't be read."); }
-  const loopback = hosts.every((h) => h === "127.0.0.1" || h === "localhost");
-  if (args.local && !loopback) throw new Error("--local must point at this machine.");
-  if (!loopback && args.remoteConfirm !== args.db) throw new Error(`This is not a local database. Repeat the database name with --remote-confirm ${args.db} to continue.`);
+  const target = connectionHosts(uri);
+  if (!target.readable) throw new Error("The connection string can't be read.");
+  if (args.local && !target.loopback) throw new Error("--local must point at this machine.");
+  if (!target.loopback && args.remoteConfirm !== args.db) throw new Error(`This is not a local database. Repeat the database name with --remote-confirm ${args.db} to continue.`);
   return uri;
 }
 
@@ -110,4 +154,4 @@ if (require.main === module) {
   main().then((code) => { process.exitCode = code; }, (error) => { process.stderr.write(`record-links-collection: ${String(error?.message || error).replace(/mongodb(\+srv)?:\/\/\S+/g, "<uri>")}\n`); process.exitCode = 1; });
 }
 
-module.exports = { definitions, plan, apply, parseArgs, connectionString, main };
+module.exports = { definitions, plan, apply, parseArgs, connectionString, connectionHosts, isLoopback, readLocalUri, main };

@@ -97,8 +97,10 @@ describe("API Tokens and the profile menu (real app)", { skip: BROWSER ? false :
   test("creating a token: choose boards, see it once, Escape and outside clicks can't lose it", async () => {
     await reload(DESKTOP);
     await wz.open();
-    assert.match(await text("form.apikey-wizard"), /Read-only/);
-    assert.equal(await b.evaluate("document.querySelector('form.apikey-wizard select[name=scope]').disabled"), true, "read-only is the only choice");
+    assert.match(await text("form.apikey-wizard"), /Read only/);
+    assert.equal(await b.evaluate("document.querySelector('form.apikey-wizard input[name=access][value=read]').checked"), true, "Read only is preselected");
+    // This test server offers no write access, so the write choice is shown disabled, with its reason written out.
+    assert.equal(await b.evaluate("document.querySelector('form.apikey-wizard input[name=access][value=read_write]').disabled"), true, "write isn't offered here");
     // Asks for what's missing, one step at a time.
     await wz.next();
     assert.match(await text(".apitok-error"), /name/);
@@ -145,7 +147,7 @@ describe("API Tokens and the profile menu (real app)", { skip: BROWSER ? false :
     test(`Developer Center (${label}): every section opens, fits the screen and shows no token`, async () => {
       await reload(viewport, "overview");
       assert.ok(await wait("!!document.querySelector('.apitok-overview .apitok-stats')", 8000), "overview");
-      const nav = JSON.parse(await b.evaluate(`JSON.stringify([...document.querySelectorAll('.developer-window .settings-nav [data-action="apitok-tab"]')].map((x) => x.title))`));
+      const nav = JSON.parse(await b.evaluate(`JSON.stringify([...document.querySelectorAll('.developer-window .settings-nav [data-action="apitok-tab"]')].map((x) => x.getAttribute("aria-label")))`));
       assert.deepEqual(nav, ["Overview", "API Keys", "API Explorer", "Boards & Columns", "Documentation", "API Activity"]);
       assert.match(await text(".apitok-overview"), /IDs aren't secrets/);
       assert.ok((await text(".apitok-overview")).includes(`${base}/api/v1/external`));
@@ -521,21 +523,31 @@ describe("API Tokens and the profile menu (real app)", { skip: BROWSER ? false :
     });
   }
 
-  test("someone who isn't an API administrator keeps the board IDs and documentation, but sees no token sections", async () => {
+  // Self-service keys (03-OFFBOARDING-DESIGN v4 §9): everyone has My keys; creating needs canCreateKeys; the API Explorer and
+  // everyone's keys stay with the API administrators. NOTE: the management-route statuses below are the SERVER's (auth agent's
+  // branch); on a branch without self-service keys the list routes still answer 403.
+  test("someone who isn't an API administrator has My keys and the documentation, but no API Explorer and no Create without permission", async () => {
     await b.open(`${base}/api/v1/health`, DESKTOP);
     assert.equal(await signIn(EMPLOYEE, "Eve Employee", true), 201);
     await b.open(`${base}/`, DESKTOP);
     await openDeveloper("overview");
     const nav = JSON.parse(await b.evaluate(`JSON.stringify([...document.querySelectorAll('.developer-window .settings-nav [data-action="apitok-tab"]')].map((x) => x.dataset.tab))`));
-    assert.deepEqual(nav, ["overview", "directory", "docs"], "no API Tokens, API Explorer or API Activity, even with the JARC.Admin role");
-    assert.match(await text("#apitok-root .account-alert"), /issued by JARC API administrators/);
-    assert.equal(await has('[data-action="apitok-new"]'), false);
+    assert.deepEqual(nav, ["overview", "tokens", "directory", "docs", "activity"], "My keys and their activity, no API Explorer, even with the JARC.Admin role");
+    assert.equal(await has('[data-action="apitok-new"]'), false, "no permission to create keys (not granted in Account Management)");
+    // My keys loads (the /options refusal only means nothing to create): no load error, and the reason creation isn't offered.
+    await click('.developer-window .settings-nav [data-action="apitok-tab"][data-tab="tokens"]');
+    assert.ok(await wait("!!document.querySelector('#apitok-root .apitok-intro')"), `My keys loaded: ${await text("#apitok-root")}`);
+    assert.equal(await has('#apitok-root [data-action="apitok-refresh"]'), false, "no load error (Try again)");
+    await click('.developer-window [data-action="apitok-tab"][data-tab="overview"]');
+    assert.ok(await wait("/You can't create API keys/.test(document.querySelector('#apitok-root')?.textContent || '')"), "told why creation isn't offered");
     await click('.developer-window [data-action="apitok-tab"][data-tab="directory"]');
     assert.ok(await wait("!!document.querySelector('.apitok-dir-columns')", 8000), "Boards & Columns still lists the boards");
     assert.equal(await has('#apitok-root [data-action="apitok-open-explorer"]'), false, "no Explorer buttons");
     // Asking the server directly is refused, while the boards stay readable.
     const statuses = JSON.parse(await b.evaluate(`Promise.all(["/api/v1/me/api-tokens", "/api/v1/me/api-tokens/options", "/api/v1/me/api-tokens/activity", "/api/v1/me/api-explorer/boards/${boardId}", "/api/v1/workspaces"].map((u) => fetch(u).then((r) => r.status))).then(JSON.stringify)`));
-    assert.deepEqual(statuses.slice(0, 4), [403, 403, 403, 403]);
+    // Own keys and activity (self-service); /options needs the create permission (403 API_KEY_CREATION_NOT_PERMITTED, the server
+    // contract in tests/api-write-auth.test.js and api-tokens.test.js); the Explorer stays admin-only.
+    assert.deepEqual(statuses.slice(0, 4), [200, 403, 200, 403], "own keys and activity; no options without the create permission; no Explorer");
     assert.equal(statuses[4], 200);
   });
 

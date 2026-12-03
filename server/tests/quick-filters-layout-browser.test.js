@@ -94,7 +94,7 @@ describe("Quick / Advanced filter panels: layout (real app, headless browser)", 
     }
     await b.evaluate("document.querySelector('.quick-filter-panel .quick-switch').click()");
     assert.ok(await b.waitFor("!!document.querySelector('form.view-filter-panel .view-filter-rule')", 5000), "Advanced filters open");
-    const rule = await b.evaluate("(() => { const r = document.querySelector('form.view-filter-panel .view-filter-rule'); return { key: r.querySelector('[name=key]').value, cmp: r.querySelector('[name=cmp]').value, values: [...(r.querySelector('[name=values]')?.selectedOptions || [])].map((o) => o.value), join: r.querySelector('.view-filter-join').textContent }; })()");
+    const rule = await b.evaluate("(() => { const r = document.querySelector('form.view-filter-panel .view-filter-rule'); return { key: r.querySelector('[name=key]').value, cmp: r.querySelector('[name=cmp]').value, values: JSON.parse(r.querySelector('[name=values-json]')?.value || '[]'), join: r.querySelector('.view-filter-join').textContent }; })()");
     assert.deepEqual(rule, { key: "state", cmp: "in", values: ["Done"], join: "Where" });
     const g = await geometry("form.view-filter-panel");
     assert.ok(inside(g), JSON.stringify(g)); assert.ok(g.foot && g.foot.bottom <= g.h + 0.5, "footer visible");

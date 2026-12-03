@@ -8,7 +8,8 @@ class WorkspaceRepository extends VersionedRepository {
   constructor(db) { super(db.collection(COLLECTIONS.workspaces)); }
 
   // Workspaces are few (the frontend allows up to 1000), so they are listed in one bounded query.
-  list() { return this.collection.find({}, { sort: { position: 1, _id: 1 }, limit: MAX_WORKSPACES }).toArray(); }
+  // readPreference (optional): the live stream's access re-read pins "primary" under members-only (auth/access.js visibleRoles).
+  list({ readPreference } = {}) { return this.collection.find({}, { sort: { position: 1, _id: 1 }, limit: MAX_WORKSPACES, ...(readPreference ? { readPreference } : {}) }).toArray(); }
   // Employee Management P2 (employees/jarc-access.js, read-only): the same list, only ID, name and archived.
   listForAccessIndex() { return this.collection.find({}, { sort: { position: 1, _id: 1 }, limit: MAX_WORKSPACES, projection: { _id: 1, name: 1, archived: 1 } }).toArray(); }
 

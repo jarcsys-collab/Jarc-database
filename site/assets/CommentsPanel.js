@@ -26,7 +26,7 @@ Object.assign(AppView.prototype, {
   // The speech-bubble button beside a record's name, with its number of updates.
   commentButton(model, row) {
     const n = model.commentCount(row.id), name = this.escape(row.serial || "record");
-    return `<button type="button" class="comment-indicator ${n ? "has-comments" : ""}" data-action="open-updates" data-id="${this.attr(row.id)}" aria-label="${n ? `${n} update${n === 1 ? "" : "s"} on ${name}` : `Add an update to ${name}`}" title="${n ? `${n} update${n === 1 ? "" : "s"}` : "Start an update"}">${icon("comment")}${n ? `<span class="comment-count">${n > 99 ? "99+" : n}</span>` : ""}</button>`;
+    return `<button type="button" class="comment-indicator ${n ? "has-comments" : ""}" data-action="open-updates" data-id="${this.attr(row.id)}" aria-label="${n ? `${n} update${n === 1 ? "" : "s"} on ${name}` : `Add an update to ${name}`}">${icon("comment")}${n ? `<span class="comment-count">${n > 99 ? "99+" : n}</span>` : ""}</button>`;
   }
 });
 
@@ -86,7 +86,7 @@ class CommentsPanel {
   }
   canPost() { const row = this.model.rows.find((r) => String(r.id) === String(this.recordId)); return this.available && !this.model.board?.source?.readOnly && !row?.archived; }
   composer(role, { parent = "", value = "", label = "Write an update and mention others with @" } = {}) {
-    return `<div class="update-composer" data-role="${role}" ${parent ? `data-parent="${this.esc(parent)}"` : ""}><textarea data-action="comment-input" data-role="${role}" rows="${role === "new" ? 3 : 2}" maxlength="5000" placeholder="${this.esc(label)}" aria-label="${this.esc(label)}">${this.esc(value)}</textarea><div class="mention-suggestions" role="listbox" aria-label="People to mention" hidden></div><div class="composer-actions"><button type="button" class="icon-button composer-at" data-action="comment-at" aria-label="Mention someone" title="Mention someone">@</button><small class="composer-hint">Ctrl+Enter to post</small><span class="composer-status" role="status" aria-live="polite"></span>${role !== "new" ? `<button type="button" class="button secondary small" data-action="comment-cancel">Cancel</button>` : ""}<button type="button" class="button primary small" data-action="comment-submit">${role === "edit" ? "Save" : role === "reply" ? "Reply" : "Post"}</button></div></div>`;
+    return `<div class="update-composer" data-role="${role}" ${parent ? `data-parent="${this.esc(parent)}"` : ""}><textarea data-action="comment-input" data-role="${role}" rows="${role === "new" ? 3 : 2}" maxlength="5000" placeholder="${this.esc(label)}" aria-label="${this.esc(label)}">${this.esc(value)}</textarea><div class="mention-suggestions" role="listbox" aria-label="People to mention" hidden></div><div class="composer-actions"><button type="button" class="icon-button composer-at" data-action="comment-at" aria-label="Mention someone">@</button><small class="composer-hint">Ctrl+Enter to post</small><span class="composer-status" role="status" aria-live="polite"></span>${role !== "new" ? `<button type="button" class="button secondary small" data-action="comment-cancel">Cancel</button>` : ""}<button type="button" class="button primary small" data-action="comment-submit">${role === "edit" ? "Save" : role === "reply" ? "Reply" : "Post"}</button></div></div>`;
   }
   card(c, { reply = false } = {}) {
     const when = new Date(c.createdAt), full = Number.isNaN(when.getTime()) ? "" : when.toLocaleString();

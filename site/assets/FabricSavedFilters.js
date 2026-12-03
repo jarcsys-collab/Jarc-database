@@ -366,7 +366,7 @@ class FabricSavedFilters {
     const save = `<button type="button" class="fx-btn fx-sf-bar__save" data-action="fabric-s-save" data-ds="${ds}" data-focus-key="sf-bar-save"${off}>${FabricSavedFilters.icon("save")}<span>${item ? "Save as new…" : "Save filter…"}</span></button>`;
     // D6: the same icon + label structure as Save filter…; a short visible label (the toolbar fits one row at 1440 px) whose full
     // name stays in aria-label and the tooltip.
-    const manage = s.items?.length ? `<button type="button" class="fx-btn fx-sf-bar__manage" data-action="fabric-s-manage" data-ds="${ds}" data-focus-key="sf-bar-manage" aria-label="Manage saved filters…" title="Manage saved filters"${off}>${FabricSavedFilters.icon("list")}<span>Manage…</span></button>` : "";
+    const manage = s.items?.length ? `<button type="button" class="fx-btn fx-sf-bar__manage" data-action="fabric-s-manage" data-ds="${ds}" data-focus-key="sf-bar-manage" aria-label="Manage saved filters…"${off}>${FabricSavedFilters.icon("list")}<span>Manage…</span></button>` : "";
     return `<span class="fx-sf-bar" role="group" aria-label="Saved filters">${current}${update}${save}${manage}</span>`;
   }
   // A broadening saved filter's rest is still waiting: the applied filter isn't it (Apply in the builder or Open anyway makes it so).

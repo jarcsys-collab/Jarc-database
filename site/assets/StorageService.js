@@ -205,15 +205,19 @@ class ApiAdapter {
   // the raw failure kept in `cause`). Nothing is ever retried automatically.
   // background: the app's own refreshes (not something the person did) — the server doesn't extend the session's
   // idle timeout for them.
-  async request(method, path, body, { background = false } = {}) {
+  // signal: the caller's AbortSignal (a search that a newer one replaced): the request is aborted and rejects with an
+  // AbortError (name "AbortError"), which callers ignore.
+  async request(method, path, body, { background = false, signal = null } = {}) {
     const url = this.baseUrl + path;
     const csrf = this.csrfToken && !(method === "GET" || method === "HEAD") && this.isSameOrigin(url) ? this.csrfToken : null;
-    return this.send(method, url, body, csrf, background);
+    return this.send(method, url, body, csrf, background, signal);
   }
 
-  async send(method, url, body, csrf, background = false) {
+  async send(method, url, body, csrf, background = false, signal = null) {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), this.timeoutMs);
+    const cancelled = () => { const e = new Error("The request was cancelled."); e.name = "AbortError"; return e; };
+    if (signal) { if (signal.aborted) { clearTimeout(timer); throw cancelled(); } signal.addEventListener("abort", () => controller.abort(), { once: true }); }
     const fail = (code, message, cause) => new StorageError(code, message || StorageError.describe(code).message, cause);
     try {
       let response;
@@ -223,6 +227,7 @@ class ApiAdapter {
         if (background) headers["X-JARC-Background"] = "1";
         response = await this.fetch(url, { method, body, signal: controller.signal, credentials: "same-origin", cache: "no-store", headers });
       } catch (error) {
+        if (signal?.aborted) throw cancelled();
         if (controller.signal.aborted) throw fail(StorageError.CODES.SERVICE_UNAVAILABLE, "The JARC server took too long to respond. Try again in a moment.", error);
         throw fail(StorageError.CODES.OFFLINE, "Can't reach the JARC server. Check your connection, then try again.", error);
       }

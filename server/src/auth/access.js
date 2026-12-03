@@ -236,9 +236,10 @@ class Access {
   // shared access (restrictsShared): a Map of every UNLISTED workspace -> WORKSPACE_ADMIN plus the caller's real memberships in
   // listed ones (one workspaces read + one memberships read). A workspace created after the Map was built is unlisted and
   // visible: seesWorkspace() covers it for long-lived holders of the Map (live updates).
-  async visibleRoles(actor) {
+  // options.readPreference (optional): the live stream pins "primary" for its re-reads, BOTH reads (routes/events.js, plan 56 §12).
+  async visibleRoles(actor, options = {}) {
     if (this.restrictsShared(actor)) {
-      const [workspaces, memberships] = await Promise.all([this.repos.workspaces.list(), this.repos.memberships.listForUser(actor.userId)]);
+      const [workspaces, memberships] = await Promise.all([this.repos.workspaces.list(options), this.repos.memberships.listForUser(actor.userId, options)]);
       const roles = new Map(workspaces.map((w) => lowerHex(w._id)).filter((id) => id && !this.membersOnlyIds.has(id)).map((id) => [id, "WORKSPACE_ADMIN"]));
       for (const m of memberships) {
         const id = lowerHex(m.workspaceId), role = this.effective(actor, m.role);
@@ -247,7 +248,7 @@ class Access {
       return roles;
     }
     if (this.globalRole(actor)) return null;
-    const memberships = await this.repos.memberships.listForUser(actor.userId);
+    const memberships = await this.repos.memberships.listForUser(actor.userId, options);
     return new Map(memberships.map((m) => [m.workspaceId.toHexString(), this.effective(actor, m.role)]).filter(([, role]) => role));
   }
 

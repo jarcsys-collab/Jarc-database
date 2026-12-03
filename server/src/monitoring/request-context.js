@@ -16,6 +16,12 @@ const newRequestId = () => crypto.randomBytes(9).toString("base64url");
 // The request ID of the request being handled, or null outside one (startup, background workers).
 const currentRequestId = () => storage.getStore()?.requestId ?? null;
 
+// How the change being made reached JARC, when not through the browser app: { kind: "api_token", tokenId, tokenName } while an
+// external API write runs (routes/external-api.js). Activity entries made meanwhile carry it (services/shared.js activityEntry).
+const currentVia = () => storage.getStore()?.via ?? null;
+// Runs fn with `via` added to a copy of the current request's context (nothing outside fn sees it).
+const runWithVia = (via, fn) => storage.run({ ...(storage.getStore() || {}), via }, fn);
+
 // The route pattern Express matched ("/boards/:boardId/records"), never the URL as sent.
 const routeOf = (req) => (req.route?.path !== undefined ? `${req.baseUrl || ""}${typeof req.route.path === "string" ? req.route.path : "(pattern)"}` : "(unmatched)");
 
@@ -37,4 +43,4 @@ function requestContext({ monitor = defaultMonitor } = {}) {
   };
 }
 
-module.exports = { requestContext, currentRequestId, routeOf, newRequestId, REQUEST_ID };
+module.exports = { requestContext, currentRequestId, currentVia, runWithVia,routeOf, newRequestId, REQUEST_ID };

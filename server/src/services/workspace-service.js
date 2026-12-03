@@ -1,6 +1,7 @@
 // Workspaces: create (creator becomes WORKSPACE_ADMIN), read, versioned update, and a controlled cascading delete.
 const { ObjectId } = require("mongodb");
 const validate = require("../validation/resources");
+const { accessTransaction } = require("../auth/access-change");
 const { notFound, conflict, missingOrStale, activityEntry, appendActivity, fieldChanges, sweepAfterCommit } = require("./shared");
 const { assertBoardUnlocked } = require("../conversion/write-guard");
 
@@ -50,7 +51,8 @@ class WorkspaceService {
     // concurrently is covered too (IDs only, at most MAX_BOARDS_PER_WORKSPACE each time).
     const boardIds = [];
     const listBoards = async (session) => { if (this.searchIndex?.enabled) boardIds.push(...(await this.repos.boards.collection.find({ workspaceId: id }, { projection: { _id: 1 }, session }).toArray()).map((b) => b._id)); };
-    const removed = await this.connection.withTransaction(async (session) => {
+    // live-auth D3: workspace.deleted increments the access epoch in this transaction; a failure says plainly nothing changed.
+    const removed = await accessTransaction(this.connection, this.logger, "workspace deletion", async (session) => {
       const workspace = await this.repos.workspaces.findById(id, { session });
       if (!workspace) throw notFound("workspace");
       if (workspace.version !== expectedVersion) throw conflict("workspace", workspace);

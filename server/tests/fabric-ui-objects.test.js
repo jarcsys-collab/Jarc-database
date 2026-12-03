@@ -84,7 +84,8 @@ describe("Objects panel: markup", () => {
     assert.match(html, /href="\/fabric\/api" data-action="fabric-section" data-section="api" id="fabric-obj-api" role="treeitem" data-o-id="api" aria-level="1" tabindex="-1">/);
     assert.equal((html.match(/tabindex="0"/g) || []).length, 1, "one tab stop (roving tabindex)");
     assert.equal((html.match(/aria-current="page"/g) || []).length, 1);
-    assert.match(html, /data-action="fabric-o-collapse"[^>]*aria-controls="fabric-objects-tree" aria-expanded="true" aria-label="Hide the Objects panel"/);
+    assert.match(html, /data-action="fabric-o-collapse"[^>]*aria-controls="fabric-objects-tree" aria-expanded="true" aria-label="Hide the Objects panel">/);
+    assert.doesNotMatch(html, /<button[^>]*data-action="fabric-o-(collapse|close)"[^>]*title=/, "no hover title on the panel's toggles");
     assert.match(html, /<div class="fx-objects__backdrop" data-action="fabric-o-close" aria-hidden="true" hidden><\/div>$/);
   });
 

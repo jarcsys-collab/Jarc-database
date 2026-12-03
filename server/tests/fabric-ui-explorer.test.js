@@ -63,7 +63,8 @@ describe("Fabric explorer list view", () => {
     assert.match(html, /data-action="fabric-x-filters"[^>]*aria-expanded="false"/);
     assert.match(html, /data-action="fabric-x-columns"[^>]*data-focus-key="cols"/);
     assert.match(html, /<select id="fabric-inventory-sort" data-action="fabric-x-sort-select"[^>]*><option value="date" selected>Posting_Date<\/option><option value="entryNo" >Entry_No<\/option>/);
-    assert.match(html, /data-action="fabric-x-dir-toggle"[^>]*aria-label="Descending\. Switch to ascending"/);
+    assert.match(html, /data-action="fabric-x-dir-toggle"[^>]*aria-label="Descending\. Switch to ascending">/, "the direction is in its name; no title after it");
+    assert.doesNotMatch(html, /<button[^>]*data-action="fabric-x-dir-toggle"[^>]*title=/);
     // Nothing to clear yet: no Clear filters at all (not a disabled one), and none in the toolbar ever.
     assert.doesNotMatch(html, /data-action="fabric-x-clear"/, "no Clear filters while nothing is applied");
     const toolbar = html.match(/<div class="fx-toolbar fx-explorer__toolbar"[\s\S]*?Rows per page<select[\s\S]*?<\/select><\/label><\/div>/)[0];
