@@ -264,7 +264,7 @@ describe("New token: board discovery (real app)", { skip: BROWSER ? false : "no 
     await wz.next();
     assert.ok(await wait("document.querySelector('form.apikey-wizard')?.dataset.step === 'review'"));
     const review = await text("form.apikey-wizard .apikey-step-body");
-    assert.match(review, /Company Reports/); assert.match(review, /Read-only/); assert.match(review, /2 boards in 2 workspaces/);
+    assert.match(review, /Company Reports/); assert.match(review, /Read only: reads these boards/); assert.doesNotMatch(review, /Read and write records/); assert.match(review, /2 boards in 2 workspaces/);
     assert.match(review, /Core Space[\s\S]*Product Board/); assert.match(review, /Sales Space[\s\S]*Field Board/);
     assert.equal(await b.evaluate(`document.querySelector('form.apikey-wizard [data-role="create"]').disabled`), true, "Create waits for the confirmation");
     const secret = await wz.create({ clicks: 3 });

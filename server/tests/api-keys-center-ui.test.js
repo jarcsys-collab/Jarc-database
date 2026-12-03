@@ -194,6 +194,106 @@ describe("Create API key: accessibility, large workspaces and limits (real app)"
     await wz.cancel();
   });
 
+  // Write access (scopes ["read", "records.write"]). This test server has no write routes, so the server's answers are stood in
+  // for in the page: /options with writeAvailable (and a reason), the key list with an access field, and the create request,
+  // which is captured and refused (WRITE_NOT_PERMITTED) so nothing is created.
+  test("access: Read only preselected; Read and write records disabled with the server's reason, or chosen from the keyboard and stated in the review", async () => {
+    const steer = (opts) => b.evaluate(`(() => { const A = ResourceApiAdapter.prototype; A.__real = A.__real || A.request; const o = ${q(opts)}; window.__sent = [];
+      A.request = function (m, p, body, ...rest) { const path = String(p);
+        if (o && m === "GET" && path.endsWith("/me/api-tokens/options")) return A.__real.call(this, m, p, body, ...rest).then((r) => ({ ...r, ...o.options }));
+        if (o && m === "POST" && /\\/me\\/api-tokens$/.test(path)) { window.__sent.push(JSON.parse(JSON.stringify(body))); return Promise.reject(Object.assign(new Error("refused"), { code: "WRITE_NOT_PERMITTED", status: 403 })); }
+        return A.__real.call(this, m, p, body, ...rest); }; })()`);
+    const access = () => b.evaluate(`(() => { const f = document.querySelector("form.apikey-wizard"); const box = (v) => f.querySelector('input[name="access"][value="' + v + '"]'); const fs_ = f.querySelector("fieldset.apikey-access");
+      return { legend: fs_?.querySelector("legend")?.textContent, read: box("read").checked, write: box("read_write").checked, writeDisabled: box("read_write").disabled, reason: f.querySelector("#apikey-write-reason")?.textContent || "", titles: fs_.querySelectorAll("[title]").length + (fs_.hasAttribute("title") ? 1 : 0), type: box("read").type }; })()`);
+    // 1. Write switched off: the choice is visible, disabled, with the server's reason written out; Read only stays chosen.
+    await openDeveloper();
+    await steer({ options: { writeAvailable: false, writeReason: "Write access is paused while the employee directory can't be checked." } });
+    await wz.open();
+    assert.ok(await wait(`/employee directory/.test(document.querySelector("#apikey-write-reason")?.textContent || "")`, 5000), "the server's reason is shown");
+    let a = await access();
+    assert.deepEqual([a.legend, a.type, a.read, a.write, a.writeDisabled, a.titles], ["Access", "radio", true, false, true, 0], "a radio group, Read only preselected, write disabled, no hover text");
+    assert.match(a.reason, /^Not available: Write access is paused/);
+    await shot("access-01-write-unavailable");
+    await wz.cancel(); await steer(null);
+    // 2. Write available: chosen with the arrow key (a native radio group), the focus is visible, and the limits are explained.
+    await openDeveloper();
+    await steer({ options: { writeAvailable: true, write: { ratePerMinute: 30, maxBodyBytes: 32768, ownerSignInMaxDays: 14 } } });
+    await wz.open();
+    assert.ok(await wait(`document.querySelector('form.apikey-wizard input[name="access"][value="read_write"]')?.disabled === false`, 5000), "enabled once the answer arrives");
+    a = await access();
+    assert.deepEqual([a.read, a.write], [true, false], "still Read only until chosen");
+    assert.match(a.reason, /30 writes a minute[\s\S]*14 days/);
+    await b.evaluate(`document.querySelector('form.apikey-wizard input[name="access"][value="read"]').focus()`);
+    await b.key("ArrowDown");
+    a = await access();
+    assert.deepEqual([a.read, a.write], [false, true], "ArrowDown chooses Read and write records");
+    assert.equal(await b.evaluate(`document.activeElement?.value`), "read_write", "focus moved with the choice");
+    assert.notEqual(await b.evaluate(`getComputedStyle(document.activeElement.closest(".apikey-access-option")).outlineStyle`), "none", "the focused choice is outlined");
+    assert.match(await b.evaluate(`document.activeElement.getAttribute("aria-describedby")`), /apikey-write-help/);
+    await shot("access-02-write-chosen");
+    // 3. Review states the access, the request asks for the write scope, and a refusal keeps the window open with the reason.
+    await wz.details({ name: "Synthetic write key" }); assert.ok(await wz.listed());
+    assert.match(await text("form.apikey-wizard .apikey-picker .account-note"), /creates, updates and archives records/);
+    await wz.tick(ids.products, ids.core);
+    await wz.next();
+    assert.ok(await wait("document.querySelector('form.apikey-wizard')?.dataset.step === 'review'"));
+    assert.match(await text('form.apikey-wizard [data-review="access"]'), /^Read and write records: reads these boards, and creates records, updates their values and archives them\. Never deletes/);
+    assert.match(await text("form.apikey-wizard .apikey-confirm"), /may read these 1 board and create, update and archive their records, and only these/);
+    await shot("access-03-review-write");
+    await click('form.apikey-wizard input[data-action="apitok-wiz-confirm"]');
+    await click('form.apikey-wizard [data-role="create"]');
+    assert.ok(await wait(`/can't give this key write access/.test(document.querySelector("form.apikey-wizard .apitok-error")?.textContent || "")`, 5000), "WRITE_NOT_PERMITTED is explained");
+    const sent = await b.evaluate("window.__sent");
+    assert.equal(sent.length, 1);
+    assert.deepEqual([sent[0].scopes, sent[0].boardIds, sent[0].name], [["read", "records.write"], [ids.products], "Synthetic write key"]);
+    assert.equal(await wz.step(), "review");
+    // 4. Back to Details: the choice is kept; ArrowUp returns to Read only, and the review says so.
+    await wz.back(); await wz.back();
+    assert.equal(await wz.step(), "details");
+    assert.equal((await access()).write, true, "the choice is kept");
+    await b.evaluate(`document.querySelector('form.apikey-wizard input[name="access"][value="read_write"]').focus()`);
+    await b.key("ArrowUp");
+    assert.equal((await access()).read, true);
+    await wz.next(); assert.ok(await wz.listed()); await wz.next();
+    assert.ok(await wait("document.querySelector('form.apikey-wizard')?.dataset.step === 'review'"));
+    assert.match(await text('form.apikey-wizard [data-review="access"]'), /^Read only: reads these boards\. Nothing can be changed/);
+    await wz.cancel();
+    await steer(null);
+  });
+
+  test("the key list and Connection details say Read only or Read and write records", async () => {
+    await openDeveloper();
+    const name = "Synthetic access badge key";
+    const made = await api("POST", "/me/api-tokens", { name, boardIds: [ids.products], scopes: ["read"], expiresAt: new Date(Date.now() + 7 * 864e5).toISOString() });
+    assert.equal(made.status, 201);
+    assert.equal((await api("POST", "/me/api-tokens", { name: "Synthetic read key", boardIds: [ids.chem], scopes: ["read"], expiresAt: new Date(Date.now() + 7 * 864e5).toISOString() })).status, 201);
+    // Stand in for a server that reports access: this one key as a write key (synthetic), the rest as read.
+    await b.evaluate(`(() => { const A = ResourceApiAdapter.prototype; A.__real = A.__real || A.request;
+      A.request = function (m, p, ...rest) { if (m === "GET" && /\\/me\\/api-tokens$/.test(String(p))) return A.__real.call(this, m, p, ...rest).then((r) => ({ ...r, items: r.items.map((t) => (t.name === ${q(name)} ? { ...t, scopes: ["read", "records.write"], access: "read_write" } : t)) })); return A.__real.call(this, m, p, ...rest); }; })()`);
+    // Closing and reopening the Developer Center reads the keys again (through the stand-in).
+    await b.key("Escape");
+    assert.ok(await wait("!document.querySelector('.developer-window')", 3000), "closed");
+    await click('[data-action="profile-menu"]'); await wait("!!document.querySelector('.profile-popover [data-action=\"developer\"]')", 3000); await click('.profile-popover [data-action="developer"]');
+    assert.ok(await wait("!!document.querySelector('.developer-window #apitok-root')", 5000));
+    await click('.developer-window .settings-nav [data-action="apitok-tab"][data-tab="tokens"]');
+    assert.ok(await wait(`[...document.querySelectorAll("#apikey-list .apikey-card h3")].some((h) => h.textContent === ${q(name)})`, 8000), "the keys have loaded");
+    const badges = await b.evaluate(`[...document.querySelectorAll("#apikey-list .apikey-card")].map((c) => ({ name: c.querySelector("h3").textContent, badge: c.querySelector("[data-access]")?.textContent, meta: c.querySelector('[data-meta="Access"] dd')?.textContent }))`);
+    const write = badges.find((x) => x.name === name);
+    assert.deepEqual([write.badge, write.meta], ["Read and write records", "Read and write records"]);
+    const others = badges.filter((x) => x.name !== name);
+    assert.ok(others.length > 0 && others.every((x) => x.badge === "Read only" && x.meta === "Read only"), "existing keys show Read only");
+    const id = await b.evaluate(`[...document.querySelectorAll("#apikey-list .apikey-card")].find((c) => c.querySelector("h3").textContent === ${q(name)}).dataset.id`);
+    await shot("access-04-key-list");
+    await click(`#apikey-list [data-action="apitok-details"][data-id="${id}"]`);
+    assert.ok(await wait("!!document.querySelector('.apikey-details')"));
+    assert.match(await text(".apikey-details [data-access]"), /Read and write records/);
+    assert.match(await text(".apikey-details .apikey-conn"), /Create a record/);
+    assert.match(await b.evaluate(`document.querySelector('.apikey-details [data-action="apitok-copy-all"]').dataset.copy`), /read and write records[\s\S]*Create:  POST /);
+    await shot("access-05-connection-details-write");
+    await b.evaluate(`(() => { const A = ResourceApiAdapter.prototype; if (A.__real) A.request = A.__real; })()`);
+    await click('[data-action="apitok-conn-close"]');
+  });
+
   test("creating, the secret screen and connection details: timings and screenshots (desktop and phone)", async () => {
     for (const [label, viewport] of [["desktop", DESKTOP], ["phone", MOBILE]]) {
       const devMs = await (async () => { await b.open(`${base}/`, viewport); assert.ok(await wait("!!document.querySelector('.app-shell')", 15000)); await click('[data-action="profile-menu"]'); await wait("!!document.querySelector('.profile-popover [data-action=\"developer\"]')", 3000); return timed(`document.querySelector('.profile-popover [data-action="developer"]').click()`, `document.querySelector(".apikey-stats")`); })();

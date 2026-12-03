@@ -97,8 +97,10 @@ describe("API Tokens and the profile menu (real app)", { skip: BROWSER ? false :
   test("creating a token: choose boards, see it once, Escape and outside clicks can't lose it", async () => {
     await reload(DESKTOP);
     await wz.open();
-    assert.match(await text("form.apikey-wizard"), /Read-only/);
-    assert.equal(await b.evaluate("document.querySelector('form.apikey-wizard select[name=scope]').disabled"), true, "read-only is the only choice");
+    assert.match(await text("form.apikey-wizard"), /Read only/);
+    assert.equal(await b.evaluate("document.querySelector('form.apikey-wizard input[name=access][value=read]').checked"), true, "Read only is preselected");
+    // This test server offers no write access, so the write choice is shown disabled, with its reason written out.
+    assert.equal(await b.evaluate("document.querySelector('form.apikey-wizard input[name=access][value=read_write]').disabled"), true, "write isn't offered here");
     // Asks for what's missing, one step at a time.
     await wz.next();
     assert.match(await text(".apitok-error"), /name/);
