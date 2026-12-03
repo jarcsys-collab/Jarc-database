@@ -303,7 +303,8 @@ class RecordLinkService {
 
   // Whether a record write needs this writer: on update paths, any values object carrying a Connect key of the board (whatever
   // the value: clearing removes rows); on create paths (create: true) only a non-empty Connect value — a new record's defaults
-  // ("" / null / []) link nothing, so such a create stays exactly as before (no transaction, no link index access; D-C-2).
+  // ("" / null / []) link nothing, so such a create stays exactly as R4 writes it (no link index access, no Connect step in R4's
+  // insertCounted transaction; D-C-2). Since R4 every create is one transaction (records insert + the O9 counter on the board).
   touches(board, valueSets, { create = false } = {}) {
     const keys = connectColumns(board).map((c) => c.key);
     return keys.length > 0 && valueSets.some((v) => keys.some((k) => has(v, k) && (!create || (Array.isArray(v[k]) && v[k].length > 0))));

@@ -52,7 +52,17 @@ describe("C3.1-4 deletion paths through the app: wired while on, untouched while
 
   before(async () => {
     client = new MongoClient(uri, { serverSelectionTimeoutMS: 5000, monitorCommands: true });
-    client.on("commandStarted", (e) => commands.push({ db: e.databaseName, name: e.commandName, coll: typeof e.command?.[e.commandName] === "string" ? e.command[e.commandName] : null, txn: e.command?.autocommit === false }));
+    // lsid / txnNumber: which session and which transaction of it a command belongs to; filter / projection of a find; the
+    // activity actions an insert writes (to tell the record.deleted entry apart).
+    client.on("commandStarted", (e) => {
+      const c = e.command || {}, lsid = c.lsid?.id;
+      commands.push({
+        db: e.databaseName, name: e.commandName, coll: typeof c[e.commandName] === "string" ? c[e.commandName] : null, txn: c.autocommit === false,
+        lsid: lsid ? Buffer.from(lsid._bsontype === "Binary" ? lsid.buffer : lsid).toString("hex") : null, txnNumber: c.txnNumber == null ? null : String(c.txnNumber),
+        filter: e.commandName === "find" ? c.filter : null, projection: e.commandName === "find" ? c.projection ?? null : null,
+        actions: e.commandName === "insert" ? (c.documents || []).map((d) => d.action) : null
+      });
+    });
     await client.connect();
     issuer = await createTokenIssuer();
     const onDb = newDb();
@@ -126,14 +136,73 @@ describe("C3.1-4 deletion paths through the app: wired while on, untouched while
     assert.deepEqual(result.body, { deleted: true, linksRemoved: 2 });
     for (const h of w.hs) assert.deepEqual(await cell(h), [w.ts[1]]);
     assert.equal(await db().collection(COLLECTION).countDocuments({ toRecordId: new ObjectId(w.ts[0]) }), 0);
-    assert.ok(connectCommands(seen).length > 0 && connectCommands(seen).every((c) => c.txn), "every recordLinks command inside the delete transaction");
-    assert.ok(seen.some((c) => c.coll === "records" && c.name === "delete" && c.txn), "the record delete is in the same transaction");
+    // Outside the transaction: exactly ONE Connect command, the G-1 plan read (record-links.js deletionScope: the source boards of
+    // links to this record, read before the transaction so their R4 board turns are taken up front in ascending _id). Read-only.
+    const outside = connectCommands(seen).filter((c) => !c.txn);
+    assert.equal(outside.length, 1, `one Connect command outside the transaction: ${JSON.stringify(outside.map((c) => `${c.name}:${c.coll}`))}`);
+    assert.equal(outside[0].coll, COLLECTION);
+    assert.equal(outside[0].name, "find", "the plan read is a read");
+    assert.deepEqual(outside[0].projection, { _id: 0, fromBoardId: 1 }, "it reads only the source board IDs");
+    assert.deepEqual(outside[0].filter?.toRecordId?.$in?.map(String), [w.ts[0]], "of the links TO the deleted record");
+    // Everything else: inside ONE transaction (same session, same txnNumber) with the record delete and its record.deleted entry.
+    const inside = connectCommands(seen).filter((c) => c.txn);
+    assert.ok(inside.some((c) => c.coll === COLLECTION && c.name === "delete"), "the link rows were deleted");
+    const recordDelete = seen.filter((c) => c.coll === "records" && c.name === "delete");
+    assert.equal(recordDelete.length, 1);
+    assert.equal(recordDelete[0].txn, true, "the record delete runs in a transaction");
+    const pulls = seen.filter((c) => c.coll === "records" && c.name === "update");
+    assert.ok(pulls.length > 0 && pulls.every((c) => c.txn), "the source cells were pulled in a transaction");
+    const deletedEntry = seen.filter((c) => c.coll === "activities" && c.name === "insert" && c.actions.includes("record.deleted"));
+    assert.equal(deletedEntry.length, 1);
+    const txnOf = (c) => `${c.lsid}|${c.txnNumber}`;
+    assert.ok(recordDelete[0].lsid && recordDelete[0].txnNumber, "the record delete carries its session and transaction number");
+    for (const c of [...inside, ...pulls, ...deletedEntry]) assert.equal(txnOf(c), txnOf(recordDelete[0]), `${c.name}:${c.coll} in the record delete's transaction (same lsid and txnNumber)`);
     const entries = await db().collection("activities").find({ action: "record.updated", recordId: { $in: w.hs.map((h) => new ObjectId(h)) }, summary: "Linked record deleted" }).toArray();
     assert.equal(entries.length, 2);
     for (const e of entries) assert.doesNotMatch(JSON.stringify(e.changes), /T\d/, "IDs only");
     assert.equal((await db().collection("activities").countDocuments({ action: "record.deleted", recordId: new ObjectId(w.ts[0]) })), 1);
     const stale = await as(on, people.owner, "DELETE", `/api/v1/records/${w.ts[1]}?expectedVersion=9`);
     assert.equal(stale.status, 409, "a stale version is still 409 CONFLICT (not a 404)");
+  });
+
+  test("DELETE /records/:id: a failure inside the delete transaction AFTER the link writes rolls back everything (record, cells, rows, entries; no job); the next delete works", async () => {
+    const w = await world(on, 2, "Fault");
+    const ts0 = new ObjectId(w.ts[0]);
+    assert.equal(await db().collection(COLLECTION).countDocuments({ toRecordId: ts0 }), 2, "two links to the record before");
+    // The record.deleted entry is the LAST write of the delete transaction (record-service.js delete): fail it, inside the session.
+    const activities = on.dataLayer.services.records.repos.activities;
+    const append = activities.append, own = Object.prototype.hasOwnProperty.call(activities, "append");
+    activities.append = async (entry, options = {}) => {
+      if (entry?.action === "record.deleted" && options.session) throw new Error("injected failure after the link writes");
+      return append.call(activities, entry, options);
+    };
+    let failed;
+    try { failed = await watch(on.dbName, () => as(on, people.owner, "DELETE", `/api/v1/records/${w.ts[0]}?expectedVersion=1`)); }
+    finally { if (own) activities.append = append; else delete activities.append; }
+    assert.equal(failed.result.status, 500, JSON.stringify(failed.result.body));
+    // The link writes really ran (in the transaction) before the failure.
+    assert.ok(failed.seen.some((c) => c.coll === "records" && c.name === "delete" && c.txn), "the record delete ran in the transaction");
+    assert.ok(failed.seen.some((c) => c.coll === "records" && c.name === "update" && c.txn), "the source cells were pulled in the transaction");
+    assert.ok(failed.seen.some((c) => c.coll === COLLECTION && c.name === "delete" && c.txn), "the link rows were deleted in the transaction");
+    assert.ok(!failed.seen.some((c) => [COLLECTION, JOBS, "records"].includes(c.coll) && ["insert", "update", "delete", "findAndModify"].includes(c.name) && !c.txn), "no Connect / record write outside the transaction");
+    // Nothing persisted.
+    const kept = await db().collection("records").findOne({ _id: ts0 });
+    assert.ok(kept, "the record still exists");
+    assert.equal(kept.version, 1);
+    for (const h of w.hs) {
+      assert.deepEqual(await cell(h), w.ts, "the source cells keep the ID");
+      assert.equal((await db().collection("records").findOne({ _id: new ObjectId(h) })).version, 1, "no version bump on the source records");
+    }
+    assert.equal(await db().collection(COLLECTION).countDocuments({ toRecordId: ts0 }), 2, "the link rows are intact");
+    assert.equal(await db().collection("activities").countDocuments({ recordId: { $in: w.hs.map((h) => new ObjectId(h)) }, summary: "Linked record deleted" }), 0, "no link activity entry");
+    assert.equal(await db().collection("activities").countDocuments({ action: "record.deleted", recordId: ts0 }), 0, "no record.deleted entry");
+    assert.equal(await db().collection(JOBS).countDocuments({ "subject.recordIds": ts0 }), 0, "no cleanup job");
+    // Nothing left held (board turns released): the same delete now succeeds and cleans up.
+    const again = await as(on, people.owner, "DELETE", `/api/v1/records/${w.ts[0]}?expectedVersion=1`);
+    assert.equal(again.status, 200, JSON.stringify(again.body));
+    assert.deepEqual(again.body, { deleted: true, linksRemoved: 2 });
+    for (const h of w.hs) assert.deepEqual(await cell(h), [w.ts[1]]);
+    assert.equal(await db().collection(COLLECTION).countDocuments({ toRecordId: ts0 }), 0);
   });
 
   test("POST /boards/:id/records/delete (bulk, group delete, move originals): one transaction for the whole batch; > the immediate limit → ONE records job", async () => {

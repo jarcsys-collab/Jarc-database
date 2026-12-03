@@ -1,8 +1,10 @@
 // C3.1-1 dual-write (doc 25 §4, §13 C3.1-1, §13.1 "record-links-dual-write"): every Connect cell write of the session API (single /
 // batch create, single / bulk update — the paths undo, duplicate and the browser move-copy use) goes through the ONE
 // RecordLinkService writer: guard + tolerant drop + cell + recordLinks rows (+ activity) in ONE transaction; cells stay the source
-// of truth. With JARC_FEATURE_CONNECT_BOARDS off, or with writes that carry no Connect key, NOTHING changes (no recordLinks command,
-// no added transaction) — proven by MongoDB command monitoring.
+// of truth. With JARC_FEATURE_CONNECT_BOARDS off, or with writes that carry no Connect key, Connect adds NOTHING (no recordLinks
+// command, nothing added to R4's write): the only transactions are R4's own — every create (records insert + the O9 counter
+// update of the board) and a PATCH of a counted column (versioned update + counter); a PATCH of a non-counted field stays a single
+// non-transactional update — proven by MongoDB command monitoring (exact command lists and the counter update's operators).
 //
 // Real app (Entra sign-in) on the local test MongoDB only (127.0.0.1:27027 single-node replica set, URI from the git-ignored
 // .env.migration-test; throwaway jarc_migration_test_* databases removed afterwards; skipped when the instance isn't running;
@@ -37,6 +39,16 @@ describe("C3.1-1 single relationship writer: dual-write on real MongoDB", { conc
   // The commands sent to one database while fn runs.
   const watch = async (dbName, fn) => { const start = commands.length; const result = await fn(); return { result, seen: commands.slice(start).filter((c) => c.db === dbName) }; };
   const linkCommands = (seen) => seen.filter((c) => c.coll === COLLECTION);
+  // R4's write transactions (as `name:collection`), and the proof that each board update in them is ONLY the O9 counter of `note`.
+  const txnCommands = (seen) => seen.filter((c) => c.txn).map((c) => `${c.name}:${c.coll}`);
+  const assertOnlyNoteCounter = (seen) => {
+    const boardUpdates = seen.filter((c) => c.coll === "boards" && c.name === "update");
+    assert.ok(boardUpdates.length > 0, "the counted writes updated the board");
+    for (const c of boardUpdates) {
+      assert.equal(c.txn, true, "the board counter update runs inside the record's transaction");
+      assert.deepEqual(c.updates, [{ $inc: { "columnMeta.note.writes": 1 } }], "the board update is the O9 write counter of the written column and nothing else");
+    }
+  };
   const db = () => client.db(on.dbName);
   const rows = (filter = {}) => db().collection(COLLECTION).countDocuments(filter);
   const recordDoc = (id) => db().collection("records").findOne({ _id: new ObjectId(id) });
@@ -46,7 +58,8 @@ describe("C3.1-1 single relationship writer: dual-write on real MongoDB", { conc
 
   before(async () => {
     client = new MongoClient(uri, { serverSelectionTimeoutMS: 5000, monitorCommands: true });
-    client.on("commandStarted", (e) => commands.push({ db: e.databaseName, name: e.commandName, coll: typeof e.command?.[e.commandName] === "string" ? e.command[e.commandName] : null, txn: e.command?.autocommit === false }));
+    // updates: the update documents of an `update` command (to prove what a board update in R4's transaction writes).
+    client.on("commandStarted", (e) => commands.push({ db: e.databaseName, name: e.commandName, coll: typeof e.command?.[e.commandName] === "string" ? e.command[e.commandName] : null, txn: e.command?.autocommit === false, updates: e.commandName === "update" ? (e.command.updates || []).map((u) => u.u) : null }));
     await client.connect();
     issuer = await createTokenIssuer();
     // ON: Connect on, index created by the explicit setup (A1 shape) and checked ready.
@@ -210,7 +223,7 @@ describe("C3.1-1 single relationship writer: dual-write on real MongoDB", { conc
   });
 
   // ---- Nothing changes without a Connect key / with the switch off --------------------------------------------------------------
-  test("D-C-2: writes without a Connect key on a board WITH Connect columns: no recordLinks command, no transaction for single writes", async () => {
+  test("D-C-2: writes without a Connect key on a board WITH Connect columns: no recordLinks command; only R4's own transactions (create, counted PATCH); a non-counted PATCH stays non-transactional", async () => {
     const { result, seen } = await watch(on.dbName, async () => {
       const c = await createHost(on, people.owner, { note: "plain" });
       const u = await as(on, people.owner, "PATCH", `/api/v1/records/${c.body.record.id}`, { expectedVersion: 1, values: { note: "plain 2" } });
@@ -218,25 +231,52 @@ describe("C3.1-1 single relationship writer: dual-write on real MongoDB", { conc
     });
     assert.deepEqual(result.map((r) => r.status), [201, 200]);
     assert.deepEqual(linkCommands(seen).map((c) => `${c.name}:${c.txn}`), []);
-    assert.deepEqual(seen.filter((c) => c.txn).map((c) => `${c.name}:${c.coll}`), [], "single create / update stay non-transactional (exactly as in R6)");
+    assert.deepEqual(txnCommands(seen), ["insert:records", "update:boards", "findAndModify:records", "update:boards"],
+      "the only transactions are R4's: the create (insert + counter) and the counted PATCH (versioned update + counter) — no recordLinks, no activity, nothing else");
+    assertOnlyNoteCounter(seen);
+    // A PATCH of a non-counted field (the Item column, never convertible): one versioned update, no transaction, no board update.
+    const plain = await watch(on.dbName, () => as(on, people.owner, "PATCH", `/api/v1/records/${result[0].body.record.id}`, { expectedVersion: 2, values: { serial: "H renamed" } }));
+    assert.equal(plain.result.status, 200, JSON.stringify(plain.result.body));
+    assert.deepEqual(linkCommands(plain.seen), [], "no recordLinks command");
+    assert.deepEqual(txnCommands(plain.seen), [], "a non-counted single PATCH opens no transaction");
+    assert.ok(plain.seen.some((c) => c.coll === "records" && c.name === "findAndModify" && !c.txn), "the record was written by one non-transactional versioned update");
+    assert.ok(!plain.seen.some((c) => c.coll === "boards" && c.name === "update"), "no board update (nothing counted)");
   });
 
   test("SWITCH OFF over existing Connect data: Connect keys refused (400) before anything; other writes work; recordLinks is never touched", async () => {
     const made = (await createHost(on, people.owner, { client: [targets[60]] })).body.record;
     const rowsBefore = await rows();
-    const { result, seen } = await watch(on.dbName, async () => [
+    // Sign in to the OFF app first, so the watched windows hold only the requests below (no sign-in writes).
+    assert.equal((await as(off, people.owner, "GET", "/api/v1/me")).status, 200);
+    // The four Connect writes, watched on their own: refused before anything is written.
+    const refused = await watch(on.dbName, async () => [
       await createHost(off, people.owner, { client: [targets[61]] }),
       await as(off, people.owner, "PATCH", `/api/v1/records/${made.id}`, { expectedVersion: 1, values: { client: [] } }),
       await as(off, people.owner, "PATCH", `/api/v1/boards/${host.id}/records`, { items: [{ id: made.id, expectedVersion: 1, values: { client: [targets[62]] } }] }),
-      await as(off, people.owner, "POST", `/api/v1/boards/${host.id}/records/batch`, { records: [{ values: { serial: "N", client: [targets[63]] } }] }),
+      await as(off, people.owner, "POST", `/api/v1/boards/${host.id}/records/batch`, { records: [{ values: { serial: "N", client: [targets[63]] } }] })
+    ]);
+    assert.deepEqual(refused.result.map((r) => r.status), [400, 400, 400, 400]);
+    for (const r of refused.result) assert.match(r.body.error.message, /switched off/);
+    const WRITES = new Set(["insert", "update", "delete", "findAndModify"]);
+    assert.deepEqual(refused.seen.filter((c) => [COLLECTION, "records", "boards", "activities"].includes(c.coll) && WRITES.has(c.name)).map((c) => `${c.name}:${c.coll}`), [],
+      "the refused writes sent no write command (records, boards, activities, recordLinks)");
+    assert.deepEqual(txnCommands(refused.seen), [], "the refused writes opened no transaction");
+    // The other writes work, with R4's transactions only (create; counted PATCH), and a non-counted PATCH stays non-transactional.
+    const { result, seen } = await watch(on.dbName, async () => [
       await createHost(off, people.owner, { note: "off" }),
       await as(off, people.owner, "PATCH", `/api/v1/records/${made.id}`, { expectedVersion: 1, values: { note: "off edit" } }),
       await as(off, people.owner, "GET", `/api/v1/boards/${host.id}/records`)
     ]);
-    assert.deepEqual(result.map((r) => r.status), [400, 400, 400, 400, 201, 200, 200]);
-    for (const r of result.slice(0, 4)) assert.match(r.body.error.message, /switched off/);
-    assert.equal(linkCommands(seen).length, 0, "no command of any kind on recordLinks while the switch is off");
-    assert.ok(!seen.some((c) => c.txn && c.coll === "records" && c.name !== "find"), "single writes stay non-transactional");
+    assert.deepEqual(result.map((r) => r.status), [201, 200, 200]);
+    assert.deepEqual(txnCommands(seen), ["insert:records", "update:boards", "findAndModify:records", "update:boards"],
+      "the only transactions are R4's: the create (insert + counter) and the counted PATCH (versioned update + counter)");
+    assertOnlyNoteCounter(seen);
+    const plain = await watch(on.dbName, () => as(off, people.owner, "PATCH", `/api/v1/records/${made.id}`, { expectedVersion: 2, values: { serial: "H off" } }));
+    assert.equal(plain.result.status, 200, JSON.stringify(plain.result.body));
+    assert.deepEqual(txnCommands(plain.seen), [], "a non-counted single PATCH opens no transaction");
+    assert.ok(plain.seen.some((c) => c.coll === "records" && c.name === "findAndModify" && !c.txn), "one non-transactional versioned update");
+    assert.ok(!plain.seen.some((c) => c.coll === "boards" && c.name === "update"), "no board update (nothing counted)");
+    assert.equal([...refused.seen, ...seen, ...plain.seen].filter((c) => c.coll === COLLECTION).length, 0, "no command of any kind on recordLinks while the switch is off");
     assert.equal(await rows(), rowsBefore);
     assert.deepEqual((await recordDoc(made.id)).values.client, [targets[60]], "existing links keep reading as they are");
   });
