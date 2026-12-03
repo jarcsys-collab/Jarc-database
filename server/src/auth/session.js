@@ -110,10 +110,17 @@ function readCookie(req, name) {
   return null;
 }
 
-function cookieHeader(name, value, maxAgeSeconds) {
-  return `${name}=${value}; Path=/; Secure; HttpOnly; SameSite=Strict; Max-Age=${Math.max(0, Math.floor(maxAgeSeconds))}`;
+// JARC's own cookies (session, sign-in attempt). Default: SameSite=Strict. With FRAME_COOKIES=partitioned (only together with
+// FRAME_ANCESTORS, config/index.js), so that JARC signs in inside OneJarc's frame on a different site: SameSite=None and
+// Partitioned. A partitioned cookie is kept per top-level site: inside OneJarc it exists only for JARC-in-OneJarc, opened on
+// its own only for JARC itself, and no other site's page ever gets it sent. The CSRF token and the Origin check stay.
+const cookieOptionsOf = (entra) => ({ partitioned: entra?.frameCookies === "partitioned" });
+function cookieHeader(name, value, maxAgeSeconds, { partitioned = false } = {}) {
+  const sameSite = partitioned ? "SameSite=None; Partitioned" : "SameSite=Strict";
+  return `${name}=${value}; Path=/; Secure; HttpOnly; ${sameSite}; Max-Age=${Math.max(0, Math.floor(maxAgeSeconds))}`;
 }
-const clearCookie = (name) => cookieHeader(name, "", 0);
+// Clearing in partitioned mode clears both kinds, so a Strict cookie left from before the switch can't linger and be read first.
+const clearCookie = (name, { partitioned = false } = {}) => (partitioned ? [cookieHeader(name, "", 0), cookieHeader(name, "", 0, { partitioned: true })] : cookieHeader(name, "", 0));
 
 // When a browser says where a state-changing request comes from, it must be JARC itself.
 function originAllowed(req, appOrigin) {
@@ -128,6 +135,7 @@ function originAllowed(req, appOrigin) {
 function sessionAuthentication({ sessions, users, entra, accountMode = "off", adminPolicy = null }) {
   const idleMs = entra.sessionIdleMinutes * 60 * 1000;
   const reauthMs = adminReauthMs(entra);
+  const cookies = cookieOptionsOf(entra);
   return async (req, res, next) => {
     const secret = readCookie(req, SESSION_COOKIE);
     if (!secret) return sendError(res, 401, "UNAUTHENTICATED", "Sign in to continue.");
@@ -135,25 +143,25 @@ function sessionAuthentication({ sessions, users, entra, accountMode = "off", ad
     const now = new Date();
     if (!session || session.expiresAt <= now || session.idleExpiresAt <= now) {
       if (session) await sessions.remove(session._id);
-      res.append("Set-Cookie", clearCookie(SESSION_COOKIE));
+      res.append("Set-Cookie", clearCookie(SESSION_COOKIE, cookies));
       return sendError(res, 401, "UNAUTHENTICATED", "Your session has expired. Sign in again.");
     }
     const user = await users.findById(session.userId);
     // The session is bound to the verified Entra identity: this tenant, and the same tenant + object ID as its user.
     if (user && (session.tenantId !== entra.tenantId || user.tenantId !== session.tenantId || user.entraObjectId !== session.objectId)) {
       await sessions.remove(session._id);
-      res.append("Set-Cookie", clearCookie(SESSION_COOKIE));
+      res.append("Set-Cookie", clearCookie(SESSION_COOKIE, cookies));
       return sendError(res, 401, "UNAUTHENTICATED", "Your session is no longer valid. Sign in again.");
     }
     if (!user || user.status !== "active") {
       await sessions.remove(session._id);
-      res.append("Set-Cookie", clearCookie(SESSION_COOKIE));
+      res.append("Set-Cookie", clearCookie(SESSION_COOKIE, cookies));
       return sendError(res, 403, "ACCOUNT_DISABLED", "Your JARC account is disabled. Contact a JARC administrator.");
     }
     const account = accountMode === "off" ? null : accountOf(user);
     if (blocked(account)) {
       await sessions.remove(session._id);
-      res.append("Set-Cookie", clearCookie(SESSION_COOKIE));
+      res.append("Set-Cookie", clearCookie(SESSION_COOKIE, cookies));
       return sendError(res, 403, "ACCOUNT_DISABLED", "Your JARC account is blocked. Contact a JARC administrator.");
     }
     if (UNSAFE_METHODS.has(req.method)) {
@@ -222,4 +230,4 @@ function stillAllowed({ sessions, users, accountMode = "off", now = () => new Da
   };
 }
 
-module.exports = { stillSystemAdmin, stillAllowed, PENDING_ALLOWED, ADMIN_REAUTH_MINUTES, sensitiveAdminRequest, recentSignInRequest, signedInWithin, adminReauthMs, adminFreshUntil, sessionAuthentication, readCookie, cookieHeader, clearCookie, csrfTokenFor, originAllowed, randomSecret, SESSION_COOKIE, SIGN_IN_COOKIE, UNSAFE_METHODS };
+module.exports = { stillSystemAdmin, stillAllowed, PENDING_ALLOWED, ADMIN_REAUTH_MINUTES, sensitiveAdminRequest, recentSignInRequest, signedInWithin, adminReauthMs, adminFreshUntil, sessionAuthentication, readCookie, cookieHeader, clearCookie, cookieOptionsOf, csrfTokenFor, originAllowed, randomSecret, SESSION_COOKIE, SIGN_IN_COOKIE, UNSAFE_METHODS };

@@ -370,9 +370,22 @@ function loadAuthConfig(env, nodeEnv, dataStore) {
       appOrigin: redirect.origin, adminRole,
       sessionIdleMinutes: wholeNumberSetting(env, "SESSION_IDLE_MINUTES", 30, 5, 480),
       sessionMaxHours: wholeNumberSetting(env, "SESSION_MAX_HOURS", 8, 1, 24),
-      frameAncestors: loadFrameAncestors(env, production)
+      frameAncestors: loadFrameAncestors(env, production),
+      frameCookies: loadFrameCookies(env, production)
     })
   };
+}
+
+// FRAME_COOKIES: "strict" (default) or "partitioned". Partitioned makes JARC's session cookies SameSite=None + Partitioned so
+// that signing in works inside OneJarc's frame when the two are on different sites (e.g. two *.up.railway.app addresses).
+// Only together with FRAME_ANCESTORS; not needed when both share a domain (onejarc./database.jarcgroup.ph), where Strict works.
+function loadFrameCookies(env, production) {
+  const value = String(env.FRAME_COOKIES || "strict").trim().toLowerCase();
+  if (!["strict", "partitioned"].includes(value)) throw new ConfigError('FRAME_COOKIES must be "strict" or "partitioned".');
+  if (value === "partitioned" && loadFrameAncestors(env, production).length === 0) {
+    throw new ConfigError("FRAME_COOKIES=partitioned needs FRAME_ANCESTORS (the site allowed to frame JARC, e.g. OneJarc).");
+  }
+  return value;
 }
 
 // FRAME_ANCESTORS: the sites allowed to show JARC inside a frame (OneJarc), e.g. "https://onejarc.jarcgroup.ph". Comma- or
