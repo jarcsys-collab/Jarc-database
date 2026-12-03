@@ -6,6 +6,9 @@ const { COLLECTIONS } = require("../../db/bootstrap");
 
 const AUDIT_ACTIONS = Object.freeze(["token.created", "token.rotated", "token.revoked", "token.auth_failed", "token.use_refused", "token.rate_limited"]);
 const SECURITY_ACTIONS = new Set(["token.auth_failed", "token.use_refused", "token.rate_limited"]);
+// Issuance entries (created, rotated) of board keys record the scopes issued: exactly one of these lists, and its access.
+const ISSUED_SCOPES = Object.freeze({ read: Object.freeze(["read"]), read_write: Object.freeze(["read", "records.write"]) });
+const issuedScopes = (scopes) => Object.values(ISSUED_SCOPES).find((list) => Array.isArray(scopes) && scopes.length === list.length && list.every((s, i) => scopes[i] === s)) || null;
 const SECURITY_RETENTION_MS = 90 * 24 * 60 * 60 * 1000;
 // PRODUCTS. Board tokens (every token issued before Fabric Data) have no product field; Fabric Data tokens have product: "fabric"
 // (services/api-token-service.js FabricTokenService). Lists, counts, lookups by ID, revoke and rotate are limited to one product,
@@ -59,9 +62,10 @@ class ApiTokenRepository {
 
   // workspaceIds: only for a token covering several workspaces (workspaceId is then the first of them).
   // product: "fabric" for an entry about a Fabric token; a board token's entry is stored exactly as before.
-  async appendAudit({ action, tokenId = null, ownerUserId = null, actorUserId = null, actorName = null, workspaceId = null, workspaceIds = null, reason = null, at = new Date(), product = null }, { session } = {}) {
+  async appendAudit({ action, tokenId = null, ownerUserId = null, actorUserId = null, actorName = null, workspaceId = null, workspaceIds = null, reason = null, at = new Date(), product = null, scopes = null }, { session } = {}) {
     if (!AUDIT_ACTIONS.includes(action)) throw new TypeError(`Unknown API token audit action: ${action}`);
-    const doc = { action, tokenId, ownerUserId, actorUserId, actorName, workspaceId, ...(Array.isArray(workspaceIds) && workspaceIds.length > 1 ? { workspaceIds } : {}), ...(reason ? { reason } : {}), ...(product === FABRIC ? { product: FABRIC } : {}), at, ...(SECURITY_ACTIONS.has(action) ? { expiresAt: new Date(at.getTime() + SECURITY_RETENTION_MS) } : {}) };
+    const issued = product !== FABRIC && (action === "token.created" || action === "token.rotated") ? issuedScopes(scopes) : null;
+    const doc = { action, tokenId, ownerUserId, actorUserId, actorName, workspaceId, ...(Array.isArray(workspaceIds) && workspaceIds.length > 1 ? { workspaceIds } : {}), ...(reason ? { reason } : {}), ...(product === FABRIC ? { product: FABRIC } : {}), ...(issued ? { scopes: [...issued], access: issued.length > 1 ? "read_write" : "read" } : {}), at, ...(SECURITY_ACTIONS.has(action) ? { expiresAt: new Date(at.getTime() + SECURITY_RETENTION_MS) } : {}) };
     await this.audit.insertOne(doc, { session });
     return doc;
   }

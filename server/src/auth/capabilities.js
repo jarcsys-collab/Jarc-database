@@ -17,7 +17,8 @@
 // Read-only synchronized boards (source.readOnly) refuse content and schema writes whatever the role; READ_ONLY_KEEPS lists
 // what still works there (as routes/resources.js, files.js, forms, comments do today).
 //
-// API tokens (mode "token") are read-only: only TOKEN_CAPS, and only what the token owner's role gives.
+// API tokens (mode "token"): only TOKEN_CAPS (read), or TOKEN_WRITE_CAPS for a token with scope "records.write", and only what
+// the token owner's role gives.
 //
 // NOT AUTHORITATIVE YET: in P4-0 the existing Access helpers decide every request. This module sits alongside them and is
 // proven equal by tests/authz-parity.test.js before any call site moves to it (P4-4).
@@ -98,8 +99,15 @@ const REAL_ROW = new CapSet([CAP.BOARD_PERMISSIONS, CAP.WORKSPACE_MEMBERS, CAP.C
 // Still allowed on a read-only synchronized board. Not comment.moderate: comment-service refuses every comment write there,
 // moderation included (plan 30 §9, divergence 2). Not form.design: creating a form there is refused (form-service).
 const READ_ONLY_KEEPS = new CapSet([CAP.BOARD_VIEW, CAP.RECORD_VIEW, CAP.VIEWS_PERSONAL, CAP.BOARD_ORGANIZE, CAP.BOARD_ARCHIVE, CAP.BOARD_DELETE, CAP.BOARD_MOVE, CAP.BOARD_PERMISSIONS, CAP.WORKSPACE_MEMBERS]);
-// What an API token can ever hold (scope "read" only today). Future write scopes = scope ∩ the owner's capability.
+// What an API token can ever hold with scope "read" (every token by default).
 const TOKEN_CAPS = new CapSet([CAP.BOARD_VIEW, CAP.RECORD_VIEW]);
+// What a token can hold with scope "records.write" in addition (external write API: create, update values, archive; archiving is
+// a value change of the record). Never delete, schema, forms or anything else. Effective = scope ∩ the owner's CURRENT capability.
+const TOKEN_WRITE_SCOPE = "records.write";
+const TOKEN_WRITE_CAPS = new CapSet([CAP.BOARD_VIEW, CAP.RECORD_VIEW, CAP.RECORD_CREATE, CAP.RECORD_EDIT_VALUES]);
+// The capability ceiling of a token with these scopes: write caps only when the scopes include records.write (anything else, or
+// no scopes given, is the read-only ceiling).
+const tokenCapsFor = (scopes) => (Array.isArray(scopes) && scopes.includes(TOKEN_WRITE_SCOPE) ? TOKEN_WRITE_CAPS : TOKEN_CAPS);
 
 // Today's workspace roles → the board role they imply (P4-0 fixed ladder; D-C2).
 const TODAY_TO_BOARD = Object.freeze({ VIEWER: "VIEWER", MEMBER: "EDITOR", WORKSPACE_ADMIN: "OWNER", SYSTEM_ADMIN: "OWNER" });
@@ -115,12 +123,14 @@ const isCap = (cap) => KNOWN.has(cap);
 //   realRole    today's workspace role through a REAL membership or SYSTEM_ADMIN (membershipOnly), or null
 //   readOnly    the board is a read-only synchronized board
 //   mode        "session" | "token"
-function capabilitiesFor({ boardRole, realRole = null, readOnly = false, mode = "session" } = {}) {
+//   scopes      (token mode) the token's scopes: write capabilities only with "records.write" (tokenCapsFor); omitted = read-only
+function capabilitiesFor({ boardRole, realRole = null, readOnly = false, mode = "session", scopes = null } = {}) {
   const caps = [];
   if (!boardRole || !BOARD_RANK[boardRole]) return new CapSet(caps);
   const realBoardRole = mapToday(realRole);
+  const ceiling = tokenCapsFor(scopes);
   for (const cap of ALL_CAPS) {
-    if (mode === "token" && !TOKEN_CAPS.has(cap)) continue;
+    if (mode === "token" && !ceiling.has(cap)) continue;
     if (readOnly && !READ_ONLY_KEEPS.has(cap)) continue;
     const role = REAL_ROW.has(cap) ? realBoardRole : boardRole;
     if (atLeastBoard(role, MIN_BOARD_ROLE[cap])) caps.push(cap);
@@ -131,13 +141,13 @@ function capabilitiesFor({ boardRole, realRole = null, readOnly = false, mode = 
 // Why a capability is missing (for require()'s error), given the same inputs. Pure.
 //   "hidden"     not visible (404)        "read_only"  allowed by role but the board is read-only (403 READ_ONLY_BOARD)
 //   "real_row"   needs a real membership  "role"       role too low (403 FORBIDDEN)       "scope"  token can't do it
-function missingReason(cap, { boardRole, realRole = null, readOnly = false, mode = "session" } = {}) {
+function missingReason(cap, { boardRole, realRole = null, readOnly = false, mode = "session", scopes = null } = {}) {
   if (!boardRole) return "hidden";
-  if (mode === "token" && !TOKEN_CAPS.has(cap)) return "scope";
+  if (mode === "token" && !tokenCapsFor(scopes).has(cap)) return "scope";
   const role = REAL_ROW.has(cap) ? mapToday(realRole) : boardRole;
   if (!atLeastBoard(role, MIN_BOARD_ROLE[cap])) return REAL_ROW.has(cap) ? "real_row" : "role";
   if (readOnly && !READ_ONLY_KEEPS.has(cap)) return "read_only";
   return null;
 }
 
-module.exports = { CapSet, CAP, ALL_CAPS, BOARD_ROLES, BOARD_RANK, MIN_BOARD_ROLE, REAL_ROW, READ_ONLY_KEEPS, TOKEN_CAPS, TODAY_TO_BOARD, mapToday, impliedBoardRole, atLeastBoard, isCap, capabilitiesFor, missingReason };
+module.exports = { CapSet, CAP, ALL_CAPS, BOARD_ROLES, BOARD_RANK, MIN_BOARD_ROLE, REAL_ROW, READ_ONLY_KEEPS, TOKEN_CAPS, TOKEN_WRITE_CAPS, TOKEN_WRITE_SCOPE, tokenCapsFor, TODAY_TO_BOARD, mapToday, impliedBoardRole, atLeastBoard, isCap, capabilitiesFor, missingReason };
