@@ -498,9 +498,9 @@ describe("open access never qualifies (development_shared and beta open editing)
 });
 
 
-// API keys (token API) during a conversion: read-only as always, reads keep working, the column's key is unchanged and is
-// flagged state "converting" (values as stored, old type) until publication; the token's scopes are unchanged; there is no
-// write path to guard. Synthetic data.
+// API keys (token API) during a conversion: a read-only key's reads keep working, the column's key is unchanged and is
+// flagged state "converting" (values as stored, old type) until publication; the token's scopes are unchanged; a read key has
+// no write path. Keys with records.write (production 629315f) are covered by api-write-conversion-engine.test.js. Synthetic data.
 describe("API-key compatibility during a conversion (token API, read-only)", () => {
   let app, issuer, admin, b, ws, svc;
   const KEY = require("crypto").randomBytes(32);
