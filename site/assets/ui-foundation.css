@@ -1969,3 +1969,15 @@ tr:hover .record-id-copy, .record-id-copy:focus-visible { opacity: 1; }
 .account-switch[aria-checked="true"] .account-switch-thumb { transform: translateX(16px); }
 @media (prefers-reduced-motion: reduce) { .account-switch-track, .account-switch-thumb { transition: none; } }
 @media (forced-colors: active) { .account-switch-track { border: 1px solid ButtonText; } .account-switch[aria-checked="true"] .account-switch-thumb { background: Highlight; } }
+/* API key access (Create API key, step 1): a radio group with a written explanation; a disabled choice says why underneath. */
+.apikey-access{border:1px solid var(--line);border-radius:10px;padding:8px 12px 10px;margin:0;min-width:0;display:grid;gap:4px}
+.apikey-access legend{padding:0 4px;font-size:13px;font-weight:600;color:var(--text)}
+.form-grid .apikey-access .apikey-access-option{display:flex;flex-direction:row;align-items:flex-start;gap:10px;padding:8px 4px;border-radius:8px;font-weight:400;color:var(--text);cursor:pointer}
+.apikey-access-option input{width:auto;flex:none;margin-top:3px}
+.apikey-access-option span{display:grid;gap:2px;min-width:0}
+.apikey-access-option strong{font-size:13px;font-weight:600}
+.apikey-access-option small{font-size:12px;color:var(--muted);overflow-wrap:anywhere}
+.apikey-access-option:has(input:focus-visible){outline:2px solid var(--focus);outline-offset:-2px}
+.form-grid .apikey-access .apikey-access-option.is-disabled{cursor:not-allowed;color:var(--muted)}
+.apikey-access-reason{margin:0 4px;font-size:12px;color:var(--muted)}
+.apikey-status .account-badge+.account-badge{margin-left:6px}

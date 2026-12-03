@@ -2,7 +2,10 @@
 // Added to ApiTokensPanel (loaded after it). The server decides everything (services/api-token-service.js): which workspaces and
 // boards may be chosen, each board's workspace (read from the database, never from this page), duplicates, limits and expiry.
 //
-//   1 Details    name, optional description, read-only permission, expiry (up to 5 calendar years)
+//   1 Details    name, optional description, access, expiry (up to 5 calendar years). Access is a radio group: Read only (the
+//                default) or Read and write records (scopes ["read", "records.write"]): create records, update their values and
+//                archive them on the chosen boards, never delete or change columns, never beyond what the owner may do. It is
+//                offered only when the server says so (/options writeAvailable); otherwise it is shown disabled, with the reason.
 //   2 Boards     every shared workspace the administrator may issue keys for, read afresh each time the window opens; boards from
 //                several workspaces can be chosen. Only the boards of expanded (or searched) workspaces are drawn, a page at a
 //                time, and the choice is kept in memory, so searching or collapsing never loses it. Future boards are never added.
@@ -23,7 +26,7 @@
     // ---- Opening: a new choice every time, and the workspaces and boards read again (boards created or imported since appear).
     showCreate() {
       const gen = (this.wiz?.gen || 0) + 1;
-      this.wiz = { gen, step: 0, name: "", description: "", expires: this.dateInput(90), selected: new Map(), expanded: new Set(), shown: new Map(), query: "", loadError: "", error: "", busy: false, confirmed: false, dropped: 0 };
+      this.wiz = { gen, step: 0, name: "", description: "", expires: this.dateInput(90), access: "read", selected: new Map(), expanded: new Set(), shown: new Map(), query: "", loadError: "", error: "", busy: false, confirmed: false, dropped: 0 };
       this.renderWizard();
       this.refreshWizard(gen);
     },
@@ -34,7 +37,7 @@
       if (!w || w.gen !== gen || !this.wizardForm()) return; // closed, or opened again meanwhile: a late answer changes nothing
       w.loadError = failed;
       if (!failed) this.pruneSelection();
-      if (w.step === 1) this.drawPicker(); else if (w.step === 0) this.updateNav();
+      if (w.step === 1) this.drawPicker(); else if (w.step === 0) { this.updateNav(); this.drawAccess(); }
     },
     // Boards that disappeared since they were chosen are dropped (the server would refuse them anyway), and the person is told.
     pruneSelection() {
@@ -73,12 +76,43 @@
       const w = this.wiz;
       return `<div class="form-grid"><label class="full">API key name<input name="name" required maxlength="100" placeholder="Power BI Company Reports" autocomplete="off" value="${this.esc(w.name)}"></label>
         <label class="full">Description <small class="field-note">optional</small><textarea name="description" rows="2" maxlength="500" placeholder="What this key is for, and who looks after the integration">${this.esc(w.description)}</textarea></label>
-        <label>Permissions<select name="scope" disabled><option>Read-only</option></select><small class="muted">Keys can only read. Nothing can be changed through the API.</small></label>
+        ${this.accessHtml()}
         <label>Expires on<input type="date" name="expires" required min="${this.dateInput(1)}" max="${this.maxDateInput()}" value="${this.esc(w.expires)}" aria-describedby="apitok-expiry-help"><small id="apitok-expiry-help" class="muted">Tomorrow up to ${P.MAX_YEARS} years from today (${this.date(P.latestExpiry().toISOString())}).</small></label></div>`;
+    },
+    // Access: a native radio group (arrow keys move between the two, Tab leaves it). "Read and write records" is disabled, with
+    // the reason written out (no hover text), unless the server says write keys may be created now.
+    writeState() {
+      const info = this.write, limits = info?.limits || {};
+      if (info?.available) {
+        const rate = Number(limits.ratePerMinute) || 30;
+        return { enabled: true, reason: `Write keys allow ${rate} writes a minute. Before each write JARC checks that you can still edit the board; if not, the key stops writing (reads go on).` };
+      }
+      if (info?.known) return { enabled: false, reason: `Not available: ${info.reason || "write access is switched off on this server, so new keys can only read."}` };
+      if (this.options || this.wiz?.loadError) return { enabled: false, reason: "Not available: this server doesn't offer write access, so new keys can only read." };
+      return { enabled: false, reason: "Checking whether write access is available…" };
+    },
+    accessHtml() {
+      const w = this.wiz, s = this.writeState(), write = w.access === "read_write" && s.enabled;
+      return `<fieldset class="full apikey-access" id="apikey-access"><legend>Access</legend>
+        <label class="apikey-access-option"><input type="radio" name="access" value="read" data-action="apitok-wiz-access" aria-describedby="apikey-read-help" ${write ? "" : "checked"}><span><strong>Read only</strong><small id="apikey-read-help">Reads the chosen boards. Nothing can be changed through the API.</small></span></label>
+        <label class="apikey-access-option${s.enabled ? "" : " is-disabled"}" id="apikey-write-option"><input type="radio" name="access" value="read_write" data-action="apitok-wiz-access" aria-describedby="apikey-write-help apikey-write-reason" ${write ? "checked" : ""} ${s.enabled ? "" : "disabled"}><span><strong>Read and write records</strong><small id="apikey-write-help">Also creates records, updates their values and archives them on the chosen boards. Never deletes records or changes columns, and never does more than you can do yourself.</small></span></label>
+        <p class="apikey-access-reason" id="apikey-write-reason" role="status">${this.esc(s.reason)}</p></fieldset>`;
+    },
+    // When the answer arrives on step 1: the write choice is enabled or disabled in place (focus stays where it is).
+    drawAccess() {
+      const form = this.wizardForm(), box = form?.querySelector('input[name="access"][value="read_write"]');
+      if (!box) return;
+      const s = this.writeState();
+      box.disabled = !s.enabled;
+      form.querySelector("#apikey-write-option")?.classList.toggle("is-disabled", !s.enabled);
+      const reason = form.querySelector("#apikey-write-reason"); if (reason) reason.textContent = s.reason;
+      if (!s.enabled && box.checked) { box.checked = false; const read = form.querySelector('input[name="access"][value="read"]'); if (read) read.checked = true; this.wiz.access = "read"; }
     },
     readDetails(form) {
       const w = this.wiz;
       w.name = form.elements.name.value.trim(); w.description = form.elements.description.value.trim(); w.expires = form.elements.expires.value;
+      w.access = form.elements.access?.value === "read_write" ? "read_write" : "read";
+      if (w.access === "read_write" && !this.writeState().enabled) { w.access = "read"; return "Write access isn't available. Choose Read only."; }
       if (!w.name) return "Give the API key a name.";
       if (w.name.length > 100) return "The name can be at most 100 characters.";
       if (w.description.length > 500) return "The description can be at most 500 characters.";
@@ -93,7 +127,7 @@
         <span class="apikey-count" id="apikey-count" role="status" aria-live="polite"></span><button type="button" class="button secondary small" data-action="apitok-wiz-clear">Clear selection</button></div>
         <div class="apikey-workspaces" id="apikey-workspaces" aria-busy="${this.options ? "false" : "true"}"></div>
         <div class="apikey-chosen" id="apikey-chosen"></div>
-        <p class="account-note">The key reads only the boards you select, from as many workspaces as you need (up to ${this.boardLimit()}). Boards created later are never added: create a new key to include them.</p></div>`;
+        <p class="account-note">The key ${w.access === "read_write" ? "reads, and creates, updates and archives records on," : "reads"} only the boards you select, from as many workspaces as you need (up to ${this.boardLimit()}). Boards created later are never added: create a new key to include them.${w.access === "read_write" ? " For write access you must be able to edit records on every board you select." : ""}</p></div>`;
     },
     // Enter in the search box applies the search at once; it doesn't submit the form and move on to the review.
     afterPicker() {
@@ -179,10 +213,10 @@
 
     // ---- Step 3
     reviewHtml() {
-      const w = this.wiz, groups = this.selectedGroups(), n = w.selected.size, expiresAt = this.endOfDay(w.expires);
-      return `<dl class="apikey-review"><div><dt>API key name</dt><dd>${this.esc(w.name)}</dd></div>${w.description ? `<div><dt>Description</dt><dd>${this.esc(w.description)}</dd></div>` : ""}<div><dt>Permissions</dt><dd>Read-only</dd></div><div><dt>Expires</dt><dd>${expiresAt ? this.dateTime(expiresAt) : "—"}</dd></div><div><dt>Boards</dt><dd>${n} board${n === 1 ? "" : "s"} in ${groups.length} workspace${groups.length === 1 ? "" : "s"}</dd></div></dl>
+      const w = this.wiz, groups = this.selectedGroups(), n = w.selected.size, expiresAt = this.endOfDay(w.expires), write = w.access === "read_write";
+      return `<dl class="apikey-review"><div><dt>API key name</dt><dd>${this.esc(w.name)}</dd></div>${w.description ? `<div><dt>Description</dt><dd>${this.esc(w.description)}</dd></div>` : ""}<div><dt>Access</dt><dd data-review="access">${write ? `<strong>Read and write records</strong>: reads these boards, and creates records, updates their values and archives them. Never deletes records or changes columns, and never does more than you can do yourself.` : `<strong>Read only</strong>: reads these boards. Nothing can be changed through the API.`}</dd></div><div><dt>Expires</dt><dd>${expiresAt ? this.dateTime(expiresAt) : "—"}</dd></div><div><dt>Boards</dt><dd>${n} board${n === 1 ? "" : "s"} in ${groups.length} workspace${groups.length === 1 ? "" : "s"}</dd></div></dl>
         <div class="apikey-review-boards">${groups.map(({ workspace, boards }) => `<section><h3>${this.esc(workspace.name)} <small>${boards.length} board${boards.length === 1 ? "" : "s"}</small></h3><ul>${boards.map((b) => `<li>${this.esc(this.withArchived(b))}</li>`).join("")}</ul></section>`).join("")}</div>
-        <label class="apitok-check apikey-confirm"><input type="checkbox" data-action="apitok-wiz-confirm" ${w.confirmed ? "checked" : ""}><span>I confirm this key may read these ${n} board${n === 1 ? "" : "s"}, and only these.</span></label>`;
+        <label class="apitok-check apikey-confirm"><input type="checkbox" data-action="apitok-wiz-confirm" ${w.confirmed ? "checked" : ""}><span>${write ? `I confirm this key may read these ${n} board${n === 1 ? "" : "s"} and create, update and archive their records, and only these.` : `I confirm this key may read these ${n} board${n === 1 ? "" : "s"}, and only these.`}</span></label>`;
     },
     async createKey(form) {
       const w = this.wiz;
@@ -195,7 +229,7 @@
       const gen = w.gen;
       try {
         // No workspace is sent: the server reads each board's workspace itself.
-        const result = await this.api("POST", "", { name: w.name, ...(w.description ? { description: w.description } : {}), boardIds: [...w.selected.keys()], scopes: ["read"], expiresAt });
+        const result = await this.api("POST", "", { name: w.name, ...(w.description ? { description: w.description } : {}), boardIds: [...w.selected.keys()], scopes: w.access === "read_write" ? ["read", "records.write"] : ["read"], expiresAt });
         if (this.wiz?.gen !== gen) return;
         this.reveal(result, "API key created");
       } catch (error) {
@@ -207,7 +241,12 @@
         if (error?.code === "VALIDATION_ERROR") {
           this.say("A selected board is no longer available, or you can no longer create keys for it. Go Back to Boards: the list has been refreshed.");
           this.refreshOptions().then(() => { if (this.wiz?.gen === gen) this.pruneSelection(); }).catch(() => {});
-        } else this.say(this.message(error));
+        } else {
+          // Write refused: WRITE_DISABLED (switched off meanwhile: read again, so Back shows the choice disabled) or
+          // WRITE_NOT_PERMITTED (the issuer can't edit records on a chosen board). Read only, or other boards, still work.
+          if (error?.code === "WRITE_DISABLED") this.refreshOptions().catch(() => {});
+          this.say(this.message(error));
+        }
         if (button) { button.disabled = !w.confirmed; button.textContent = "Create API key"; }
       }
     },
@@ -243,6 +282,7 @@
         document.querySelectorAll(`#apikey-workspaces input[data-action="apitok-wiz-board"][data-ws="${CSS.escape(s.id)}"]`).forEach((box) => { box.checked = w.selected.has(box.value); });
         this.drawCounts(); return;
       }
+      if (change === "apitok-wiz-access") { if (input.checked) w.access = input.value === "read_write" && this.writeState().enabled ? "read_write" : "read"; return; }
       if (change === "apitok-wiz-confirm") { w.confirmed = input.checked; const button = this.wizardForm()?.querySelector('[data-role="create"]'); if (button) button.disabled = !w.confirmed || w.busy; }
     },
 
@@ -253,7 +293,7 @@
       document.querySelector("#overlay-root").innerHTML = `<div class="overlay apitok-overlay apikey-overlay" data-keep-open="1"><div class="modal apitok-modal apikey-created" role="dialog" aria-modal="true" aria-labelledby="apitok-reveal-title"><div class="modal-head"><div><div class="eyebrow">${this.esc(t.name)}</div><h2 id="apitok-reveal-title">${this.esc(title)}</h2></div></div>
         <div class="account-alert is-warn" role="status"><strong>Copy this API key now. You won't see it again.</strong><span>Keep it in a secure backend or approved secret store, never in public JavaScript, an address or a shared file. Closing this window forgets it; after that, only a new or rotated key gives a secret.</span></div>
         <div class="apitok-secret"><input id="apitok-secret" type="text" readonly spellcheck="false" autocomplete="off" aria-label="Your API key" value="${this.esc(result.secret)}"><button type="button" class="button primary" data-action="apitok-copy">Copy API key</button></div>
-        <dl class="apikey-review"><div><dt>API key name</dt><dd>${this.esc(t.name)}</dd></div><div><dt>Expires</dt><dd>${this.dateTime(t.expiresAt)}</dd></div><div><dt>Permissions</dt><dd>Read-only</dd></div><div><dt>Boards</dt><dd>${t.boards.length} board${t.boards.length === 1 ? "" : "s"} in ${spaces.length} workspace${spaces.length === 1 ? "" : "s"}</dd></div></dl>
+        <dl class="apikey-review"><div><dt>API key name</dt><dd>${this.esc(t.name)}</dd></div><div><dt>Expires</dt><dd>${this.dateTime(t.expiresAt)}</dd></div><div><dt>Access</dt><dd>${this.accessBadge(t)}</dd></div><div><dt>Boards</dt><dd>${(n => `${n} board${n === 1 ? "" : "s"}`)(spaces.reduce((sum, g) => sum + g.boards.length, 0))} in ${spaces.length} workspace${spaces.length === 1 ? "" : "s"}</dd></div></dl>
         ${this.connectionHtml(t)}
         <div class="modal-actions"><button type="button" class="button primary" data-action="apitok-done">I've saved it</button></div></div></div>`;
       document.querySelector("#apitok-secret")?.select();
@@ -265,42 +305,43 @@
       const [label, tone] = P.STATUS[t.status] || ["Unknown", "muted"];
       const own = t.mine && t.canRotate ? "rotate it (Rotate on the key's card) or create a new key" : "create a new key (only its owner can rotate it)";
       this.view.overlay(`<div class="modal apitok-modal apikey-created apikey-details" role="dialog" aria-modal="true" aria-labelledby="apikey-details-title"><div class="modal-head"><div><div class="eyebrow">Connection details</div><h2 id="apikey-details-title">${this.esc(t.name)}</h2></div>${this.view.closeButton()}</div>
-        <dl class="apikey-review"><div><dt>Key</dt><dd><code>${this.esc(t.prefix)}…</code> <span class="account-badge is-${tone}">${label}</span></dd></div><div><dt>Owner</dt><dd>${this.esc(this.ownerName(t))}</dd></div><div><dt>Expires</dt><dd>${t.status === "revoked" ? "Revoked" : this.dateTime(t.expiresAt)}</dd></div><div><dt>Permissions</dt><dd>Read-only</dd></div></dl>
+        <dl class="apikey-review"><div><dt>Key</dt><dd><code>${this.esc(t.prefix)}…</code> <span class="account-badge is-${tone}">${label}</span></dd></div><div><dt>Owner</dt><dd>${this.esc(this.ownerName(t))}</dd></div><div><dt>Expires</dt><dd>${t.status === "revoked" ? "Revoked" : this.dateTime(t.expiresAt)}</dd></div><div><dt>Access</dt><dd>${this.accessBadge(t)}</dd></div></dl>
         <div class="account-alert is-ok" role="note"><strong>The secret isn't shown again.</strong><span>It was shown once, when the key was created. Use the copy you stored then. If it's lost, ${own}.</span></div>
         ${this.connectionHtml(t)}
         <div class="modal-actions"><button type="button" class="button secondary" data-action="apitok-key-activity" data-id="${this.esc(t.id)}">View activity</button><button type="button" class="button secondary" data-action="apitok-key-explorer" data-id="${this.esc(t.id)}">Open in API Explorer</button><span class="modal-spacer"></span><button type="button" class="button primary" data-action="apitok-conn-close">Done</button></div></div>`, "apitok-overlay apikey-overlay");
     },
 
-    // The key's boards grouped by workspace (boards it can't reach now are listed apart), for display and copying.
+    // The key's boards grouped by workspace, for display and copying: only the boards and workspaces the server returns visibly
+    // (named and available). Members-only privacy: nothing else is listed, named or counted, so no placeholder rows.
     groupsOf(t) {
-      const spaces = t.workspaces || [t.workspace], groups = [];
-      for (const s of spaces) { const boards = t.boards.filter((b) => b.available !== false && b.workspaceId === s.id); if (boards.length) groups.push({ workspace: s, boards }); }
-      const gone = t.boards.filter((b) => b.available === false || !b.workspaceId || !spaces.some((s) => s.id === b.workspaceId));
-      if (gone.length) groups.push({ workspace: { id: "", name: "Not available now" }, boards: gone, unavailable: true });
+      const boards = P.shownBoards(t), groups = [];
+      for (const s of P.shownSpaces(t)) { const inSpace = boards.filter((b) => b.workspaceId === s.id); if (inSpace.length) groups.push({ workspace: s, boards: inSpace }); }
       return groups;
     },
     boardUrls(id) { return { board: this.endpoint(this.boardPath(id)), records: this.endpoint(this.boardPath(id, "/records")) }; },
-    // Shown as "GET <url>"; Copy copies the address alone.
-    endpointRow(label, url) { return `<div class="apitok-copy-row apikey-endpoint"><dt>${this.esc(label)}</dt><dd><code><span class="apikey-verb">GET</span> ${this.esc(url)}</code>${this.copyButton(url, label)}</dd></div>`; },
+    // Shown as "GET <url>" (or POST for a write key's create); Copy copies the address alone.
+    endpointRow(label, url, verb = "GET") { return `<div class="apitok-copy-row apikey-endpoint"><dt>${this.esc(label)}</dt><dd><code><span class="apikey-verb">${verb}</span> ${this.esc(url)}</code>${this.copyButton(url, label)}</dd></div>`; },
     // Plain text for "Copy all endpoints": names, IDs and addresses. Never the secret.
     endpointsText(t) {
       if (!t) return "";
-      const lines = [`JARC API key: ${t.name} (${t.prefix}…, read-only)`, `Base URL: ${this.endpoint("")}`, "Header: Authorization: Bearer YOUR_JARC_API_TOKEN", ""];
+      const write = P.accessOf(t) === "read_write";
+      const lines = [`JARC API key: ${t.name} (${t.prefix}…, ${P.accessLabel(t).toLowerCase()})`, `Base URL: ${this.endpoint("")}`, "Header: Authorization: Bearer YOUR_JARC_API_TOKEN", ""];
+      if (write) lines.push("Writes: Content-Type: application/json. Create needs an Idempotency-Key header; update and archive need expectedVersion.", `  Update:  PATCH ${this.endpoint("/records/RECORD_ID")}`, `  Archive: POST ${this.endpoint("/records/RECORD_ID/archive")}`, "");
       for (const g of this.groupsOf(t)) {
-        if (g.unavailable) continue;
         lines.push(`${g.workspace.name}`);
-        for (const b of g.boards) { const u = this.boardUrls(b.id); lines.push(`  ${b.name} (${b.id})`, `    Board:   GET ${u.board}`, `    Records: GET ${u.records}`); }
+        for (const b of g.boards) { const u = this.boardUrls(b.id); lines.push(`  ${b.name} (${b.id})`, `    Board:   GET ${u.board}`, `    Records: GET ${u.records}`); if (write) lines.push(`    Create:  POST ${u.records}`); }
         lines.push("");
       }
       return lines.join("\n").trimEnd();
     },
     connectionHtml(t) {
-      const groups = this.groupsOf(t), first = t.boards.find((b) => b.available !== false && b.workspaceId)?.id || "BOARD_ID";
-      const board = (b, off) => { const u = this.boardUrls(b.id); return `<li class="apikey-conn-board"><div class="apikey-conn-name"><strong>${this.esc(b.name || "Board not available")}</strong><span><code>${this.esc(b.id)}</code>${this.copyButton(b.id, "Board ID", "Copy ID")}</span></div>${off ? `<p class="muted">Its owner can't read it now, or it was deleted or moved: requests answer 404.</p>` : `<dl class="apitok-copy-list">${this.endpointRow("Board endpoint", u.board)}${this.endpointRow("Records endpoint", u.records)}</dl>`}</li>`; };
+      const groups = this.groupsOf(t), first = groups[0]?.boards[0]?.id || "BOARD_ID", write = P.accessOf(t) === "read_write";
+      const board = (b) => { const u = this.boardUrls(b.id); return `<li class="apikey-conn-board"><div class="apikey-conn-name"><strong>${this.esc(b.name)}</strong><span><code>${this.esc(b.id)}</code>${this.copyButton(b.id, "Board ID", "Copy ID")}</span></div><dl class="apitok-copy-list">${this.endpointRow("Board endpoint", u.board)}${this.endpointRow("Records endpoint", u.records)}${write ? this.endpointRow("Create a record", u.records, "POST") : ""}</dl></li>`; };
+      const writeNote = write ? `<p class="account-note">This key can also write records. Create with <code>POST</code> on a board's records endpoint and an <code>Idempotency-Key</code> header; update with <code>PATCH /records/RECORD_ID</code> and archive with <code>POST /records/RECORD_ID/archive</code>, both with the <code>expectedVersion</code> you read. Developer → Documentation has examples. It never deletes records or changes columns.</p>` : "";
       return `<section class="apikey-conn" aria-labelledby="apikey-conn-title"><div class="apikey-section-head"><h3 id="apikey-conn-title">Authorized boards and endpoints</h3><button type="button" class="button secondary small" data-action="apitok-copy-all" data-copy="${this.esc(this.endpointsText(t))}">Copy all endpoints</button></div>
         <dl class="apitok-copy-list">${this.copyRow("Base URL", this.endpoint(""), "Base URL")}${this.copyRow("Header", "Authorization: Bearer YOUR_JARC_API_TOKEN", "Header")}</dl>
-        ${groups.map((g) => `<div class="apikey-conn-ws"><h4>${this.esc(g.workspace.name || "Workspace not available")} <small>${g.boards.length} board${g.boards.length === 1 ? "" : "s"}</small></h4><ul class="apikey-conn-list">${g.boards.map((b) => board(b, g.unavailable)).join("")}</ul></div>`).join("")}
-        <p class="account-note">The <strong>board endpoint</strong> returns the board with its columns and groups; the <strong>records endpoint</strong> returns its records, 100 per page (up to 500 with <code>?limit=500</code>), with <code>pagination.nextCursor</code> for the next page. Each board is read separately: there is no single request for several boards.</p></section>
+        ${groups.length ? groups.map((g) => `<div class="apikey-conn-ws"><h4>${this.esc(g.workspace.name)} <small>${g.boards.length} board${g.boards.length === 1 ? "" : "s"}</small></h4><ul class="apikey-conn-list">${g.boards.map((b) => board(b)).join("")}</ul></div>`).join("") : `<p class="account-empty">This key reaches no boards you can see now.</p>`}
+        <p class="account-note">The <strong>board endpoint</strong> returns the board with its columns and groups; the <strong>records endpoint</strong> returns its records, 100 per page (up to 500 with <code>?limit=500</code>), with <code>pagination.nextCursor</code> for the next page. Each board is read separately: there is no single request for several boards.</p>${writeNote}</section>
         <section class="apikey-connect" aria-labelledby="apikey-connect-title"><h3 id="apikey-connect-title">Connect an application</h3>
         <ol class="apikey-howto"><li>Store the API key in the application's secure credentials, never in the address or a shared file.</li><li>Send it with every request as <code>Authorization: Bearer YOUR_JARC_API_TOKEN</code>.</li><li>Call a board's records endpoint, and follow <code>nextCursor</code> until it is <code>null</code>.</li></ol>
         <label class="apikey-example-pick">Example<select data-action="apitok-conn-example" data-board="${this.esc(first)}">${EXAMPLES.map(([id, label]) => `<option value="${id}">${this.esc(label)}</option>`).join("")}</select></label>
