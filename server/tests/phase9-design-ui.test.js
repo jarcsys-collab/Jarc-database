@@ -53,10 +53,15 @@ describe("Phase 9: design system and compact UI (real app)", { skip: BROWSER ? f
     assert.equal(t.old, 0, "no separate filter buttons or native selects");
     await click('[data-action="toolbar-menu"][data-menu="filter"]');
     assert.ok(await b.waitFor("!!document.querySelector('.toolbar-menu-popover')", 3000));
-    // T2: the Quick filters panel: Show, then each column with its values.
-    const sections = await b.evaluate("[...document.querySelectorAll('.quick-filter-panel .quick-col-head strong')].map((s) => s.textContent.trim())");
-    // Exactly: Show, then the board's columns by kind (labels, people, dates, then text), each once (FilterValues.quickColumns).
-    assert.deepEqual(sections, ["Show", "Status", "Owner", "Due date", "Item", "Notes"]);
+    // T2: the Quick filters panel: Show, then each column with its values. Since the compact panels (8f1892b) Show is a segmented
+    // control (role=radiogroup, aria-label "Show") in the panel's header, not a column with a heading: exactly one, before every column.
+    const layout = await b.evaluate(`(() => { const p = document.querySelector('.quick-filter-panel'); const show = [...p.querySelectorAll('.quick-col-show')];
+      const heads = [...p.querySelectorAll('.quick-col-head strong')];
+      return { shows: show.length, role: show[0]?.getAttribute('role'), label: show[0]?.getAttribute('aria-label'),
+        showFirst: heads.every((h) => show[0] && (show[0].compareDocumentPosition(h) & Node.DOCUMENT_POSITION_FOLLOWING)), sections: heads.map((s) => s.textContent.trim()) }; })()`);
+    assert.deepEqual({ shows: layout.shows, role: layout.role, label: layout.label, showFirst: layout.showFirst }, { shows: 1, role: "radiogroup", label: "Show", showFirst: true });
+    // Exactly: the board's columns by kind (labels, people, dates, then text), each once (FilterValues.quickColumns).
+    assert.deepEqual(layout.sections, ["Status", "Owner", "Due date", "Item", "Notes"]);
     assert.deepEqual(await b.evaluate("[...document.querySelectorAll('.quick-filter-panel .quick-col-show [data-action=qf-show]')].map((x) => x.textContent.trim())"), ["All records", "My records", "Due soon", "Recently updated"], "Show offers what the Filter menu offered");
     await click('.quick-filter-panel [data-action=qf-value][data-key="status"][data-value="Done"]');
     assert.ok(await b.waitFor("document.querySelectorAll('tr[data-record-context]').length === 3 && /1/.test(document.querySelector('[data-menu=filter] .tool-count')?.textContent || '')", 3000), "filtered, with an active count");
