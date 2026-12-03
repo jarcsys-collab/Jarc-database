@@ -160,12 +160,13 @@ describe("Creating a key for boards in several workspaces", () => {
     assert.equal(latest.status, 201, latest.text);
   });
 
-  test("only the JARC API administrators may create, list or see the options; every employee keeps reading the boards", async () => {
+  test("only people allowed to create keys may create or see the options; others list only their own keys", async () => {
     const before_ = await tokenCount();
-    assert.equal(code(await create(people.employee, { boardIds: [core.boards[0].id, sales.boards[0].id] })), "API_ADMIN_REQUIRED");
-    assert.equal(code(await as(people.employee, "GET", "/api/v1/me/api-tokens")), "API_ADMIN_REQUIRED");
-    assert.equal(code(await as(people.employee, "GET", "/api/v1/me/api-tokens/options")), "API_ADMIN_REQUIRED");
-    assert.equal(code(await as(people.employee, "GET", "/api/v1/me/api-tokens/activity")), "API_ADMIN_REQUIRED");
+    assert.equal(code(await create(people.employee, { boardIds: [core.boards[0].id, sales.boards[0].id] })), "API_KEY_CREATION_NOT_PERMITTED");
+    const own = await as(people.employee, "GET", "/api/v1/me/api-tokens");
+    assert.deepEqual([own.status, own.body.items, own.body.isKeyAdmin, own.body.canCreateKeys], [200, [], false, false], "self-service: their own (empty) list");
+    assert.equal(code(await as(people.employee, "GET", "/api/v1/me/api-tokens/options")), "API_KEY_CREATION_NOT_PERMITTED");
+    assert.equal((await as(people.employee, "GET", "/api/v1/me/api-tokens/activity")).status, 200);
     assert.equal(await tokenCount(), before_);
   });
 

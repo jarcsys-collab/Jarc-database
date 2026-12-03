@@ -147,7 +147,28 @@ function loadApiTokenConfig(env, authMode) {
   if (enabled && !key) throw new ConfigError("JARC_FEATURE_API_TOKENS=true needs JARC_API_TOKEN_KEY.");
   const config = { enabled, perMinute: wholeNumberSetting(env, "JARC_API_TOKEN_RATE_PER_MINUTE", 120, 10, 6000), adminObjectIds: loadApiAdminObjectIds(env) };
   Object.defineProperty(config, "key", { value: key, enumerable: false });
+  // write: { enabled, ratePerMinute, maxBodyBytes, statusCheck } (loadApiWriteConfig). Non-enumerable like key, only so the
+  // existing whole-config comparisons in tests keep their shape; read it as config.apiTokens.write.
+  Object.defineProperty(config, "write", { value: loadApiWriteConfig(env), enumerable: false });
   return Object.freeze(config);
+}
+
+// External API WRITE access (records.write keys; 02-WRITE-API-DESIGN.md, 03-OFFBOARDING-DESIGN.md v3). Read whether or not API
+// tokens are on, so a wrong value stops startup either way; it only matters while JARC_FEATURE_API_TOKENS=true.
+//   JARC_FEATURE_API_WRITE             true or false (unset: false). Off: write routes answer 403 WRITE_DISABLED and new keys
+//                                      can't get records.write; reads are unaffected. Anything else stops startup.
+//   JARC_API_WRITE_RATE_PER_MINUTE     writes per minute per key, 1 to 600 (default 30).
+// maxBodyBytes is fixed (32 KB) by the contract. No Microsoft Graph account-status check in this release (owner decision
+// 2026-12-03): the owner's JARC eligibility (users.status, tenant, Account Management block) is checked on every write.
+const API_WRITE_MAX_BODY_BYTES = 32 * 1024;
+function loadApiWriteConfig(env) {
+  const value = env.JARC_FEATURE_API_WRITE;
+  if (value !== undefined && value !== "" && value !== "true" && value !== "false") throw new ConfigError("JARC_FEATURE_API_WRITE must be true or false.");
+  return Object.freeze({
+    enabled: value === "true",
+    ratePerMinute: wholeNumberSetting(env, "JARC_API_WRITE_RATE_PER_MINUTE", 30, 1, 600),
+    maxBodyBytes: API_WRITE_MAX_BODY_BYTES
+  });
 }
 
 //   JARC_API_ADMIN_OIDS   the JARC API administrators: Microsoft Entra object IDs (GUIDs, separated by commas), matched within
@@ -622,4 +643,4 @@ function assertMongoUri(uri) {
   if (pathDb && pathDb !== JARC_DB_NAME) throw new ConfigError(`MONGODB_URI names a different database in its path. Remove it (or use "${JARC_DB_NAME}"); the database always comes from MONGODB_DB_NAME.`);
 }
 
-module.exports = { MAX_MEMBERS_ONLY, FEATURE_SWITCHES, loadConfig, loadAccountConfig, loadMondayConfig, loadGoogleDriveConfig, loadMidAttachmentsConfig, loadAttachmentConfig, loadApiAdminObjectIds, loadFabricDataConfig, loadEmployeeConfig, assertJarcDatabaseName, ConfigError, JARC_DB_NAME, ACCESS_POLICIES };
+module.exports = { MAX_MEMBERS_ONLY, FEATURE_SWITCHES, loadConfig, loadAccountConfig, loadApiWriteConfig, loadMondayConfig, loadGoogleDriveConfig, loadMidAttachmentsConfig, loadAttachmentConfig, loadApiAdminObjectIds, loadFabricDataConfig, loadEmployeeConfig, assertJarcDatabaseName, ConfigError, JARC_DB_NAME, ACCESS_POLICIES };

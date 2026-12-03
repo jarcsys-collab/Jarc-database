@@ -233,10 +233,11 @@ function createApp({ securityHeadersOptions = {}, employees: employeesOption = n
     // live-auth-fix: sign-out re-checks that person's live streams on this instance at once (liveEvents is assigned below, before
     // any request is served).
     if (auth) api.use(identify, sessionRoutes({ repos: dataLayer.repos, access, accounts: accountService, logger, onSignedOut: (userId) => liveEvents?.recheckUser?.(userId) }));
-    // API tokens: managed with a session (and CSRF) here; used only under /external, which never reads a session. Managing them is
-    // for the JARC API administrators only (apiTokens.adminObjectIds, JARC_API_ADMIN_OIDS in this tenant), never decided by
-    // open access, workspace roles or JARC.Admin.
-    const tokenService = auth && apiTokens ? dataLayer.services.apiTokens.configure({ key: apiTokens.key, access, tenantId: auth.entra.tenantId, adminObjectIds: apiTokens.adminObjectIds || [], ...(apiTokens.maxActive ? { maxActive: apiTokens.maxActive } : {}) }) : null;
+    // API tokens: managed with a session (and CSRF) here; used only under /external, which never reads a session. Creating keys
+    // needs an API administrator (apiTokens.adminObjectIds, JARC_API_ADMIN_OIDS in this tenant) or an account granted "May create
+    // API keys" (apiTokens.accountPermissions); administering everyone's keys is for the API administrators only. Never decided
+    // by open access, workspace roles or JARC.Admin; never without the person's current JARC eligibility.
+    const tokenService = auth && apiTokens ? dataLayer.services.apiTokens.configure({ key: apiTokens.key, access, tenantId: auth.entra.tenantId, adminObjectIds: apiTokens.adminObjectIds || [], ...(apiTokens.maxActive ? { maxActive: apiTokens.maxActive } : {}), ...(apiTokens.write ? { write: apiTokens.write } : {}), ...(apiTokens.accountPermissions ? { accountPermissions: apiTokens.accountPermissions } : {}) }) : null;
     // Fabric Data (src/fabric): readers are FABRIC_DATA_READER_OIDS within this tenant only, never JARC.Admin, open access or
     // workspace roles. app.locals.fabric gives the Fabric API token routes the same service and permission checks.
     // /features fabricData: read, sensitive (cost: its alias for one release), apiAdmin, the datasets a reader may read and whether

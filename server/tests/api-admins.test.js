@@ -89,7 +89,11 @@ describe("Every employee sees and opens every shared board", () => {
       assert.equal((await as(p, "GET", "/api/v1/features")).body.features.apiTokenAdmin, false, p.name);
       for (const [method, url, body] of [["GET", "/me/api-tokens"], ["GET", "/me/api-tokens/options"], ["GET", "/me/api-tokens/activity"], ["POST", "/me/api-tokens", { name: "x", workspaceId: sales.ws.id, boardIds: [sales.boards[0].id], scopes: ["read"], expiresAt: inDays(5 * 365) }], ["POST", `/me/api-tokens/${new ObjectId()}/revoke`, {}], ["POST", `/me/api-tokens/${new ObjectId()}/rotate`, {}], ["GET", `/me/api-explorer/boards/${sales.boards[0].id}`]]) {
         const res = await as(p, method, `/api/v1${url}`, body);
-        assert.deepEqual([res.status, code(res)], [403, "API_ADMIN_REQUIRED"], `${p.name}: ${method} ${url}`);
+        // Self-service key ownership (03-OFFBOARDING-DESIGN.md §9): their own (empty) list and activity; no creation without the
+        // "May create API keys" permission; another person's or an unknown key: 404; the Explorer stays for administrators.
+        const expected = url.includes("/api-explorer") ? [403, "API_ADMIN_REQUIRED"] : method === "GET" && !url.endsWith("/options") ? [200, undefined] : url.endsWith("/revoke") ? [404, "NOT_FOUND"] : [403, "API_KEY_CREATION_NOT_PERMITTED"];
+        assert.deepEqual([res.status, code(res)], expected, `${p.name}: ${method} ${url}`);
+        if (res.status === 200 && url === "/me/api-tokens") assert.deepEqual([res.body.items, res.body.isKeyAdmin, res.body.canCreateKeys], [[], false, false], p.name);
       }
     }
     assert.equal((await app.db.collection(COLLECTIONS.apiTokens).countDocuments({})), 0, "nothing was created by a refused request");
@@ -256,7 +260,7 @@ describe("Token lifetimes of up to 5 calendar years", () => {
     assert.ok(new Date(rotated.body.token.expiresAt) > addUtcYears(new Date(), 4));
     assert.equal(code(await call(issued.secret, "/me")), "TOKEN_REVOKED", "grace 0 ends the old one");
     // An employee can't make one of any length.
-    assert.equal(code(await issue(employees.b, { workspaceId: core.ws.id, boardIds: [core.boards[1].id], expiresAt: inDays(4 * 365) })), "API_ADMIN_REQUIRED");
+    assert.equal(code(await issue(employees.b, { workspaceId: core.ws.id, boardIds: [core.boards[1].id], expiresAt: inDays(4 * 365) })), "API_KEY_CREATION_NOT_PERMITTED");
   });
 });
 
@@ -266,7 +270,11 @@ describe("Fails closed", () => {
     const { secret } = (await issue(admins[0], { workspaceId: core.ws.id, boardIds: [core.boards[2].id], name: "Before the list was emptied" })).body;
     try {
       service.adminObjectIds = Object.freeze([]);
-      for (const p of [...admins, employees.a]) assert.equal(code(await as(p, "GET", "/api/v1/me/api-tokens")), "API_ADMIN_REQUIRED", p.name);
+      for (const p of [...admins, employees.a]) {
+        // Nobody administers or creates keys (no accountPermissions wired here); listing one's own keys stays self-service.
+        assert.equal(code(await as(p, "GET", "/api/v1/me/api-tokens/options")), "API_KEY_CREATION_NOT_PERMITTED", p.name);
+        assert.equal((await as(p, "GET", "/api/v1/me/api-tokens")).body.isKeyAdmin, false, p.name);
+      }
       assert.equal((await call(secret, `/boards/${core.boards[2].id}`)).status, 200, "an existing token keeps working");
       assert.equal((await as(employees.a, "GET", `/api/v1/workspaces/${core.ws.id}/boards`)).status, 200);
     } finally { service.adminObjectIds = saved; }
