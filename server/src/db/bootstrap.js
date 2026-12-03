@@ -178,7 +178,12 @@ const INDEXES = Object.freeze({
   ],
   accountAudit: [
     { name: "target_time", key: { targetUserId: 1, at: -1 } },
-    { name: "time", key: { at: -1 } }
+    { name: "time", key: { at: -1 } },
+    // History index B (EM 63 §2, G3/G4): listForTarget's $or on targetUserId / targetRef, with workspaceId $nin while anything is
+    // hidden, sorted by at/_id. targetRef had no index, so every history read scanned the whole collection. One index per $or
+    // branch; ordinary indexes (not unique, no partial filter, not sparse, no collation, no TTL). No query-code change.
+    { name: "target_ws_time", key: { targetUserId: 1, workspaceId: 1, at: -1, _id: -1 } },
+    { name: "ref_ws_time", key: { targetRef: 1, workspaceId: 1, at: -1, _id: -1 } }
   ],
   apiTokens: [
     { name: "uniq_public_id", key: { publicId: 1 }, unique: true },
