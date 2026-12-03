@@ -1,7 +1,8 @@
 // External API WRITE routes (design contract 02-WRITE-API-DESIGN §2 and §5): POST /external/boards/:boardId/records,
 // PATCH /external/records/:recordId, POST /external/records/:recordId/archive. The real app with Entra sign-in on the fake MongoDB,
-// synthetic data only. tokens.authorizeWrite (auth agent) and services.idempotency (idempotency agent) are STUBBED here with the
-// agreed interfaces; their own suites test them. Everything after them is the real write path (services/record-writes.js).
+// synthetic data only. Everything is real: write-key issuance, tokens.authorizeWrite, services.idempotency and the session write
+// path (services/record-writes.js). authorizeWrite is only observed (spy), and idempotency is only wrapped (a gate, to hold writes
+// in flight) or replaced to inject its error answers (fault injection for the routes' handling).
 const { test, describe, before, after } = require("node:test");
 const assert = require("node:assert/strict");
 const crypto = require("crypto");
@@ -28,40 +29,25 @@ function grantApiAdmin(target, ...persons) {
   service.adminObjectIds = Object.freeze([...new Set([...(service.adminObjectIds || []), ...persons.map((p) => p.oid.toLowerCase())])]);
 }
 
-// The agreed interfaces, as stubs. authorizeWrite: scope, then an optional refusal, then the owner as a session-equivalent actor.
-function stubAuthorizeWrite(target, { refuse = null } = {}) {
+// Observes the REAL tokens.authorizeWrite(doc, board, operation): records each call and its result; changes nothing.
+function spyAuthorizeWrite(target) {
   const service = target.dataLayer.services.apiTokens;
+  const real = service.authorizeWrite.bind(service);
   const calls = [];
-  service.authorizeWrite = async (apiToken, board, operation) => {
-    calls.push({ operation, boardId: String(board._id), tokenId: String(apiToken.doc._id) });
-    if (!apiToken.doc.scopes.includes("records.write")) throw new ApiError(403, "INSUFFICIENT_SCOPE", "read-only key");
-    if (refuse?.current) throw new ApiError(403, refuse.current, "refused (stub)");
-    const actor = await service.ownerActor(apiToken.doc.ownerUserId);
-    return { actor: { ...actor, via: { kind: "api_token", tokenId: apiToken.doc._id, tokenName: apiToken.doc.name } } };
+  service.authorizeWrite = async (doc, board, operation) => {
+    const call = { operation, boardId: String(board._id), tokenId: String(doc._id), docIsKey: Boolean(doc.publicId && doc.scopes) };
+    calls.push(call);
+    const result = await real(doc, board, operation);
+    call.actor = result.actor;
+    return result;
   };
   return calls;
 }
-// runCreate: one reservation per (token, key); same payload → replay of the stored record; another payload → 409.
-function stubIdempotency(target, { gate = null } = {}) {
-  const store = new Map();
-  target.dataLayer.services.idempotency = {
-    async runCreate({ tokenId, key, boardId, payload }, create) {
-      const id = `${tokenId}:${key}`, hash = JSON.stringify(payload) + String(boardId);
-      const seen = store.get(id);
-      if (seen) {
-        if (seen.hash !== hash) throw new ApiError(409, "IDEMPOTENCY_KEY_REUSED", "reused");
-        if (!seen.recordId) { const e = new ApiError(409, "IDEMPOTENCY_IN_PROGRESS", "in progress"); e.retryAfter = 2; throw e; }
-        return { replayed: true, record: await target.db.collection(COLLECTIONS.records).findOne({ _id: seen.recordId }) };
-      }
-      store.set(id, { hash, recordId: null });
-      if (gate) await gate.wait();
-      try {
-        const record = await create(new ObjectId());
-        store.set(id, { hash, recordId: record._id });
-        return { replayed: false, record };
-      } catch (error) { store.delete(id); throw error; }
-    }
-  };
+// Holds every create inside the REAL idempotency service until the gate opens (to keep writes in flight).
+function gateIdempotency(target, gate) {
+  const service = target.dataLayer.services.idempotency;
+  const real = service.runCreate.bind(service);
+  service.runCreate = async (input, create) => real(input, async (recordId) => { await gate.wait(); return create(recordId); });
 }
 
 async function startWith(options = {}) {
@@ -94,18 +80,24 @@ async function startWith(options = {}) {
     };
     return { ws, one: await makeBoard("Alpha"), two: await makeBoard("Beta") };
   };
-  // A key for these boards; write: true adds records.write in the stored document (issuance of write keys is the auth agent's).
+  // A key for these boards, issued through the real API: write: true asks for ["read", "records.write"].
   const key = async (person, f, boards, { write = true, name = "Sync job" } = {}) => {
-    const res = await as(person, "POST", "/api/v1/me/api-tokens", { name, workspaceId: f.ws.id, boardIds: boards.map((b) => b.board.id), scopes: ["read"], expiresAt: inDays(30) });
+    const res = await as(person, "POST", "/api/v1/me/api-tokens", { name, workspaceId: f.ws.id, boardIds: boards.map((b) => b.board.id), scopes: write ? ["read", "records.write"] : ["read"], expiresAt: inDays(30) });
     assert.equal(res.status, 201, res.text);
-    if (write) await app.db.collection(COLLECTIONS.apiTokens).updateOne({ _id: new ObjectId(res.body.token.id) }, { $set: { scopes: ["read", "records.write"] } });
+    assert.equal(res.body.token.access, write ? "read_write" : "read");
     return { secret: res.body.secret, id: res.body.token.id };
+  };
+  // Changes a person's role in a workspace directly (as an administrator would later, after the key was issued).
+  const setRole = async (f, person, role) => {
+    const user = await app.db.collection(COLLECTIONS.users).findOne({ _id: new ObjectId(await userId(person)) });
+    const changed = await app.db.collection(COLLECTIONS.workspaceMembers).updateOne({ workspaceId: new ObjectId(f.ws.id), userId: user._id }, { $set: { role } });
+    assert.equal(changed.matchedCount, 1, "the membership exists");
   };
   const setColumns = async (boardId, extra) => {
     const board = await app.db.collection(COLLECTIONS.boards).findOne({ _id: new ObjectId(boardId) });
     await app.db.collection(COLLECTIONS.boards).updateOne({ _id: board._id }, { $set: { columns: [...board.columns, ...extra] } });
   };
-  return { app, as, userId, call, workspace, key, setColumns };
+  return { app, as, userId, call, workspace, key, setColumns, setRole };
 }
 
 const create = (t, secret, boardId, body, idemKey = crypto.randomUUID()) => t.call(secret, `/boards/${boardId}/records`, { method: "POST", body, headers: { "Idempotency-Key": idemKey } });
@@ -116,8 +108,8 @@ before(async () => {
 });
 
 describe("write routes, switched on", () => {
-  let t, refuse, calls;
-  before(async () => { t = await startWith(); refuse = { current: null }; calls = stubAuthorizeWrite(t.app, { refuse }); stubIdempotency(t.app); });
+  let t, calls;
+  before(async () => { t = await startWith(); calls = spyAuthorizeWrite(t.app); });
   after(async () => { await t.app.close(); });
 
   test("method guard: only the three write routes accept a non-GET method", async () => {
@@ -132,7 +124,10 @@ describe("write routes, switched on", () => {
       const res = await t.call(secret, url, { method });
       assert.deepEqual([res.status, code(res), res.headers.get("allow")], [405, "METHOD_NOT_ALLOWED", allow], `${method} ${url}`);
     }
-    assert.equal((await t.call(secret, "/me")).status, 200, "reads unchanged");
+    const me = await t.call(secret, "/me");
+    assert.deepEqual([me.status, me.body.token.scopes, me.body.token.access], [200, ["read", "records.write"], "read_write"], "reads unchanged; /me shows access");
+    const ro = await t.key(people.admin, f, [f.one], { write: false });
+    assert.deepEqual((await t.call(ro.secret, "/me")).body.token.access, "read");
   });
 
   test("create: 201 with the read API's record shape, owner + via in Activity, audit entry, live via the activity log", async () => {
@@ -146,7 +141,7 @@ describe("write routes, switched on", () => {
     assert.deepEqual(res.body, read.body, "same shape as GET /records/:id");
     assert.deepEqual(res.body.record.values, { serial: "API-1", group: null, status: "Done", amount: 5, owner: [`user:${adminId}`], due: "" });
     assert.equal(res.body.record.version, 1);
-    assert.equal(calls.at(-1).operation, "record.create");
+    assert.deepEqual([calls.at(-1).operation, calls.at(-1).docIsKey, calls.at(-1).actor.isSystemAdmin, calls.at(-1).actor.kind], ["record.create", true, false, "api_token_owner"], "the real authorizeWrite gets the key document");
     const stored = await t.app.db.collection(COLLECTIONS.records).findOne({ _id: new ObjectId(res.body.record.id) });
     assert.equal(String(stored.createdBy), adminId, "written as the key's owner");
     const entry = await t.app.db.collection(COLLECTIONS.activities).findOne({ recordId: stored._id, action: "record.created" });
@@ -192,35 +187,46 @@ describe("write routes, switched on", () => {
       services.idempotency = { async runCreate() { return { replayed: true, record: elsewhere }; } };
       const wrong = await create(t, secret, f.one.board.id, { values: { serial: "B" } });
       assert.deepEqual([wrong.status, code(wrong)], [409, "IDEMPOTENCY_KEY_REUSED"]);
-      // A viewer's key never reaches runCreate (a replay must not bypass the MEMBER check).
+      // An owner who is now only a VIEWER never reaches runCreate (a replay must not bypass the MEMBER check).
       let reached = false;
       services.idempotency = { async runCreate() { reached = true; return { replayed: true, record: elsewhere }; } };
-      const v = await t.key(people.viewer, f, [f.one]);
-      assert.equal(code(await create(t, v.secret, f.one.board.id, { values: { serial: "B" } })), "WRITE_NOT_PERMITTED");
+      const m = await t.key(people.member, f, [f.one]);
+      await t.setRole(f, people.member, "VIEWER");
+      assert.equal(code(await create(t, m.secret, f.one.board.id, { values: { serial: "B" } })), "WRITE_NOT_PERMITTED");
       assert.equal(reached, false);
-    } finally { services.idempotency = real; }
+    } finally { services.idempotency = real; await t.setRole(f, people.member, "MEMBER"); }
   });
 
-  test("refusals: read-only key, authorizeWrite refusal, out-of-scope board, viewer owner, read-only board", async () => {
+  test("refusals: read-only key, revoked key, out-of-scope board, owner now a viewer, read-only board", async () => {
     const f = await t.workspace("Refuse"), other = await t.workspace("Refuse other");
     const ro = await t.key(people.admin, f, [f.one], { write: false });
     const res = await create(t, ro.secret, f.one.board.id, { values: { serial: "X" } });
     assert.deepEqual([res.status, code(res)], [403, "INSUFFICIENT_SCOPE"]);
+    await new Promise((r) => setTimeout(r, 20));
+    const refused = await t.app.db.collection(COLLECTIONS.apiTokenAudit).find({ tokenId: new ObjectId(ro.id), action: "api_token.write.refused" }).toArray();
+    assert.deepEqual(refused.map((a) => a.reason), ["INSUFFICIENT_SCOPE"], "refusals are audited by the routes (authorizeWrite audits nothing)");
+    const gone = await t.key(people.admin, f, [f.one]);
+    assert.equal((await t.as(people.admin, "POST", `/api/v1/me/api-tokens/${gone.id}/revoke`)).status, 200);
+    const revoked = await create(t, gone.secret, f.one.board.id, { values: { serial: "X" } });
+    assert.deepEqual([revoked.status, code(revoked)], [401, "TOKEN_REVOKED"]);
     const k = await t.key(people.admin, f, [f.one]);
-    refuse.current = "OWNER_SIGNIN_STALE";
-    try { assert.equal(code(await create(t, k.secret, f.one.board.id, { values: { serial: "X" } })), "OWNER_SIGNIN_STALE"); } finally { refuse.current = null; }
     for (const boardId of [f.two.board.id, other.one.board.id, new ObjectId().toHexString()]) {
       const out = await create(t, k.secret, boardId, { values: { serial: "X" } });
       assert.deepEqual([out.status, code(out)], [404, "NOT_FOUND"], "outside the key = missing");
     }
     const outRecord = await t.call(k.secret, `/records/${f.two.records[0].id}`, { method: "PATCH", body: { expectedVersion: 1, values: { amount: 2 } } });
     assert.deepEqual([outRecord.status, code(outRecord)], [404, "NOT_FOUND"]);
-    // The owner is a VIEWER: even when authorizeWrite lets it through, the session path's MEMBER check refuses.
-    const v = await t.key(people.viewer, f, [f.one]);
-    const viewer = await create(t, v.secret, f.one.board.id, { values: { serial: "X" } });
-    assert.deepEqual([viewer.status, code(viewer)], [403, "WRITE_NOT_PERMITTED"]);
-    const viewerPatch = await t.call(v.secret, `/records/${f.one.records[0].id}`, { method: "PATCH", body: { expectedVersion: 1, values: { amount: 2 } } });
-    assert.deepEqual([viewerPatch.status, code(viewerPatch)], [403, "WRITE_NOT_PERMITTED"]);
+    // A viewer can't be issued a write key; a member whose role drops to VIEWER afterwards is refused on the next request.
+    const viewerIssue = await t.as(people.viewer, "POST", "/api/v1/me/api-tokens", { name: "V", workspaceId: f.ws.id, boardIds: [f.one.board.id], scopes: ["read", "records.write"], expiresAt: inDays(30) });
+    assert.deepEqual([viewerIssue.status, viewerIssue.body.error.code], [403, "WRITE_NOT_PERMITTED"]);
+    const v = await t.key(people.member, f, [f.one]);
+    await t.setRole(f, people.member, "VIEWER");
+    try {
+      const viewer = await create(t, v.secret, f.one.board.id, { values: { serial: "X" } });
+      assert.deepEqual([viewer.status, code(viewer)], [403, "WRITE_NOT_PERMITTED"]);
+      const viewerPatch = await t.call(v.secret, `/records/${f.one.records[0].id}`, { method: "PATCH", body: { expectedVersion: 1, values: { amount: 2 } } });
+      assert.deepEqual([viewerPatch.status, code(viewerPatch)], [403, "WRITE_NOT_PERMITTED"]);
+    } finally { await t.setRole(f, people.member, "MEMBER"); }
     await t.app.db.collection(COLLECTIONS.boards).updateOne({ _id: new ObjectId(f.one.board.id) }, { $set: { source: { kind: "monday", readOnly: true } } });
     try {
       const sync = await create(t, k.secret, f.one.board.id, { values: { serial: "X" } });
@@ -338,8 +344,7 @@ describe("limits and the switch", () => {
     const gate = { open: false, waiters: [], wait() { return this.open ? Promise.resolve() : new Promise((r) => this.waiters.push(r)); } };
     release = () => { gate.open = true; gate.waiters.splice(0).forEach((r) => r()); };
     try {
-      stubAuthorizeWrite(t.app);
-      stubIdempotency(t.app, { gate });
+      gateIdempotency(t.app, gate);
       const f = await t.workspace("Limits");
       const a = await t.key(people.admin, f, [f.one]);
       // Two writes held inside the create; a third at the same time is refused at once.
@@ -363,8 +368,6 @@ describe("limits and the switch", () => {
   test("Connect switched off: Connect values are UNSUPPORTED_COLUMN", async () => {
     const t = await startWith({ features: { connectBoards: false } });
     try {
-      stubAuthorizeWrite(t.app);
-      stubIdempotency(t.app);
       const f = await t.workspace("Connect off");
       await t.setColumns(f.one.board.id, [{ key: "linked", label: "Linked", type: "connect", link: { boardId: f.two.board.id } }]);
       const { secret } = await t.key(people.admin, f, [f.one, f.two]);
@@ -378,10 +381,12 @@ describe("limits and the switch", () => {
     for (const write of [{ ...WRITE, enabled: false }, null]) {
       const t = await startWith({ apiTokens: { write } });
       try {
-        stubAuthorizeWrite(t.app);
-        stubIdempotency(t.app);
         const f = await t.workspace("Off");
-        const { secret } = await t.key(people.admin, f, [f.one]);
+        const issue = await t.as(people.admin, "POST", "/api/v1/me/api-tokens", { name: "W", workspaceId: f.ws.id, boardIds: [f.one.board.id], scopes: ["read", "records.write"], expiresAt: inDays(30) });
+        assert.deepEqual([issue.status, issue.body.error.code], [403, "WRITE_DISABLED"], "no write key is issued while off");
+        // A write key issued while writing was on (its stored scopes), then the switch turned off.
+        const { secret, id } = await t.key(people.admin, f, [f.one], { write: false });
+        await t.app.db.collection(COLLECTIONS.apiTokens).updateOne({ _id: new ObjectId(id) }, { $set: { scopes: ["read", "records.write"] } });
         const res = await create(t, secret, f.one.board.id, { values: { serial: "No" } });
         assert.deepEqual([res.status, code(res)], [403, "WRITE_DISABLED"]);
         const patch = await t.call(secret, `/records/${f.one.records[0].id}`, { method: "PATCH", body: { expectedVersion: 1, values: { amount: 2 } } });

@@ -44,7 +44,9 @@ const { groupColumnOf, OPTION_TYPES, USER_REF, effectiveOptions } = require("../
 const { ApiError, sendError, apiNotFound } = require("../middleware/errors");
 const { hex, iso, connectRestrictions } = require("../api/serialize");
 const { LOOKS_LIKE_TOKEN } = require("../auth/api-token");
-const { recordWrites, writable } = require("../services/record-writes");
+const { recordWrites } = require("../services/record-writes");
+// "read" | "read_write" for a key's scopes (/me shows it next to the scopes, as the key lists do).
+const { accessOf } = require("../services/api-token-service");
 const { RelatedService } = require("../services/related-service");
 const { runWithVia } = require("../monitoring/request-context");
 const { inFlightLimiter } = require("./in-flight");
@@ -332,7 +334,7 @@ function externalApiRoutes({ tokens, repos, environment = "development", rate = 
       const where = new Map((await repos.boards.findSummariesByIds(doc.boardIds)).map((b) => [hex(b._id), hex(b.workspaceId)]));
       boardIds = boardIds.filter((id) => !where.has(id) || !listed(where.get(id)));
     }
-    send(res, { token: { id: hex(doc._id), name: doc.name, scopes: [...doc.scopes], workspaceId: first, workspaceIds, boardIds, createdAt: iso(doc.createdAt), expiresAt: iso(doc.expiresAt) } });
+    send(res, { token: { id: hex(doc._id), name: doc.name, scopes: [...doc.scopes], access: accessOf(doc.scopes), workspaceId: first, workspaceIds, boardIds, createdAt: iso(doc.createdAt), expiresAt: iso(doc.expiresAt) } });
   });
 
   router.get("/workspaces", async (req, res) => {
@@ -453,14 +455,18 @@ function externalApiRoutes({ tokens, repos, environment = "development", rate = 
       if (column.type === "owner") for (const item of items) if (typeof item !== "string" || !USER_REF.test(item)) fail(`People in "${name}" must be given as "user:<JARC user ID>".`);
     }
   };
-  // tokens.authorizeWrite → the owner as a session-equivalent actor (never a system administrator here), with via: the key.
+  // tokens.authorizeWrite(doc, board, operation) → { actor, board, role }: the owner as a session-equivalent actor with their
+  // current MEMBER access to this board (access.board) on a board that isn't read-only, re-read now. It audits nothing, so its
+  // refusals (403) are audited here (throttled per key and code). The actor is never a system administrator here, and always
+  // carries via: the key.
   const writer = async (req, board, operation) => {
-    let actor;
-    try { ({ actor } = await tokens.authorizeWrite(req.apiToken, board, operation)); }
-    catch (error) { if (error instanceof ApiError && error.status === 403) tokens.auditOnce(req.apiToken.doc, "api_token.write.refused", error.code); throw error; }
     const { doc } = req.apiToken;
+    let authorized;
+    try { authorized = await tokens.authorizeWrite(doc, board, operation); }
+    catch (error) { if (error instanceof ApiError && error.status === 403) tokens.auditOnce(doc, "api_token.write.refused", error.code); throw error; }
+    const { actor } = authorized;
     const via = actor?.via?.kind === "api_token" ? actor.via : { kind: "api_token", tokenId: doc._id, tokenName: doc.name };
-    return { actor: { ...actor, isSystemAdmin: false, via }, via };
+    return { actor: { ...actor, isSystemAdmin: false, via }, via, board: authorized.board || board };
   };
   // Connect checks for a key: the owner's view of the linked board AND the board in this key (a token authorization context).
   const tokenCtx = (req, actor) => access.context(actor, { mode: "token", boardIds: req.apiToken.boardIds, workspaceIds: req.apiToken.workspaceIds });
@@ -493,18 +499,15 @@ function externalApiRoutes({ tokens, repos, environment = "development", rate = 
     noQuery(req);
     const key = req.get("idempotency-key");
     if (typeof key !== "string" || !IDEMPOTENCY_KEY.test(key)) throw new ApiError(400, "IDEMPOTENCY_KEY_REQUIRED", "Send an Idempotency-Key header (1–128 letters, digits, \".\", \"_\", \":\" or \"-\"), unique for each new record. Retry with the same key to never create it twice.");
-    const board = await scopedBoard(req, id);
-    const { actor, via } = await writer(req, board, "record.create");
+    // The key's scope first (404 outside it, as for reads); then authorizeWrite, which also checks the owner's MEMBER access and a
+    // board that isn't read-only on EVERY request, before runCreate (a replay returns the stored record without the write path).
+    const { actor, via, board } = await writer(req, await scopedBoard(req, id), "record.create");
     const body = writeBody(req, ["groupId", "values"]);
     if (body.values === undefined) fail("values is required.");
     checkValues(board, body.values);
     const payload = { ...(body.groupId !== undefined ? { groupId: body.groupId } : {}), values: body.values };
     const idempotency = services?.idempotency;
     if (!idempotency?.runCreate) throw new ApiError(503, "SERVICE_UNAVAILABLE", "Writing records through the API isn't available right now. Try again later.");
-    // A replay returns the stored record without the write path's checks, so they run here first, for every request: the owner's
-    // MEMBER access to the board now, and a board that isn't read-only.
-    try { const { board: current } = await access.board(actor, board._id, "MEMBER"); writable(current); }
-    catch (error) { throw writeError(error, "board"); }
     const ctx = tokenCtx(req, actor);
     let created;
     try {

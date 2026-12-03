@@ -23,6 +23,7 @@ const { devActorMiddleware } = require("./context/dev-actor");
 const { sessionAuthentication, stillAllowed } = require("./auth/session");
 const { canManageDrive, actorCanManageDrive } = require("./integrations/google-drive/access");
 const { Access } = require("./auth/access");
+const { mayCreateApiKeys } = require("./auth/accounts");
 const { apiNotFound, errorHandler, sendError } = require("./middleware/errors");
 const { securityHeaders, cspReportHandler, frameAncestorsOf } = require("./middleware/security-headers");
 const BLANK_SIGN_IN_PAGE = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Signing in…</title></head><body></body></html>";
@@ -237,7 +238,10 @@ function createApp({ securityHeadersOptions = {}, employees: employeesOption = n
     // needs an API administrator (apiTokens.adminObjectIds, JARC_API_ADMIN_OIDS in this tenant) or an account granted "May create
     // API keys" (apiTokens.accountPermissions); administering everyone's keys is for the API administrators only. Never decided
     // by open access, workspace roles or JARC.Admin; never without the person's current JARC eligibility.
-    const tokenService = auth && apiTokens ? dataLayer.services.apiTokens.configure({ key: apiTokens.key, access, tenantId: auth.entra.tenantId, adminObjectIds: apiTokens.adminObjectIds || [], ...(apiTokens.maxActive ? { maxActive: apiTokens.maxActive } : {}), ...(apiTokens.write ? { write: apiTokens.write } : {}), ...(apiTokens.accountPermissions ? { accountPermissions: apiTokens.accountPermissions } : {}) }) : null;
+    // accountPermissions: the "May create API keys" grant as auth/accounts.js decides it under THIS server's ACCOUNT_MANAGEMENT mode
+    // (off: nobody but the API administrators; staged / enforced: an active account with the grant). A caller may pass its own.
+    const accountPermissions = apiTokens?.accountPermissions || { mayCreateApiKeys: (user) => mayCreateApiKeys(user, accountMode) };
+    const tokenService = auth && apiTokens ? dataLayer.services.apiTokens.configure({ key: apiTokens.key, access, tenantId: auth.entra.tenantId, adminObjectIds: apiTokens.adminObjectIds || [], ...(apiTokens.maxActive ? { maxActive: apiTokens.maxActive } : {}), ...(apiTokens.write ? { write: apiTokens.write } : {}), accountPermissions }) : null;
     // Fabric Data (src/fabric): readers are FABRIC_DATA_READER_OIDS within this tenant only, never JARC.Admin, open access or
     // workspace roles. app.locals.fabric gives the Fabric API token routes the same service and permission checks.
     // /features fabricData: read, sensitive (cost: its alias for one release), apiAdmin, the datasets a reader may read and whether
