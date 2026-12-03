@@ -337,13 +337,22 @@ describe("Using a token", () => {
     assert.ok(!app.logger.errors.join(" ").includes(secret));
   });
 
-  test("only GET and HEAD exist: nothing can write", async () => {
+  test("only GET and HEAD exist, besides the three write routes (switched off here): nothing can write", async () => {
     const f = await workspace("Read only");
     const { secret } = (await issue(people.admin, { ws: f.ws, boards: [f.one] })).body;
     const before = await app.db.collection(COLLECTIONS.records).find({ boardId: new ObjectId(f.one.board.id) }).toArray();
-    for (const method of ["POST", "PUT", "PATCH", "DELETE", "OPTIONS"]) {
+    for (const method of ["POST", "PUT", "DELETE", "OPTIONS"]) {
       const res = await call(secret, `/records/${f.one.records[0].id}`, { method });
+      assert.deepEqual([res.status, code(res), res.headers.get("allow")], [405, "METHOD_NOT_ALLOWED", "GET, HEAD, PATCH"], method);
+    }
+    for (const method of ["PUT", "DELETE"]) {
+      const res = await call(secret, `/boards/${f.one.board.id}`, { method });
       assert.deepEqual([res.status, code(res), res.headers.get("allow")], [405, "METHOD_NOT_ALLOWED", "GET, HEAD"], method);
+    }
+    // The write routes exist, and answer 403 WRITE_DISABLED while JARC_FEATURE_API_WRITE is off (this app doesn't configure it).
+    for (const [method, url] of [["PATCH", `/records/${f.one.records[0].id}`], ["POST", `/boards/${f.one.board.id}/records`], ["POST", `/records/${f.one.records[0].id}/archive`]]) {
+      const res = await call(secret, url, { method });
+      assert.deepEqual([res.status, code(res)], [403, "WRITE_DISABLED"], `${method} ${url}`);
     }
     assert.equal((await fetch(`${app.url}/api/v1/external/me`, { method: "HEAD", headers: { Authorization: `Bearer ${secret}` } })).status, 200);
     assert.equal(await fetch(`${app.url}/api/v1/external/me`, { headers: { Authorization: `Bearer ${secret}`, Origin: "https://elsewhere.example" } }).then((r) => r.headers.get("access-control-allow-origin")), null, "no CORS: public web pages can't call it");

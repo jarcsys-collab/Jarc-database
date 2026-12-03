@@ -103,7 +103,8 @@ describe("token API", () => {
     assert.deepEqual(Object.keys(cell.body.value).sort(), ["boardId", "columnId", "columnName", "columnType", "recordId", "updatedAt", "value"]);
     const columns = await external(token, `/boards/${board.id}/columns`);
     assert.ok(!/"(url|href)"/i.test(columns.text) && !/"(url|href)"/i.test(rec.text));
-    assert.equal((await fetch(`${app.url}/api/v1/external/records/${made.id}`, { method: "PATCH", headers: { Authorization: `Bearer ${token}` } })).status, 405, "the token API is read-only");
+    assert.equal((await fetch(`${app.url}/api/v1/external/records/${made.id}`, { method: "PUT", headers: { Authorization: `Bearer ${token}` } })).status, 405, "only the write routes accept another method");
+    assert.equal((await fetch(`${app.url}/api/v1/external/records/${made.id}`, { method: "PATCH", headers: { Authorization: `Bearer ${token}` } })).status, 403, "writes are switched off here (WRITE_DISABLED)");
   });
 
   test("D-S0-5: Connect IDs only for a linked board the token reads; otherwise null + restricted, with no IDs or count", async () => {

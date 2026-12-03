@@ -549,6 +549,11 @@ class ResourceApiAdapter {
       };
     });
   }
+  // Who made a change, for the record's Activity: the person, and "via API key <name>" when one of their API keys made it.
+  static activityBy(e) {
+    const who = e.actorName || "Unknown user";
+    return e.via?.kind === "api_token" ? `${who} via API key ${e.via.tokenName || "(unnamed)"}` : who;
+  }
   static activityText(e, board) {
     const label = (field) => (field.startsWith("values.") ? board?.columns.find((c) => c.key === field.slice(7))?.label || field.slice(7) : field === "groupId" ? "Group" : field.charAt(0).toUpperCase() + field.slice(1));
     return e.summary || ({ "record.created": "Created a record", "record.deleted": "Deleted a record", "record.updated": e.changes?.length ? `Changed ${e.changes.map((c) => label(c.field)).join(", ")}` : "Updated a record", "workspace.created": "Created the workspace", "workspace.updated": "Updated the workspace", "workspace.deleted": "Deleted the workspace", "board.created": "Created the board", "board.updated": "Updated the board", "board.deleted": "Deleted the board" })[e.action] || e.action.replace(/[._]/g, " ");
@@ -710,7 +715,7 @@ class ResourceApiAdapter {
       const text = (e) => (e.action === "attachment.added" ? `Added file ${e.summary}` : e.action === "attachment.removed" ? `Removed file ${e.summary}` : "") || e.summary || ({ "record.created": "Record created", "record.deleted": "Record deleted", "record.updated": e.changes.length ? `Changed ${e.changes.map((c) => label(c.field)).join(", ")}` : "Record updated" })[e.action] || e.action.replace(/[._]/g, " ");
       board.load.activity = items.map((e) => ({ id: e.id, text: text(e), at: e.createdAt }));
       board.load.recordActivity = {};
-      for (const e of [...items].reverse()) if (e.recordId) (board.load.recordActivity[e.recordId] ||= []).push({ at: e.createdAt, text: text(e), by: e.actorName || "Unknown user" });
+      for (const e of [...items].reverse()) if (e.recordId) (board.load.recordActivity[e.recordId] ||= []).push({ at: e.createdAt, text: text(e), by: ResourceApiAdapter.activityBy(e) });
     } catch (error) { if (!(error instanceof StorageError)) throw error; }
   }
   async loadBoardRecords(boardId, { more = false } = {}) {

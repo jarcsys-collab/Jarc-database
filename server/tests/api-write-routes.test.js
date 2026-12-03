@@ -1,0 +1,393 @@
+// External API WRITE routes (design contract 02-WRITE-API-DESIGN §2 and §5): POST /external/boards/:boardId/records,
+// PATCH /external/records/:recordId, POST /external/records/:recordId/archive. The real app with Entra sign-in on the fake MongoDB,
+// synthetic data only. tokens.authorizeWrite (auth agent) and services.idempotency (idempotency agent) are STUBBED here with the
+// agreed interfaces; their own suites test them. Everything after them is the real write path (services/record-writes.js).
+const { test, describe, before, after } = require("node:test");
+const assert = require("node:assert/strict");
+const crypto = require("crypto");
+const { ObjectId } = require("mongodb");
+const { startEntraApp, SessionClient } = require("./helpers");
+const { createTokenIssuer } = require("./support/entra-tokens");
+const { COLLECTIONS } = require("../src/db/bootstrap");
+const { ApiError } = require("../src/middleware/errors");
+const { writeMethodOf } = require("../src/routes/external-api");
+
+const KEY = crypto.randomBytes(32);
+const COLUMNS = [
+  { key: "serial", label: "Item", type: "text", required: true }, { key: "group", label: "Group", type: "group" },
+  { key: "status", label: "Status", type: "status", options: ["New", "Done"] }, { key: "amount", label: "Amount", type: "number" },
+  { key: "owner", label: "Owner", type: "owner" }, { key: "due", label: "Due", type: "date" }
+];
+const WRITE = { enabled: true, ratePerMinute: 30, maxBodyBytes: 32 * 1024 };
+const inDays = (n) => new Date(Date.now() + n * 86400000).toISOString();
+const code = (res) => res.body?.error?.code;
+
+let issuer, people;
+function grantApiAdmin(target, ...persons) {
+  const service = target.dataLayer.services.apiTokens;
+  service.adminObjectIds = Object.freeze([...new Set([...(service.adminObjectIds || []), ...persons.map((p) => p.oid.toLowerCase())])]);
+}
+
+// The agreed interfaces, as stubs. authorizeWrite: scope, then an optional refusal, then the owner as a session-equivalent actor.
+function stubAuthorizeWrite(target, { refuse = null } = {}) {
+  const service = target.dataLayer.services.apiTokens;
+  const calls = [];
+  service.authorizeWrite = async (apiToken, board, operation) => {
+    calls.push({ operation, boardId: String(board._id), tokenId: String(apiToken.doc._id) });
+    if (!apiToken.doc.scopes.includes("records.write")) throw new ApiError(403, "INSUFFICIENT_SCOPE", "read-only key");
+    if (refuse?.current) throw new ApiError(403, refuse.current, "refused (stub)");
+    const actor = await service.ownerActor(apiToken.doc.ownerUserId);
+    return { actor: { ...actor, via: { kind: "api_token", tokenId: apiToken.doc._id, tokenName: apiToken.doc.name } } };
+  };
+  return calls;
+}
+// runCreate: one reservation per (token, key); same payload → replay of the stored record; another payload → 409.
+function stubIdempotency(target, { gate = null } = {}) {
+  const store = new Map();
+  target.dataLayer.services.idempotency = {
+    async runCreate({ tokenId, key, boardId, payload }, create) {
+      const id = `${tokenId}:${key}`, hash = JSON.stringify(payload) + String(boardId);
+      const seen = store.get(id);
+      if (seen) {
+        if (seen.hash !== hash) throw new ApiError(409, "IDEMPOTENCY_KEY_REUSED", "reused");
+        if (!seen.recordId) { const e = new ApiError(409, "IDEMPOTENCY_IN_PROGRESS", "in progress"); e.retryAfter = 2; throw e; }
+        return { replayed: true, record: await target.db.collection(COLLECTIONS.records).findOne({ _id: seen.recordId }) };
+      }
+      store.set(id, { hash, recordId: null });
+      if (gate) await gate.wait();
+      try {
+        const record = await create(new ObjectId());
+        store.set(id, { hash, recordId: record._id });
+        return { replayed: false, record };
+      } catch (error) { store.delete(id); throw error; }
+    }
+  };
+}
+
+async function startWith(options = {}) {
+  const app = await startEntraApp({ issuer, apiTokens: { key: KEY, issuePerHour: 1000, maxActive: 1000, write: WRITE, ...(options.apiTokens || {}) }, ...(options.features ? { features: options.features } : {}) });
+  grantApiAdmin(app, people.sysadmin, people.admin, people.member, people.viewer);
+  const clients = new Map();
+  const browserOf = async (person) => {
+    if (!clients.has(person.name)) { const c = new SessionClient(app.url, app.entra.appOrigin); assert.equal((await c.signIn(person)).status, 201); clients.set(person.name, c); }
+    return clients.get(person.name);
+  };
+  const as = async (person, method, url, body) => (await browserOf(person)).request(method, url, body);
+  const userId = async (person) => (await as(person, "GET", "/api/v1/me")).body.user.id;
+  // Requests from an integration: no cookie, no CSRF token, no Origin. body: an object (sent as JSON) or raw text.
+  const call = async (token, url, { method = "GET", body, headers = {} } = {}) => {
+    const init = { method, headers: { ...(token ? { Authorization: `Bearer ${token}` } : {}), ...headers } };
+    if (body !== undefined) { init.body = typeof body === "string" ? body : JSON.stringify(body); if (!Object.keys(headers).some((h) => h.toLowerCase() === "content-type")) init.headers["Content-Type"] = "application/json"; }
+    const res = await fetch(`${app.url}/api/v1/external${url}`, init);
+    const text = await res.text();
+    return { status: res.status, body: text ? JSON.parse(text) : null, headers: res.headers, text };
+  };
+  const workspace = async (name) => {
+    const ws = (await as(people.sysadmin, "POST", "/api/v1/workspaces", { name })).body.workspace;
+    for (const [k, role] of [["admin", "WORKSPACE_ADMIN"], ["member", "MEMBER"], ["viewer", "VIEWER"]]) {
+      assert.equal((await as(people.sysadmin, "POST", `/api/v1/workspaces/${ws.id}/members`, { userId: await userId(people[k]), role })).status, 201);
+    }
+    const makeBoard = async (boardName) => {
+      const board = (await as(people.sysadmin, "POST", `/api/v1/workspaces/${ws.id}/boards`, { name: boardName, columns: COLUMNS })).body.board;
+      const records = (await as(people.sysadmin, "POST", `/api/v1/boards/${board.id}/records/batch`, { records: [{ values: { serial: "S1", status: "New", amount: 1 } }] })).body.items;
+      return { board, records };
+    };
+    return { ws, one: await makeBoard("Alpha"), two: await makeBoard("Beta") };
+  };
+  // A key for these boards; write: true adds records.write in the stored document (issuance of write keys is the auth agent's).
+  const key = async (person, f, boards, { write = true, name = "Sync job" } = {}) => {
+    const res = await as(person, "POST", "/api/v1/me/api-tokens", { name, workspaceId: f.ws.id, boardIds: boards.map((b) => b.board.id), scopes: ["read"], expiresAt: inDays(30) });
+    assert.equal(res.status, 201, res.text);
+    if (write) await app.db.collection(COLLECTIONS.apiTokens).updateOne({ _id: new ObjectId(res.body.token.id) }, { $set: { scopes: ["read", "records.write"] } });
+    return { secret: res.body.secret, id: res.body.token.id };
+  };
+  const setColumns = async (boardId, extra) => {
+    const board = await app.db.collection(COLLECTIONS.boards).findOne({ _id: new ObjectId(boardId) });
+    await app.db.collection(COLLECTIONS.boards).updateOne({ _id: board._id }, { $set: { columns: [...board.columns, ...extra] } });
+  };
+  return { app, as, userId, call, workspace, key, setColumns };
+}
+
+const create = (t, secret, boardId, body, idemKey = crypto.randomUUID()) => t.call(secret, `/boards/${boardId}/records`, { method: "POST", body, headers: { "Idempotency-Key": idemKey } });
+
+before(async () => {
+  issuer = await createTokenIssuer();
+  people = { sysadmin: issuer.person("Sys Admin", { admin: true }), admin: issuer.person("Wanda Admin"), member: issuer.person("Manny Member"), viewer: issuer.person("Vic Viewer") };
+});
+
+describe("write routes, switched on", () => {
+  let t, refuse, calls;
+  before(async () => { t = await startWith(); refuse = { current: null }; calls = stubAuthorizeWrite(t.app, { refuse }); stubIdempotency(t.app); });
+  after(async () => { await t.app.close(); });
+
+  test("method guard: only the three write routes accept a non-GET method", async () => {
+    assert.equal(writeMethodOf("/boards/abc/records"), "POST");
+    assert.equal(writeMethodOf("/records/abc"), "PATCH");
+    assert.equal(writeMethodOf("/records/abc/archive"), "POST");
+    assert.equal(writeMethodOf("/records/abc/columns"), null);
+    const f = await t.workspace("Guard");
+    const { secret } = await t.key(people.admin, f, [f.one]);
+    const rid = f.one.records[0].id;
+    for (const [method, url, allow] of [["PUT", `/records/${rid}`, "GET, HEAD, PATCH"], ["DELETE", `/records/${rid}`, "GET, HEAD, PATCH"], ["POST", `/records/${rid}`, "GET, HEAD, PATCH"], ["OPTIONS", `/records/${rid}`, "GET, HEAD, PATCH"], ["PATCH", `/boards/${f.one.board.id}/records`, "GET, HEAD, POST"], ["PATCH", `/records/${rid}/archive`, "GET, HEAD, POST"], ["POST", "/me", "GET, HEAD"], ["DELETE", `/boards/${f.one.board.id}`, "GET, HEAD"]]) {
+      const res = await t.call(secret, url, { method });
+      assert.deepEqual([res.status, code(res), res.headers.get("allow")], [405, "METHOD_NOT_ALLOWED", allow], `${method} ${url}`);
+    }
+    assert.equal((await t.call(secret, "/me")).status, 200, "reads unchanged");
+  });
+
+  test("create: 201 with the read API's record shape, owner + via in Activity, audit entry, live via the activity log", async () => {
+    const f = await t.workspace("Create");
+    const k = await t.key(people.admin, f, [f.one], { name: "ERP sync" });
+    const adminId = await t.userId(people.admin);
+    const res = await create(t, k.secret, f.one.board.id, { values: { serial: "API-1", status: "Done", amount: 5, owner: [`user:${adminId}`] } });
+    assert.equal(res.status, 201, res.text);
+    assert.equal(res.headers.get("cache-control"), "no-store");
+    const read = await t.call(k.secret, `/records/${res.body.record.id}`);
+    assert.deepEqual(res.body, read.body, "same shape as GET /records/:id");
+    assert.deepEqual(res.body.record.values, { serial: "API-1", group: null, status: "Done", amount: 5, owner: [`user:${adminId}`], due: "" });
+    assert.equal(res.body.record.version, 1);
+    assert.equal(calls.at(-1).operation, "record.create");
+    const stored = await t.app.db.collection(COLLECTIONS.records).findOne({ _id: new ObjectId(res.body.record.id) });
+    assert.equal(String(stored.createdBy), adminId, "written as the key's owner");
+    const entry = await t.app.db.collection(COLLECTIONS.activities).findOne({ recordId: stored._id, action: "record.created" });
+    assert.deepEqual([String(entry.actorUserId), entry.actorName, entry.via.kind, String(entry.via.tokenId), entry.via.tokenName], [adminId, "Wanda Admin", "api_token", k.id, "ERP sync"]);
+    assert.ok(entry.loggedAt, "in the activity log the live stream reads");
+    const history = await t.as(people.member, "GET", `/api/v1/boards/${f.one.board.id}/activity`);
+    const shown = history.body.items.find((a) => a.recordId === res.body.record.id);
+    assert.deepEqual(shown.via, { kind: "api_token", tokenName: "ERP sync" }, "the session Activity names the key, never its ID");
+    const plain = history.body.items.find((a) => a.recordId !== res.body.record.id);
+    assert.equal(plain?.via, undefined, "browser changes carry no via");
+    await new Promise((r) => setTimeout(r, 20));
+    const audit = await t.app.db.collection(COLLECTIONS.apiTokenAudit).find({ tokenId: new ObjectId(k.id) }).toArray();
+    const created = audit.find((a) => a.action === "api_token.write.record_created");
+    assert.ok(created && String(created.recordId) === res.body.record.id && String(created.boardId) === f.one.board.id && created.expiresAt);
+  });
+
+  test("idempotency: same key + payload → 200 replay with the header; another payload → 409; key required and well formed", async () => {
+    const f = await t.workspace("Idem");
+    const { secret } = await t.key(people.admin, f, [f.one, f.two]);
+    const first = await create(t, secret, f.one.board.id, { values: { serial: "Once" } }, "order-42");
+    const again = await create(t, secret, f.one.board.id, { values: { serial: "Once" } }, "order-42");
+    assert.deepEqual([first.status, again.status, again.headers.get("idempotency-replayed")], [201, 200, "true"]);
+    assert.deepEqual(again.body, first.body);
+    assert.equal(first.headers.get("idempotency-replayed"), null);
+    assert.equal((await t.app.db.collection(COLLECTIONS.records).find({ boardId: new ObjectId(f.one.board.id) }).toArray()).filter((r) => r.values.serial === "Once").length, 1);
+    const reused = await create(t, secret, f.one.board.id, { values: { serial: "Other" } }, "order-42");
+    assert.deepEqual([reused.status, code(reused)], [409, "IDEMPOTENCY_KEY_REUSED"]);
+    for (const headers of [{}, { "Idempotency-Key": "" }, { "Idempotency-Key": "has space" }, { "Idempotency-Key": "x".repeat(129) }]) {
+      const res = await t.call(secret, `/boards/${f.one.board.id}/records`, { method: "POST", body: { values: { serial: "K" } }, headers });
+      assert.deepEqual([res.status, code(res)], [400, "IDEMPOTENCY_KEY_REQUIRED"], JSON.stringify(headers));
+    }
+  });
+
+  test("idempotency wiring: IN_PROGRESS gets Retry-After; a replayed record of another board is 409 REUSED; checks run before a replay", async () => {
+    const f = await t.workspace("Idem wiring");
+    const { secret } = await t.key(people.admin, f, [f.one, f.two]);
+    const services = t.app.dataLayer.services, real = services.idempotency;
+    try {
+      services.idempotency = { async runCreate() { const e = new ApiError(409, "IDEMPOTENCY_IN_PROGRESS", "in progress"); e.retryAfter = 2; throw e; } };
+      const busy = await create(t, secret, f.one.board.id, { values: { serial: "B" } });
+      assert.deepEqual([busy.status, code(busy), busy.headers.get("retry-after")], [409, "IDEMPOTENCY_IN_PROGRESS", "2"]);
+      const elsewhere = await t.app.db.collection(COLLECTIONS.records).findOne({ _id: new ObjectId(f.two.records[0].id) });
+      services.idempotency = { async runCreate() { return { replayed: true, record: elsewhere }; } };
+      const wrong = await create(t, secret, f.one.board.id, { values: { serial: "B" } });
+      assert.deepEqual([wrong.status, code(wrong)], [409, "IDEMPOTENCY_KEY_REUSED"]);
+      // A viewer's key never reaches runCreate (a replay must not bypass the MEMBER check).
+      let reached = false;
+      services.idempotency = { async runCreate() { reached = true; return { replayed: true, record: elsewhere }; } };
+      const v = await t.key(people.viewer, f, [f.one]);
+      assert.equal(code(await create(t, v.secret, f.one.board.id, { values: { serial: "B" } })), "WRITE_NOT_PERMITTED");
+      assert.equal(reached, false);
+    } finally { services.idempotency = real; }
+  });
+
+  test("refusals: read-only key, authorizeWrite refusal, out-of-scope board, viewer owner, read-only board", async () => {
+    const f = await t.workspace("Refuse"), other = await t.workspace("Refuse other");
+    const ro = await t.key(people.admin, f, [f.one], { write: false });
+    const res = await create(t, ro.secret, f.one.board.id, { values: { serial: "X" } });
+    assert.deepEqual([res.status, code(res)], [403, "INSUFFICIENT_SCOPE"]);
+    const k = await t.key(people.admin, f, [f.one]);
+    refuse.current = "OWNER_SIGNIN_STALE";
+    try { assert.equal(code(await create(t, k.secret, f.one.board.id, { values: { serial: "X" } })), "OWNER_SIGNIN_STALE"); } finally { refuse.current = null; }
+    for (const boardId of [f.two.board.id, other.one.board.id, new ObjectId().toHexString()]) {
+      const out = await create(t, k.secret, boardId, { values: { serial: "X" } });
+      assert.deepEqual([out.status, code(out)], [404, "NOT_FOUND"], "outside the key = missing");
+    }
+    const outRecord = await t.call(k.secret, `/records/${f.two.records[0].id}`, { method: "PATCH", body: { expectedVersion: 1, values: { amount: 2 } } });
+    assert.deepEqual([outRecord.status, code(outRecord)], [404, "NOT_FOUND"]);
+    // The owner is a VIEWER: even when authorizeWrite lets it through, the session path's MEMBER check refuses.
+    const v = await t.key(people.viewer, f, [f.one]);
+    const viewer = await create(t, v.secret, f.one.board.id, { values: { serial: "X" } });
+    assert.deepEqual([viewer.status, code(viewer)], [403, "WRITE_NOT_PERMITTED"]);
+    const viewerPatch = await t.call(v.secret, `/records/${f.one.records[0].id}`, { method: "PATCH", body: { expectedVersion: 1, values: { amount: 2 } } });
+    assert.deepEqual([viewerPatch.status, code(viewerPatch)], [403, "WRITE_NOT_PERMITTED"]);
+    await t.app.db.collection(COLLECTIONS.boards).updateOne({ _id: new ObjectId(f.one.board.id) }, { $set: { source: { kind: "monday", readOnly: true } } });
+    try {
+      const sync = await create(t, k.secret, f.one.board.id, { values: { serial: "X" } });
+      assert.deepEqual([sync.status, code(sync)], [403, "WRITE_NOT_PERMITTED"]);
+    } finally { await t.app.db.collection(COLLECTIONS.boards).updateOne({ _id: new ObjectId(f.one.board.id) }, { $unset: { source: "" } }); }
+    assert.equal((await t.app.db.collection(COLLECTIONS.records).find({ boardId: new ObjectId(f.one.board.id) }).toArray()).filter((r) => r.values.serial === "X").length, 0, "nothing written");
+  });
+
+  test("values: unknown fields and columns, unsupported types, unknown labels, People only as existing users", async () => {
+    const f = await t.workspace("Values");
+    await t.setColumns(f.one.board.id, [{ key: "docs", label: "Docs", type: "files" }, { key: "linked", label: "Linked", type: "connect", link: { boardId: f.two.board.id } }, { key: "echo", label: "Echo", type: "mirror", mirror: { via: "linked", column: "serial" } }]);
+    const { secret } = await t.key(people.admin, f, [f.one, f.two]);
+    const bad = async (body, status, errorCode, pattern) => {
+      const res = await create(t, secret, f.one.board.id, body);
+      assert.deepEqual([res.status, code(res)], [status, errorCode], `${JSON.stringify(body)} ${res.text}`);
+      if (pattern) assert.match(res.body.error.message, pattern);
+      return res;
+    };
+    await bad({ values: { serial: "A" }, archived: true }, 400, "VALIDATION_ERROR", /Unknown field "archived"/);
+    await bad({ values: { serial: "A" }, position: 1 }, 400, "VALIDATION_ERROR", /Unknown field/);
+    await bad({ serial: "A" }, 400, "VALIDATION_ERROR", /Unknown field/);
+    await bad({}, 400, "VALIDATION_ERROR", /values is required/);
+    await bad({ values: { serial: "A", nope: 1 } }, 400, "VALIDATION_ERROR", /isn't a column/);
+    await bad({ values: { serial: "A", group: "x" } }, 400, "VALIDATION_ERROR", /groupId/);
+    const files = await bad({ values: { serial: "A", docs: "" } }, 400, "UNSUPPORTED_COLUMN");
+    assert.deepEqual(files.body.error.details, { columnId: "docs", type: "files" });
+    await bad({ values: { serial: "A", echo: null } }, 400, "UNSUPPORTED_COLUMN");
+    await bad({ values: { serial: "A", status: "Brand new label" } }, 400, "VALIDATION_ERROR", /isn't an option/);
+    await bad({ values: { serial: "A", status: 3 } }, 400, "VALIDATION_ERROR", /isn't an option/);
+    await bad({ values: { serial: "A", owner: ["Some Name"] } }, 400, "VALIDATION_ERROR", /user:/);
+    await bad({ values: { serial: "A", owner: `user:${new ObjectId().toHexString()}` } }, 400, "VALIDATION_ERROR", /People value/);
+    await bad({ values: { serial: "A", due: "2026-02-30" } }, 400, "VALIDATION_ERROR");
+    await bad({ values: { serial: "A" }, groupId: "grp_doesnotexist" }, 400, "VALIDATION_ERROR", /groupId/);
+    await bad({ values: { serial: "A", __proto__x: 1, "$where": 1 } }, 400, "VALIDATION_ERROR");
+    const board = await t.app.db.collection(COLLECTIONS.boards).findOne({ _id: new ObjectId(f.one.board.id) });
+    const ok = await create(t, secret, f.one.board.id, { groupId: board.groups[0].id, values: { serial: "Fine", status: "", owner: [], docs: undefined } });
+    assert.equal(ok.status, 201, ok.text);
+    assert.equal(ok.body.record.groupId, board.groups[0].id);
+    assert.deepEqual((await t.app.db.collection(COLLECTIONS.boards).findOne({ _id: board._id })).columns.find((c) => c.key === "status").options, ["New", "Done"], "no option added");
+  });
+
+  test("Connect (switched on in this app): links only to records of a board the key also covers", async () => {
+    const f = await t.workspace("Links");
+    await t.setColumns(f.one.board.id, [{ key: "linked", label: "Linked", type: "connect", link: { boardId: f.two.board.id } }]);
+    const both = await t.key(people.admin, f, [f.one, f.two]);
+    const ok = await create(t, both.secret, f.one.board.id, { values: { serial: "L1", linked: [f.two.records[0].id] } });
+    assert.deepEqual([ok.status, ok.body.record.values.linked], [201, [f.two.records[0].id]], ok.text);
+    const missing = await create(t, both.secret, f.one.board.id, { values: { serial: "L2", linked: [new ObjectId().toHexString()] } });
+    assert.deepEqual([missing.status, code(missing)], [400, "VALIDATION_ERROR"]);
+    // The owner can see Beta, but this key doesn't cover it: refused, and nothing about Beta's records is told.
+    const oneOnly = await t.key(people.admin, f, [f.one]);
+    const outside = await create(t, oneOnly.secret, f.one.board.id, { values: { serial: "L3", linked: [f.two.records[0].id] } });
+    assert.deepEqual([outside.status, code(outside)], [403, "WRITE_NOT_PERMITTED"], outside.text);
+  });
+
+  test("update: expectedVersion required, 200 with the new version, 409 VERSION_CONFLICT with currentVersion", async () => {
+    const f = await t.workspace("Update");
+    const k = await t.key(people.admin, f, [f.one], { name: "Updater" });
+    const rid = f.one.records[0].id;
+    const patch = (body) => t.call(k.secret, `/records/${rid}`, { method: "PATCH", body });
+    assert.equal(code(await patch({ values: { amount: 2 } })), "VALIDATION_ERROR");
+    assert.equal(code(await patch({ expectedVersion: "1", values: { amount: 2 } })), "VALIDATION_ERROR");
+    assert.equal(code(await patch({ expectedVersion: 1 })), "VALIDATION_ERROR");
+    assert.equal(code(await patch({ expectedVersion: 1, values: { amount: 2 }, archived: true })), "VALIDATION_ERROR");
+    assert.equal(code(await patch({ expectedVersion: 1, values: { status: "Nope" } })), "VALIDATION_ERROR");
+    const ok = await patch({ expectedVersion: 1, values: { amount: 2, status: "Done" } });
+    assert.equal(ok.status, 200, ok.text);
+    assert.deepEqual([ok.body.record.version, ok.body.record.values.amount, ok.body.record.values.status], [2, 2, "Done"]);
+    assert.deepEqual(ok.body, (await t.call(k.secret, `/records/${rid}`)).body);
+    assert.equal(calls.at(-1).operation, "record.edit");
+    const stale = await patch({ expectedVersion: 1, values: { amount: 3 } });
+    assert.deepEqual([stale.status, code(stale), stale.body.error.details], [409, "VERSION_CONFLICT", { currentVersion: 2 }]);
+    const entry = await t.app.db.collection(COLLECTIONS.activities).findOne({ recordId: new ObjectId(rid), action: "record.updated" });
+    assert.deepEqual([entry.via.tokenName, entry.changes.map((c) => c.field).sort()], ["Updater", ["values.amount", "values.status"]]);
+  });
+
+  test("archive: 200 archived, then 409 ALREADY_ARCHIVED; archived records can still be edited", async () => {
+    const f = await t.workspace("Archive");
+    const { secret } = await t.key(people.admin, f, [f.one]);
+    const rid = f.one.records[0].id;
+    assert.equal(code(await t.call(secret, `/records/${rid}/archive`, { method: "POST", body: {} })), "VALIDATION_ERROR");
+    assert.equal(code(await t.call(secret, `/records/${rid}/archive`, { method: "POST", body: { expectedVersion: 1, values: {} } })), "VALIDATION_ERROR");
+    const stale = await t.call(secret, `/records/${rid}/archive`, { method: "POST", body: { expectedVersion: 7 } });
+    assert.deepEqual([stale.status, code(stale)], [409, "VERSION_CONFLICT"]);
+    const ok = await t.call(secret, `/records/${rid}/archive`, { method: "POST", body: { expectedVersion: 1 } });
+    assert.deepEqual([ok.status, ok.body.record.archived, ok.body.record.version], [200, true, 2], ok.text);
+    assert.equal(calls.at(-1).operation, "record.archive");
+    const again = await t.call(secret, `/records/${rid}/archive`, { method: "POST", body: { expectedVersion: 2 } });
+    assert.deepEqual([again.status, code(again)], [409, "ALREADY_ARCHIVED"]);
+    const edit = await t.call(secret, `/records/${rid}`, { method: "PATCH", body: { expectedVersion: 2, values: { amount: 9 } } });
+    assert.deepEqual([edit.status, edit.body.record.archived], [200, true]);
+  });
+
+  test("bodies: JSON only (415), at most 32 KB (413), malformed JSON (400); reads take no body parser", async () => {
+    const f = await t.workspace("Bodies");
+    const { secret } = await t.key(people.admin, f, [f.one]);
+    const url = `/boards/${f.one.board.id}/records`;
+    const form = await t.call(secret, url, { method: "POST", body: "values=1", headers: { "Content-Type": "application/x-www-form-urlencoded", "Idempotency-Key": "k1" } });
+    assert.deepEqual([form.status, code(form)], [415, "UNSUPPORTED_MEDIA_TYPE"]);
+    const none = await t.call(secret, url, { method: "POST", headers: { "Idempotency-Key": "k2" } });
+    assert.deepEqual([none.status, code(none)], [415, "UNSUPPORTED_MEDIA_TYPE"]);
+    const big = await create(t, secret, f.one.board.id, { values: { serial: "x".repeat(33 * 1024) } });
+    assert.deepEqual([big.status, code(big)], [413, "PAYLOAD_TOO_LARGE"]);
+    const broken = await t.call(secret, url, { method: "POST", body: "{\"values\":", headers: { "Idempotency-Key": "k3" } });
+    assert.deepEqual([broken.status, code(broken)], [400, "VALIDATION_ERROR"]);
+    const unauth = await t.call(null, url, { method: "POST", body: { values: { serial: "x" } } });
+    assert.equal(unauth.status, 401);
+  });
+});
+
+describe("limits and the switch", () => {
+  test("write limiter per key (429 + Retry-After) leaves reads alone; at most 2 writes in flight per key", async () => {
+    const t = await startWith({ apiTokens: { write: { ...WRITE, ratePerMinute: 3 } } });
+    let release;
+    const gate = { open: false, waiters: [], wait() { return this.open ? Promise.resolve() : new Promise((r) => this.waiters.push(r)); } };
+    release = () => { gate.open = true; gate.waiters.splice(0).forEach((r) => r()); };
+    try {
+      stubAuthorizeWrite(t.app);
+      stubIdempotency(t.app, { gate });
+      const f = await t.workspace("Limits");
+      const a = await t.key(people.admin, f, [f.one]);
+      // Two writes held inside the create; a third at the same time is refused at once.
+      const held = [create(t, a.secret, f.one.board.id, { values: { serial: "H1" } }), create(t, a.secret, f.one.board.id, { values: { serial: "H2" } })];
+      await new Promise((r) => setTimeout(r, 100));
+      const third = await create(t, a.secret, f.one.board.id, { values: { serial: "H3" } });
+      assert.deepEqual([third.status, code(third), third.headers.get("retry-after")], [429, "RATE_LIMITED", "1"]);
+      release();
+      assert.deepEqual((await Promise.all(held)).map((r) => r.status), [201, 201]);
+      // Three writes counted this minute (two held + the refused third): the fourth is over the limit; reads are not.
+      const over = await create(t, a.secret, f.one.board.id, { values: { serial: "H4" } });
+      assert.deepEqual([over.status, code(over)], [429, "RATE_LIMITED"]);
+      assert.ok(Number(over.headers.get("retry-after")) >= 1);
+      assert.equal(over.headers.get("x-ratelimit-limit"), "3");
+      assert.equal((await t.call(a.secret, "/me")).status, 200, "reads keep their own limit");
+      const b = await t.key(people.admin, f, [f.one]);
+      assert.equal((await create(t, b.secret, f.one.board.id, { values: { serial: "Other key" } })).status, 201, "per key");
+    } finally { release(); await t.app.close(); }
+  });
+
+  test("Connect switched off: Connect values are UNSUPPORTED_COLUMN", async () => {
+    const t = await startWith({ features: { connectBoards: false } });
+    try {
+      stubAuthorizeWrite(t.app);
+      stubIdempotency(t.app);
+      const f = await t.workspace("Connect off");
+      await t.setColumns(f.one.board.id, [{ key: "linked", label: "Linked", type: "connect", link: { boardId: f.two.board.id } }]);
+      const { secret } = await t.key(people.admin, f, [f.one, f.two]);
+      const res = await create(t, secret, f.one.board.id, { values: { serial: "A", linked: [f.two.records[0].id] } });
+      assert.deepEqual([res.status, code(res), res.body.error.details], [400, "UNSUPPORTED_COLUMN", { columnId: "linked", type: "connect" }]);
+      assert.match(res.body.error.message, /Connect is switched off/);
+    } finally { await t.app.close(); }
+  });
+
+  test("switched off (or not configured): 403 WRITE_DISABLED, reads unchanged", async () => {
+    for (const write of [{ ...WRITE, enabled: false }, null]) {
+      const t = await startWith({ apiTokens: { write } });
+      try {
+        stubAuthorizeWrite(t.app);
+        stubIdempotency(t.app);
+        const f = await t.workspace("Off");
+        const { secret } = await t.key(people.admin, f, [f.one]);
+        const res = await create(t, secret, f.one.board.id, { values: { serial: "No" } });
+        assert.deepEqual([res.status, code(res)], [403, "WRITE_DISABLED"]);
+        const patch = await t.call(secret, `/records/${f.one.records[0].id}`, { method: "PATCH", body: { expectedVersion: 1, values: { amount: 2 } } });
+        assert.equal(code(patch), "WRITE_DISABLED");
+        assert.equal((await t.call(secret, `/records/${f.one.records[0].id}`)).body.record.version, 1);
+      } finally { await t.app.close(); }
+    }
+  });
+});
