@@ -6,8 +6,10 @@
 // - JARC remembers a key for 24 hours after its first use, per API key. Within that time, sending the same key with the same
 //   board and the same body never creates a second record: it answers 200 with the record created the first time (header
 //   Idempotency-Replayed: true) as it is stored now, even if it was edited or archived since. If that record has since been
-//   deleted, the answer is 409 IDEMPOTENCY_KEY_REUSED (use a new key to create another one).
-// - The same key with a different body or board: 409 IDEMPOTENCY_KEY_REUSED. Nothing is written.
+//   deleted, the answer is 409 IDEMPOTENCY_KEY_REUSED (reason record_deleted: decide whether to create it again; if so,
+//   with a new key).
+// - The same key with a different body or board: 409 IDEMPOTENCY_KEY_REUSED. Nothing is written. If that was a retry of an
+//   earlier create, reconcile before using a new key.
 // - While the first request with a key is still running: 409 IDEMPOTENCY_IN_PROGRESS with Retry-After: 2. Retry the same
 //   request with the same key after Retry-After seconds; NEVER switch keys on IN_PROGRESS or on a network error. A request that
 //   stopped part-way (timeout, lost connection, server restart) is safe to retry with the same key: after at most 30 seconds the
@@ -18,7 +20,8 @@
 // - A create refused as invalid (400, 403, 404 …) on its FIRST attempt leaves no reservation: fix the request and send it with a
 //   NEW key (the same key with the same invalid body is simply refused again). A RETRY refused that way may follow an earlier
 //   attempt (timed out, lost) that could still have created the record: its reservation is kept, so the same key keeps answering
-//   for that attempt. Never move to a new key automatically: a person or the caller's own system decides, after reconciling.
+//   for that attempt. Never move to a new key automatically: a person or the caller's own system decides, after reconciling,
+//   and uses a new key only once it knows the earlier attempt created nothing.
 // - After 24 hours the key is forgotten, and the same key would create a new record. Retry with the same key only while the
 //   caller knows the key's first-use time and is sure it is inside those 24 hours. After that, or when the first-use time is
 //   unknown, reconcile the original outcome before any further create, even with the same key. A client reference in a record's
@@ -66,8 +69,10 @@ function checkKey(key) {
   return key;
 }
 
-const reused = () => new ApiError(409, "IDEMPOTENCY_KEY_REUSED", "This Idempotency-Key was already used with a different request. Use a new key for a new record.");
-const gone = () => new ApiError(409, "IDEMPOTENCY_KEY_REUSED", "The record created with this Idempotency-Key no longer exists. Use a new key to create another record.", { reason: "record_deleted" });
+const REUSED_MESSAGE = "This Idempotency-Key was already used with a different request. Use a new key for a new record. If this was a retry of an earlier create, reconcile before using a new key.";
+const GONE_MESSAGE = "The record created with this Idempotency-Key no longer exists (it was deleted). Decide whether to create it again; if so, use a new key.";
+const reused = () => new ApiError(409, "IDEMPOTENCY_KEY_REUSED", REUSED_MESSAGE);
+const gone = () => new ApiError(409, "IDEMPOTENCY_KEY_REUSED", GONE_MESSAGE, { reason: "record_deleted" });
 // The route sets the Retry-After header from error.retryAfter.
 function inProgress() {
   const error = new ApiError(409, "IDEMPOTENCY_IN_PROGRESS", `A request with this Idempotency-Key is still being processed. ${RETRY_GUIDANCE}`, { retryAfterSeconds: RETRY_AFTER_SECONDS });
@@ -178,4 +183,4 @@ class ApiIdempotencyService {
   }
 }
 
-module.exports = { ApiIdempotencyService, canonicalJson, payloadHash, checkKey, KEY_PATTERN, LEASE_MS, RETENTION_MS, RETRY_AFTER_SECONDS, RETRY_GUIDANCE };
+module.exports = { ApiIdempotencyService, canonicalJson, payloadHash, checkKey, KEY_PATTERN, LEASE_MS, RETENTION_MS, RETRY_AFTER_SECONDS, RETRY_GUIDANCE, REUSED_MESSAGE, GONE_MESSAGE };

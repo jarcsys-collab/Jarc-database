@@ -536,7 +536,7 @@ function externalApiRoutes({ tokens, repos, environment = "development", rate = 
     }
     const { replayed, record } = created;
     // The key's earlier record must be on this board (the idempotency service compares boards too; this doesn't rely on it alone).
-    if (!record || hex(record.boardId) !== hex(board._id)) throw new ApiError(409, "IDEMPOTENCY_KEY_REUSED", "This Idempotency-Key was already used for a different request. Use a new key for a new record.");
+    if (!record || hex(record.boardId) !== hex(board._id)) throw new ApiError(409, "IDEMPOTENCY_KEY_REUSED", "This Idempotency-Key was already used for a different request. Use a new key for a new record. If this was a retry of an earlier create, reconcile before using a new key.");
     if (replayed) res.set("Idempotency-Replayed", "true");
     res.status(replayed ? 200 : 201).json({ record: await writtenRecord(req, board, record) });
   });
