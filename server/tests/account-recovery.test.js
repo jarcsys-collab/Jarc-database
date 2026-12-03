@@ -156,16 +156,17 @@ describe("Operator recovery of a wrongly claimed Super Admin (staged kept on, bl
     }
     // --db / connection: bound to the checked environment's configuration; a throwaway test database only with --local on loopback
     // (exit 1, refused before any connection: the ports below have nothing listening).
-    const cli = ["--user", S.wrongId, "--expect-role", "SUPER_ADMIN", "--operator", "Op", "--reason", "R", "--account-management", "staged", "--configured-identity", "none", "--uri-env", "X"];
+    const cli = ["--user", S.wrongId, "--expect-role", "SUPER_ADMIN", "--operator", "Op", "--reason", "R", "--account-management", "staged", "--configured-identity", `${issuer.config.tenantId}:${P.right.oid}`, "--uri-env", "X"];
     const cfg = (uri) => ({ ...serverEnv(), MONGODB_URI: uri, X: uri });
+    // The configuration preflight's refusals follow the connection's (main runs both before connecting).
     for (const [db, env, expected] of [
       ["other_app", cfg("mongodb://127.0.0.1:1"), ["DATABASE_DIFFERS_FROM_CONFIG"]],
       ["jarc_migration_test_tabc", cfg("mongodb://127.0.0.1:1"), ["DATABASE_DIFFERS_FROM_CONFIG"]],
       ["jarc_migration_test_t0123456789ab", cfg("mongodb://127.0.0.1:1"), ["DATABASE_DIFFERS_FROM_CONFIG"]], // throwaway: --local only
       ["jarc_migration_test_t0123456789ab", cfg("mongodb://db.example.invalid:1"), ["DATABASE_DIFFERS_FROM_CONFIG", "REMOTE_CONFIRM_MISMATCH"]],
       ["JARC_DATABASE", cfg("mongodb://db.example.invalid:1"), ["DATABASE_DIFFERS_FROM_CONFIG", "REMOTE_CONFIRM_MISMATCH"]],
-      ["jarc_database", { X: "mongodb://127.0.0.1:1" }, ["DATA_STORE_NOT_MONGODB"]], // no server configuration in this environment
-      ["jarc_database", { ...serverEnv(), DATA_STORE: "memory", X: "mongodb://127.0.0.1:1" }, ["CONNECTION_NOT_CONFIGURED"]] // entra + memory: doesn't load
+      ["jarc_database", { X: "mongodb://127.0.0.1:1" }, ["DATA_STORE_NOT_MONGODB", "AUTH_MODE_NOT_ENTRA", "ACCOUNT_MANAGEMENT_FLAG_DISAGREES", "CONFIGURED_IDENTITY_FLAG_DISAGREES", "ACCOUNT_MANAGEMENT_NOT_STAGED"]], // no server configuration here
+      ["jarc_database", { ...serverEnv(), DATA_STORE: "memory", X: "mongodb://127.0.0.1:1" }, ["CONNECTION_NOT_CONFIGURED", "CONFIGURATION_INVALID", "ACCOUNT_MANAGEMENT_NOT_STAGED"]] // entra + memory: doesn't load
     ]) {
       lines.length = 0;
       assert.equal(await recovery.main([...cli, "--db", db, "--remote-confirm", db], (s) => lines.push(s), env), 1, db);
@@ -436,8 +437,8 @@ describe("connection binding: the database changed is the one the checked enviro
       [[...cli, "--uri-env", "OTHER_URI", "--db", "jarc_database", "--remote-confirm", "jarc_database"], { ...ENV, OTHER_URI: "mongodb://127.0.0.1:1/" }, ["CONNECTION_DIFFERS_FROM_CONFIG"]],
       [[...cli, "--uri-env", "MONGODB_URI", "--db", "jarc_other", "--remote-confirm", "jarc_database"], ENV, ["DATABASE_DIFFERS_FROM_CONFIG"]],
       [[...cli, "--uri-env", "MONGODB_URI", "--db", "jarc_database"], ENV, ["REMOTE_CONFIRM_MISMATCH"]],
-      [[...cli, "--uri-env", "MONGODB_URI", "--db", "jarc_database", "--remote-confirm", "jarc_database"], { ...ENV, DATA_STORE: "memory" }, ["CONNECTION_NOT_CONFIGURED"]],
-      [[...cli, "--uri-env", "MONGODB_URI", "--db", "jarc_database", "--remote-confirm", "jarc_database"], { NODE_ENV: "test", DATA_STORE: "memory", MONGODB_URI: REMOTE }, ["DATA_STORE_NOT_MONGODB"]],
+      [[...cli, "--uri-env", "MONGODB_URI", "--db", "jarc_database", "--remote-confirm", "jarc_database"], { ...ENV, DATA_STORE: "memory" }, ["CONNECTION_NOT_CONFIGURED", "CONFIGURATION_INVALID", "ACCOUNT_MANAGEMENT_NOT_STAGED"]],
+      [[...cli, "--uri-env", "MONGODB_URI", "--db", "jarc_database", "--remote-confirm", "jarc_database"], { NODE_ENV: "test", DATA_STORE: "memory", MONGODB_URI: REMOTE }, ["DATA_STORE_NOT_MONGODB", "AUTH_MODE_NOT_ENTRA", "ACCOUNT_MANAGEMENT_FLAG_DISAGREES", "ACCOUNT_MANAGEMENT_NOT_STAGED"]],
       ...BYPASS.map((uri) => [[...cli, "--local", "--db", THROWAWAY, "--apply", "--expected-version", "1", "--confirm", "x"], ENV, ["LOCAL_NOT_LOOPBACK"], () => uri]),
       [[...cli, "--local", "--db", "jarc_database"], ENV, ["LOCAL_DATABASE_NOT_THROWAWAY"], () => "mongodb://[::1]:1/"]
     ];
@@ -464,5 +465,70 @@ describe("connection binding: the database changed is the one the checked enviro
       assert.equal(rl.connectionString({ local: true, db: "d" }, {}, () => uri), uri);
     }
     assert.equal(rl.connectionString({ uriEnv: "X", db: "d", remoteConfirm: "d" }, { X: BYPASS[0] }), BYPASS[0], "remote with confirmation");
+  });
+
+  // LOW-A: loopback hosts whose OPTIONS can still send the driver elsewhere (or an impossible port) are not local.
+  const OPTION_BYPASS = [
+    "mongodb://127.0.0.1:27027/?proxyHost=proxy.example.invalid", "mongodb://localhost/?PROXYHOST=proxy.example.invalid&proxyPort=1080",
+    "mongodb://localhost/?proxyPort=1080", "mongodb://localhost/?proxyUsername=a", "mongodb://localhost/?ProxyPassword=b",
+    "mongodb://localhost/?loadBalanced=true", "mongodb://[::1]/?LOADBALANCED=TRUE",
+    "mongodb://localhost:27027/?replicaSet=rs", "mongodb://localhost/?REPLICASET=rs&directConnection=false", "mongodb://localhost/?replicaSet=rs&directConnection=true&directConnection=false",
+    "mongodb://localhost:0/", "mongodb://localhost:65536/", "mongodb://127.0.0.1:99999/"
+  ];
+  const OPTION_LOCAL = ["mongodb://u:p@127.0.0.1:27027/?authSource=admin&replicaSet=jarcmigtest&directConnection=true", "mongodb://localhost/?REPLICASET=rs&DIRECTCONNECTION=TRUE", "mongodb://localhost:65535/?loadBalanced=false", "mongodb://[::1]:1/"];
+
+  test("LOW-A: proxy options, loadBalanced=true, replicaSet without directConnection=true and ports outside 1–65535 are not local (both scripts)", async () => {
+    const rl = require("../scripts/record-links-collection");
+    for (const uri of OPTION_BYPASS) {
+      assert.equal(rl.isLoopback(uri), false, uri);
+      const local = target({ local: true, uriEnv: null, db: THROWAWAY, remoteConfirm: null }, {}, () => uri);
+      assert.deepEqual([local.refusals, local.uri], [["LOCAL_NOT_LOOPBACK"], null], uri);
+      const remote = target({ remoteConfirm: null }, { MONGODB_URI: uri });
+      assert.deepEqual([remote.refusals, remote.connection.loopback], [["REMOTE_CONFIRM_MISMATCH"], false], uri);
+      assert.throws(() => rl.connectionString({ uriEnv: "X", db: "d", remoteConfirm: null }, { X: uri }), /not a local database/, uri);
+      assert.throws(() => rl.connectionString({ local: true, db: "d" }, {}, () => uri), /must point at this machine/, uri);
+      const lines = [];
+      assert.equal(await recovery.main([...cli, "--local", "--db", THROWAWAY], (s) => lines.push(s), ENV, () => uri), 1, uri);
+      assert.deepEqual(JSON.parse(lines[0]).refusals, ["LOCAL_NOT_LOOPBACK"], uri);
+    }
+    for (const uri of OPTION_LOCAL) {
+      assert.equal(rl.isLoopback(uri), true, uri);
+      assert.deepEqual(target({ local: true, uriEnv: null, db: THROWAWAY, remoteConfirm: null }, {}, () => uri).refusals, [], uri);
+      assert.equal(rl.connectionString({ local: true, db: "d" }, {}, () => uri), uri);
+    }
+    const h = rl.connectionHosts("mongodb://localhost/?proxyHost=p&loadBalanced=true&replicaSet=rs");
+    assert.deepEqual([h.proxied, h.loadBalanced, h.replicaSetWithoutDirect, h.loopback], [true, true, true, false]);
+  });
+
+  test("INFO-1: a refused configuration preflight exits 1 in main BEFORE any connection (the target alone would be accepted)", async () => {
+    // --local on a loopback port with nothing listening: a connection attempt would throw, not return 1.
+    for (const [envOver, expected] of [
+      [{ ACCOUNT_MANAGEMENT: "enforced", NODE_ENV: "test" }, ["ACCOUNT_MANAGEMENT_FLAG_DISAGREES", "ACCOUNT_MANAGEMENT_NOT_STAGED"]],
+      [{ ENTRA_TENANT_ID: "not-a-guid" }, ["CONFIGURATION_INVALID", "ACCOUNT_MANAGEMENT_NOT_STAGED"]],
+      [{ JARC_SUPER_ADMIN_TENANT_ID: TENANT, JARC_SUPER_ADMIN_OBJECT_ID: "0b0b0b0b-0000-4000-8000-000000000009" }, ["CONFIGURED_IDENTITY_FLAG_DISAGREES"]]
+    ]) {
+      const lines = [];
+      assert.equal(await recovery.main([...cli, "--local", "--db", THROWAWAY], (s) => lines.push(s), { ...ENV, ...envOver }, () => "mongodb://127.0.0.1:1/"), 1, JSON.stringify(envOver));
+      const out = JSON.parse(lines[0]);
+      assert.deepEqual([out.refusals, out.connection.loopback, out.targetFound], [expected, true, undefined], JSON.stringify(envOver));
+      assert.ok(Object.values(out.preflight).every((v) => typeof v === "boolean"));
+    }
+    // --uri-env with a configuration that binds (loopback, so no --remote-confirm needed) but a flag that disagrees.
+    const lines = [];
+    const env = { ...ENV, MONGODB_URI: "mongodb://127.0.0.1:1/" };
+    assert.equal(await recovery.main([...cli.slice(0, -2), "--configured-identity", `${TENANT}:0b0b0b0b-0000-4000-8000-000000000009`, "--uri-env", "MONGODB_URI", "--db", "jarc_database"], (s) => lines.push(s), env), 1);
+    assert.deepEqual(JSON.parse(lines[0]).refusals, ["CONFIGURED_IDENTITY_FLAG_DISAGREES"]);
+  });
+
+  test("INFO-2: an unknown option echoes only a \"--\" option name (truncated); any other argument is not shown", async () => {
+    const base = [...cli, "--local", "--db", THROWAWAY];
+    const long = `--${"x".repeat(80)}`;
+    assert.throws(() => recovery.parseArgs([...base, long]), (e) => e.message === `Unknown option ${long.slice(0, 40)}`);
+    for (const stray of ["mongodb+srv://synthetic:secretish@cluster0.example.invalid/", "secretish", "-secretish", "—secretish"]) {
+      assert.throws(() => recovery.parseArgs([...base, stray]), (e) => e.message === "Unknown argument (not shown).", stray);
+      const lines = [];
+      assert.equal(await recovery.main([...base, stray], (s) => lines.push(s), ENV, () => "mongodb://127.0.0.1:1/"), 2);
+      assert.ok(!lines.join("").includes("secretish"), stray);
+    }
   });
 });

@@ -27,8 +27,11 @@
 // CONNECTION BINDING (connectionTarget below, before any connection): the database changed is the one the checked environment
 // configures. DATA_STORE must be mongodb; env[--uri-env] must be exactly that environment's MONGODB_URI, --db exactly its
 // MONGODB_DB_NAME (jarc_database), and --remote-confirm that name unless every host is loopback. The only exception is --local:
-// the local test instance (.env.migration-test; every host exactly 127.0.0.1 / localhost / [::1], no +srv, parsed by the driver's
-// own parser) with a throwaway test database (jarc_migration_test_t<12 hex>). Refusals print booleans and codes only, never the URI.
+// the local test instance (.env.migration-test; every host exactly 127.0.0.1 / localhost / [::1] with an optional port 1–65535, no
+// +srv, no proxy option, no loadBalanced=true, no replicaSet without directConnection=true, parsed by the driver's own parser:
+// record-links-collection.js connectionHosts) with a throwaway test database (jarc_migration_test_t<12 hex>). A hosts-file (or DNS)
+// remap of "localhost" to another machine is outside this script's control. The same loopback rule decides when --remote-confirm
+// may be skipped. The configuration preflight also runs before any connection. Refusals print booleans and codes only, never the URI.
 // Runbook order: identity variables changed and REDEPLOYED (SUCCESS) → the target's keys revoked → this script (dry run, apply).
 // LIMITATION: the environment holds the service's CURRENT variables, which can differ from what the RUNNING server loaded when they
 // were changed but not yet redeployed. Procedure: change the identity variables → wait until that deployment is SUCCESS (the
@@ -86,7 +89,8 @@ function parseArgs(argv) {
     else if (a === "--uri-env") args.uriEnv = value(++i, a);
     else if (a === "--db") args.db = value(++i, a);
     else if (a === "--remote-confirm") args.remoteConfirm = value(++i, a);
-    else throw new Error(`Unknown option ${String(a).slice(0, 40)}`);
+    // Echo only an option name ("--…", truncated): any other argument could be a value (a secret pasted in the wrong place).
+    else throw new Error(typeof a === "string" && a.startsWith("--") ? `Unknown option ${a.slice(0, 40)}` : "Unknown argument (not shown).");
   }
   if (!/^[0-9a-f]{24}$/.test(args.user || "")) throw new Error("--user must be a JARC user ID (24 hexadecimal characters).");
   if (!TEXT(100)(args.operator)) throw new Error("--operator is required (1–100 characters, no control characters).");
@@ -265,8 +269,11 @@ async function main(argv = process.argv.slice(2), out = (s) => process.stdout.wr
   let args;
   try { args = parseArgs(argv); } catch (error) { out(JSON.stringify({ error: error.message })); return 2; }
   const target = connectionTarget(args, env, localUri);
+  // The configuration preflight too, BEFORE any connection (run() repeats it): a refused settings check never connects.
+  const pf = preflight(env, args);
+  const refusals = [...target.refusals, ...pf.refusals];
   // Refused before any connection: nothing read, nothing written.
-  if (target.refusals.length) { out(JSON.stringify({ database: args.db, dryRun: !args.apply, applied: false, alreadyRemoved: false, eligible: false, connection: target.connection, refusals: target.refusals }, null, 2)); return 1; }
+  if (refusals.length) { out(JSON.stringify({ database: args.db, dryRun: !args.apply, applied: false, alreadyRemoved: false, eligible: false, connection: target.connection, preflight: pf.preflight, refusals }, null, 2)); return 1; }
   const client = new MongoClient(target.uri, { serverSelectionTimeoutMS: 8000 });
   await client.connect();
   try {

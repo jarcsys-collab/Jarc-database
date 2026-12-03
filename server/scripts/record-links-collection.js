@@ -16,7 +16,9 @@
 //   --uri-env <VARIABLE>    the connection string is read from that environment variable (never from a file or the command line)
 //   --db <name>             the database (required with a connection)
 //   --remote-confirm <name> required, and equal to --db, unless EVERY host (parsed by the driver's own parser) is exactly
-//                           127.0.0.1, localhost or [::1] (optional port); any mongodb+srv:// string counts as remote
+//                           127.0.0.1, localhost or [::1] (optional port 1–65535) with no proxy option, no loadBalanced=true and
+//                           no replicaSet without directConnection=true; any mongodb+srv:// string counts as remote. A hosts-file
+//                           remap of "localhost" is outside this script's control.
 // Output names the collection, indexes and reasons only; the connection string is never printed.
 "use strict";
 const fs = require("fs");
@@ -79,15 +81,29 @@ function parseArgs(argv) {
 // The installed driver's own connection-string parser (the copy `mongodb` itself uses), so the hosts checked are exactly the hosts
 // the driver would connect to (a "@localhost" in the query, the password or an SRV name can't pass for this machine).
 const { ConnectionString } = require(require.resolve("mongodb-connection-string-url", { paths: [path.dirname(require.resolve("mongodb"))] }));
-const LOOPBACK_HOST = /^(?:127\.0\.0\.1|localhost|\[::1\])(?::\d{1,5})?$/;
+const LOOPBACK_HOST = /^(?:127\.0\.0\.1|localhost|\[::1\])(?::(\d{1,5}))?$/;
+const loopbackHost = (h) => { const m = LOOPBACK_HOST.exec(h); return Boolean(m) && (m[1] === undefined || (Number(m[1]) >= 1 && Number(m[1]) <= 65535)); };
+const PROXY_OPTIONS = ["proxyhost", "proxyport", "proxyusername", "proxypassword"];
 
-// → { readable, srv, hosts (lower case), loopback }. loopback: a plain mongodb:// string whose EVERY host is exactly 127.0.0.1,
-// localhost or [::1] (optional port). Any +srv string (its hosts come from DNS) and anything the parser rejects are not loopback.
+// → { readable, srv, hosts (lower case), proxied, loadBalanced, replicaSetWithoutDirect, loopback }. loopback: a plain mongodb://
+// string whose EVERY host is exactly 127.0.0.1, localhost or [::1] (optional port 1–65535) AND whose options can't send the driver
+// anywhere else: no proxy option (proxyHost / proxyPort / proxyUsername / proxyPassword), no loadBalanced=true, and no replicaSet
+// unless directConnection=true (a replica set's members are discovered from the server, not taken from the string). Options are
+// read from the driver parser's searchParams, names case-insensitively. Any +srv string (hosts from DNS) and anything the parser
+// rejects are not loopback. OUTSIDE this check's control: a hosts-file (or DNS) remap of "localhost" to another machine.
 function connectionHosts(uri) {
+  const none = { readable: false, srv: false, hosts: [], proxied: false, loadBalanced: false, replicaSetWithoutDirect: false, loopback: false };
   let parsed;
-  try { parsed = new ConnectionString(String(uri ?? "")); } catch { return { readable: false, srv: false, hosts: [], loopback: false }; }
+  try { parsed = new ConnectionString(String(uri ?? "")); } catch { return none; }
   const hosts = parsed.hosts.map((h) => String(h).toLowerCase());
-  return { readable: true, srv: Boolean(parsed.isSRV), hosts, loopback: !parsed.isSRV && hosts.length > 0 && hosts.every((h) => LOOPBACK_HOST.test(h)) };
+  const options = [...parsed.searchParams.entries()].map(([k, v]) => [String(k).toLowerCase(), String(v).trim().toLowerCase()]);
+  const values = (name) => options.filter(([k]) => k === name).map(([, v]) => v);
+  const proxied = options.some(([k]) => PROXY_OPTIONS.includes(k));
+  const loadBalanced = values("loadbalanced").some((v) => v === "true");
+  const direct = values("directconnection");
+  const replicaSetWithoutDirect = values("replicaset").length > 0 && !(direct.length > 0 && direct.every((v) => v === "true"));
+  const loopback = !parsed.isSRV && hosts.length > 0 && hosts.every(loopbackHost) && !proxied && !loadBalanced && !replicaSetWithoutDirect;
+  return { readable: true, srv: Boolean(parsed.isSRV), hosts, proxied, loadBalanced, replicaSetWithoutDirect, loopback };
 }
 const isLoopback = (uri) => connectionHosts(uri).loopback;
 
