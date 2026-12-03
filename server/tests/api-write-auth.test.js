@@ -10,7 +10,7 @@ const { ObjectId } = require("mongodb");
 const { startEntraApp, SessionClient, entraEnv } = require("./helpers");
 const { createTokenIssuer } = require("./support/entra-tokens");
 const { FakeMongoClient } = require("./support/fake-mongo");
-const { loadConfig, loadApiWriteConfig, ConfigError } = require("../src/config");
+const { loadConfig, loadApiWriteConfig, describeApiWrite, ConfigError } = require("../src/config");
 const { COLLECTIONS } = require("../src/db/bootstrap");
 const { capabilitiesFor, CAP } = require("../src/auth/capabilities");
 const { accessOf } = require("../src/services/api-token-service");
@@ -56,18 +56,60 @@ function harness() {
 describe("configuration", () => {
   test("JARC_FEATURE_API_WRITE and JARC_API_WRITE_RATE_PER_MINUTE: defaults and refused values; no Graph setting needed", () => {
     const off = loadConfig({});
-    assert.deepEqual({ ...off.apiTokens.write }, { enabled: false, ratePerMinute: 30, maxBodyBytes: 32768 });
+    assert.deepEqual({ ...off.apiTokens.write }, { enabled: false, ratePerMinute: 30, maxBodyBytes: 32768, boardIds: null });
     assert.deepEqual({ ...off.apiTokens }, { enabled: false, perMinute: 120, adminObjectIds: [] }, "the enumerable shape is unchanged");
     const on = loadApiWriteConfig({ JARC_FEATURE_API_WRITE: "true", JARC_API_WRITE_RATE_PER_MINUTE: "600" });
-    assert.deepEqual({ ...on }, { enabled: true, ratePerMinute: 600, maxBodyBytes: 32768 });
+    assert.deepEqual({ ...on }, { enabled: true, ratePerMinute: 600, maxBodyBytes: 32768, boardIds: null });
     assert.equal(loadConfig({ JARC_FEATURE_API_WRITE: "true" }).apiTokens.write.enabled, true, "starts without any status-check setting");
     assert.equal(loadConfig({ JARC_FEATURE_API_WRITE: "false" }).apiTokens.write.enabled, false);
     assert.equal(loadConfig({ JARC_FEATURE_API_WRITE: "" }).apiTokens.write.enabled, false);
-    for (const bad of ["TRUE", "yes", "1", "on"]) assert.throws(() => loadConfig({ JARC_FEATURE_API_WRITE: bad }), (e) => e instanceof ConfigError && /JARC_FEATURE_API_WRITE must be true or false/.test(e.message));
+    for (const bad of ["TRUE", "yes", "1", "on", "Restricted", "RESTRICTED", " restricted"]) assert.throws(() => loadConfig({ JARC_FEATURE_API_WRITE: bad }), (e) => e instanceof ConfigError && /JARC_FEATURE_API_WRITE must be true, restricted or false/.test(e.message));
     for (const bad of ["0", "601", "2.5", "x"]) assert.throws(() => loadConfig({ JARC_API_WRITE_RATE_PER_MINUTE: bad }), /JARC_API_WRITE_RATE_PER_MINUTE must be a whole number from 1 to 600/);
     for (const gone of ["JARC_ENTRA_STATUS_CHECK", "JARC_API_WRITE_OWNER_SIGNIN_DAYS", "JARC_API_WRITE_DIRECTORY_GATE", "JARC_API_WRITE_MAX_DIRECTORY_AGE_HOURS"]) assert.doesNotThrow(() => loadConfig({ [gone]: "nonsense" }), `${gone} is not read`);
     const prod = loadConfig(entraEnv({ NODE_ENV: "production", JARC_FEATURE_API_TOKENS: "true", JARC_API_TOKEN_KEY: KEY.toString("base64") }));
     assert.equal(prod.apiTokens.write.enabled, false, "off in production unless switched on");
+  });
+
+  test("JARC_FEATURE_API_WRITE=restricted and JARC_API_WRITE_BOARD_IDS: accepted forms, refused forms, never a fallback to every board", () => {
+    const A = "aaaaaaaaaaaaaaaaaaaaaaaa", B = "0123456789abcdef01234567";
+    const load = (value, list, extra = {}) => loadApiWriteConfig({ ...(value === undefined ? {} : { JARC_FEATURE_API_WRITE: value }), ...(list === undefined ? {} : { JARC_API_WRITE_BOARD_IDS: list }), ...extra });
+    const restrictedErr = (re) => (e) => e instanceof ConfigError && re.test(e.message);
+    // Accepted: _id (any case, stored lower), numbers, spaces around entries; whole loadConfig too.
+    const r = load("restricted", ` ${A.toUpperCase()} ,100012,  ${B}, 7 `);
+    assert.equal(r.enabled, true);
+    assert.deepEqual([...r.boardIds.objectIds], [A, B]);
+    assert.deepEqual([...r.boardIds.publicIds], [100012, 7]);
+    assert.ok(Object.isFrozen(r.boardIds) && Object.isFrozen(r.boardIds.objectIds) && Object.isFrozen(r.boardIds.publicIds));
+    assert.equal(loadConfig({ JARC_FEATURE_API_WRITE: "restricted", JARC_API_WRITE_BOARD_IDS: "100001" }).apiTokens.write.boardIds.publicIds[0], 100001);
+    assert.equal(load("restricted", "999999999999").boardIds.publicIds[0], 999999999999, "12 digits");
+    const twenty = Array.from({ length: 20 }, (_, i) => String(100001 + i)).join(",");
+    assert.equal(load("restricted", twenty).boardIds.publicIds.length, 20);
+    // restricted without a list.
+    for (const list of [undefined, "", "   ", "\t"]) assert.throws(() => load("restricted", list), restrictedErr(/restricted needs JARC_API_WRITE_BOARD_IDS/), JSON.stringify(list));
+    // Invalid lists (whatever the switch says, a non-empty list is checked).
+    for (const value of ["restricted", "false", undefined, ""]) {
+      for (const bad of [`${A},,${B}`, `${A},`, `,${A}`, `${A}, ,${B}`, "abc", `${A}0`, "1234567890123", "-5", "1.5", "0x10", `${A};${B}`, `${A} ${B}`, `${A},${A.toUpperCase()}`, "100012,100012", "7, 7", `${twenty},100099`]) {
+        assert.throws(() => load(value, bad), restrictedErr(/JARC_API_WRITE_BOARD_IDS must list 1 to 20 different boards/), `${value} / ${bad}`);
+      }
+    }
+    // true + a list: ambiguous, refused (and the message points at restricted).
+    assert.throws(() => load("true", A), restrictedErr(/JARC_FEATURE_API_WRITE=true can't be combined with JARC_API_WRITE_BOARD_IDS.*restricted/));
+    assert.throws(() => loadConfig({ JARC_FEATURE_API_WRITE: "true", JARC_API_WRITE_BOARD_IDS: "100001" }), ConfigError);
+    // true with an empty list = unset: every board.
+    for (const list of ["", "  "]) assert.deepEqual({ ...load("true", list) }, { enabled: true, ratePerMinute: 30, maxBodyBytes: 32768, boardIds: null });
+    // Off with a valid list: inert (no boardIds), and the startup line says so.
+    for (const value of [undefined, "", "false"]) {
+      const off = load(value, `${A},100012`);
+      assert.deepEqual({ ...off }, { enabled: false, ratePerMinute: 30, maxBodyBytes: 32768, boardIds: null });
+      assert.match(describeApiWrite(off), /^API writes: off \(JARC_API_WRITE_BOARD_IDS is set but inert/);
+    }
+    // Startup lines: counts only, never an ID.
+    assert.equal(describeApiWrite(load(undefined)), "API writes: off.");
+    assert.equal(describeApiWrite(load("true")), "API writes: on (all boards).");
+    assert.equal(describeApiWrite(load("restricted", A)), "API writes: restricted to 1 board.");
+    const line = describeApiWrite(load("restricted", `${A},100012,${B}`));
+    assert.equal(line, "API writes: restricted to 3 boards.");
+    assert.ok(!line.includes(A) && !line.includes("100012"));
   });
 
   test("capabilities: write capabilities only for records.write tokens, never more than the owner's role", () => {

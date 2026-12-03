@@ -13,6 +13,7 @@ const { COLLECTIONS } = require("../src/db/bootstrap");
 const { ApiError } = require("../src/middleware/errors");
 const { writeMethodOf } = require("../src/routes/external-api");
 const { payloadHash, LEASE_MS, RETENTION_MS } = require("../src/services/api-idempotency-service");
+const { loadApiWriteConfig } = require("../src/config");
 
 const KEY = crypto.randomBytes(32);
 const COLUMNS = [
@@ -682,5 +683,173 @@ describe("limits and the switch", () => {
         assert.equal((await t.call(secret, `/records/${f.one.records[0].id}`)).body.record.version, 1);
       } finally { await t.app.close(); }
     }
+  });
+});
+
+// JARC_FEATURE_API_WRITE=restricted + JARC_API_WRITE_BOARD_IDS (config/index.js loadApiWriteConfig): writes only on the listed
+// boards, for every key and owner (API administrators included); reads unchanged. The list comes from the real configuration
+// loader; a "restart" with another list is the service configured again as server start-up does (configure).
+describe("restricted writes: only the boards in JARC_API_WRITE_BOARD_IDS", () => {
+  let t;
+  before(async () => { t = await startWith(); });
+  after(async () => { await t.app.close(); });
+  const records = () => t.app.db.collection(COLLECTIONS.records);
+  const reservations = () => t.app.db.collection(COLLECTIONS.apiIdempotencyKeys);
+  const publicIdOf = async (boardId) => (await t.app.db.collection(COLLECTIONS.boards).findOne({ _id: new ObjectId(boardId) })).publicId;
+  // The token service as server start-up configures it with these settings (write: the real loader's output).
+  const restart = (env) => {
+    const s = t.app.dataLayer.services.apiTokens;
+    const write = { ...loadApiWriteConfig(env), inFlightPerKey: 50 };
+    s.configure({ key: s.key, access: s.access, tenantId: s.tenantId, adminObjectIds: s.adminObjectIds, maxActive: s.maxActive, write, accountPermissions: s.accountPermissions });
+    return write;
+  };
+  const restrict = (list) => restart({ JARC_FEATURE_API_WRITE: "restricted", JARC_API_WRITE_BOARD_IDS: list });
+  const allBoards = () => restart({ JARC_FEATURE_API_WRITE: "true" });
+  const notAllowed = (res) => [res.status, code(res)];
+  const NOT_ALLOWED = [403, "WRITE_BOARD_NOT_ALLOWED"];
+
+  test("create, update and archive: allowed on a listed board (by _id, any case), 403 elsewhere with nothing written; reads unchanged", async () => {
+    const f = await t.workspace("Restricted A");
+    const k = await t.key(people.admin, f, [f.one, f.two]);
+    const ro = await t.key(people.admin, f, [f.one, f.two], { write: false });
+    restrict(` ${f.one.board.id.toUpperCase()} `);
+    try {
+      const ok = await create(t, k.secret, f.one.board.id, { values: { serial: "Listed" } });
+      assert.equal(ok.status, 201, ok.text);
+      const before_ = { records: await records().countDocuments({ boardId: new ObjectId(f.two.board.id) }), reservations: await reservations().countDocuments({}) };
+      const refused = await create(t, k.secret, f.two.board.id, { values: { serial: "Unlisted" } }, "unlisted-1");
+      assert.deepEqual(notAllowed(refused), NOT_ALLOWED);
+      assert.match(refused.body.error.message, /limited to specific boards/);
+      assert.equal(await records().countDocuments({ boardId: new ObjectId(f.two.board.id) }), before_.records, "no record created");
+      assert.equal(await reservations().countDocuments({}), before_.reservations, "no idempotency reservation left behind");
+      assert.equal(await reservations().countDocuments({ key: "unlisted-1" }), 0);
+      // Update and archive: the record's CURRENT board decides.
+      const rTwo = f.two.records[0].id, rOne = f.one.records[0].id;
+      assert.deepEqual(notAllowed(await t.call(k.secret, `/records/${rTwo}`, { method: "PATCH", body: { expectedVersion: 1, values: { amount: 9 } } })), NOT_ALLOWED);
+      assert.deepEqual(notAllowed(await t.call(k.secret, `/records/${rTwo}/archive`, { method: "POST", body: { expectedVersion: 1 } })), NOT_ALLOWED);
+      const unchanged = await records().findOne({ _id: new ObjectId(rTwo) });
+      assert.deepEqual([unchanged.version, unchanged.values.amount, Boolean(unchanged.archived)], [1, 1, false], "nothing changed on the unlisted board");
+      const patched = await t.call(k.secret, `/records/${rOne}`, { method: "PATCH", body: { expectedVersion: 1, values: { amount: 3 } } });
+      assert.deepEqual([patched.status, patched.body.record.values.amount], [200, 3], patched.text);
+      const archived = await t.call(k.secret, `/records/${rOne}/archive`, { method: "POST", body: { expectedVersion: 2 } });
+      assert.deepEqual([archived.status, archived.body.record.archived], [200, true], archived.text);
+      // Reads: the write key and a read key still read both boards.
+      for (const secret of [k.secret, ro.secret]) {
+        for (const b of [f.one, f.two]) assert.equal((await t.call(secret, `/boards/${b.board.id}/records`)).status, 200, b.board.name);
+        assert.equal((await t.call(secret, `/records/${rTwo}`)).status, 200);
+      }
+      // A read-only key is still INSUFFICIENT_SCOPE (its own answer), never anything else.
+      assert.deepEqual(notAllowed(await create(t, ro.secret, f.one.board.id, { values: { serial: "RO" } })), [403, "INSUFFICIENT_SCOPE"]);
+      // The refusal is audited like other write refusals.
+      await new Promise((r) => setTimeout(r, 20));
+      const audit = await t.app.db.collection(COLLECTIONS.apiTokenAudit).find({ tokenId: new ObjectId(k.id), action: "api_token.write.refused" }).toArray();
+      assert.ok(audit.some((a) => a.reason === "WRITE_BOARD_NOT_ALLOWED"));
+    } finally { allBoards(); }
+  });
+
+  test("a board listed by its number; a record moved off the listed board is refused; API administrators are not exempt", async () => {
+    const f = await t.workspace("Restricted B");
+    const k = await t.key(people.admin, f, [f.one, f.two]);
+    const sys = await t.key(people.sysadmin, f, [f.one, f.two]);
+    const number = await publicIdOf(f.two.board.id);
+    assert.equal(typeof number, "number", "boards have numbers here");
+    restrict(String(number));
+    try {
+      assert.equal((await create(t, k.secret, f.two.board.id, { values: { serial: "By number" } })).status, 201);
+      assert.deepEqual(notAllowed(await create(t, k.secret, f.one.board.id, { values: { serial: "No" } })), NOT_ALLOWED);
+      // The system administrator, who is also an API administrator here, is refused the same way.
+      assert.ok(t.app.dataLayer.services.apiTokens.adminObjectIds.includes(people.sysadmin.oid.toLowerCase()));
+      assert.deepEqual(notAllowed(await create(t, sys.secret, f.one.board.id, { values: { serial: "Admin" } })), NOT_ALLOWED);
+      assert.equal((await create(t, sys.secret, f.two.board.id, { values: { serial: "Admin ok" } })).status, 201);
+      // A record on the listed board, then moved to the unlisted one (both in the key): refused there.
+      const rid = f.two.records[0].id;
+      assert.equal((await t.call(k.secret, `/records/${rid}`, { method: "PATCH", body: { expectedVersion: 1, values: { amount: 4 } } })).status, 200);
+      await records().updateOne({ _id: new ObjectId(rid) }, { $set: { boardId: new ObjectId(f.one.board.id) } });
+      assert.deepEqual(notAllowed(await t.call(k.secret, `/records/${rid}`, { method: "PATCH", body: { expectedVersion: 2, values: { amount: 5 } } })), NOT_ALLOWED);
+      assert.deepEqual(notAllowed(await t.call(k.secret, `/records/${rid}/archive`, { method: "POST", body: { expectedVersion: 2 } })), NOT_ALLOWED);
+      assert.equal((await records().findOne({ _id: new ObjectId(rid) })).version, 2);
+    } finally { allBoards(); }
+  });
+
+  test("idempotent replay: done or pending reservations are refused once the board leaves the list (403, never a 200 replay)", async () => {
+    const f = await t.workspace("Restricted replay");
+    const k = await t.key(people.admin, f, [f.one, f.two]);
+    const body = { values: { serial: "Replay" } };
+    restrict(`${f.one.board.id},${f.two.board.id}`);
+    try {
+      const first = await create(t, k.secret, f.two.board.id, body, "replay-1");
+      assert.equal(first.status, 201, first.text);
+      const again = await create(t, k.secret, f.two.board.id, body, "replay-1");
+      assert.deepEqual([again.status, again.headers.get("idempotency-replayed")], [200, "true"], "replays while listed");
+      // A pending reservation as a request that stopped part-way would leave it.
+      const at = new Date();
+      await reservations().insertOne({ _id: new ObjectId(), tokenId: new ObjectId(k.id), key: "replay-2", boardId: new ObjectId(f.two.board.id), operation: "record.create", payloadHash: payloadHash({ values: body.values }), recordId: new ObjectId(), state: "pending", status: null, createdAt: at, updatedAt: at, expiresAt: new Date(at.getTime() + RETENTION_MS) });
+      const snapshot = JSON.stringify(await reservations().find({ tokenId: new ObjectId(k.id) }).sort({ key: 1 }).toArray());
+      // "Restart" with the list no longer containing that board.
+      restrict(f.one.board.id);
+      for (const key of ["replay-1", "replay-2"]) {
+        const res = await create(t, k.secret, f.two.board.id, body, key);
+        assert.deepEqual(notAllowed(res), NOT_ALLOWED, key);
+        assert.equal(res.headers.get("idempotency-replayed"), null);
+      }
+      assert.equal(JSON.stringify(await reservations().find({ tokenId: new ObjectId(k.id) }).sort({ key: 1 }).toArray()), snapshot, "reservations untouched");
+      assert.equal(await records().countDocuments({ "values.serial": "Replay" }), 1);
+    } finally { allBoards(); }
+  });
+
+  test("issuance and rotation: write keys only for listed boards; read-only keys unaffected; /options marks unlisted boards", async () => {
+    const f = await t.workspace("Restricted issue");
+    const issue = (boards, scopes) => t.as(people.admin, "POST", "/api/v1/me/api-tokens", { name: "Issue", workspaceId: f.ws.id, boardIds: boards.map((b) => b.board.id), scopes, expiresAt: inDays(30) });
+    const before_ = await issue([f.one, f.two], ["read", "records.write"]);
+    assert.equal(before_.status, 201);
+    restrict(f.one.board.id);
+    try {
+      const refused = await issue([f.one, f.two], ["read", "records.write"]);
+      assert.deepEqual([refused.status, refused.body.error.code, refused.body.error.details], [403, "WRITE_BOARD_NOT_ALLOWED", { boardIds: [f.two.board.id] }]);
+      // Multi-workspace request shape too (no workspaceId).
+      const multi = await t.as(people.admin, "POST", "/api/v1/me/api-tokens", { name: "Multi", boardIds: [f.two.board.id], scopes: ["read", "records.write"], expiresAt: inDays(30) });
+      assert.deepEqual([multi.status, multi.body.error.code], [403, "WRITE_BOARD_NOT_ALLOWED"]);
+      assert.equal((await issue([f.one], ["read", "records.write"])).status, 201);
+      assert.equal((await issue([f.one, f.two], ["read"])).status, 201, "read-only keys unaffected");
+      // Rotation of a write key that keeps an unlisted board: refused, the old key untouched.
+      const rotate = await t.as(people.admin, "POST", `/api/v1/me/api-tokens/${before_.body.token.id}/rotate`, {});
+      assert.deepEqual([rotate.status, rotate.body.error.code], [403, "WRITE_BOARD_NOT_ALLOWED"]);
+      assert.equal((await t.app.db.collection(COLLECTIONS.apiTokens).findOne({ _id: new ObjectId(before_.body.token.id) })).rotatedToId, null);
+      const options = (await t.as(people.admin, "GET", "/api/v1/me/api-tokens/options")).body;
+      assert.deepEqual([options.writeAvailable, options.writeBoardsRestricted], [true, true]);
+      const ws = options.workspaces.find((w) => w.id === f.ws.id);
+      assert.deepEqual(ws.boards.map((b) => [b.id, b.canWrite]), [[f.one.board.id, true], [f.two.board.id, false]]);
+      assert.ok(!JSON.stringify(options).includes("JARC_API_WRITE_BOARD_IDS"));
+    } finally { allBoards(); }
+    // "true" again: everything as before (no writeBoardsRestricted, both boards writable, rotation works).
+    const options = (await t.as(people.admin, "GET", "/api/v1/me/api-tokens/options")).body;
+    assert.equal(options.writeBoardsRestricted, undefined);
+    assert.deepEqual(options.workspaces.find((w) => w.id === f.ws.id).boards.map((b) => b.canWrite), [true, true]);
+    assert.equal((await t.as(people.admin, "POST", `/api/v1/me/api-tokens/${before_.body.token.id}/rotate`, {})).status, 201);
+  });
+
+  test("authorizeWrite directly: the board check comes after the switch and scope checks, before owner and role checks", async () => {
+    const f = await t.workspace("Restricted order");
+    const k = await t.key(people.member, f, [f.one, f.two]);
+    const s = t.app.dataLayer.services.apiTokens;
+    const doc = await t.app.db.collection(COLLECTIONS.apiTokens).findOne({ _id: new ObjectId(k.id) });
+    restrict(f.one.board.id);
+    try {
+      const outcome = (d, boardId) => s.authorizeWrite(d, { _id: new ObjectId(boardId) }, "record.edit").then(() => "ok", (e) => e.code);
+      assert.equal(await outcome(doc, f.one.board.id), "ok");
+      assert.equal(await outcome(doc, f.two.board.id), "WRITE_BOARD_NOT_ALLOWED");
+      assert.equal(await outcome({ ...doc, scopes: ["read"] }, f.two.board.id), "INSUFFICIENT_SCOPE", "scope first");
+      // A board outside the key AND outside the list: the list answers first (it says nothing about the board).
+      assert.equal(await outcome(doc, new ObjectId().toHexString()), "WRITE_BOARD_NOT_ALLOWED");
+      // An owner who lost MEMBER: still the board answer on an unlisted board (no owner or role read before it).
+      await t.setRole(f, people.member, "VIEWER");
+      try {
+        assert.equal(await outcome(doc, f.two.board.id), "WRITE_BOARD_NOT_ALLOWED");
+        assert.equal(await outcome(doc, f.one.board.id), "WRITE_NOT_PERMITTED");
+      } finally { await t.setRole(f, people.member, "MEMBER"); }
+      const ws = s.write;
+      s.write = Object.freeze({ ...ws, enabled: false });
+      try { assert.equal(await outcome(doc, f.two.board.id), "WRITE_DISABLED", "switch first"); } finally { s.write = ws; }
+    } finally { allBoards(); }
   });
 });

@@ -147,7 +147,7 @@ function loadApiTokenConfig(env, authMode) {
   if (enabled && !key) throw new ConfigError("JARC_FEATURE_API_TOKENS=true needs JARC_API_TOKEN_KEY.");
   const config = { enabled, perMinute: wholeNumberSetting(env, "JARC_API_TOKEN_RATE_PER_MINUTE", 120, 10, 6000), adminObjectIds: loadApiAdminObjectIds(env) };
   Object.defineProperty(config, "key", { value: key, enumerable: false });
-  // write: { enabled, ratePerMinute, maxBodyBytes, statusCheck } (loadApiWriteConfig). Non-enumerable like key, only so the
+  // write: { enabled, ratePerMinute, maxBodyBytes, boardIds } (loadApiWriteConfig). Non-enumerable like key, only so the
   // existing whole-config comparisons in tests keep their shape; read it as config.apiTokens.write.
   Object.defineProperty(config, "write", { value: loadApiWriteConfig(env), enumerable: false });
   return Object.freeze(config);
@@ -155,20 +155,68 @@ function loadApiTokenConfig(env, authMode) {
 
 // External API WRITE access (records.write keys; 02-WRITE-API-DESIGN.md, 03-OFFBOARDING-DESIGN.md v3). Read whether or not API
 // tokens are on, so a wrong value stops startup either way; it only matters while JARC_FEATURE_API_TOKENS=true.
-//   JARC_FEATURE_API_WRITE             true or false (unset: false). Off: write routes answer 403 WRITE_DISABLED and new keys
-//                                      can't get records.write; reads are unaffected. Anything else stops startup.
+//   JARC_FEATURE_API_WRITE             unset, "" or "false": off. Write routes answer 403 WRITE_DISABLED and new keys can't get
+//                                      records.write; reads are unaffected.
+//                                      "true": on for every board a key can reach (boardIds null).
+//                                      "restricted": on ONLY for the boards in JARC_API_WRITE_BOARD_IDS (required then); any other
+//                                      board answers 403 WRITE_BOARD_NOT_ALLOWED, for everyone (API administrators included).
+//                                      Anything else stops startup. Code from before "restricted" existed (5e317fa and earlier)
+//                                      refuses to start on "restricted": a code rollback while restricted writes are on fails to
+//                                      deploy instead of silently widening writes to every board.
+//   JARC_API_WRITE_BOARD_IDS           with "restricted": 1 to 20 distinct boards, separated by commas, each a board _id (24
+//                                      hexadecimal characters, any case) or a board number (publicId, 1 to 12 digits); spaces
+//                                      around entries are ignored. An empty entry ("a,,b", a trailing comma), a duplicate (the same
+//                                      _id in any case, or the same number) or an invalid entry stops startup. With "true" a
+//                                      non-empty list stops startup (ambiguous: use "restricted"). While writes are off a list is
+//                                      validated the same way but inert. Set to "" or only spaces it counts as unset (and
+//                                      "restricted" then stops startup: there is never a fallback to every board).
 //   JARC_API_WRITE_RATE_PER_MINUTE     writes per minute per key, 1 to 600 (default 30).
 // maxBodyBytes is fixed (32 KB) by the contract. No Microsoft Graph account-status check in this release (owner decision
 // 2026-12-03): the owner's JARC eligibility (users.status, tenant, Account Management block) is checked on every write.
+// boardIds: null (every board) or { objectIds: [lowercase hex], publicIds: [numbers] } (frozen), only while restricted.
 const API_WRITE_MAX_BODY_BYTES = 32 * 1024;
+const MAX_API_WRITE_BOARDS = 20;
+const WRITE_BOARD_OBJECT_ID = /^[0-9a-f]{24}$/i;
+const WRITE_BOARD_PUBLIC_ID = /^[0-9]{1,12}$/;
+function loadApiWriteBoardIds(env) {
+  const raw = env.JARC_API_WRITE_BOARD_IDS;
+  if (raw === undefined || raw === null || String(raw).trim() === "") return null;
+  const usage = `JARC_API_WRITE_BOARD_IDS must list 1 to ${MAX_API_WRITE_BOARDS} different boards, separated by commas: each a board ID (24 hexadecimal characters) or a board number (digits only).`;
+  const entries = String(raw).split(",").map((entry) => entry.trim());
+  if (entries.some((entry) => entry === "")) throw new ConfigError(`${usage} It has an empty entry (two commas in a row, or a comma at the start or end).`);
+  const objectIds = [], publicIds = [];
+  for (const entry of entries) {
+    if (WRITE_BOARD_OBJECT_ID.test(entry)) objectIds.push(entry.toLowerCase());
+    else if (WRITE_BOARD_PUBLIC_ID.test(entry)) publicIds.push(Number(entry));
+    else throw new ConfigError(`${usage} One entry is neither.`);
+  }
+  if (new Set(objectIds).size !== objectIds.length || new Set(publicIds).size !== publicIds.length) throw new ConfigError(`${usage} It names the same board more than once.`);
+  if (entries.length > MAX_API_WRITE_BOARDS) throw new ConfigError(usage);
+  return Object.freeze({ objectIds: Object.freeze(objectIds), publicIds: Object.freeze(publicIds) });
+}
 function loadApiWriteConfig(env) {
   const value = env.JARC_FEATURE_API_WRITE;
-  if (value !== undefined && value !== "" && value !== "true" && value !== "false") throw new ConfigError("JARC_FEATURE_API_WRITE must be true or false.");
-  return Object.freeze({
-    enabled: value === "true",
+  if (value !== undefined && value !== "" && value !== "true" && value !== "false" && value !== "restricted") throw new ConfigError("JARC_FEATURE_API_WRITE must be true, restricted or false.");
+  const list = loadApiWriteBoardIds(env);
+  if (value === "restricted" && !list) throw new ConfigError("JARC_FEATURE_API_WRITE=restricted needs JARC_API_WRITE_BOARD_IDS: the boards (IDs or numbers, separated by commas) where API keys may write.");
+  if (value === "true" && list) throw new ConfigError("JARC_FEATURE_API_WRITE=true can't be combined with JARC_API_WRITE_BOARD_IDS. To limit writes to those boards use JARC_FEATURE_API_WRITE=restricted; to allow every board remove JARC_API_WRITE_BOARD_IDS.");
+  const enabled = value === "true" || value === "restricted";
+  const config = {
+    enabled,
     ratePerMinute: wholeNumberSetting(env, "JARC_API_WRITE_RATE_PER_MINUTE", 30, 1, 600),
-    maxBodyBytes: API_WRITE_MAX_BODY_BYTES
-  });
+    maxBodyBytes: API_WRITE_MAX_BODY_BYTES,
+    boardIds: value === "restricted" ? list : null
+  };
+  // A list given while writes are off: validated, never used (describeApiWrite says so at startup).
+  Object.defineProperty(config, "inertBoardList", { value: !enabled && Boolean(list), enumerable: false });
+  return Object.freeze(config);
+}
+// The startup line for API writes: counts only, never the board IDs.
+function describeApiWrite(write) {
+  if (!write?.enabled) return `API writes: off${write?.inertBoardList ? " (JARC_API_WRITE_BOARD_IDS is set but inert while JARC_FEATURE_API_WRITE is off)" : ""}.`;
+  if (!write.boardIds) return "API writes: on (all boards).";
+  const n = write.boardIds.objectIds.length + write.boardIds.publicIds.length;
+  return `API writes: restricted to ${n} board${n === 1 ? "" : "s"}.`;
 }
 
 //   JARC_API_ADMIN_OIDS   the JARC API administrators: Microsoft Entra object IDs (GUIDs, separated by commas), matched within
@@ -643,4 +691,4 @@ function assertMongoUri(uri) {
   if (pathDb && pathDb !== JARC_DB_NAME) throw new ConfigError(`MONGODB_URI names a different database in its path. Remove it (or use "${JARC_DB_NAME}"); the database always comes from MONGODB_DB_NAME.`);
 }
 
-module.exports = { MAX_MEMBERS_ONLY, FEATURE_SWITCHES, loadConfig, loadAccountConfig, loadApiWriteConfig, loadMondayConfig, loadGoogleDriveConfig, loadMidAttachmentsConfig, loadAttachmentConfig, loadApiAdminObjectIds, loadFabricDataConfig, loadEmployeeConfig, assertJarcDatabaseName, ConfigError, JARC_DB_NAME, ACCESS_POLICIES };
+module.exports = { MAX_MEMBERS_ONLY, FEATURE_SWITCHES, loadConfig, loadAccountConfig, loadApiWriteConfig, describeApiWrite, MAX_API_WRITE_BOARDS,loadMondayConfig, loadGoogleDriveConfig, loadMidAttachmentsConfig, loadAttachmentConfig, loadApiAdminObjectIds, loadFabricDataConfig, loadEmployeeConfig, assertJarcDatabaseName, ConfigError, JARC_DB_NAME, ACCESS_POLICIES };

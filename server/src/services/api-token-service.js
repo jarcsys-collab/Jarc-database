@@ -83,7 +83,18 @@ const READ_WRITE_SCOPES = Object.freeze(["read", WRITE_SCOPE]);
 const WRITE_OPERATIONS = Object.freeze(["record.create", "record.edit", "record.archive"]);
 // The role an issuer and a key's owner need on a board to write records there (the session's record-create minimum).
 const WRITER_ROLE = "MEMBER";
-const WRITE_DEFAULTS = Object.freeze({ enabled: false, ratePerMinute: 30, maxBodyBytes: 32 * 1024 });
+const WRITE_DEFAULTS = Object.freeze({ enabled: false, ratePerMinute: 30, maxBodyBytes: 32 * 1024, boardIds: null });
+// JARC_FEATURE_API_WRITE=restricted (config/index.js loadApiWriteConfig): writes only on the listed boards, for everyone.
+const boardNotAllowed = (details) => new ApiError(403, "WRITE_BOARD_NOT_ALLOWED", "Writes through the API are limited to specific boards right now, and this board isn't one of them.", details);
+// write.boardIds → null (every board) or { objectIds: Set<hex>, publicIds: Set<number> }; anything malformed is refused.
+function writeBoardsOf(write) {
+  const list = write?.boardIds;
+  if (list === null || list === undefined) return null;
+  const okIds = Array.isArray(list.objectIds) && list.objectIds.every((id) => typeof id === "string" && /^[0-9a-f]{24}$/.test(id));
+  const okNumbers = Array.isArray(list.publicIds) && list.publicIds.every((n) => Number.isSafeInteger(n) && n >= 0);
+  if (!okIds || !okNumbers || list.objectIds.length + list.publicIds.length === 0) throw new Error("API tokens: write.boardIds must be config.apiTokens.write.boardIds.");
+  return Object.freeze({ objectIds: new Set(list.objectIds), publicIds: new Set(list.publicIds) });
+}
 // "read" | "read_write": what a key's scopes allow, as the lists, details and /external/me show it.
 const accessOf = (scopes) => (Array.isArray(scopes) && scopes.includes(WRITE_SCOPE) ? "read_write" : "read");
 const isWriteKey = (doc) => Boolean(doc && doc.product !== FABRIC_PRODUCT && Array.isArray(doc.scopes) && doc.scopes.includes("read") && doc.scopes.includes(WRITE_SCOPE));
@@ -144,7 +155,7 @@ const conflict = (code, message) => new ApiError(409, code, message);
 class ApiTokenService {
   constructor({ repos, connection, logger }) {
     this.repos = repos; this.connection = connection; this.logger = logger; this.key = null; this.access = null; this.tenantId = null;
-    this.uses = new Map(); this.audited = new Map(); this.write = WRITE_DEFAULTS; this.accountPermissions = null;
+    this.uses = new Map(); this.audited = new Map(); this.write = WRITE_DEFAULTS; this.writeBoards = null; this.accountPermissions = null;
   }
 
   // Attached when the routes are mounted, like Account Management: the access rules and the key come from the app's settings.
@@ -156,6 +167,8 @@ class ApiTokenService {
     if (write !== null && (typeof write !== "object" || typeof write.enabled !== "boolean")) throw new Error("API tokens: write must be config.apiTokens.write.");
     if (accountPermissions !== null && typeof accountPermissions?.mayCreateApiKeys !== "function") throw new Error("API tokens: accountPermissions must offer mayCreateApiKeys(user).");
     this.write = Object.freeze({ ...WRITE_DEFAULTS, ...(write || {}) });
+    // Only while write is on: a list with write off is inert (as configuration makes it).
+    this.writeBoards = this.write.enabled ? writeBoardsOf(this.write) : null;
     this.accountPermissions = accountPermissions;
     if (!Buffer.isBuffer(key) || key.length !== 32) throw new Error("API tokens need a 32-byte key.");
     if (!(access instanceof Access)) throw new Error("API tokens need the access rules.");
@@ -306,19 +319,38 @@ class ApiTokenService {
     // While write is available each board also says whether this person could give a key write on it now (canWrite: the issuance
     // check, from their workspace role as a key would act and whether the board is a read-only synchronized one). Nothing extra is
     // read while write is unavailable.
+    // Restricted writes (JARC_FEATURE_API_WRITE=restricted): writeBoardsRestricted: true is added, and canWrite is false on every
+    // board outside JARC_API_WRITE_BOARD_IDS. Nothing else about the list is sent: only boards this person can already see in this
+    // answer show whether they are writable, and the list itself (and its size) never leaves the server.
     const writeReason = this.writeUnavailableReason(true);
     const writeAvailable = !writeReason;
+    const restricted = writeAvailable && Boolean(this.writeBoards);
     const writerIn = writeAvailable ? new Map(await Promise.all(all.map(async (w) => [hex(w._id), Access.atLeast(await this.access.roleIn(actor, w._id), WRITER_ROLE)]))) : null;
-    const readOnly = writeAvailable && [...writerIn.values()].some(Boolean) ? new Set((await this.repos.boards.listForAccessIndex()).filter((b) => b.source?.readOnly).map((b) => hex(b._id))) : null;
-    const workspaces = await Promise.all(all.map(async (w) => ({ id: hex(w._id), name: w.name, archived: Boolean(w.archived), boards: (await this.repos.boards.listSummariesByWorkspace(w._id)).map((b) => ({ id: hex(b._id), name: b.name, archived: Boolean(b.archived), ...(writeAvailable ? { canWrite: Boolean(writerIn.get(hex(w._id)) && !readOnly?.has(hex(b._id))) } : {}) })) })));
+    const index = writeAvailable && [...writerIn.values()].some(Boolean) ? await this.repos.boards.listForAccessIndex() : null;
+    const readOnly = index ? new Set(index.filter((b) => b.source?.readOnly).map((b) => hex(b._id))) : null;
+    const listed = restricted && index ? new Set(index.filter((b) => this.writeBoards.objectIds.has(hex(b._id)) || this.writeBoards.publicIds.has(b.publicId)).map((b) => hex(b._id))) : null;
+    const writable = (w, b) => Boolean(writerIn.get(hex(w._id)) && !readOnly?.has(hex(b._id)) && (!restricted || listed?.has(hex(b._id))));
+    const workspaces = await Promise.all(all.map(async (w) => ({ id: hex(w._id), name: w.name, archived: Boolean(w.archived), boards: (await this.repos.boards.listSummariesByWorkspace(w._id)).map((b) => ({ id: hex(b._id), name: b.name, archived: Boolean(b.archived), ...(writeAvailable ? { canWrite: writable(w, b) } : {}) })) })));
     // limits stays exactly as before.
-    return { workspaces, limits: { boardsPerToken: LIMITS.boardsPerToken, maxLifetimeYears: LIMITS.maxLifetimeYears }, canCreateKeys: true, isKeyAdmin: this.mayAdministerKeys(sessionActor), writeAvailable, writeReason, write: { ratePerMinute: this.write.ratePerMinute, maxBodyBytes: this.write.maxBodyBytes } };
+    return { workspaces, limits: { boardsPerToken: LIMITS.boardsPerToken, maxLifetimeYears: LIMITS.maxLifetimeYears }, canCreateKeys: true, isKeyAdmin: this.mayAdministerKeys(sessionActor), writeAvailable, writeReason, ...(restricted ? { writeBoardsRestricted: true } : {}), write: { ratePerMinute: this.write.ratePerMinute, maxBodyBytes: this.write.maxBodyBytes } };
   }
   // Why this person can't issue write keys right now, or null: writeAvailable = JARC_FEATURE_API_WRITE on && canCreateKeys.
   writeUnavailableReason(canCreateKeys) {
     if (!this.write.enabled) return "WRITE_DISABLED";
     if (!canCreateKeys) return "API_KEY_CREATION_NOT_PERMITTED";
     return null;
+  }
+
+  // ---- Restricted writes (JARC_FEATURE_API_WRITE=restricted)
+  // The given boards (IDs) that are NOT in JARC_API_WRITE_BOARD_IDS, as hex; [] while writes are on for every board. A board
+  // matches by its _id or by its number (publicId, read now); a board that doesn't exist matches nothing. boardIds: ObjectIds.
+  async boardsOutsideWriteList(boardIds) {
+    const allowed = this.writeBoards;
+    if (!allowed) return [];
+    const pending = boardIds.filter((id) => !allowed.objectIds.has(hex(id)));
+    if (!pending.length || !allowed.publicIds.size) return pending.map(hex);
+    const numbers = new Map((await this.repos.boards.findManyByIds(pending, { _id: 1, publicId: 1 })).map((b) => [hex(b._id), b.publicId]));
+    return pending.map(hex).filter((id) => !allowed.publicIds.has(numbers.get(id)));
   }
 
   // ---- Write access at issuance (create, rotate)
@@ -336,6 +368,9 @@ class ApiTokenService {
   // keys, checked by the caller) can write on every board.
   async requireWriteIssuance(actor, boardIds) {
     if (!this.write.enabled) throw new ApiError(403, "WRITE_DISABLED", "Write access for API keys is turned off in JARC. Create a read-only key instead.");
+    // Restricted writes: every chosen board must be a listed one (the IDs echoed are the issuer's own choice).
+    const outside = await this.boardsOutsideWriteList(boardIds);
+    if (outside.length) throw boardNotAllowed({ boardIds: outside });
     const refused = await this.boardsWithoutWrite(actor, boardIds);
     if (refused.length) throw new ApiError(403, "WRITE_NOT_PERMITTED", "You can give a key write access only to boards where you can add and edit records yourself (Member or above, not a read-only synchronized board). Remove those boards or create a read-only key.", { boardIds: refused });
   }
@@ -690,7 +725,9 @@ class ApiTokenService {
   //   401 TOKEN_REVOKED / TOKEN_EXPIRED  (verify refuses these first; repeated here so this check stands on its own)
   //   403 WRITE_DISABLED        JARC_FEATURE_API_WRITE is off
   //   403 INSUFFICIENT_SCOPE    the key has no records.write (every read-only key, every Fabric key)
-  //   404 NOT_FOUND             the board isn't one of the key's boards, no longer exists, is no longer in one of the key's
+  //   403 WRITE_BOARD_NOT_ALLOWED  JARC_FEATURE_API_WRITE=restricted and the board isn't in JARC_API_WRITE_BOARD_IDS (by _id or
+  //                             number); nobody is exempt
+  //   404 NOT_FOUND            the board isn't one of the key's boards, no longer exists, is no longer in one of the key's
   //                             workspaces, or the owner can't see it now (out of scope = missing)
   //   403 TOKEN_OWNER_DISABLED  the owner isn't an active user of this tenant (Employee Management suspend/revoke, disabled), or
   //                             their account is blocked in Account Management (as reads)
@@ -706,6 +743,9 @@ class ApiTokenService {
     if (!isWriteKey(doc)) throw new ApiError(403, "INSUFFICIENT_SCOPE", "This API key is read-only. Create a key with \"Read and write records\" to change records.");
     const notFound = () => new ApiError(404, "NOT_FOUND", "This board doesn't exist or this API key can't reach it.");
     const boardId = board?._id;
+    // Restricted writes: only the listed boards, for every key and owner (API administrators included), before anything else
+    // about the owner or the board is read. A board that isn't an ObjectId falls through to NOT_FOUND below.
+    if (this.writeBoards && boardId instanceof ObjectId && (await this.boardsOutsideWriteList([boardId])).length) throw boardNotAllowed();
     if (!(boardId instanceof ObjectId) || !(doc.boardIds || []).some((id) => hex(id) === hex(boardId))) throw notFound();
     // Where the board is NOW (a moved board leaves the key's reach, as for reads).
     const where = await this.repos.boards.workspaceOf(boardId);

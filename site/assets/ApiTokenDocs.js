@@ -185,6 +185,7 @@ const ApiTokenDocs = {
         ["403", c("INSUFFICIENT_SCOPE"), "The key doesn't allow this, such as a Read only key trying to write. Create a key with Read and write records access."],
         ["403", c("WRITE_NOT_PERMITTED"), "The key's owner can't edit records on this board in JARC now (or the board can't be edited)."],
         ["403", c("WRITE_DISABLED"), "Write access is switched off in JARC. Reads still work."],
+        ["403", c("WRITE_BOARD_NOT_ALLOWED"), "Writes through the API are limited to specific boards right now, and this board isn't one of them. Reads still work."],
         ["403", c("TOKEN_ACCESS_REVOKED"), "The token's creator no longer has access to the workspace."],
         ["403", c("TOKEN_OWNER_DISABLED"), "The token's creator can no longer use JARC."],
         ["403", c("HTTPS_REQUIRED"), "Use an https:// address."],
