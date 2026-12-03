@@ -357,6 +357,14 @@ describe("preflight: an existing reservation is answered before the values are c
     assert.equal(await w.count(), 0);
   });
 
+  test("409 messages: REUSED says to reconcile before a new key if it was a retry; record_deleted says to decide, then a new key", async () => {
+    const w = await world();
+    const first = await w.run("k-m", payload("S-1"));
+    await assert.rejects(w.run("k-m", payload("S-2")), (e) => e.code === "IDEMPOTENCY_KEY_REUSED" && e.message === "This Idempotency-Key was already used with a different request. Use a new key for a new record. If this was a retry of an earlier create, reconcile before using a new key.");
+    await w.db.collection(COLLECTIONS.records).deleteOne({ _id: first.record._id });
+    await assert.rejects(w.run("k-m", payload("S-1")), (e) => e.code === "IDEMPOTENCY_KEY_REUSED" && e.details?.reason === "record_deleted" && e.message === "The record created with this Idempotency-Key no longer exists (it was deleted). Decide whether to create it again; if so, use a new key.");
+  });
+
   test("another payload or board → 409 REUSED, for done and pending reservations alike", async () => {
     const w = await world();
     await w.run("k-done", payload("S-1"));

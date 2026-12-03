@@ -141,6 +141,47 @@ describe("Documentation: Node.js write example", () => {
     assert.ok([...refused.calls, ...endless.calls].every((c) => c.method === "GET"));
   });
 
+  test("findByReference de-duplicates by record id, keeping the LAST copy (a record edited during the read comes again)", async () => {
+    const pages = [
+      page([{ id: "r1", version: 1, values: { order: "ORDER-9" } }, { id: "r2", version: 1, values: { order: "ORDER-9" } }], "c1"),
+      page([{ id: "r1", version: 2, values: { order: "ORDER-9" } }, { id: "r2", version: 2, values: { order: "CHANGED" } }])
+    ];
+    const r = recorder((i) => pages[i]);
+    const { findByReference } = load("js-write", names, { fetch: r.fetch, setTimeout: fakeTimers().setTimeout });
+    const result = await findByReference(BOARD, "order", "ORDER-9", new Date());
+    assert.equal(result.outcome, "found");
+    assert.deepEqual(result.records.map((x) => [x.id, x.version]), [["r1", 2]], "each record once, as last seen; r2 no longer matches");
+    const gone = recorder((i) => [page([{ id: "r2", values: { order: "ORDER-9" } }], "c1"), page([{ id: "r2", values: { order: "CHANGED" } }])][i]);
+    const two = load("js-write", names, { fetch: gone.fetch, setTimeout: fakeTimers().setTimeout });
+    assert.deepEqual(await two.findByReference(BOARD, "order", "ORDER-9", new Date()), { outcome: "not_found" }, "its last copy decides");
+  });
+
+  test("createRecord requires the attempt: no default that silently makes a new key", async () => {
+    const r = recorder(() => response(201, { record: record() }));
+    let made = 0;
+    const { createRecord } = load("js-write", names, { fetch: r.fetch, setTimeout: fakeTimers().setTimeout, require: () => ({ randomUUID: () => `k-${made++}` }) });
+    for (const missing of [undefined, null, {}, { idempotencyKey: 12 }, "a-bare-key"]) {
+      await assert.rejects(createRecord(BOARD, { status: "x" }, missing), (e) => e instanceof TypeError && /needs the attempt you stored/.test(e.message), String(missing));
+    }
+    assert.equal(made, 0, "no key is made by createRecord"); assert.equal(r.calls.length, 0, "nothing sent");
+    assert.match(renderedExample("js-write"), /async function createRecord\(boardId, values, attempt\) \{/);
+    assert.match(renderedExample("js-write"), /createRecord requires the attempt; every retry passes the SAME stored attempt, never a new one/);
+  });
+
+  test("the docs and the API's 409 messages: reconcile before a new key after REUSED; decide after record_deleted", () => {
+    const source = fs.readFileSync(path.resolve(__dirname, "..", "..", "site", "assets", "ApiTokenDocs.js"), "utf8");
+    const sandbox = { window: {} };
+    vm.runInNewContext(source, sandbox);
+    const html = sandbox.window.ApiTokenDocs.html((v) => String(v ?? ""), BASE);
+    const { REUSED_MESSAGE, GONE_MESSAGE } = require("../src/services/api-idempotency-service");
+    assert.equal(REUSED_MESSAGE, "This Idempotency-Key was already used with a different request. Use a new key for a new record. If this was a retry of an earlier create, reconcile before using a new key.");
+    assert.equal(GONE_MESSAGE, "The record created with this Idempotency-Key no longer exists (it was deleted). Decide whether to create it again; if so, use a new key.");
+    assert.match(html, /<code>409 IDEMPOTENCY_KEY_REUSED<\/code>\. Use a new key for a new record\. If this was a retry of an earlier create, reconcile before using a new key\./);
+    assert.match(html, /<code>record_deleted<\/code>\. Decide whether to create it again; if so, use a new key\./);
+    assert.match(html, /Use a new key for a new record\. If this was a retry of an earlier create, reconcile before using a new key\. With details\.reason record_deleted: the record created with this key no longer exists \(it was deleted\); decide whether to create it again, and if so, use a new key\./);
+    assert.doesNotMatch(html, /Use a new key for a different record/);
+  });
+
   test("findByReference → not_found only after every page was read without an error; still no automatic create", async () => {
     const r = recorder((i) => (i === 0 ? page([{ id: "x", values: { order: "OTHER" } }], "c1") : page([])));
     const { findByReference } = load("js-write", names, { fetch: r.fetch, setTimeout: fakeTimers().setTimeout });
@@ -169,8 +210,8 @@ describe("Documentation: Node.js write example", () => {
   test("the example never switches keys and never creates again by itself: a create that keeps failing throws, one key, bounded", async () => {
     const timers = fakeTimers(), keys = [];
     let made = 0;
-    const { createRecord } = load("js-write", names, { fetch: async (url, init) => { keys.push(init.headers["Idempotency-Key"]); throw new TypeError("fetch failed"); }, setTimeout: timers.setTimeout, require: () => ({ randomUUID: () => `k-${made++}` }) });
-    await assert.rejects(createRecord(BOARD, { status: "x" }), /fetch failed/);
+    const { createRecord, newCreateAttempt } = load("js-write", names, { fetch: async (url, init) => { keys.push(init.headers["Idempotency-Key"]); throw new TypeError("fetch failed"); }, setTimeout: timers.setTimeout, require: () => ({ randomUUID: () => `k-${made++}` }) });
+    await assert.rejects(createRecord(BOARD, { status: "x" }, newCreateAttempt()), /fetch failed/);
     assert.equal(made, 1); assert.equal(keys.length, 5); assert.ok(keys.every((k) => k === "k-0"));
     assert.ok(timers.waits.reduce((a, b) => a + b, 0) <= 5 * 60 * 1000, "a bounded retry budget, far inside 24 hours");
     const code = renderedExample("js-write");
@@ -208,8 +249,8 @@ describe("Documentation: Node.js write example", () => {
     ];
     const fetch = async (url, init) => { seen.push({ url: String(url), method: init.method, key: init.headers["Idempotency-Key"], type: init.headers["Content-Type"], body: init.body }); return answers.shift()(); };
     let made = 0;
-    const { createRecord } = load("js-write", names, { fetch, setTimeout: timers.setTimeout, require: (m) => { assert.equal(m, "node:crypto"); return { randomUUID: () => `7d0f6a52-3c1e-4b8a-9f0e-2a6b5d8e1f4${made++}` }; } });
-    const created = await createRecord(BOARD, { status: "Working on it" });
+    const { createRecord, newCreateAttempt } = load("js-write", names, { fetch, setTimeout: timers.setTimeout, require: (m) => { assert.equal(m, "node:crypto"); return { randomUUID: () => `7d0f6a52-3c1e-4b8a-9f0e-2a6b5d8e1f4${made++}` }; } });
+    const created = await createRecord(BOARD, { status: "Working on it" }, newCreateAttempt());
     assert.equal(created.id, RECORD);
     assert.equal(made, 1, "the key is made once");
     assert.equal(seen.length, 4);
@@ -242,8 +283,8 @@ describe("Documentation: Node.js write example", () => {
 
   test("create: a 400 is not retried and its code reaches the caller", async () => {
     const timers = fakeTimers(); let calls = 0;
-    const { createRecord } = load("js-write", names, { fetch: async () => { calls += 1; return response(400, { error: { code: "UNSUPPORTED_COLUMN", message: "x", details: { field: "files" } } }); }, setTimeout: timers.setTimeout });
-    await assert.rejects(createRecord(BOARD, { files: [] }), (e) => e.code === "UNSUPPORTED_COLUMN" && e.status === 400 && e.details.field === "files");
+    const { createRecord, newCreateAttempt } = load("js-write", names, { fetch: async () => { calls += 1; return response(400, { error: { code: "UNSUPPORTED_COLUMN", message: "x", details: { field: "files" } } }); }, setTimeout: timers.setTimeout });
+    await assert.rejects(createRecord(BOARD, { files: [] }, newCreateAttempt()), (e) => e.code === "UNSUPPORTED_COLUMN" && e.status === 400 && e.details.field === "files");
     assert.equal(calls, 1);
   });
 

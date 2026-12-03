@@ -396,6 +396,7 @@ describe("review fixes: audit volume (M1) and idempotent retries after a board c
     assert.equal(retry.body.record.id, first.body.record.id, "the record created the first time");
     const other = await create(t, secret, f.one.board.id, { values: { serial: "Order 8", status: "Done" } }, "order-7");
     assert.deepEqual([other.status, code(other)], [409, "IDEMPOTENCY_KEY_REUSED"], "a different body with the same key");
+    assert.match(other.body.error.message, /Use a new key for a new record\. If this was a retry of an earlier create, reconcile before using a new key\.$/);
     const elsewhere = await t.key(people.admin, f, [f.one, f.two]);
     const first2 = await create(t, elsewhere.secret, f.one.board.id, { values: { serial: "B1" } }, "move-1");
     assert.equal(first2.status, 201);
