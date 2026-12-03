@@ -124,7 +124,7 @@ class ApiTokensPanel {
     // The Explorer can use a key as its scope reference, so administrators load the key list there too.
     if (this.tab === "explorer") { if (this.admin() && !this.items && !this.loading && !this.error) setTimeout(() => this.load(), 0); return this.explorerHtml(); }
     if (this.tab === "directory") return this.directoryHtml();
-    if (this.tab === "docs") return ApiTokenDocs.html((v) => this.esc(v), window.location.origin);
+    if (this.tab === "docs") return ApiTokenDocs.html((v) => this.esc(v), window.location.origin, { connectOn: this.c.model.features?.connectBoards === true });
     // Overview, API Keys and API Activity: everyone's own keys (administrators: everyone's too).
     if (!this.items && !this.loading && !this.error) setTimeout(() => this.load(), 0);
     if (this.tab === "activity") return this.activityHtml();

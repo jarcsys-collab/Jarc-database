@@ -1,7 +1,8 @@
 // Developer → Documentation. Text only: placeholders stand in for every secret, and the base URL is this server's own.
 // Every path and field here is checked against the real API by server/tests/api-tokens.test.js.
 const ApiTokenDocs = {
-  html(esc, base) {
+  // connectOn: Connect is switched on (/features connectBoards); off: the text is exactly as before Connect.
+  html(esc, base, { connectOn = false } = {}) {
     const api = `${base}/api/v1/external`;
     const code = (id, label, text) => `<figure class="apitok-code"><figcaption><span>${esc(label)}</span><button type="button" class="button secondary" data-action="apitok-copy-example" data-example="${id}">Copy</button></figcaption><pre id="apitok-example-${id}" tabindex="0"><code>${esc(text)}</code></pre></figure>`;
     const row = (cells) => `<tr>${cells.map((c, i) => `<td${i === 0 ? ' class="apitok-nowrap"' : ""}>${c}</td>`).join("")}</tr>`;
@@ -90,7 +91,7 @@ const ApiTokenDocs = {
       ${code("values", "Response", valuesExample)}
       <h4>How values are returned</h4>
       <p>Values come back as JARC stores them, with their JSON type: numbers and checkboxes as numbers and booleans; text, email, phone, links, dates (${c("YYYY-MM-DD")}), status and single-choice dropdowns as text; dropdowns allowing several values and People as lists. A value that was never set is ${c("null")}, and a cleared one can be an empty string, so check for both. The board's Group column returns the group's name, or ${c("null")}.</p>
-      <p>Link, email and phone values are checked when they are saved: links must use ${c("http")}, ${c("https")}, ${c("mailto")} or ${c("tel")}. Values saved before that check are returned unchanged, so treat every value as untrusted text and never insert one into a page or a spreadsheet formula unescaped. A Connect column whose linked board this key can't read returns ${c("null")}, and its column ID is listed in the record's ${c("restricted")} list (a single cell has ${c("restricted: true")}), with no record IDs and no count. A linked board that was deleted is answered the same way: the API never tells a deleted board from one this key can't read. A Connect cell is returned whole (every linked record ID). A Mirror column's value is worked out in JARC when it is shown and is not returned by the API: it is always ${c("null")}.</p>
+      <p>Link, email and phone values are checked when they are saved: links must use ${c("http")}, ${c("https")}, ${c("mailto")} or ${c("tel")}. Values saved before that check are returned unchanged, so treat every value as untrusted text and never insert one into a page or a spreadsheet formula unescaped. A Connect column whose linked board this key can't read returns ${c("null")}, and its column ID is listed in the record's ${c("restricted")} list (a single cell has ${c("restricted: true")}), with no record IDs and no count.${connectOn ? " A linked board that was deleted is answered the same way: the API never tells a deleted board from one this key can't read." : ""} A Connect cell is returned whole (every linked record ID). A Mirror column's value is worked out in JARC when it is shown and is not returned by the API: it is always ${c("null")}.</p>
 
       <h3>Pagination</h3>
       <p>Records come in pages: 100 by default and at most 500 (${c("limit")}). While ${c("pagination.nextCursor")} isn't ${c("null")}, send it back as ${c("cursor")} with the same filters to get the next page.</p>

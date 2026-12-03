@@ -176,7 +176,9 @@ describe("Connect deleted-board disclosure (owner decision 2026-12-01)", () => {
     assert.match(ctl, /this\.model\.connectOn\?"Linked board unavailable: links can't be shown or changed":"You can't open the board these records are on"/);
     assert.match(ctl, /this\.model\.connectOn\?"Linked board unavailable":"You can't open the board this column mirrors"/);
     assert.match(ctl, /m\.connectOn\?"\[unavailable\]":"\[restricted\]"/);
-    assert.match(settings, /model\.connectOn \? "Linked board unavailable\./);
-    assert.match(docs, /never tells a deleted board from one this key can't read/);
+    // Column settings: no link section at all with the switch off (connect-switch-off-ui-parity.test.js renders it against 3da5a98).
+    assert.match(settings, /if \(!model\.connectOn \|\| \(c\.type !== "connect" && c\.type !== "mirror"\)\) return "";/);
+    assert.match(settings, /text = "Linked board unavailable\./);
+    assert.match(docs, /\$\{connectOn \? " A linked board that was deleted is answered the same way: the API never tells a deleted board from one this key can't read\." : ""\}/);
   });
 });
