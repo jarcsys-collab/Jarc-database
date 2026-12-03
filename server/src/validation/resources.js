@@ -202,7 +202,8 @@ function filteredQuery(query, board) {
     q,
     orderBy: rawOrder === undefined ? [{ key: "position", dir: "asc", path: "position" }] : recordFilter.orderByForBoard(rawOrder, board),
     // The order as asked for (cursors carry it, so a page after a conversion paused / restored a sort restarts instead of a 400).
-    requested: rawOrder === undefined ? "position:asc" : recordFilter.orderSignature(recordFilter.cleanOrderBy(rawOrder))
+    // Same limits as orderByForBoard above: a records list may put pinned first and then four levels (T3).
+    requested: rawOrder === undefined ? "position:asc" : recordFilter.orderSignature(recordFilter.cleanOrderBy(rawOrder, { pinnedFirst: true }))
   };
 }
 // GET /boards/:id/records/count
