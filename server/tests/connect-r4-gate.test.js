@@ -66,6 +66,39 @@ describe("G-1: Connect writes in R4's per-board queue", () => {
     assert.deepEqual(attempts, [[home], [home, other].sort()]);
   });
 
+  // Review of e8f9584, item 4: a cleanup batch takes its boards' turns BEFORE its transaction opens (never waits inside one).
+  // The column job's final cell pass runs on the fake ($unset); the pull phases ($pull) are proven on real MongoDB.
+  test("cleanup worker: the batch's boards are taken in one gate call before the transaction; no gate wait inside it", async () => {
+    const { MongoConnection } = require("../src/db/connection");
+    const fake = new FakeMongoClient();
+    const connection = new MongoConnection({ uri: "mongodb://fake.invalid", dbName: "jarc_database", createClient: () => fake });
+    await connection.connect();
+    const db = connection.db;
+    const events = [];
+    let inTx = false;
+    const tx = connection.withTransaction.bind(connection);
+    connection.withTransaction = (fn, opts) => tx(async (session) => { events.push("tx-open"); inTx = true; try { return await fn(session); } finally { inTx = false; } }, opts);
+    const gate = {
+      kind: "r4-spy",
+      onBoard: (b, fn, o) => { events.push(`onBoard${inTx ? "-in-tx" : ""}:${b}`); return guard.boardGate.onBoard(b, fn, o); },
+      onBoards: (ids, fn, o) => { events.push(`onBoards${inTx ? "-in-tx" : ""}:${ids.join(",")}`); return guard.boardGate.onBoards(ids, () => { events.push(`held:${guard.heldBoardIds().join(",")}`); return fn(); }, o); },
+      held: guard.boardGate.held
+    };
+    const svc = new RecordLinkService({ db, connection, gate, limits: { batch: 10, pauseMS: 0 } });
+    const boardId = new ObjectId(), now = new Date();
+    await db.collection("boards").insertOne({ _id: boardId, columns: [{ key: "serial", type: "text" }], version: 2 });
+    await db.collection("records").insertMany([1, 2].map((n) => ({ _id: new ObjectId(), boardId, values: { serial: `S${n}`, gone: [hex()] }, version: 1 })));
+    await db.collection("recordLinkCleanups").insertOne({ _id: new ObjectId(), v: 1, kind: "column", subject: { boardId, columnKey: "gone" }, key: `column:${boardId.toHexString()}:gone`, phase: "final", cursor: null, counts: { rows: 0, cells: 0, activity: 0 }, attempts: 0, lastError: null, actor: null, leaseOwner: null, leaseUntil: null, createdAt: now, updatedAt: now, doneAt: null });
+    await svc.runCleanups({ until: "idle" });
+    assert.equal(await db.collection("records").countDocuments({ boardId, "values.gone": { $exists: true } }), 0, "the final pass emptied the retired cells");
+    assert.ok(!events.some((e) => e.includes("-in-tx")), `no gate call inside a transaction: ${events.join(" ")}`);
+    const first = events.indexOf(`onBoards:${boardId.toHexString()}`);
+    assert.ok(first >= 0 && first < events.indexOf("tx-open"), `the board is taken before the transaction opens: ${events.join(" ")}`);
+    assert.equal(events[first + 1], `held:${boardId.toHexString()}`);
+    assert.deepEqual(guard.heldBoardIds(), []);
+    assert.match(fs.readFileSync(path.join(SRC, "relations", "link-cleanup.js"), "utf8"), /svc\.onBoards\(boards, \(\) => runBatchIn\(svc, jobId, limits\)\)/);
+  });
+
   describe("record move destination under the write guard (session API, Connect on)", () => {
     let app, browser, ws, from, to;
     const READY = { status: () => ({ ok: true }) };

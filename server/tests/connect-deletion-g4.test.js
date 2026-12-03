@@ -168,13 +168,17 @@ describe("Connect deletion cleanup × G4 conversions", { concurrency: false }, a
 
   // The gate is R4's (boardGate), wrapped by a spy: boardGate calls the module's own onBoardQueue, so patching the export would
   // see nothing. Counted from the cleanup worker only (the immediate deletion takes its planned boards in one onBoards call).
-  test("lock ordering: a cleanup batch spanning several source boards takes ONE board queue at a time, in ascending board _id order", async () => {
+  // Review of e8f9584 item 4: a batch takes ALL the boards it writes in ONE gate call (R4 onBoards: ascending _id, one operation
+  // scope) BEFORE its transaction opens; gate calls never nest and never happen inside an open transaction.
+  test("lock ordering: a cleanup batch spanning several source boards takes its boards in ONE gate call, ascending, before its transaction", async () => {
     const guard = requireGuard();
     const { db, connection } = await world.fresh({ cleanups: true });
-    let order = [];
-    let held = 0, maxHeld = 0;
-    const spy = (ids, fn) => async () => { held += ids.length; maxHeld = Math.max(maxHeld, held); order.push(...ids.map(String)); try { return await fn(); } finally { held -= ids.length; } };
-    const gate = { kind: "r4-spy", onBoard: (b, fn, o) => guard.boardGate.onBoard(b, spy([b], fn), o), onBoards: (ids, fn, o) => guard.boardGate.onBoards(ids, spy(ids, fn), o), held: guard.boardGate.held };
+    let calls = [], depth = 0, maxDepth = 0, inTx = false;
+    const spy = (ids, fn) => async () => { depth += 1; maxDepth = Math.max(maxDepth, depth); try { return await fn(); } finally { depth -= 1; } };
+    const note = (ids) => calls.push({ ids: ids.map(String), inTx });
+    const gate = { kind: "r4-spy", onBoard: (b, fn, o) => { note([b]); return guard.boardGate.onBoard(b, spy([b], fn), o); }, onBoards: (ids, fn, o) => { note(ids); return guard.boardGate.onBoards(ids, spy(ids, fn), o); }, held: guard.boardGate.held };
+    const tx = connection.withTransaction.bind(connection);
+    connection.withTransaction = (fn, opts) => tx(async (session) => { inTx = true; try { return await fn(session); } finally { inTx = false; } }, opts);
     try {
       const a = boards(), b = boards();
       b.host.columns[1].link.boardId = hex(a.target._id);
@@ -184,11 +188,13 @@ describe("Connect deletion cleanup × G4 conversions", { concurrency: false }, a
       await seedInbound(db, links, a.host, t, 3);
       await seedInbound(db, links, b.host, t, 3);
       await links.deleteRecord(a.target._id, t._id, { actor: ACTOR });
-      order = []; maxHeld = 0;
+      calls = []; maxDepth = 0;
       await requireMethod(links, "runCleanups")({ until: "idle" });
       assert.equal(await rowsTo(db, t._id), 0, "the job finished");
-      assert.equal(maxHeld, 1, "never two board queues held at once (no lock-order cycle with the engine)");
-      assert.deepEqual(order, [...order].sort(), "ascending board order");
+      assert.ok(calls.length >= 1, "the worker went through the gate");
+      assert.ok(calls.every((c) => !c.inTx), `no gate call inside an open transaction: ${JSON.stringify(calls)}`);
+      assert.equal(maxDepth, 1, "gate calls never nest (no lock-order cycle with the engine)");
+      for (const c of calls) assert.deepEqual(c.ids, [...c.ids].sort(), "ascending board order within a call");
     } finally { assert.deepEqual(guard.heldBoardIds(), [], "nothing held afterwards"); }
   });
 });

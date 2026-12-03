@@ -18,7 +18,8 @@
 const { ObjectId } = require("mongodb");
 const { WORKER } = require("./link-load");
 // G-1 (R4): the cleanup's record writes go through R4's door for Connect-only writes (never a convertible column, never counted,
-// so a conversion on another column of the board never refuses them); each runs in the board's turn of R4's queue (svc.onBoard).
+// so a conversion on another column of the board never refuses them). A batch takes the turns of every board it writes in R4's
+// queue BEFORE its transaction opens (runBatch → svc.onBoards), so it never waits for a turn inside an open transaction.
 const { connectOnlyUpdate } = require("../conversion/write-guard");
 
 const CLEANUP_COLLECTION = "recordLinkCleanups";
@@ -253,8 +254,36 @@ async function phaseStep(svc, job, session, limits) {
   return { rows: 0, cells: 0, activity: 0, next: { phase: "done", cursor: null } };
 }
 
-// One batch of one leased job: ONE transaction holding the phase step and the lease-filtered checkpoint. → { done, retried }.
+// The boards one batch of this job will write records on (review of e8f9584, item 4): read BEFORE the transaction, with the same
+// filters as phaseStep, so the batch takes them all up front in one gate call (svc.onBoards: R4's queue, ascending) and never waits
+// for a board turn inside an open transaction. Row deletes (outbound phases) write no record: no board. → [board hex].
+async function batchBoards(svc, jobId, limits) {
+  const job = await svc.cleanups.findOne({ _id: jobId, leaseOwner: svc.workerId }, { maxTimeMS: CLEANUP_TUNING.readMaxTimeMS });
+  if (!job) return [];
+  const ro = { maxTimeMS: CLEANUP_TUNING.readMaxTimeMS, limit: limits.batch, projection: { _id: 0, fromBoardId: 1 } };
+  const boardId = job.subject.boardId;
+  let rows = [];
+  if (job.kind === "records" && job.phase === "inbound") rows = await svc.links.find({ toRecordId: { $in: job.subject.recordIds || [] } }, { ...ro, hint: "to_record" }).toArray();
+  else if (job.kind === "board" && (job.phase === "inbound" || job.phase === "final")) rows = await svc.links.find({ toBoardId: boardId, _id: { $gt: job.cursor || new ObjectId("000000000000000000000000") } }, { ...ro, sort: { toBoardId: 1, _id: 1 }, hint: "to_board" }).toArray();
+  else if (job.kind === "column" && job.phase === "final") return [hexOf(boardId)];
+  return [...new Set(rows.map((r) => hexOf(r.fromBoardId)))];
+}
+const scopeMiss = (error) => error?.name === "GateScopeError" || (error?.code === "GATE_SCOPE" && Array.isArray(error.asked));
+const SCOPE_REPLANS = 5;
+
+// One batch of one leased job: ONE transaction holding the phase step and the lease-filtered checkpoint, inside ONE gate call that
+// holds every board the batch writes (taken before the transaction opens). A board the plan missed (rows changed between the plan
+// read and the transaction) → the gate's scope error, nothing written → planned again (at most SCOPE_REPLANS), then the failure is
+// recorded as for any failed batch. DIRECT_GATE (scripts, unit tests): no plan read, as before. → { done, retried }.
 async function runBatch(svc, jobId, limits) {
+  if (svc.gate?.kind === "direct") return runBatchIn(svc, jobId, limits);
+  for (let attempt = 1; ; attempt += 1) {
+    const boards = await batchBoards(svc, jobId, limits);
+    try { return await (boards.length ? svc.onBoards(boards, () => runBatchIn(svc, jobId, limits)) : runBatchIn(svc, jobId, limits)); }
+    catch (error) { if (!scopeMiss(error) || attempt >= SCOPE_REPLANS) throw error; }
+  }
+}
+async function runBatchIn(svc, jobId, limits) {
   const started = Date.now();
   let tries = 0;
   const result = await svc.connection.withTransaction(async (session) => {
