@@ -6,7 +6,7 @@
 //
 //   node scripts/account-recovery.js --user <JARC user id> --expect-role SUPER_ADMIN --operator "<name>" --reason "<text>"
 //        --account-management staged --configured-identity none|<tenantId>:<objectId>
-//        (--local --db <name> | --uri-env <VARIABLE> --db <name> --remote-confirm <name>)
+//        (--uri-env MONGODB_URI --db jarc_database --remote-confirm jarc_database | --local --db jarc_migration_test_t<12 hex>)
 //        [--entra-admin-role-removed]
 //        [--apply --expected-version <n> --confirm "REMOVE SUPER ADMIN <user id>"]
 //
@@ -24,8 +24,11 @@
 //                          (04 §8 R1). This script never bootstraps anyone.
 // Also refused: the target still owns active JARC / Fabric keys (ACTIVE_KEYS_REMAIN, no override: an API administrator revokes
 // them first); an "already removed" rerun while the identity variables still point at the target (CONFIGURED_IDENTITY_IS_TARGET).
-// --db must pass the app's assertJarcDatabaseName (exactly jarc_database); the only exception is a loopback connection to a
-// throwaway test database (jarc_migration_test_t<12 hex>).
+// CONNECTION BINDING (connectionTarget below, before any connection): the database changed is the one the checked environment
+// configures. DATA_STORE must be mongodb; env[--uri-env] must be exactly that environment's MONGODB_URI, --db exactly its
+// MONGODB_DB_NAME (jarc_database), and --remote-confirm that name unless every host is loopback. The only exception is --local:
+// the local test instance (.env.migration-test; every host exactly 127.0.0.1 / localhost / [::1], no +srv, parsed by the driver's
+// own parser) with a throwaway test database (jarc_migration_test_t<12 hex>). Refusals print booleans and codes only, never the URI.
 // Runbook order: identity variables changed and REDEPLOYED (SUCCESS) → the target's keys revoked → this script (dry run, apply).
 // LIMITATION: the environment holds the service's CURRENT variables, which can differ from what the RUNNING server loaded when they
 // were changed but not yet redeployed. Procedure: change the identity variables → wait until that deployment is SUCCESS (the
@@ -50,8 +53,8 @@ const { MongoClient, ObjectId } = require("mongodb");
 const { COLLECTIONS } = require("../src/db/bootstrap");
 const { AccountAuditRepository } = require("../src/repositories/mongo/account-audit-repository");
 const { adminRoleHeld } = require("../src/auth/accounts");
-const { connectionString } = require("./record-links-collection");
-const { loadConfig, assertJarcDatabaseName } = require("../src/config");
+const { connectionHosts, readLocalUri } = require("./record-links-collection");
+const { loadConfig } = require("../src/config");
 
 const ACTION = "account.super_admin_removed_by_operator";
 const KEYS_FIRST = "The target still owns active API keys (JARC or Fabric). Have an API administrator revoke them in Developer → API Keys first, then run this again. There is no override.";
@@ -217,21 +220,59 @@ async function run(ctx, args, now = new Date(), env = process.env) {
   return { exitCode: 0, output };
 }
 
-async function main(argv = process.argv.slice(2), out = (s) => process.stdout.write(`${s}\n`), env = process.env) {
+// The database written is the database whose configuration was checked: bound to loadConfig(env) of the SAME environment the
+// preflight reads. Pure (no connection). → { connection (booleans only), refusals, uri (null when refused) }. The URI is never
+// put in the output.
+//   --uri-env: DATA_STORE=mongodb with a loadable configuration (else CONNECTION_NOT_CONFIGURED / DATA_STORE_NOT_MONGODB);
+//     env[--uri-env] must be exactly config.mongo.uri (CONNECTION_DIFFERS_FROM_CONFIG), --db exactly config.mongo.dbName
+//     (DATABASE_DIFFERS_FROM_CONFIG; the loader already holds that to jarc_database); the driver's parser must read it
+//     (CONNECTION_STRING_UNREADABLE); unless every host is loopback, --remote-confirm must equal that database name
+//     (REMOTE_CONFIRM_MISMATCH).
+//   --local: the ONLY exception, the local throwaway-test path: the .env.migration-test connection string, every host exactly
+//     127.0.0.1 / localhost / [::1] and no +srv (LOCAL_NOT_LOOPBACK; none → CONNECTION_NOT_CONFIGURED), and --db a throwaway test
+//     database jarc_migration_test_t<12 hex> (LOCAL_DATABASE_NOT_THROWAWAY). It can never reach a remote host or jarc_database.
+function connectionTarget(args, env, localUri = readLocalUri) {
+  const connection = { local: Boolean(args.local), mongodbConfigured: false, connectionMatchesConfig: false, databaseMatchesConfig: false, loopback: false, remoteConfirmed: false };
+  const refusals = [];
+  if (args.local) {
+    let uri = null;
+    try { uri = localUri(); } catch { uri = null; }
+    connection.loopback = connectionHosts(uri).loopback;
+    if (!uri) refusals.push("CONNECTION_NOT_CONFIGURED");
+    else if (!connection.loopback) refusals.push("LOCAL_NOT_LOOPBACK");
+    if (!THROWAWAY_TEST_DB.test(args.db)) refusals.push("LOCAL_DATABASE_NOT_THROWAWAY");
+    return { connection, refusals, uri: refusals.length ? null : uri };
+  }
+  let config = null;
+  try { config = loadConfig(env); } catch { config = null; } // message never printed
+  if (!config) return { connection, refusals: ["CONNECTION_NOT_CONFIGURED"], uri: null };
+  if (config.dataStore !== "mongodb" || !config.mongo?.uri || !config.mongo?.dbName) return { connection, refusals: ["DATA_STORE_NOT_MONGODB"], uri: null };
+  connection.mongodbConfigured = true;
+  const uri = config.mongo.uri;
+  const target = connectionHosts(uri);
+  connection.connectionMatchesConfig = typeof env[args.uriEnv] === "string" && env[args.uriEnv] === uri;
+  connection.databaseMatchesConfig = args.db === config.mongo.dbName;
+  connection.loopback = target.loopback;
+  connection.remoteConfirmed = target.loopback || args.remoteConfirm === config.mongo.dbName;
+  if (!connection.connectionMatchesConfig) refusals.push("CONNECTION_DIFFERS_FROM_CONFIG");
+  if (!connection.databaseMatchesConfig) refusals.push("DATABASE_DIFFERS_FROM_CONFIG");
+  if (!target.readable) refusals.push("CONNECTION_STRING_UNREADABLE");
+  else if (!connection.remoteConfirmed) refusals.push("REMOTE_CONFIRM_MISMATCH");
+  return { connection, refusals, uri: refusals.length ? null : uri };
+}
+
+async function main(argv = process.argv.slice(2), out = (s) => process.stdout.write(`${s}\n`), env = process.env, localUri = readLocalUri) {
   let args;
   try { args = parseArgs(argv); } catch (error) { out(JSON.stringify({ error: error.message })); return 2; }
-  const uri = connectionString(args, env);
-  // --db: the app's own rule (exactly the JARC database), except a throwaway test database on THIS machine (loopback only).
-  const loopback = uri.replace(/^mongodb(\+srv)?:\/\//, "").split("@").pop().split("/")[0].split(",").every((h) => ["127.0.0.1", "localhost"].includes(h.split(":")[0].toLowerCase()));
-  if (!(loopback && THROWAWAY_TEST_DB.test(args.db))) {
-    try { assertJarcDatabaseName(args.db); } catch { out(JSON.stringify({ error: "--db must be the JARC database (jarc_database)." })); return 2; }
-  }
-  const client = new MongoClient(uri, { serverSelectionTimeoutMS: 8000 });
+  const target = connectionTarget(args, env, localUri);
+  // Refused before any connection: nothing read, nothing written.
+  if (target.refusals.length) { out(JSON.stringify({ database: args.db, dryRun: !args.apply, applied: false, alreadyRemoved: false, eligible: false, connection: target.connection, refusals: target.refusals }, null, 2)); return 1; }
+  const client = new MongoClient(target.uri, { serverSelectionTimeoutMS: 8000 });
   await client.connect();
   try {
     const withTransaction = async (fn) => { const s = client.startSession(); try { return await s.withTransaction(() => fn(s), { readConcern: { level: "snapshot" }, writeConcern: { w: "majority" } }); } finally { await s.endSession(); } };
     const { exitCode, output } = await run({ db: client.db(args.db), withTransaction }, args, new Date(), env);
-    out(JSON.stringify({ database: args.db, ...output }, null, 2));
+    out(JSON.stringify({ database: args.db, connection: target.connection, ...output }, null, 2));
     return exitCode;
   } finally { await client.close(); }
 }
@@ -240,4 +281,4 @@ if (require.main === module) {
   main().then((code) => { process.exitCode = code; }, (error) => { process.stderr.write(`account-recovery: ${error?.name || "Error"}${error?.code !== undefined ? ` ${String(error.code).slice(0, 40)}` : ""}\n`); process.exitCode = 1; });
 }
 
-module.exports = { ACTION, confirmPhrase, parseArgs, preflight, run, main };
+module.exports = { ACTION, confirmPhrase, parseArgs, preflight, connectionTarget, run, main };

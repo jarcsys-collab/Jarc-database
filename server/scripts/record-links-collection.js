@@ -15,7 +15,8 @@
 //   --local                 the local test instance (.env.migration-test at the repository root, loopback only)
 //   --uri-env <VARIABLE>    the connection string is read from that environment variable (never from a file or the command line)
 //   --db <name>             the database (required with a connection)
-//   --remote-confirm <name> required, and equal to --db, for any host other than 127.0.0.1 / localhost
+//   --remote-confirm <name> required, and equal to --db, unless EVERY host (parsed by the driver's own parser) is exactly
+//                           127.0.0.1, localhost or [::1] (optional port); any mongodb+srv:// string counts as remote
 // Output names the collection, indexes and reasons only; the connection string is never printed.
 "use strict";
 const fs = require("fs");
@@ -75,19 +76,39 @@ function parseArgs(argv) {
   return args;
 }
 
-function connectionString(args, env = process.env) {
+// The installed driver's own connection-string parser (the copy `mongodb` itself uses), so the hosts checked are exactly the hosts
+// the driver would connect to (a "@localhost" in the query, the password or an SRV name can't pass for this machine).
+const { ConnectionString } = require(require.resolve("mongodb-connection-string-url", { paths: [path.dirname(require.resolve("mongodb"))] }));
+const LOOPBACK_HOST = /^(?:127\.0\.0\.1|localhost|\[::1\])(?::\d{1,5})?$/;
+
+// → { readable, srv, hosts (lower case), loopback }. loopback: a plain mongodb:// string whose EVERY host is exactly 127.0.0.1,
+// localhost or [::1] (optional port). Any +srv string (its hosts come from DNS) and anything the parser rejects are not loopback.
+function connectionHosts(uri) {
+  let parsed;
+  try { parsed = new ConnectionString(String(uri ?? "")); } catch { return { readable: false, srv: false, hosts: [], loopback: false }; }
+  const hosts = parsed.hosts.map((h) => String(h).toLowerCase());
+  return { readable: true, srv: Boolean(parsed.isSRV), hosts, loopback: !parsed.isSRV && hosts.length > 0 && hosts.every((h) => LOOPBACK_HOST.test(h)) };
+}
+const isLoopback = (uri) => connectionHosts(uri).loopback;
+
+// The local test instance's connection string (.env.migration-test at the repository root); null when there is none.
+function readLocalUri() {
+  const file = path.join(ROOT, ".env.migration-test");
+  if (!fs.existsSync(file)) return null;
+  return (/^\s*JARC_MIGRATION_TEST_MONGODB_URI\s*=\s*(\S+)/m.exec(fs.readFileSync(file, "utf8")) || [])[1] || null;
+}
+
+function connectionString(args, env = process.env, localUri = readLocalUri) {
   let uri;
   if (args.local) {
-    const file = path.join(ROOT, ".env.migration-test");
-    if (!fs.existsSync(file)) throw new Error("No .env.migration-test (node scripts/migration-test-db.js init).");
-    uri = (/^\s*JARC_MIGRATION_TEST_MONGODB_URI\s*=\s*(\S+)/m.exec(fs.readFileSync(file, "utf8")) || [])[1];
+    uri = localUri();
+    if (!uri) throw new Error("No .env.migration-test connection string (node scripts/migration-test-db.js init).");
   } else uri = env[args.uriEnv];
   if (!uri) throw new Error("No connection string found.");
-  let hosts;
-  try { hosts = uri.replace(/^mongodb(\+srv)?:\/\//, "").split("@").pop().split("/")[0].split(",").map((h) => h.split(":")[0].toLowerCase()); } catch { throw new Error("The connection string can't be read."); }
-  const loopback = hosts.every((h) => h === "127.0.0.1" || h === "localhost");
-  if (args.local && !loopback) throw new Error("--local must point at this machine.");
-  if (!loopback && args.remoteConfirm !== args.db) throw new Error(`This is not a local database. Repeat the database name with --remote-confirm ${args.db} to continue.`);
+  const target = connectionHosts(uri);
+  if (!target.readable) throw new Error("The connection string can't be read.");
+  if (args.local && !target.loopback) throw new Error("--local must point at this machine.");
+  if (!target.loopback && args.remoteConfirm !== args.db) throw new Error(`This is not a local database. Repeat the database name with --remote-confirm ${args.db} to continue.`);
   return uri;
 }
 
@@ -110,4 +131,4 @@ if (require.main === module) {
   main().then((code) => { process.exitCode = code; }, (error) => { process.stderr.write(`record-links-collection: ${String(error?.message || error).replace(/mongodb(\+srv)?:\/\/\S+/g, "<uri>")}\n`); process.exitCode = 1; });
 }
 
-module.exports = { definitions, plan, apply, parseArgs, connectionString, main };
+module.exports = { definitions, plan, apply, parseArgs, connectionString, connectionHosts, isLoopback, readLocalUri, main };
