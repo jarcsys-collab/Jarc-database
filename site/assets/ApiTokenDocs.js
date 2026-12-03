@@ -31,6 +31,12 @@ const ApiTokenDocs = {
       <dl class="apitok-facts"><div><dt>Base URL</dt><dd>${c(api)}</dd></div><div><dt>Authentication</dt><dd>${c("Authorization: Bearer JARC_API_TOKEN")}</dd></div><div><dt>Format</dt><dd>JSON over HTTPS</dd></div></dl>
       <p>A token is accepted only in the ${c("Authorization")} header. A token in the URL is refused, because URLs end up in logs and browser history. Reads use ${c("GET")} (${c("HEAD")} also works, without a body); writes use ${c("POST")} and ${c("PATCH")} on the three write paths below. Any other method answers ${c("405")}. The API has no CORS: a web page on another site can't call it, and shouldn't hold a key anyway.</p>
 
+      <h3>Changes in this release</h3>
+      <ul><li><strong>Write access for API keys.</strong> A key created with <strong>Read and write records</strong> can create, update and archive records on its boards (see Writing records). Existing keys stay Read only. When write access is switched off on this server, a write with a valid key answers ${c("403 WRITE_DISABLED")}.</li>
+      <li><strong>${c("POST")} and ${c("PATCH")} on the three write paths now check the key first.</strong> Without a valid key they answer ${c("401")} (before: ${c("405")}), even while write access is switched off. Every other method and path still answers ${c("405")}.</li>
+      <li><strong>New field ${c("access")}.</strong> ${c("GET /me")} and the key lists in JARC now include ${c("access")}: ${c('"read"')} or ${c('"read_write"')}, next to the unchanged ${c("scopes")}. Ignore fields you don't use: more may be added.</li>
+      <li><strong>Safe retries survive board changes.</strong> A create retried with the same ${c("Idempotency-Key")} and the same body returns the record created the first time (${c("200")}, ${c("Idempotency-Replayed: true")}), even if a column or option it used has been removed since.</li></ul>
+
       <h3>Who can create a token</h3>
       <p>API keys are self-service, under <strong>Developer → API Keys → My keys</strong>. Every signed-in employee sees their own keys there, can revoke them and follow their activity. <strong>Creating</strong> (and rotating) keys is open to the people the JARC Super Admin has allowed in <strong>Account Management</strong> (“May create API keys”) and to the JARC API administrators; anyone else is told so (${c("403 API_KEY_CREATION_NOT_PERMITTED")}) and can ask the Super Admin. A key can be <strong>Read only</strong> for any board you can read, or <strong>Read and write records</strong> for boards where you can edit records yourself (when write access is switched on). A key reaches only the boards chosen for it, from one workspace or several (up to 100), and it can never see or do more than its owner can at that moment.</p>
       <p>The <strong>JARC API administrators</strong> also see <strong>All keys</strong>: everyone's keys and all key activity, and they can revoke anyone's key (JARC records who did it). Only administrators can see or manage other people's keys; being or no longer being an administrator never changes your own keys.</p>
@@ -118,7 +124,7 @@ const ApiTokenDocs = {
       ${code("archive", "Archive", archiveReq)}
       <h4>Idempotency: safe retries</h4>
       <ul><li>${c("POST /boards/:boardId/records")} needs an ${c("Idempotency-Key")} header: 1 to 128 characters of letters, digits and ${c(". _ : -")}, such as a UUID. Without it: ${c("400 IDEMPOTENCY_KEY_REQUIRED")}.</li>
-      <li>Make one new key for each record you want to create, <strong>before</strong> the first attempt, and send the same key with the same body on every retry. JARC keeps each key for 24 hours (per API key): a retry within that time returns the record already created (${c("200")}, ${c("Idempotency-Replayed: true")}) instead of creating a second one.</li>
+      <li>Make one new key for each record you want to create, <strong>before</strong> the first attempt, and send the same key with the same body on every retry. JARC keeps each key for 24 hours (per API key): a retry within that time returns the record already created (${c("200")}, ${c("Idempotency-Replayed: true")}) instead of creating a second one, even if a column or option it used has been removed since.</li>
       <li>The same key with a different body or board: ${c("409 IDEMPOTENCY_KEY_REUSED")}. Use a new key for a different record.</li>
       <li>A retry that arrives while the first attempt is still running: ${c("409 IDEMPOTENCY_IN_PROGRESS")} with ${c("Retry-After: 2")}. Wait and retry with the same key.</li>
       <li>A create refused as invalid (${c("400")}) creates nothing and releases its key: fix the body and send it with a <strong>new</strong> key.</li>
@@ -151,7 +157,7 @@ const ApiTokenDocs = {
       <li>${c("401")}: the request has no valid key. It is missing, mistyped, expired (${c("TOKEN_EXPIRED")}) or revoked (${c("TOKEN_REVOKED")}).</li>
       <li>${c("403")}: the key is valid, but it may not do this: a Read only key tried to write, its owner can no longer read or edit the board or use JARC, writes are switched off, or plain http was used.</li>
       <li>${c("404")}: the board, record or column doesn't exist, <em>or</em> isn't one of the key's boards. JARC answers both the same way, so nothing outside the key can be discovered.</li>
-      <li>${c("405")}: this method isn't allowed on this path (reads are ${c("GET")} and ${c("HEAD")}; writes only on the three write paths).</li>
+      <li>${c("405")}: this method isn't allowed on this path (reads are ${c("GET")} and ${c("HEAD")}; writes only on the three write paths). ${c("POST")} or ${c("PATCH")} on a write path is checked for a valid key first, so without one it answers ${c("401")}, also while writes are switched off.</li>
       <li>${c("409")}: a write conflicted: the record changed since you read it, it is already archived, or an ${c("Idempotency-Key")} is in use or was used for another request.</li>
       <li>${c("413")} / ${c("415")}: the body is larger than 32 KB, or isn't ${c("application/json")}.</li>
       <li>${c("429")}: too many requests. Wait the number of seconds in ${c("Retry-After")}.</li>

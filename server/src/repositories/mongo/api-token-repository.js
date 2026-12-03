@@ -4,9 +4,10 @@
 // failed or refused use expire after 90 days (they can be frequent).
 const { COLLECTIONS } = require("../../db/bootstrap");
 
-// api_token.write.*: writes made with a key through the external API (routes/external-api.js): one entry per record created,
-// updated or archived, and refused writes (at most one per key and reason in 10 minutes, like other refusals). Kept 90 days, like
-// the security entries; the record's own Activity keeps the change itself (with "via API key").
+// api_token.write.*: only REFUSED writes through the external API are recorded now (api_token.write.refused, at most one per key
+// and reason in 10 minutes, like other refusals; kept 90 days like the security entries). Successful writes add no entry (review
+// M1): the record's own Activity keeps the change (with "via API key"), and the key's requestCount / lastUsedAt its use. The
+// record_created / record_updated / record_archived actions stay listed so entries written by an earlier build still read.
 const WRITE_AUDIT_ACTIONS = Object.freeze(["api_token.write.record_created", "api_token.write.record_updated", "api_token.write.record_archived", "api_token.write.refused"]);
 const AUDIT_ACTIONS = Object.freeze(["token.created", "token.rotated", "token.revoked", "token.auth_failed", "token.use_refused", "token.rate_limited", ...WRITE_AUDIT_ACTIONS]);
 const SECURITY_ACTIONS = new Set(["token.auth_failed", "token.use_refused", "token.rate_limited", ...WRITE_AUDIT_ACTIONS]);

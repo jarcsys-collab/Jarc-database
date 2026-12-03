@@ -153,9 +153,9 @@ describe("write routes, switched on", () => {
     const plain = history.body.items.find((a) => a.recordId !== res.body.record.id);
     assert.equal(plain?.via, undefined, "browser changes carry no via");
     await new Promise((r) => setTimeout(r, 20));
+    // Review M1: a successful write adds nothing to the key audit (the record's Activity above is the record of the change).
     const audit = await t.app.db.collection(COLLECTIONS.apiTokenAudit).find({ tokenId: new ObjectId(k.id) }).toArray();
-    const created = audit.find((a) => a.action === "api_token.write.record_created");
-    assert.ok(created && String(created.recordId) === res.body.record.id && String(created.boardId) === f.one.board.id && created.expiresAt);
+    assert.deepEqual(audit.filter((a) => /^api_token\.write\.record_/.test(a.action)), [], "no per-success audit entry");
   });
 
   test("idempotency: same key + payload → 200 replay with the header; another payload → 409; key required and well formed", async () => {
@@ -334,6 +334,73 @@ describe("write routes, switched on", () => {
     assert.deepEqual([broken.status, code(broken)], [400, "VALIDATION_ERROR"]);
     const unauth = await t.call(null, url, { method: "POST", body: { values: { serial: "x" } } });
     assert.equal(unauth.status, 401);
+  });
+});
+
+describe("review fixes: audit volume (M1) and idempotent retries after a board change (L1)", () => {
+  let t;
+  // Limits raised only so that 250 writes fit in one minute; everything else is the real wiring.
+  before(async () => { t = await startWith({ apiTokens: { perMinute: 1000, write: { ...WRITE, ratePerMinute: 600 } } }); });
+  after(async () => { await t.app.close(); });
+
+  test("M1: 250 successful writes add no audit entries and don't push token.created / revoked / auth_failed out of API Activity", async () => {
+    const f = await t.workspace("Volume");
+    const busy = await t.key(people.admin, f, [f.one], { name: "Busy sync" });
+    const old = await t.key(people.admin, f, [f.one], { name: "Old sync" });
+    const wrong = `${old.secret.slice(0, -4)}${old.secret.endsWith("AAAA") ? "BBBB" : "AAAA"}`;
+    assert.equal((await t.call(wrong, "/me")).status, 401, "a wrong secret: token.auth_failed");
+    assert.equal((await t.as(people.admin, "POST", `/api/v1/me/api-tokens/${old.id}/revoke`)).status, 200);
+    await new Promise((r) => setTimeout(r, 50));
+    const audit = t.app.db.collection(COLLECTIONS.apiTokenAudit);
+    const before_ = await audit.countDocuments({});
+    for (let i = 0; i < 250; i += 1) {
+      const res = await create(t, busy.secret, f.one.board.id, { values: { serial: `Bulk ${i}` } });
+      assert.equal(res.status, 201, res.text);
+    }
+    const rid = f.one.records[0].id;
+    assert.equal((await t.call(busy.secret, `/records/${rid}`, { method: "PATCH", body: { expectedVersion: 1, values: { amount: 7 } } })).status, 200);
+    assert.equal((await t.call(busy.secret, `/records/${rid}/archive`, { method: "POST", body: { expectedVersion: 2 } })).status, 200);
+    await new Promise((r) => setTimeout(r, 50));
+    assert.equal(await audit.countDocuments({}), before_, "no audit entry for any of the 252 successful writes");
+    const events = (await t.as(people.admin, "GET", "/api/v1/me/api-tokens/activity")).body.items;
+    const has = (action, id) => events.some((e) => e.action === action && e.token?.id === id);
+    assert.ok(has("token.created", busy.id) && has("token.created", old.id), "creations still listed");
+    assert.ok(has("token.revoked", old.id), "the revocation still listed");
+    assert.ok(has("token.auth_failed", old.id), "the failed authentication still listed");
+    assert.ok(!events.some((e) => /^api_token\.write\.record_/.test(e.action)));
+    // Usage is still visible on the key itself.
+    const stored = await t.app.db.collection(COLLECTIONS.apiTokens).findOne({ _id: new ObjectId(busy.id) });
+    assert.ok(stored.lastUsedAt, "lastUsedAt recorded");
+    // Refused writes are still audited (throttled: one entry for two refusals).
+    const ro = await t.key(people.admin, f, [f.one], { write: false });
+    for (let i = 0; i < 2; i += 1) assert.equal(code(await create(t, ro.secret, f.one.board.id, { values: { serial: "No" } })), "INSUFFICIENT_SCOPE");
+    await new Promise((r) => setTimeout(r, 50));
+    assert.equal(await audit.countDocuments({ tokenId: new ObjectId(ro.id), action: "api_token.write.refused" }), 1);
+  });
+
+  test("L1: a retry with the same Idempotency-Key replays even after the column option it used was removed; another body is 409", async () => {
+    const f = await t.workspace("Retry");
+    const { secret } = await t.key(people.admin, f, [f.one]);
+    const body = { values: { serial: "Order 7", status: "Done" } };
+    const first = await create(t, secret, f.one.board.id, body, "order-7");
+    assert.equal(first.status, 201, first.text);
+    // The board changes after the first success: the "Done" option is removed.
+    const boards = t.app.db.collection(COLLECTIONS.boards);
+    const board = await boards.findOne({ _id: new ObjectId(f.one.board.id) });
+    await boards.updateOne({ _id: board._id }, { $set: { columns: board.columns.map((c) => (c.key === "status" ? { ...c, options: (c.options || []).filter((o) => (o?.label ?? o) !== "Done") } : c)) } });
+    const fresh = await create(t, secret, f.one.board.id, body);
+    assert.deepEqual([fresh.status, code(fresh)], [400, "VALIDATION_ERROR"], "the value is invalid now for a NEW create");
+    const retry = await create(t, secret, f.one.board.id, body, "order-7");
+    assert.deepEqual([retry.status, retry.headers.get("idempotency-replayed")], [200, "true"], retry.text);
+    assert.equal(retry.body.record.id, first.body.record.id, "the record created the first time");
+    const other = await create(t, secret, f.one.board.id, { values: { serial: "Order 8", status: "Done" } }, "order-7");
+    assert.deepEqual([other.status, code(other)], [409, "IDEMPOTENCY_KEY_REUSED"], "a different body with the same key");
+    const elsewhere = await t.key(people.admin, f, [f.one, f.two]);
+    const first2 = await create(t, elsewhere.secret, f.one.board.id, { values: { serial: "B1" } }, "move-1");
+    assert.equal(first2.status, 201);
+    const wrongBoard = await create(t, elsewhere.secret, f.two.board.id, { values: { serial: "B1" } }, "move-1");
+    assert.deepEqual([wrongBoard.status, code(wrongBoard)], [409, "IDEMPOTENCY_KEY_REUSED"], "the same key on another board");
+    assert.equal(await t.app.db.collection(COLLECTIONS.records).countDocuments({ "values.serial": "Order 7" }), 1, "never a duplicate");
   });
 });
 

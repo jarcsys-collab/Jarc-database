@@ -88,6 +88,19 @@ class ApiIdempotencyService {
     throw inProgress();
   }
 
+  // A COMPLETED create for (tokenId, key), looked up before the request's values are checked against the board as it is now (a
+  // column or option removed since the first success must not turn a retry into a 400). → null when there is none (no
+  // reservation, or one still pending: runCreate decides); { replayed: true, record } when it was this same request (same
+  // payload hash and board); throws 409 IDEMPOTENCY_KEY_REUSED when the key was used for another request or its record was deleted.
+  async replayCompleted({ tokenId, key, boardId, payload }) {
+    checkKey(key);
+    if (!(tokenId instanceof ObjectId) || !(boardId instanceof ObjectId)) throw new TypeError("tokenId and boardId must be ObjectIds.");
+    const existing = await this.repos.apiIdempotency.findByTokenKey(tokenId, key);
+    if (!existing || existing.state !== "done") return null; // (as runCreate: a reservation is answered until MongoDB's TTL removes it)
+    if (existing.operation !== OPERATION || existing.payloadHash !== payloadHash(payload) || !existing.boardId?.equals?.(boardId)) throw reused();
+    return this.replay(existing);
+  }
+
   async resolve(existing, { hash, boardId }, create) {
     if (existing.operation !== OPERATION || existing.payloadHash !== hash || !existing.boardId?.equals?.(boardId)) throw reused();
     if (existing.state === "done") return this.replay(existing);

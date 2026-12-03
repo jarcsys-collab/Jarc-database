@@ -478,11 +478,10 @@ function externalApiRoutes({ tokens, repos, environment = "development", rate = 
     if (error.status === 404 && error.code === "NOT_FOUND") return missing(what);
     return error;
   };
-  const audit = (req, action, board, record) => {
-    const { doc } = req.apiToken;
-    Promise.resolve(repos.apiTokens?.appendAudit({ action, tokenId: doc._id, ownerUserId: doc.ownerUserId, actorUserId: doc.ownerUserId, workspaceId: board.workspaceId, boardId: board._id, recordId: record._id }))
-      .catch((error) => tokens.logger?.error?.(`[api-tokens] couldn't record a write audit entry: ${error?.name || "Error"}`));
-  };
+  // A successful write adds NO entry to the key audit (apiTokenAudit): the record's own Activity ("via API key <name>") is the record
+  // of the change, and the key's requestCount / lastUsedAt its usage. One entry per success would push the security entries
+  // (created, revoked, refused, failed) out of API Activity's newest 200 and grow the audit by tens of thousands a day for a busy
+  // key (review M1). Refused writes are still audited (api_token.write.refused, throttled per key and code).
   const writtenRecord = async (req, board, record) => recordToExternal(record, board, board.columns, await restrictedFor(req, board));
   // A record this key may write: on one of its boards, where the board is NOW (archived records included: they can be edited, and
   // archiving one again is a 409). An archived board is out of reach, as for reads.
@@ -504,10 +503,19 @@ function externalApiRoutes({ tokens, repos, environment = "development", rate = 
     const { actor, via, board } = await writer(req, await scopedBoard(req, id), "record.create");
     const body = writeBody(req, ["groupId", "values"]);
     if (body.values === undefined) fail("values is required.");
-    checkValues(board, body.values);
     const payload = { ...(body.groupId !== undefined ? { groupId: body.groupId } : {}), values: body.values };
     const idempotency = services?.idempotency;
     if (!idempotency?.runCreate) throw new ApiError(503, "SERVICE_UNAVAILABLE", "Writing records through the API isn't available right now. Try again later.");
+    // A retry of a create that already succeeded is answered from its completed reservation BEFORE the values are checked against
+    // the board as it is now: a column or option removed since must not turn the retry into a 400 (which would lead the client to
+    // a new key and a duplicate record). Same body and board → the stored record (200, replayed); different → 409 REUSED.
+    const completed = idempotency.replayCompleted ? await idempotency.replayCompleted({ tokenId: req.apiToken.doc._id, key, boardId: board._id, payload }) : null;
+    if (completed) {
+      if (!completed.record || hex(completed.record.boardId) !== hex(board._id)) throw new ApiError(409, "IDEMPOTENCY_KEY_REUSED", "This Idempotency-Key was already used for a different request. Use a new key for a new record.");
+      res.set("Idempotency-Replayed", "true");
+      return res.status(200).json({ record: await writtenRecord(req, board, completed.record) });
+    }
+    checkValues(board, body.values);
     const ctx = tokenCtx(req, actor);
     let created;
     try {
@@ -522,7 +530,6 @@ function externalApiRoutes({ tokens, repos, environment = "development", rate = 
     const { replayed, record } = created;
     // The key's earlier record must be on this board (the idempotency service compares boards too; this doesn't rely on it alone).
     if (!record || hex(record.boardId) !== hex(board._id)) throw new ApiError(409, "IDEMPOTENCY_KEY_REUSED", "This Idempotency-Key was already used for a different request. Use a new key for a new record.");
-    if (!replayed) audit(req, "api_token.write.record_created", board, record);
     if (replayed) res.set("Idempotency-Replayed", "true");
     res.status(replayed ? 200 : 201).json({ record: await writtenRecord(req, board, record) });
   });
@@ -539,7 +546,6 @@ function externalApiRoutes({ tokens, repos, environment = "development", rate = 
     let result;
     try { result = await runWithVia(via, () => writes.update({ actor, ctx, recordId: record._id, body: { expectedVersion, values: { ...body.values } } })); }
     catch (error) { throw writeError(error, "record"); }
-    audit(req, "api_token.write.record_updated", result.board, result.doc);
     send(res, { record: await writtenRecord(req, result.board, result.doc) });
   });
 
@@ -553,7 +559,6 @@ function externalApiRoutes({ tokens, repos, environment = "development", rate = 
     let result;
     try { result = await runWithVia(via, () => writes.update({ actor, ctx, recordId: record._id, body: { expectedVersion, archived: true } })); }
     catch (error) { throw writeError(error, "record"); }
-    audit(req, "api_token.write.record_archived", result.board, result.doc);
     send(res, { record: await writtenRecord(req, result.board, result.doc) });
   });
 
