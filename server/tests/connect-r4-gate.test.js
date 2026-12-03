@@ -143,5 +143,36 @@ describe("G-1: Connect writes in R4's per-board queue", () => {
         await boards().updateOne({ _id: new ObjectId(to.id) }, { $unset: { "columnMeta.amount.lock": "" } });
       }
     });
+
+    // Review of e8f9584, item 8 (O10): a destination column with a default that is being converted. The moved copy carries no
+    // value for it, so the move proceeds; the default is NOT written now (it would be in the old type) — the copy's ID is added to
+    // the conversion job's pendingDefaults, in the move's transaction, and gets the default when the conversion ends.
+    test("a converting destination column WITH A DEFAULT: the move proceeds, the default is deferred to the job (pendingDefaults)", async () => {
+      const dest = (await browser.request("POST", `/api/v1/workspaces/${ws.id}/boards`, { name: "Synthetic To Default", columns: [...COLUMNS, { key: "note", label: "Note", type: "text", defaultValue: "Synthetic default" }] })).body.board;
+      assert.ok(dest?.id, "destination board with a default");
+      const control = await seed("Synthetic default control");
+      const ok = await browser.request("POST", `/api/v1/boards/${from.id}/records/move`, { targetBoardId: dest.id, records: [{ id: control.id, expectedVersion: control.version }] });
+      assert.equal(ok.status, 200, ok.text);
+      assert.equal(ok.body.items[0].values.note, "Synthetic default", "no conversion: the default is written at once (control)");
+      const rec = await seed("Synthetic deferred default");
+      const jobId = new ObjectId();
+      const jobs = app.db.collection(guard.CONVERSION_JOBS);
+      await jobs.insertOne({ _id: jobId, boardId: new ObjectId(dest.id), columnKey: "note", active: true, state: "applying", pendingDefaults: [] });
+      await boards().updateOne({ _id: new ObjectId(dest.id) }, { $set: { "columnMeta.note.lock": { jobId, kind: "convert", since: new Date(), to: "number", writes: 0 } } });
+      try {
+        const res = await browser.request("POST", `/api/v1/boards/${from.id}/records/move`, { targetBoardId: dest.id, records: [{ id: rec.id, expectedVersion: rec.version }] });
+        assert.equal(res.status, 200, res.text);
+        const newId = res.body.moved[0].to;
+        const copy = await app.db.collection("records").findOne({ _id: new ObjectId(newId) });
+        assert.ok(copy, "the copy exists on the destination");
+        assert.equal(copy.values.note, undefined, "the default is deferred (not written in the old type)");
+        assert.equal(copy.values.serial, "Synthetic deferred default");
+        assert.equal(await app.db.collection("records").findOne({ _id: new ObjectId(rec.id) }), null, "the original moved");
+        assert.deepEqual((await jobs.findOne({ _id: jobId })).pendingDefaults.map(String), [newId], "the copy is pending the default");
+        assert.equal((await boards().findOne({ _id: new ObjectId(dest.id) })).columnMeta.note.lock.writes, 0, "the locked column's counter never moves");
+      } finally {
+        await boards().updateOne({ _id: new ObjectId(dest.id) }, { $unset: { "columnMeta.note.lock": "" } });
+      }
+    });
   });
 });
