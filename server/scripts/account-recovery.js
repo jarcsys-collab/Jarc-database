@@ -26,12 +26,15 @@
 // them first); an "already removed" rerun while the identity variables still point at the target (CONFIGURED_IDENTITY_IS_TARGET).
 // CONNECTION BINDING (connectionTarget below, before any connection): the database changed is the one the checked environment
 // configures. DATA_STORE must be mongodb; env[--uri-env] must be exactly that environment's MONGODB_URI, --db exactly its
-// MONGODB_DB_NAME (jarc_database), and --remote-confirm that name unless every host is loopback. The only exception is --local:
-// the local test instance (.env.migration-test; every host exactly 127.0.0.1 / localhost / [::1] with an optional port 1–65535, no
-// +srv, no proxy option, no loadBalanced=true, no replicaSet without directConnection=true, parsed by the driver's own parser:
-// record-links-collection.js connectionHosts) with a throwaway test database (jarc_migration_test_t<12 hex>). A hosts-file (or DNS)
-// remap of "localhost" to another machine is outside this script's control. The same loopback rule decides when --remote-confirm
-// may be skipped. The configuration preflight also runs before any connection. Refusals print booleans and codes only, never the URI.
+// MONGODB_DB_NAME (jarc_database), and --remote-confirm that name unless the string is loopback (below). The only exception is
+// --local: the local test instance (.env.migration-test) with a throwaway test database (jarc_migration_test_t<12 hex>), and only
+// when its string is loopback: parsed by the driver's own parser (record-links-collection.js connectionHosts), exactly ONE host,
+// 127.0.0.1 / localhost / [::1] with an optional port 1–65535, directConnection=true (every value), no +srv, no proxy option, no
+// loadBalanced=true. GUARANTEED: one direct connection (driver topology Single) to that named loopback address; the driver never
+// discovers or connects to replica-set members the server reports (driver evidence cited at connectionHosts). NOT guaranteed: a
+// hosts-file / DNS remap of "localhost", or a proxy / port forward listening on the loopback address itself. The same loopback rule
+// decides when --remote-confirm may be skipped. The configuration preflight also runs before any connection. Refusals print
+// booleans and codes only, never the URI.
 // Runbook order: identity variables changed and REDEPLOYED (SUCCESS) → the target's keys revoked → this script (dry run, apply).
 // LIMITATION: the environment holds the service's CURRENT variables, which can differ from what the RUNNING server loaded when they
 // were changed but not yet redeployed. Procedure: change the identity variables → wait until that deployment is SUCCESS (the
@@ -230,11 +233,11 @@ async function run(ctx, args, now = new Date(), env = process.env) {
 //   --uri-env: DATA_STORE=mongodb with a loadable configuration (else CONNECTION_NOT_CONFIGURED / DATA_STORE_NOT_MONGODB);
 //     env[--uri-env] must be exactly config.mongo.uri (CONNECTION_DIFFERS_FROM_CONFIG), --db exactly config.mongo.dbName
 //     (DATABASE_DIFFERS_FROM_CONFIG; the loader already holds that to jarc_database); the driver's parser must read it
-//     (CONNECTION_STRING_UNREADABLE); unless every host is loopback, --remote-confirm must equal that database name
-//     (REMOTE_CONFIRM_MISMATCH).
-//   --local: the ONLY exception, the local throwaway-test path: the .env.migration-test connection string, every host exactly
-//     127.0.0.1 / localhost / [::1] and no +srv (LOCAL_NOT_LOOPBACK; none → CONNECTION_NOT_CONFIGURED), and --db a throwaway test
-//     database jarc_migration_test_t<12 hex> (LOCAL_DATABASE_NOT_THROWAWAY). It can never reach a remote host or jarc_database.
+//     (CONNECTION_STRING_UNREADABLE); unless the string is loopback (connectionHosts: one loopback host, directConnection=true,
+//     no +srv / proxy / loadBalanced), --remote-confirm must equal that database name (REMOTE_CONFIRM_MISMATCH).
+//   --local: the ONLY exception, the local throwaway-test path: the .env.migration-test connection string, loopback by that same
+//     rule (LOCAL_NOT_LOOPBACK; none → CONNECTION_NOT_CONFIGURED), and --db a throwaway test database jarc_migration_test_t<12 hex>
+//     (LOCAL_DATABASE_NOT_THROWAWAY). It names no remote host and never jarc_database; see the header for what is not guaranteed.
 function connectionTarget(args, env, localUri = readLocalUri) {
   const connection = { local: Boolean(args.local), mongodbConfigured: false, connectionMatchesConfig: false, databaseMatchesConfig: false, loopback: false, remoteConfirmed: false };
   const refusals = [];

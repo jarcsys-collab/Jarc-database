@@ -15,10 +15,12 @@
 //   --local                 the local test instance (.env.migration-test at the repository root, loopback only)
 //   --uri-env <VARIABLE>    the connection string is read from that environment variable (never from a file or the command line)
 //   --db <name>             the database (required with a connection)
-//   --remote-confirm <name> required, and equal to --db, unless EVERY host (parsed by the driver's own parser) is exactly
-//                           127.0.0.1, localhost or [::1] (optional port 1–65535) with no proxy option, no loadBalanced=true and
-//                           no replicaSet without directConnection=true; any mongodb+srv:// string counts as remote. A hosts-file
-//                           remap of "localhost" is outside this script's control.
+//   --remote-confirm <name> required, and equal to --db, unless the string (parsed by the driver's own parser) names exactly ONE
+//                           host, 127.0.0.1, localhost or [::1] (optional port 1–65535), with directConnection=true (every value)
+//                           and no proxy option or loadBalanced=true; any mongodb+srv:// string counts as remote. That guarantees
+//                           one direct connection to the named loopback address (the driver's Single topology never adds the
+//                           members a server reports). NOT guaranteed: a hosts-file / DNS remap of "localhost", or a proxy or port
+//                           forward listening on the loopback address itself.
 // Output names the collection, indexes and reasons only; the connection string is never printed.
 "use strict";
 const fs = require("fs");
@@ -85,25 +87,30 @@ const LOOPBACK_HOST = /^(?:127\.0\.0\.1|localhost|\[::1\])(?::(\d{1,5}))?$/;
 const loopbackHost = (h) => { const m = LOOPBACK_HOST.exec(h); return Boolean(m) && (m[1] === undefined || (Number(m[1]) >= 1 && Number(m[1]) <= 65535)); };
 const PROXY_OPTIONS = ["proxyhost", "proxyport", "proxyusername", "proxypassword"];
 
-// → { readable, srv, hosts (lower case), proxied, loadBalanced, replicaSetWithoutDirect, loopback }. loopback: a plain mongodb://
-// string whose EVERY host is exactly 127.0.0.1, localhost or [::1] (optional port 1–65535) AND whose options can't send the driver
-// anywhere else: no proxy option (proxyHost / proxyPort / proxyUsername / proxyPassword), no loadBalanced=true, and no replicaSet
-// unless directConnection=true (a replica set's members are discovered from the server, not taken from the string). Options are
-// read from the driver parser's searchParams, names case-insensitively. Any +srv string (hosts from DNS) and anything the parser
-// rejects are not loopback. OUTSIDE this check's control: a hosts-file (or DNS) remap of "localhost" to another machine.
+// → { readable, srv, hosts (lower case), proxied, loadBalanced, directConnection, loopback }. loopback (the ONLY case treated as
+// this machine): a plain mongodb:// string naming exactly ONE host, 127.0.0.1, localhost or [::1] (optional port 1–65535), with
+// directConnection=true (present, and every value exactly "true", the driver's own spelling) and no proxy option (proxyHost /
+// proxyPort / proxyUsername / proxyPassword) or loadBalanced=true. Option names are read case-insensitively from the driver
+// parser's searchParams. Any +srv string (hosts from DNS) and anything the parser rejects are not loopback.
+// Why directConnection=true (installed mongodb 7.7.0, lib/): it makes the topology Single (sdam/topology.js:86, 474-476); a Single
+// description is returned before the replica-set paths that add members a server reports (sdam/topology_description.js:158-161 vs
+// 181-206, 334, 367), and servers are only created for addresses in the description (sdam/topology.js:506-537). The parser also
+// refuses it with more than one host (connection_string.js:374-375), with SRV (352-353) and with loadBalanced (427-428).
+// GUARANTEED: one direct connection to the named loopback address, no discovery of other hosts. NOT guaranteed (outside this
+// check): a hosts-file / DNS remap of "localhost", or a proxy / port forward listening on the loopback address itself.
 function connectionHosts(uri) {
-  const none = { readable: false, srv: false, hosts: [], proxied: false, loadBalanced: false, replicaSetWithoutDirect: false, loopback: false };
+  const none = { readable: false, srv: false, hosts: [], proxied: false, loadBalanced: false, directConnection: false, loopback: false };
   let parsed;
   try { parsed = new ConnectionString(String(uri ?? "")); } catch { return none; }
   const hosts = parsed.hosts.map((h) => String(h).toLowerCase());
-  const options = [...parsed.searchParams.entries()].map(([k, v]) => [String(k).toLowerCase(), String(v).trim().toLowerCase()]);
+  const options = [...parsed.searchParams.entries()].map(([k, v]) => [String(k).toLowerCase(), String(v)]);
   const values = (name) => options.filter(([k]) => k === name).map(([, v]) => v);
   const proxied = options.some(([k]) => PROXY_OPTIONS.includes(k));
-  const loadBalanced = values("loadbalanced").some((v) => v === "true");
+  const loadBalanced = values("loadbalanced").some((v) => v.trim().toLowerCase() === "true");
   const direct = values("directconnection");
-  const replicaSetWithoutDirect = values("replicaset").length > 0 && !(direct.length > 0 && direct.every((v) => v === "true"));
-  const loopback = !parsed.isSRV && hosts.length > 0 && hosts.every(loopbackHost) && !proxied && !loadBalanced && !replicaSetWithoutDirect;
-  return { readable: true, srv: Boolean(parsed.isSRV), hosts, proxied, loadBalanced, replicaSetWithoutDirect, loopback };
+  const directConnection = direct.length > 0 && direct.every((v) => v === "true");
+  const loopback = !parsed.isSRV && hosts.length === 1 && loopbackHost(hosts[0]) && directConnection && !proxied && !loadBalanced;
+  return { readable: true, srv: Boolean(parsed.isSRV), hosts, proxied, loadBalanced, directConnection, loopback };
 }
 const isLoopback = (uri) => connectionHosts(uri).loopback;
 
