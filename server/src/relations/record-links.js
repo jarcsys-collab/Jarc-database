@@ -17,6 +17,8 @@ const { activityEntry } = require("../services/shared");
 const { ApiError } = require("../middleware/errors");
 const LC = require("./link-cleanup");
 const { LoadMonitor, WORKER } = require("./link-load");
+// G-1 (R4 integration): rule 4 for board-document writes inside the gate, and R4's door for Connect-only record writes.
+const { noteBoardSession, connectOnlyUpdate } = require("../conversion/write-guard");
 
 const COLLECTION = "recordLinks";
 const SAFE_KEY_PATTERN = "^[A-Za-z0-9_-]{1,100}$";
@@ -53,9 +55,10 @@ const INDEXES = Object.freeze([
 // writeIds: distinct linked IDs one request may name (the guard / liveness reads stay bounded; same as LIMITS.writeIds).
 const BOUNDS = Object.freeze({ cascade: 2000, batch: 500, reconcileBatch: 200, write: 2000, writeIds: 10000 });
 
-// G4 SEAM (doc 25 §20 / §22.3, R4 is not on this branch): every relationship write runs through gate.onBoard(boardId, fn). When R4
-// merges, the gate becomes R4's per-board queue (onBoardQueue) and its fenced update helper, so Connect writes line up with the
-// counted writes on that board and respect the conversion fence. Until then it is a pass-through (no behaviour of its own).
+// G4 SEAM (doc 25 §20 / §22.3): every relationship write runs through gate.onBoard(boardId, fn). G-1 (R4 merged): the app passes R4's
+// gate (conversion/write-guard.js boardGate: onBoardQueue per board, onBoards for several), so Connect writes line up with the
+// counted writes on that board; cleanup pulls go through write-guard connectOnlyUpdate; board-document writes inside the gate call
+// noteBoardSession (rule 4). DIRECT_GATE (the default) stays the pass-through for scripts and unit tests.
 // Connect is never convertible (board-schema-service.js) and not a counted column, so the fence can never refuse a Connect key.
 //
 // SEAM CONTRACT (review 30 I-3; doc 25 §20.5 / §22.3). The gate may be a NON-REENTRANT per-board queue, so this service never asks it
@@ -260,6 +263,10 @@ class RecordLinkService {
     const ids = [...new Set(boardIds.map((x) => hexOf(oid(x))))].sort();
     const held = HELD.getStore();
     if (held) { const out = ids.find((b) => !held.has(b)); return out ? Promise.reject(new GateScopeError(out)) : fn(); }
+    // G-1: R4's gate (write-guard boardGate) takes several boards in ONE call (onBoards: ascending, one operation scope). Asking it
+    // board by board would make the second board a request from inside the first board's scope, which R4 refuses (its own
+    // GateScopeError, never a wait). A gate without onBoards (DIRECT_GATE, test spies) is entered board by board as before.
+    if (typeof this.gate.onBoards === "function") return this.gate.onBoards(ids, () => HELD.run(new Set(ids), fn));
     const enter = (i) => (i === ids.length ? HELD.run(new Set(ids), fn) : this.gate.onBoard(ids[i], () => enter(i + 1)));
     return enter(0);
   }
@@ -284,9 +291,11 @@ class RecordLinkService {
       await this.step("after-plan");
       try { return await this.onBoards([...scope], fn); }
       catch (error) {
-        if (!(error instanceof GateScopeError)) throw error;
+        // R4's gate reports a board outside the held scope with its own GateScopeError (code GATE_SCOPE, asked: [board hex]).
+        const r4Scope = error?.code === "GATE_SCOPE" && Array.isArray(error.asked);
+        if (!(error instanceof GateScopeError) && !r4Scope) throw error;
         if (attempt >= REPLANS) throw failure(409, "CONFLICT", "Links to these records changed meanwhile. Try again.");
-        scope.add(error.boardId);
+        for (const b of r4Scope ? error.asked : [error.boardId]) scope.add(b);
         for (const b of await this.deletionScope(boardId, ids, also)) scope.add(b);
       }
     }
@@ -405,6 +414,9 @@ class RecordLinkService {
   // on ONE board now conflict and one retries (R4's per-board queue, concurrency 1, lines them up first once merged).
   async guardColumns(board, columns, session) {
     const linked = (c) => { const s = String(c.link?.boardId || ""); return HEX.test(s) ? { $in: [s, new ObjectId(s)] } : s; };
+    // G4 rule 4 (doc 25 §20.5): a board-document write inside the gate names its session first, so a second transaction nested on
+    // this board fails at once (GateNestingError) instead of waiting for a commit that can't come. Outside the gate: a no-op.
+    noteBoardSession(board._id, session);
     const res = await this.db.collection("boards").updateOne({ _id: oid(board._id), $and: columns.map((c) => ({ columns: { $elemMatch: { key: c.key, type: "connect", "link.boardId": linked(c) } } })) }, { $inc: { linkGuard: 1 } }, { session });
     if (res.matchedCount !== 1) throw columnChanged();
   }
@@ -841,7 +853,8 @@ class RecordLinkService {
       if (!hits.length) continue;
       const b = hexOf(doc.boardId);
       if (!perBoard.has(b)) perBoard.set(b, []);
-      perBoard.get(b).push({ updateOne: { filter: { _id: doc._id, boardId: doc.boardId, $or: hits.map(([k, hit]) => ({ [`values.${k}`]: { $in: hit } })) }, update: { $pull: Object.fromEntries(hits.map(([k, hit]) => [`values.${k}`, { $in: hit }])), $inc: { version: 1 }, $set: { updatedAt: now } } } });
+      // G-1: through R4's door for Connect-only writes (write-guard connectOnlyUpdate): only these Connect keys, version, updatedAt.
+      perBoard.get(b).push({ updateOne: { filter: { _id: doc._id, boardId: doc.boardId, $or: hits.map(([k, hit]) => ({ [`values.${k}`]: { $in: hit } })) }, update: connectOnlyUpdate({ $pull: Object.fromEntries(hits.map(([k, hit]) => [`values.${k}`, { $in: hit }])), $inc: { version: 1 }, $set: { updatedAt: now } }, hits.map(([k]) => k)) } });
       out.cells += hits.length;
       out.pulledByBoard.set(b, (out.pulledByBoard.get(b) || 0) + hits.reduce((n, [, hit]) => n + hit.length, 0));
       entries.push(linkEntry({ workspaceId: doc.workspaceId, boardId: doc.boardId, recordId: doc._id, actor, changes, summary, now }));
@@ -1026,4 +1039,4 @@ class RecordLinkService {
   }
 }
 
-module.exports = { COLLECTION, VALIDATOR, VALIDATION, INDEXES, BOUNDS, DIRECT_GATE, REPAIR_ACTOR, sameDefinition: same, archivedAmong, archivedLinkError, checkRecordLinks, ensureRecordLinks, checkConnectStorage, RecordLinkStatus, RecordLinkService };
+module.exports = { COLLECTION, linkEntry, VALIDATOR, VALIDATION, INDEXES, BOUNDS, DIRECT_GATE, REPAIR_ACTOR, sameDefinition: same, archivedAmong, archivedLinkError, checkRecordLinks, ensureRecordLinks, checkConnectStorage, RecordLinkStatus, RecordLinkService };

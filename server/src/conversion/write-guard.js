@@ -92,6 +92,25 @@ function countedKeys(board, keys) {
   const byKey = new Map((board?.columns || []).map((c) => [c.key, c]));
   return [...new Set(keys)].filter((k) => { const c = byKey.get(k); return !c || (k !== PRIMARY_COLUMN && !NEVER_CONVERTED_TYPES.has(c.type)); });
 }
+// Connect link cleanup writes (G-1, doc 25 §19.5 G4 rows; relations/record-links.js pullRows, relations/link-cleanup.js column
+// final pass): record updates that touch ONLY Connect cells (a pull from, or unset of, a Connect cell) plus version and updatedAt.
+// Connect is never convertible (NEVER_CONVERTED_TYPES) and never counted, so such a write needs no lock check, no counter and no
+// fence, and it can never be refused 409 COLUMN_CONVERTING by a conversion on another column of the board. This is the one door
+// for those writes: anything else in the update (another column, another field, another operator) throws — a write naming a
+// convertible column here would bypass O9. connectKeys: the Connect column keys the caller pulls (live or retired). → update.
+const CONNECT_UPDATE_OPERATORS = new Set(["$pull", "$unset", "$inc", "$set"]);
+function connectOnlyUpdate(update, connectKeys) {
+  const allowed = new Set([...connectKeys].map((k) => `values.${k}`));
+  for (const [op, part] of Object.entries(update || {})) {
+    if (!CONNECT_UPDATE_OPERATORS.has(op) || !part || typeof part !== "object") throw new TypeError(`A Connect cleanup write can't use ${op}.`);
+    for (const field of Object.keys(part)) {
+      const ok = op === "$inc" ? field === "version" : op === "$set" ? field === "updatedAt" : allowed.has(field);
+      if (!ok) throw new TypeError(`A Connect cleanup write can't change ${field}.`);
+    }
+  }
+  return update;
+}
+
 // Whether a write leaves a cell exactly as it was (absent stays absent; JSON-equal otherwise — key order differences count
 // as a change, which only over-counts). Used with the record as it was IN the writing transaction, so it is exact.
 const sameCell = (a, b) => (a === undefined || b === undefined ? a === b : JSON.stringify(a) === JSON.stringify(b));
@@ -367,6 +386,6 @@ class GuardedRecordWriter {
 module.exports = {
   FENCE_MS, MAX_CLOCK_SKEW_MS, COMMIT_SLACK_MS, MIN_GRACE_MS, FROZEN_FIELDS, CONVERSION_JOBS, MAX_PENDING_DEFAULTS,
   onBoardQueue, onBoards, boardGate, GateScopeError, GateNestingError, noteBoardSession, heldBoardIds, QUEUE_MAX_WAIT_MS, QUEUE_CONCURRENCY, lockOf, lockedKeys, columnWrites, keysOf, createdKeys, countedKeys, changedKeys, sameCell, NEVER_CONVERTED_TYPES, defaultFor, typeName, convertingMessage, frozenDefinition,
-  assertColumnsWritable, assertValuesWritable, prepareNewRecords, countColumnWrites, notePendingDefaults, assertBoardUnlocked, assertSchemaWritable,
+  assertColumnsWritable, assertValuesWritable, prepareNewRecords, countColumnWrites, notePendingDefaults, assertBoardUnlocked, assertSchemaWritable, connectOnlyUpdate,
   fenceDeadline, fenced, beforeDeadline, GuardedRecordWriter
 };

@@ -17,6 +17,9 @@
 // crash between batches resumes from the checkpoint and a batch that didn't commit is redone whole.
 const { ObjectId } = require("mongodb");
 const { WORKER } = require("./link-load");
+// G-1 (R4): the cleanup's record writes go through R4's door for Connect-only writes (never a convertible column, never counted,
+// so a conversion on another column of the board never refuses them); each runs in the board's turn of R4's queue (svc.onBoard).
+const { connectOnlyUpdate } = require("../conversion/write-guard");
 
 const CLEANUP_COLLECTION = "recordLinkCleanups";
 // Provisional limits (doc 25 §19.7 / §22.1): named constants, never environment variables. A RecordLinkService instance may override
@@ -243,7 +246,7 @@ async function phaseStep(svc, job, session, limits) {
       const field = `values.${key}`;
       const held = await svc.records.find({ boardId, [field]: { $exists: true } }, { ...ro, limit: limits.batch, projection: { _id: 1 } }).toArray();
       if (!held.length) return { rows: 0, cells: 0, activity: 0, next: { phase: "done", cursor: null } };
-      const res = await svc.onBoard(boardId, () => svc.records.updateMany({ _id: { $in: held.map((d) => d._id) }, boardId, [field]: { $exists: true } }, { $unset: { [field]: "" }, $inc: { version: 1 }, $set: { updatedAt: svc.now() } }, { session }));
+      const res = await svc.onBoard(boardId, () => svc.records.updateMany({ _id: { $in: held.map((d) => d._id) }, boardId, [field]: { $exists: true } }, connectOnlyUpdate({ $unset: { [field]: "" }, $inc: { version: 1 }, $set: { updatedAt: svc.now() } }, [key]), { session }));
       return { rows: 0, cells: res.modifiedCount, activity: 0, next: { phase: "final", cursor: null } };
     }
   }

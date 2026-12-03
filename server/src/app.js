@@ -227,7 +227,8 @@ function createApp({ testOnly = null, securityHeadersOptions = {}, employees: em
     // Connect deletion cleanup (doc 25 §19, C3.1-4): ONE RecordLinkService for every deletion path and the cleanup worker, created and
     // attached ONLY while JARC_FEATURE_CONNECT_BOARDS is on and the startup check ran (relations). Off: nothing is attached, every
     // delete path is unchanged, no job is queued, the worker never starts, recordLinks / recordLinkCleanups are never touched.
-    const recordLinks = enabled.connectBoards && relations && dataLayer.connection && typeof dataLayer.attachRecordLinks === "function" ? new (require("./relations/record-links").RecordLinkService)({ db: dataLayer.connection.db, connection: dataLayer.connection, status: relations }) : null;
+    const recordLinks = enabled.connectBoards && relations && dataLayer.connection && typeof dataLayer.attachRecordLinks === "function" ? new (require("./relations/record-links").RecordLinkService)({ db: dataLayer.connection.db, connection: dataLayer.connection, status: relations, gate: require("./conversion/write-guard").boardGate }) : null;
+    // G-1: the gate is R4's per-board queue (write-guard boardGate), shared with the counted record writes of this process.
     if (recordLinks) { dataLayer.attachRecordLinks(recordLinks); app.locals.recordLinks = recordLinks; }
     // P4-0: the usable-workspace-admin rule follows ACCOUNT_MANAGEMENT (blocked / pending / capped admins don't count).
     dataLayer.services?.members?.configure?.({ accountMode });

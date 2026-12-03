@@ -56,11 +56,14 @@ describe("Connect: every record / board / workspace / column deletion path is cl
     assert.deepEqual(found, expected, `unclassified or changed deletion paths:\n${JSON.stringify(found, null, 2)}`);
   });
 
-  test("the token API and the Fabric API have no write route (read-only: no deletion or link write through tokens)", () => {
-    for (const f of ["routes/external-api.js", "routes/external-fabric.js"]) {
-      const text = fs.readFileSync(path.join(SRC, f), "utf8");
-      assert.doesNotMatch(text, /router\.(post|put|patch|delete)\(/, f);
-    }
+  // Production 629315f added the token API's three RECORD write routes (create, update, archive), through services/record-writes.js
+  // (the session API's create / update): none deletes a record, a board, a workspace or a column. The Fabric API stays read-only.
+  test("the token API writes only the 3 record routes (no deletion route); the Fabric API has no write route", () => {
+    const ext = fs.readFileSync(path.join(SRC, "routes/external-api.js"), "utf8");
+    const writes = [...ext.matchAll(/router\.(post|put|patch|delete)\("([^"]+)"/g)].map((m) => `${m[1].toUpperCase()} ${m[2]}`).sort();
+    assert.deepEqual(writes, ["PATCH /records/:recordId", "POST /boards/:boardId/records", "POST /records/:recordId/archive"]);
+    assert.doesNotMatch(ext, /router\.delete\(|\.deleteMany\(|\.deleteRecords?\(|services\.records\.delete\(/, "no deletion through tokens");
+    assert.doesNotMatch(fs.readFileSync(path.join(SRC, "routes/external-fabric.js"), "utf8"), /router\.(post|put|patch|delete)\(/, "routes/external-fabric.js");
   });
 
   test("route deletion paths reach only the classified services", () => {

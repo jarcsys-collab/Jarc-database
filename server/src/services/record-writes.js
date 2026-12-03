@@ -36,8 +36,10 @@ function connectLinkWriter({ services, features, relations }) {
   return () => {
     if (!features?.connectBoards || !relations || relations.status?.()?.ok !== true || !services?.records?.connection) return null;
     // The deletion paths and these writes share the one RecordLinkService createApp attached while Connect is on.
+    // G-1: either way the gate is R4's per-board queue (write-guard boardGate).
     const { RecordLinkService } = require("../relations/record-links");
-    return (linkService ??= services.records.recordLinks || new RecordLinkService({ db: services.records.connection.db, connection: services.records.connection }));
+    const { boardGate } = require("../conversion/write-guard");
+    return (linkService ??= services.records.recordLinks || new RecordLinkService({ db: services.records.connection.db, connection: services.records.connection, gate: boardGate }));
   };
 }
 // The linking options of one write, and its dropped counts: from the writer (inside the transaction) when it ran, otherwise from checkLinks.

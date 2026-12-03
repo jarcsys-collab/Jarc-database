@@ -33,6 +33,10 @@ const { hasValue } = require("../domain/board-schema");
 const { activityEntry } = require("./shared");
 const { connectStates, connectsOf } = require("./relation-guard");
 const { archivedAmong } = require("../relations/record-links");
+// G-1 (R4): the destination side of a move is a create under the conversion write guard — values for a converting column are
+// refused (409 COLUMN_CONVERTING), its default is deferred to the conversion job (O10), and the convertible columns the copies
+// fill are counted on the destination board in the move's transaction (O9). The board turns come from the gate (onDeletion).
+const { prepareNewRecords, notePendingDefaults, countColumnWrites, countedKeys, createdKeys, noteBoardSession } = require("../conversion/write-guard");
 
 const MOVE_MAX = 500;
 const bad = (message, reason, details = {}) => new ApiError(400, "VALIDATION_ERROR", message, { reason, ...details });
@@ -93,7 +97,8 @@ async function moveRecords({ records: recordService, links, related, ctx, source
   }
   // Validated for the destination exactly like a batch create (defaults for its other columns, options, formats, groups).
   const keepGroup = (d) => (groupId !== undefined ? groupId : (target.groups || []).some((g) => g.id === d.groupId) ? d.groupId : undefined);
-  const inputs = validate.recordBatchCreate({ records: plan.map((p, i) => ({ values: p.values, archived: Boolean(ordered[i].archived), pinned: Boolean(ordered[i].pinned), ...(keepGroup(ordered[i]) !== undefined ? { groupId: keepGroup(ordered[i]) } : {}) })) }, target);
+  const guarded = prepareNewRecords(target, plan.map((p) => p.values));
+  const inputs = validate.recordBatchCreate({ records: plan.map((p, i) => ({ values: guarded.valueSets[i], archived: Boolean(ordered[i].archived), pinned: Boolean(ordered[i].pinned), ...(keepGroup(ordered[i]) !== undefined ? { groupId: keepGroup(ordered[i]) } : {}) })) }, target, { skipDefaults: guarded.skipDefaults.size ? guarded.skipDefaults : null });
   await recordService.checkPeople(target, inputs.map((i) => i.values), people);
   await related.checkLinks(ctx, target, inputs.map((i) => ({ values: i.values, current: null })), { allowWrite: true, mode: "create", authorizeOnly: true });
   const now = new Date();
@@ -106,7 +111,9 @@ async function moveRecords({ records: recordService, links, related, ctx, source
   const versions = new Map(items.map((i) => [i.id.toHexString(), i.expectedVersion]));
   let result = null;
   await links.onDeletion(source._id, ids, () => links.write(async (session) => {
-    // The destination board: a conditional write a concurrent delete / archive / workspace move of it conflicts with.
+    // The destination board: a conditional write a concurrent delete / archive / workspace move of it conflicts with. Inside the
+    // gate, so its session is named first (G4 rule 4: a nested second transaction on this board fails at once).
+    noteBoardSession(target._id, session);
     const guard = await repos.boards.collection.updateOne({ _id: target._id, archived: { $ne: true } }, { $inc: { linkGuard: 1 } }, { session });
     if (guard.matchedCount !== 1) throw new ApiError(404, "NOT_FOUND", "The board to move to no longer exists or was archived.");
     const ws = (await repos.boards.workspaceOf(target._id, { session }))?.workspaceId ?? target.workspaceId;
@@ -121,6 +128,10 @@ async function moveRecords({ records: recordService, links, related, ctx, source
     const staged = await links.stageCells(target, fresh.map((c) => ({ recordId: c._id, values: c.values, current: null, carry: true })), { session });
     await repos.records.insertMany(fresh, { session });
     await links.syncRecords(target, fresh, { session });
+    // R4 (O10 / O9), last on the destination board document: defaults deferred to a running conversion, then the write counts of
+    // the convertible columns the copies fill (conditional on no lock and on the definitions validated against → else 409).
+    if (guarded.deferred.length) await notePendingDefaults(links.db, guarded.deferred, fresh.map((c) => c._id), { session });
+    await countColumnWrites(links.db, target._id, countedKeys(target, createdKeys(fresh.map((c) => c.values))), { session, validatedOn: target });
     const sourceWs = (await repos.boards.workspaceOf(source._id, { session }))?.workspaceId ?? source.workspaceId;
     await repos.activities.appendMany([
       ...ordered.map((d) => activityEntry({ workspaceId: sourceWs, boardId: source._id, recordId: d._id, actorUserId: actor.userId, actorName: actor.displayName, action: "record.deleted", entityType: "record", entityId: d._id, summary: "Moved to another board", now })),
@@ -130,6 +141,8 @@ async function moveRecords({ records: recordService, links, related, ctx, source
     for (const [k, n] of Object.entries(staged.dropped)) out[k] = (out[k] || 0) + n;
     result = { docs: fresh, moved: ordered.map((d, i) => ({ from: d._id.toHexString(), to: fresh[i]._id.toHexString() })), dropped: out, movedTogether: { ...together }, pulledByBoard: del.pulledByBoard || new Map() };
   }), { also: [target._id] });
+  recordService.facetCache?.invalidate(source._id); // Quick filter counts of both boards are asked again (R4 / T2 facet cache)
+  recordService.facetCache?.invalidate(target._id);
   recordService.searchIndex?.refresh(source._id, ids);
   recordService.searchIndex?.refresh(target._id, result.docs.map((d) => d._id));
   return result;
