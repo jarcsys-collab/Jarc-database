@@ -506,23 +506,30 @@ function externalApiRoutes({ tokens, repos, environment = "development", rate = 
     const payload = { ...(body.groupId !== undefined ? { groupId: body.groupId } : {}), values: body.values };
     const idempotency = services?.idempotency;
     if (!idempotency?.runCreate) throw new ApiError(503, "SERVICE_UNAVAILABLE", "Writing records through the API isn't available right now. Try again later.");
-    // A retry of a create that already succeeded is answered from its completed reservation BEFORE the values are checked against
-    // the board as it is now: a column or option removed since must not turn the retry into a 400 (which would lead the client to
-    // a new key and a duplicate record). Same body and board → the stored record (200, replayed); different → 409 REUSED.
-    const completed = idempotency.replayCompleted ? await idempotency.replayCompleted({ tokenId: req.apiToken.doc._id, key, boardId: board._id, payload }) : null;
-    if (completed) {
-      if (!completed.record || hex(completed.record.boardId) !== hex(board._id)) throw new ApiError(409, "IDEMPOTENCY_KEY_REUSED", "This Idempotency-Key was already used for a different request. Use a new key for a new record.");
-      res.set("Idempotency-Replayed", "true");
-      return res.status(200).json({ record: await writtenRecord(req, board, completed.record) });
-    }
-    checkValues(board, body.values);
+    // An existing reservation for this key is answered BEFORE the values are checked against the board as it is now: a column or
+    // option removed in between must never turn a retry into a 400 (which would lead the client to a new key and a duplicate
+    // record). Same body and board: done, or pending with its record written → the stored record (200, replayed); pending with no
+    // record and its lease running → 409 IN_PROGRESS + Retry-After; lease expired → runCreate takes it over and the values are
+    // checked inside create (a 400 there is answered, but a taken-over reservation is kept: the earlier attempt may still write
+    // its record under it). Another body or board → 409 REUSED.
+    // The values are checked ONLY inside create, under the reservation, never before it: a check before reserving could see a
+    // column removed while a concurrent first attempt with this key reserved and wrote, and answer 400 instead of IN_PROGRESS /
+    // replay. A brand-new invalid request therefore reserves, fails inside create, and its reservation is released (nothing written).
+    const tokenId = req.apiToken.doc._id;
     const ctx = tokenCtx(req, actor);
     let created;
     try {
-      created = await runWithVia(via, () => idempotency.runCreate({ tokenId: req.apiToken.doc._id, key, boardId: board._id, payload }, async (recordId) => {
-        try { return (await writes.create({ actor, ctx, boardId: board._id, body: { ...payload, values: { ...payload.values } }, id: recordId })).doc; }
-        catch (error) { throw writeError(error, "board"); }
-      }));
+      const existing = idempotency.preflight ? await idempotency.preflight({ tokenId, key, boardId: board._id, payload }) : null;
+      if (existing?.replayed) created = existing;
+      else {
+        created = await runWithVia(via, () => idempotency.runCreate({ tokenId, key, boardId: board._id, payload }, async (recordId) => {
+          // A 400 from here is a client error with nothing written: runCreate releases the reservation only if this request
+          // created it fresh (never after a takeover).
+          checkValues(board, body.values);
+          try { return (await writes.create({ actor, ctx, boardId: board._id, body: { ...payload, values: { ...payload.values } }, id: recordId })).doc; }
+          catch (error) { throw writeError(error, "board"); }
+        }));
+      }
     } catch (error) {
       if (error instanceof ApiError && error.code === "IDEMPOTENCY_IN_PROGRESS") res.set("Retry-After", String(error.retryAfter ?? 2));
       throw error;

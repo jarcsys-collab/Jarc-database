@@ -10,7 +10,7 @@ const { MongoConnection } = require("../src/db/connection");
 const { ensureDatabase, COLLECTIONS, INDEXES, FEATURE_COLLECTIONS } = require("../src/db/bootstrap");
 const { createDataLayer } = require("../src/data-layer");
 const { MemoryFileStore } = require("../src/files/file-store");
-const { ApiIdempotencyService, canonicalJson, payloadHash, checkKey, LEASE_MS, RETENTION_MS } = require("../src/services/api-idempotency-service");
+const { ApiIdempotencyService, canonicalJson, payloadHash, checkKey, LEASE_MS, RETENTION_MS, RETRY_GUIDANCE } = require("../src/services/api-idempotency-service");
 const { ApiError } = require("../src/middleware/errors");
 
 const silent = { log() {}, info() {}, warn() {}, error() {} };
@@ -288,6 +288,168 @@ describe("runCreate: failures", () => {
     const others = settled.filter((s) => (s.status === "fulfilled" && s.value.replayed) || (s.status === "rejected" && s.reason.code === "IDEMPOTENCY_IN_PROGRESS")).length;
     assert.equal(created, 1); assert.equal(others, 19);
     assert.equal(await w.count(), 1);
+  });
+});
+
+describe("preflight: an existing reservation is answered before the values are checked (LOW-2)", () => {
+  const pre = (w, key, p, { boardId = w.board._id, token = w.tokenId } = {}) => w.service.preflight({ tokenId: token, key, boardId, payload: p });
+
+  test("no reservation → null (the caller runs runCreate, which checks the values inside create); a bad key is refused first", async () => {
+    const w = await world();
+    assert.equal(await pre(w, "k-none", payload()), null);
+    await assert.rejects(pre(w, "bad key", payload()), code("VALIDATION_ERROR"));
+    await assert.rejects(w.service.preflight({ tokenId: "x", key: "k", boardId: w.board._id, payload: {} }), TypeError);
+  });
+
+  test("done → replay of the stored record; its record deleted → 409 REUSED (record_deleted)", async () => {
+    const w = await world();
+    const first = await w.run("k-1", payload());
+    const again = await pre(w, "k-1", payload());
+    assert.equal(again.replayed, true); assert.ok(again.record._id.equals(first.record._id));
+    await w.db.collection(COLLECTIONS.records).deleteOne({ _id: first.record._id });
+    await assert.rejects(pre(w, "k-1", payload()), (e) => e.code === "IDEMPOTENCY_KEY_REUSED" && e.details?.reason === "record_deleted");
+    assert.equal(await w.count(), 0);
+  });
+
+  test("pending with its record already written (mark-done failed) → marked done now and replayed, even within the lease", async () => {
+    const w = await world();
+    const left = await w.leave("k-1", payload());
+    await w.dl.services.records.create(w.board._id, payload(), w.actor, undefined, { id: left.recordId });
+    w.clock.t += 1000;
+    const again = await pre(w, "k-1", payload());
+    assert.equal(again.replayed, true); assert.ok(again.record._id.equals(left.recordId));
+    assert.equal((await w.reservation("k-1")).state, "done");
+    assert.equal(await w.count(), 1);
+  });
+
+  test("pending, no record, lease running → 409 IN_PROGRESS with retryAfter and the same-key guidance; nothing changes", async () => {
+    const w = await world();
+    const left = await w.leave("k-1", payload());
+    w.clock.t += LEASE_MS - 1;
+    await assert.rejects(pre(w, "k-1", payload()), (e) => e.status === 409 && e.code === "IDEMPOTENCY_IN_PROGRESS" && e.retryAfter === 2 && e.details.retryAfterSeconds === 2
+      && e.message.includes(RETRY_GUIDANCE) && /same Idempotency-Key after Retry-After seconds; do not use a new key/.test(e.message));
+    const stored = await w.reservation("k-1");
+    assert.equal(stored.state, "pending"); assert.equal(stored.updatedAt.getTime(), left.updatedAt.getTime());
+    assert.equal(await w.count(), 0);
+  });
+
+  test("pending, no record, lease expired → { takeover: true } without touching the reservation; runCreate then takes it over", async () => {
+    const w = await world();
+    const left = await w.leave("k-1", payload());
+    w.clock.t += LEASE_MS;
+    assert.deepEqual(await pre(w, "k-1", payload()), { takeover: true });
+    assert.equal((await w.reservation("k-1")).updatedAt.getTime(), START, "preflight takes nothing over itself");
+    const result = await w.run("k-1", payload());
+    assert.equal(result.replayed, false); assert.ok(result.record._id.equals(left.recordId));
+    assert.equal(await w.count(), 1);
+  });
+
+  test("expired lease taken over, then the values are refused (4xx in create) → 400, but the reservation is KEPT (same recordId)", async () => {
+    const w = await world();
+    const left = await w.leave("k-1", payload());
+    w.clock.t += LEASE_MS;
+    const invalid = new ApiError(400, "VALIDATION_ERROR", "synthetic: an option removed since");
+    await assert.rejects(w.run("k-1", payload(), { create: async () => { throw invalid; } }), (e) => e === invalid);
+    const kept = await w.reservation("k-1");
+    assert.ok(kept && kept._id.equals(left._id) && kept.recordId.equals(left.recordId), "never released after a takeover");
+    assert.equal(kept.state, "pending"); assert.equal(kept.updatedAt.getTime(), START + LEASE_MS, "the takeover's lease");
+    await assert.rejects(w.run("k-1", payload()), code("IDEMPOTENCY_IN_PROGRESS"), "within the new lease");
+    assert.equal(await w.count(), 0);
+  });
+
+  test("another payload or board → 409 REUSED, for done and pending reservations alike", async () => {
+    const w = await world();
+    await w.run("k-done", payload("S-1"));
+    await w.leave("k-pend", payload("S-1"));
+    for (const key of ["k-done", "k-pend"]) {
+      await assert.rejects(pre(w, key, payload("S-2")), (e) => e.code === "IDEMPOTENCY_KEY_REUSED" && e.details === undefined, key);
+      await assert.rejects(pre(w, key, payload("S-1"), { boardId: w.other._id }), code("IDEMPOTENCY_KEY_REUSED"), key);
+    }
+    assert.equal(await w.count(), 1);
+  });
+});
+
+describe("INFO-C: one key, one recordId: a reservation is released only by the request that created it, never after a takeover", () => {
+  const latch = () => { let fire; const p = new Promise((r) => { fire = r; }); return { p, fire }; };
+  const recordIdsOf = async (w, key) => (await w.db.collection(COLLECTIONS.apiIdempotencyKeys).find({ tokenId: w.tokenId, key }).toArray()).map((r) => r.recordId.toHexString());
+
+  test("A stalls > 30 s, B takes over and gets a 4xx, A's late insert lands, C retries → C replays A's record: exactly 1 record, 1 recordId", async () => {
+    const w = await world();
+    const seen = new Set();
+    const aStarted = latch(), aGo = latch();
+    // A: reserves fresh, then stalls inside create without writing.
+    const a = w.run("k-c", payload(), { create: async (id) => { seen.add(id.toHexString()); aStarted.fire(); await aGo.p; return w.dl.services.records.create(w.board._id, payload(), w.actor, undefined, { id }); } });
+    await aStarted.p;
+    const reservedId = (await w.reservation("k-c")).recordId;
+    w.clock.t += LEASE_MS + 1;
+    // B: takes the stale reservation over; its values are refused now (4xx, nothing written).
+    const invalid = new ApiError(400, "VALIDATION_ERROR", "synthetic: an option removed since");
+    await assert.rejects(w.run("k-c", payload(), { create: async (id) => { seen.add(id.toHexString()); throw invalid; } }), (e) => e === invalid);
+    assert.ok((await w.reservation("k-c"))?.recordId.equals(reservedId), "B did NOT release the reservation it took over");
+    // A's late insert lands, under the reserved recordId.
+    aGo.fire();
+    const late = await a;
+    assert.ok(late.record._id.equals(reservedId));
+    // C: a later retry with the same key settles on A's record.
+    w.clock.t += 1000;
+    const c = await w.run("k-c", payload(), { create: async (id) => { seen.add(id.toHexString()); return w.dl.services.records.create(w.board._id, payload(), w.actor, undefined, { id }); } });
+    assert.equal(c.replayed, true); assert.ok(c.record._id.equals(reservedId));
+    assert.equal(await w.count(), 1, "exactly one record");
+    assert.deepEqual([...seen], [reservedId.toHexString()], "every create attempt for the key used the same recordId");
+    assert.deepEqual(await recordIdsOf(w, "k-c"), [reservedId.toHexString()], "one reservation, one recordId");
+    assert.equal((await w.reservation("k-c")).state, "done");
+  });
+
+  test("the same, but A never writes: C gets IN_PROGRESS during B's lease, then takes over and creates under the SAME recordId", async () => {
+    const w = await world();
+    const seen = new Set();
+    const left = await w.leave("k-c2", payload());
+    w.clock.t += LEASE_MS + 1;
+    const invalid = new ApiError(400, "VALIDATION_ERROR", "synthetic");
+    await assert.rejects(w.run("k-c2", payload(), { create: async (id) => { seen.add(id.toHexString()); throw invalid; } }), (e) => e === invalid);
+    const make = async (id) => { seen.add(id.toHexString()); return w.dl.services.records.create(w.board._id, payload(), w.actor, undefined, { id }); };
+    await assert.rejects(w.run("k-c2", payload(), { create: make }), code("IDEMPOTENCY_IN_PROGRESS"));
+    w.clock.t += LEASE_MS;
+    const c = await w.run("k-c2", payload(), { create: make });
+    assert.equal(c.replayed, false); assert.ok(c.record._id.equals(left.recordId));
+    assert.deepEqual([...seen], [left.recordId.toHexString()]);
+    assert.equal(await w.count(), 1);
+  });
+
+  test("a fresh request whose 4xx arrives after another request took its reservation over cannot release it", async () => {
+    const w = await world();
+    const aStarted = latch(), aGo = latch();
+    const refused = new ApiError(400, "VALIDATION_ERROR", "synthetic");
+    const a = w.run("k-c3", payload(), { create: async () => { aStarted.fire(); await aGo.p; throw refused; } });
+    await aStarted.p;
+    const reservedId = (await w.reservation("k-c3")).recordId;
+    w.clock.t += LEASE_MS + 1;
+    const bStarted = latch(), bGo = latch();
+    const b = w.run("k-c3", payload(), { create: async (id) => { bStarted.fire(); await bGo.p; return w.dl.services.records.create(w.board._id, payload(), w.actor, undefined, { id }); } });
+    await bStarted.p;
+    aGo.fire();
+    await assert.rejects(a, (e) => e === refused);
+    assert.ok((await w.reservation("k-c3"))?.recordId.equals(reservedId), "A's conditional release did not match B's takeover");
+    bGo.fire();
+    assert.ok((await b).record._id.equals(reservedId));
+    assert.equal(await w.count(), 1);
+  });
+
+  test("a brand-new invalid request still leaves no reservation (fresh, not taken over): the key is free again", async () => {
+    const w = await world();
+    const invalid = new ApiError(400, "VALIDATION_ERROR", "synthetic");
+    await assert.rejects(w.run("k-c4", payload(), { create: async () => { throw invalid; } }), (e) => e === invalid);
+    assert.equal(await w.reservation("k-c4"), null);
+    assert.equal((await w.run("k-c4", payload())).replayed, false);
+    assert.equal(await w.count(), 1);
+  });
+
+  test("invariant: create() returning a record with another _id is refused (500-class), and the reservation stays pending", async () => {
+    const w = await world();
+    const other = await w.dl.services.records.create(w.board._id, payload("X"), w.actor);
+    await assert.rejects(w.run("k-c5", payload(), { create: async () => other }), /idempotency invariant/);
+    const kept = await w.reservation("k-c5");
+    assert.equal(kept.state, "pending"); assert.ok(!kept.recordId.equals(other._id));
   });
 });
 

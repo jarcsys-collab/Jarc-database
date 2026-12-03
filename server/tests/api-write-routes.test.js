@@ -12,6 +12,7 @@ const { createTokenIssuer } = require("./support/entra-tokens");
 const { COLLECTIONS } = require("../src/db/bootstrap");
 const { ApiError } = require("../src/middleware/errors");
 const { writeMethodOf } = require("../src/routes/external-api");
+const { payloadHash, LEASE_MS, RETENTION_MS } = require("../src/services/api-idempotency-service");
 
 const KEY = crypto.randomBytes(32);
 const COLUMNS = [
@@ -401,6 +402,225 @@ describe("review fixes: audit volume (M1) and idempotent retries after a board c
     const wrongBoard = await create(t, elsewhere.secret, f.two.board.id, { values: { serial: "B1" } }, "move-1");
     assert.deepEqual([wrongBoard.status, code(wrongBoard)], [409, "IDEMPOTENCY_KEY_REUSED"], "the same key on another board");
     assert.equal(await t.app.db.collection(COLLECTIONS.records).countDocuments({ "values.serial": "Order 7" }), 1, "never a duplicate");
+  });
+});
+
+describe("LOW-2: a retry with the same Idempotency-Key never becomes a 400 or a second record", () => {
+  let t;
+  before(async () => { t = await startWith({ apiTokens: { perMinute: 1000, write: { ...WRITE, ratePerMinute: 600, inFlightPerKey: 50 } } }); });
+  after(async () => { await t.app.close(); });
+  const records = () => t.app.db.collection(COLLECTIONS.records);
+  const reservations = () => t.app.db.collection(COLLECTIONS.apiIdempotencyKeys);
+  const GUIDANCE = /retry the same request with the same Idempotency-Key after Retry-After seconds; do not use a new key/i;
+  const inProgress = (res) => res.status === 409 && code(res) === "IDEMPOTENCY_IN_PROGRESS" && res.headers.get("retry-after") === "2" && GUIDANCE.test(res.body.error.message);
+  const dropOption = async (boardId, label) => {
+    const board = await t.app.db.collection(COLLECTIONS.boards).findOne({ _id: new ObjectId(boardId) });
+    await t.app.db.collection(COLLECTIONS.boards).updateOne({ _id: board._id }, { $set: { columns: board.columns.map((c) => (c.key === "status" ? { ...c, options: (c.options || []).filter((o) => (o?.label ?? o) !== label) } : c)) } });
+  };
+  // A reservation as a request that stopped part-way would leave it (the route's payload is { values } here).
+  const leave = async (tokenId, key, boardId, body, { ageMs = 0 } = {}) => {
+    const at = new Date(Date.now() - ageMs);
+    const doc = { _id: new ObjectId(), tokenId: new ObjectId(tokenId), key, boardId: new ObjectId(boardId), operation: "record.create", payloadHash: payloadHash({ values: body.values }), recordId: new ObjectId(), state: "pending", status: null, createdAt: at, updatedAt: at, expiresAt: new Date(at.getTime() + RETENTION_MS) };
+    await reservations().insertOne(doc);
+    return doc;
+  };
+
+  test("concurrent creates with one key and body: exactly one record; each answer is 201, a 200 replay or 409 IN_PROGRESS + Retry-After", async () => {
+    const f = await t.workspace("Concurrent");
+    const { secret } = await t.key(people.admin, f, [f.one]);
+    const body = { values: { serial: "Burst", status: "Done" } };
+    const answers = await Promise.all(Array.from({ length: 12 }, () => create(t, secret, f.one.board.id, body, "burst-1")));
+    const ids = new Set();
+    for (const res of answers) {
+      if (res.status === 201) { assert.equal(res.headers.get("idempotency-replayed"), null); ids.add(res.body.record.id); }
+      else if (res.status === 200) { assert.equal(res.headers.get("idempotency-replayed"), "true"); ids.add(res.body.record.id); }
+      else assert.ok(inProgress(res), `${res.status} ${res.text}`);
+    }
+    assert.equal(answers.filter((r) => r.status === 201).length, 1, "exactly one create");
+    assert.equal(ids.size, 1, "every success is the same record");
+    assert.equal(await records().countDocuments({ "values.serial": "Burst" }), 1);
+    // Held inside create: every concurrent retry is IN_PROGRESS; once it finishes, a retry replays.
+    let open;
+    const gate = { opened: false, waiters: [], wait() { return this.opened ? Promise.resolve() : new Promise((r) => this.waiters.push(r)); } };
+    open = () => { gate.opened = true; gate.waiters.splice(0).forEach((r) => r()); };
+    const real = t.app.dataLayer.services.idempotency.runCreate;
+    gateIdempotency(t.app, gate);
+    try {
+      const first = create(t, secret, f.one.board.id, { values: { serial: "Held" } }, "held-1");
+      await new Promise((r) => setTimeout(r, 100));
+      const busy = await Promise.all(Array.from({ length: 6 }, () => create(t, secret, f.one.board.id, { values: { serial: "Held" } }, "held-1")));
+      assert.ok(busy.every(inProgress), busy.map((r) => `${r.status} ${r.text}`).join("\n"));
+      open();
+      assert.equal((await first).status, 201);
+    } finally { open(); t.app.dataLayer.services.idempotency.runCreate = real; }
+    const after_ = await create(t, secret, f.one.board.id, { values: { serial: "Held" } }, "held-1");
+    assert.deepEqual([after_.status, after_.headers.get("idempotency-replayed")], [200, "true"]);
+    assert.equal(await records().countDocuments({ "values.serial": "Held" }), 1);
+  });
+
+  test("pending with its record written (mark-done failed), then an option removed: the retry is a 200 replay, not a 400", async () => {
+    const f = await t.workspace("Mark-done");
+    const { secret, id } = await t.key(people.admin, f, [f.one]);
+    const repo = t.app.dataLayer.repos.apiIdempotency, real = repo.markDone;
+    const body = { values: { serial: "Order 9", status: "Done" } };
+    repo.markDone = async () => { throw new Error("synthetic mark-done failure"); };
+    let first;
+    try { first = await create(t, secret, f.one.board.id, body, "order-9"); } finally { repo.markDone = real; }
+    assert.equal(first.status, 201, first.text);
+    assert.equal((await reservations().findOne({ tokenId: new ObjectId(id), key: "order-9" })).state, "pending");
+    await dropOption(f.one.board.id, "Done");
+    assert.equal(code(await create(t, secret, f.one.board.id, body)), "VALIDATION_ERROR", "the values are invalid now for a new key");
+    const retry = await create(t, secret, f.one.board.id, body, "order-9");
+    assert.deepEqual([retry.status, retry.headers.get("idempotency-replayed")], [200, "true"], retry.text);
+    assert.equal(retry.body.record.id, first.body.record.id);
+    assert.equal((await reservations().findOne({ tokenId: new ObjectId(id), key: "order-9" })).state, "done", "finished by the retry");
+    assert.equal(await records().countDocuments({ "values.serial": "Order 9" }), 1);
+  });
+
+  test("LOW-A race: A holds the key inside create, an option is removed, retry B with the same key → 409 IN_PROGRESS (never 400), then a 200 replay", async () => {
+    const f = await t.workspace("Race");
+    const { secret } = await t.key(people.admin, f, [f.one]);
+    const body = { values: { serial: "Order 13", status: "Done" } };
+    const service = t.app.dataLayer.services.idempotency, realRun = service.runCreate, realPre = service.preflight;
+    const latch = () => { let fire; const p = new Promise((r) => { fire = r; }); return { p, fire }; };
+    const aPreflighted = latch(), aGo = latch(), aInside = latch(), aFinish = latch(), bPreflighted = latch(), bGo = latch();
+    // The exact window: A read the board (with "Done") and found no reservation; the option is removed; B reads the board
+    // (without "Done") and ALSO finds no reservation; only then does A reserve the key and enter create (held there); then B goes on.
+    let pre = 0, run = 0;
+    service.preflight = async (input) => {
+      const n = ++pre, answer = await realPre.call(service, input);
+      if (n === 1) { aPreflighted.fire(); await aGo.p; }
+      if (n === 2) { bPreflighted.fire(); await bGo.p; }
+      return answer;
+    };
+    service.runCreate = async (input, make) => realRun.call(service, input, async (recordId) => {
+      if (++run === 1) { aInside.fire(); await aFinish.p; }
+      return make(recordId);
+    });
+    try {
+      const a = create(t, secret, f.one.board.id, body, "order-13");
+      await aPreflighted.p;
+      await dropOption(f.one.board.id, "Done");
+      const bPending = create(t, secret, f.one.board.id, body, "order-13");
+      await bPreflighted.p; // B's preflight found no reservation
+      aGo.fire();
+      await aInside.p; // A has reserved the key and is inside create
+      bGo.fire();
+      const b = await bPending;
+      assert.ok(inProgress(b), `B must be IN_PROGRESS, never 400: ${b.status} ${b.text}`);
+      aFinish.fire();
+      const first = await a;
+      assert.equal(first.status, 201, first.text);
+      const again = await create(t, secret, f.one.board.id, body, "order-13");
+      assert.deepEqual([again.status, again.headers.get("idempotency-replayed"), again.body.record.id], [200, "true", first.body.record.id]);
+      assert.equal(await records().countDocuments({ "values.serial": "Order 13" }), 1, "never a second record");
+    } finally { aGo.fire(); bGo.fire(); aFinish.fire(); service.preflight = realPre; service.runCreate = realRun; }
+  });
+
+  test("the documented list-and-compare lookup (columns + includeArchived + updatedSince) works on the real records list; a value filter doesn't exist", async () => {
+    const f = await t.workspace("Lookup");
+    const { secret } = await t.key(people.admin, f, [f.one]);
+    const firstAttemptAt = new Date(Date.now() - 1000);
+    const made = await create(t, secret, f.one.board.id, { values: { serial: "ORDER-1042" } });
+    assert.equal(made.status, 201);
+    assert.equal((await t.call(secret, `/records/${made.body.record.id}/archive`, { method: "POST", body: { expectedVersion: 1 } })).status, 200);
+    const since = new Date(firstAttemptAt.getTime() - 60000).toISOString();
+    const list = await t.call(secret, `/boards/${f.one.board.id}/records?${new URLSearchParams({ columns: "serial", includeArchived: "true", updatedSince: since, limit: "500" })}`);
+    assert.equal(list.status, 200, list.text);
+    assert.ok(list.body.items.some((r) => r.id === made.body.record.id && r.values.serial === "ORDER-1042"), "found, archived included");
+    const filtered = await t.call(secret, `/boards/${f.one.board.id}/records?serial=ORDER-1042`);
+    assert.equal(filtered.status, 400, "no filter by value: the docs say list and compare");
+  });
+
+  test("a brand-new invalid body → 400 with no reservation left behind and nothing written", async () => {
+    const f = await t.workspace("Invalid");
+    const { secret, id } = await t.key(people.admin, f, [f.one]);
+    for (const [k, body] of [["bad-1", { values: { serial: "Bad", status: "Nope" } }], ["bad-2", { values: { nope: 1 } }], ["bad-3", { values: [] }]]) {
+      const res = await create(t, secret, f.one.board.id, body, k);
+      assert.deepEqual([res.status, code(res)], [400, "VALIDATION_ERROR"], `${k} ${res.text}`);
+      assert.equal(await reservations().findOne({ tokenId: new ObjectId(id), key: k }), null, `${k}: released`);
+    }
+    assert.equal(await records().countDocuments({ boardId: new ObjectId(f.one.board.id), "values.serial": "Bad" }), 0);
+    // The same key with a fixed body then creates normally.
+    assert.equal((await create(t, secret, f.one.board.id, { values: { serial: "Good", status: "New" } }, "bad-1")).status, 201);
+  });
+
+  test("pending, no record, lease running (with an option removed meanwhile): 409 IN_PROGRESS + Retry-After + same-key guidance", async () => {
+    const f = await t.workspace("Lease");
+    const { secret, id } = await t.key(people.admin, f, [f.one]);
+    const body = { values: { serial: "Order 10", status: "Done" } };
+    const left = await leave(id, "order-10", f.one.board.id, body, { ageMs: 1000 });
+    await dropOption(f.one.board.id, "Done");
+    const res = await create(t, secret, f.one.board.id, body, "order-10");
+    assert.ok(inProgress(res), `${res.status} ${res.text}`);
+    assert.equal(res.body.error.details.retryAfterSeconds, 2);
+    const stored = await reservations().findOne({ _id: left._id });
+    assert.equal(stored.state, "pending"); assert.equal(stored.updatedAt.getTime(), left.updatedAt.getTime(), "the lease is not taken");
+    assert.equal(await records().countDocuments({ "values.serial": "Order 10" }), 0);
+  });
+
+  test("pending, no record, lease expired: the retry takes it over and creates the reserved record; invalid values now → 400, reservation kept", async () => {
+    const f = await t.workspace("Takeover");
+    const { secret, id } = await t.key(people.admin, f, [f.one]);
+    const body = { values: { serial: "Order 11", status: "New" } };
+    const left = await leave(id, "order-11", f.one.board.id, body, { ageMs: LEASE_MS + 1000 });
+    const res = await create(t, secret, f.one.board.id, body, "order-11");
+    assert.equal(res.status, 201, res.text);
+    assert.equal(res.body.record.id, left.recordId.toHexString(), "the reserved _id");
+    assert.equal((await reservations().findOne({ _id: left._id })).state, "done");
+    // The same, but the option it uses was removed while it was stale: taken over and refused by the values check, but the
+    // reservation is KEPT under its recordId (the stalled first attempt might still write it), and the retry is IN_PROGRESS.
+    const bad = { values: { serial: "Order 12", status: "Done" } };
+    const stale = await leave(id, "order-12", f.one.board.id, bad, { ageMs: LEASE_MS + 1000 });
+    await dropOption(f.one.board.id, "Done");
+    const refused = await create(t, secret, f.one.board.id, bad, "order-12");
+    assert.deepEqual([refused.status, code(refused)], [400, "VALIDATION_ERROR"], refused.text);
+    const kept = await reservations().findOne({ _id: stale._id });
+    assert.ok(kept && kept.state === "pending" && kept.recordId.equals(stale.recordId), "never released after a takeover");
+    assert.ok(inProgress(await create(t, secret, f.one.board.id, bad, "order-12")), "the same key answers for the earlier attempt");
+    assert.equal(await records().countDocuments({ _id: stale.recordId }), 0);
+    assert.equal(await records().countDocuments({ "values.serial": { $in: ["Order 11", "Order 12"] } }), 1);
+  });
+
+  test("a revoked or expired key, or an owner who lost MEMBER, is refused before any replay (preflight is never reached)", async () => {
+    const f = await t.workspace("Refused replay");
+    const service = t.app.dataLayer.services.idempotency, real = service.preflight;
+    let reached = 0;
+    service.preflight = async (...args) => { reached += 1; return real.apply(service, args); };
+    try {
+      const body = { values: { serial: "R" } };
+      const m = await t.key(people.member, f, [f.one]);
+      assert.equal((await create(t, m.secret, f.one.board.id, body, "r-1")).status, 201);
+      await leave(m.id, "r-2", f.one.board.id, body, { ageMs: 1000 });
+      reached = 0;
+      await t.setRole(f, people.member, "VIEWER");
+      try {
+        for (const k of ["r-1", "r-2"]) assert.deepEqual(await create(t, m.secret, f.one.board.id, body, k).then((r) => [r.status, code(r)]), [403, "WRITE_NOT_PERMITTED"], k);
+      } finally { await t.setRole(f, people.member, "MEMBER"); }
+      const revoked = await t.key(people.admin, f, [f.one]);
+      assert.equal((await create(t, revoked.secret, f.one.board.id, body, "r-3")).status, 201);
+      const expired = await t.key(people.admin, f, [f.one]);
+      assert.equal((await create(t, expired.secret, f.one.board.id, body, "r-4")).status, 201);
+      reached = 0;
+      assert.equal((await t.as(people.admin, "POST", `/api/v1/me/api-tokens/${revoked.id}/revoke`)).status, 200);
+      assert.deepEqual(await create(t, revoked.secret, f.one.board.id, body, "r-3").then((r) => [r.status, code(r)]), [401, "TOKEN_REVOKED"]);
+      await t.app.db.collection(COLLECTIONS.apiTokens).updateOne({ _id: new ObjectId(expired.id) }, { $set: { expiresAt: new Date(Date.now() - 1000) } });
+      assert.deepEqual(await create(t, expired.secret, f.one.board.id, body, "r-4").then((r) => [r.status, code(r)]), [401, "TOKEN_EXPIRED"]);
+      assert.equal(reached, 0, "no replay lookup for a refused request");
+    } finally { service.preflight = real; }
+  });
+
+  test("another body or board with the key → 409 REUSED, whether the first attempt is done or still pending", async () => {
+    const f = await t.workspace("Reused");
+    const { secret, id } = await t.key(people.admin, f, [f.one, f.two]);
+    const body = { values: { serial: "Q1" } };
+    assert.equal((await create(t, secret, f.one.board.id, body, "q-done")).status, 201);
+    await leave(id, "q-pend", f.one.board.id, body, { ageMs: 1000 });
+    for (const k of ["q-done", "q-pend"]) {
+      assert.deepEqual(await create(t, secret, f.one.board.id, { values: { serial: "Q2" } }, k).then((r) => [r.status, code(r)]), [409, "IDEMPOTENCY_KEY_REUSED"], k);
+      assert.deepEqual(await create(t, secret, f.two.board.id, body, k).then((r) => [r.status, code(r)]), [409, "IDEMPOTENCY_KEY_REUSED"], k);
+    }
+    assert.equal(await records().countDocuments({ "values.serial": { $in: ["Q1", "Q2"] } }), 1);
   });
 });
 
