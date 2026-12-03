@@ -58,6 +58,20 @@ function usableWorkspaceAdmin(user, accountMode = "staged") {
   return capWorkspaceRole(account, "WORKSPACE_ADMIN") === "WORKSPACE_ADMIN";
 }
 
+// External API (doc 03 §9): the per-account "May create API keys" permission (users.account.apiKeys, granted and removed only by an
+// active Super Admin in Account Management, services/account-service.js setApiKeys). Pure; from the stored users document only.
+// True only when Account Management is tracking (staged or enforced), the account is approved and active, users.status is
+// "active", and the grant is exactly true. Off, legacy (no account), pending, blocked, disabled, or anything else: false. It
+// decides only who may CREATE (and rotate) their own keys; it never makes anyone an API administrator (JARC_API_ADMIN_OIDS), and
+// losing it never revokes existing keys (their own revocation stays separate).
+function mayCreateApiKeys(user, mode) {
+  if (mode !== "staged" && mode !== "enforced") return false;
+  if (!user || user.status !== "active") return false;
+  const a = user.account;
+  if (!a || typeof a !== "object") return false;
+  return a.status === "active" && a.apiKeys === true;
+}
+
 // P4-0: the JARC.Admin app role as SEEN AT THE PERSON'S LAST SIGN-IN (users.adminRoleSeenAt / adminRoleClearedAt, routes/auth.js).
 // True when the most recent sign-in that recorded anything carried the role. A historical observation, never a statement about
 // Microsoft Entra ID now: it never grants anything and it NEVER expires (only a later sign-in without the role clears it). It
@@ -155,4 +169,4 @@ function reconciliationReport(users, memberships) {
 // The confirmation phrase high-impact account changes must carry (typed by the Super Admin in the UI).
 const CONFIRM = Object.freeze({ block: "BLOCK", superAdmin: "GRANT SUPER ADMIN", bootstrap: "I AM THE SUPER ADMIN" });
 
-module.exports = { ACCOUNT_MODES, ACCOUNT_ROLES, ACCOUNT_STATUSES, WORKSPACE_CAP, WORKSPACE_RANK, RECOGNISED_ADMIN, accountOf, isActiveSuperAdmin, capWorkspaceRole, usableWorkspaceAdmin, adminRoleHeld, adminRoleObserved, jarcAdminStatus, jarcAdminMessage, jarcAdminRefusal, JARC_ADMIN_MESSAGES, superAdminEligibility, reconciliationReport, CONFIRM };
+module.exports = { ACCOUNT_MODES, ACCOUNT_ROLES, ACCOUNT_STATUSES, WORKSPACE_CAP, WORKSPACE_RANK, RECOGNISED_ADMIN, accountOf, isActiveSuperAdmin, capWorkspaceRole, usableWorkspaceAdmin, mayCreateApiKeys, adminRoleHeld, adminRoleObserved, jarcAdminStatus, jarcAdminMessage, jarcAdminRefusal, JARC_ADMIN_MESSAGES, superAdminEligibility, reconciliationReport, CONFIRM };

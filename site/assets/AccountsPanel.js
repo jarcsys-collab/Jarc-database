@@ -88,14 +88,15 @@ class AccountsPanel {
     return AccountsPanel.WORKSPACE_ROLES.filter(([r]) => AccountsPanel.RANK[r] <= cap).map(([r, l]) => `<option value="${r}" ${r === current ? "selected" : ""}>${l}</option>`).join("");
   }
   describe(h) {
-    const ch = (h.changes || []).map((c) => `${this.esc(c.field === "workspaceRole" ? "workspace role" : c.field)}: ${this.esc(c.from ?? "—")} → ${this.esc(c.to ?? "—")}`).join(", ");
-    const what = { "account.created": "First signed in (pending approval)", "account.approved": "Approved", "account.role_changed": "Role changed", "account.blocked": "Blocked", "account.reactivated": "Reactivated", "account.workspace_assigned": "Workspace access added", "account.workspace_role_changed": "Workspace role changed", "account.workspace_removed": "Workspace access removed", "account.super_admin_bootstrapped": "Became the first Super Admin" }[h.action] || h.action;
+    const val = (v) => (v === true ? "Yes" : v === false ? "No" : v ?? "—");
+    const ch = (h.changes || []).map((c) => `${this.esc({ workspaceRole: "workspace role", apiKeys: "May create API keys" }[c.field] || c.field)}: ${this.esc(val(c.from))} → ${this.esc(val(c.to))}`).join(", ");
+    const what = { "account.api_keys_changed": "API key permission changed", "account.created": "First signed in (pending approval)", "account.approved": "Approved", "account.role_changed": "Role changed", "account.blocked": "Blocked", "account.reactivated": "Reactivated", "account.workspace_assigned": "Workspace access added", "account.workspace_role_changed": "Workspace role changed", "account.workspace_removed": "Workspace access removed", "account.super_admin_bootstrapped": "Became the first Super Admin" }[h.action] || h.action;
     return `<li><time datetime="${this.esc(h.at)}">${this.date(h.at)}</time><div><strong>${this.esc(what)}</strong>${h.workspaceName ? ` · ${this.esc(h.workspaceName)}` : ""}<small>${ch}${h.actorName ? `${ch ? " · " : ""}by ${this.esc(h.actorName)}` : ""}</small></div></li>`;
   }
   showDetail() {
     const { account: a, history } = this.detail, self = a.id === this.c.auth?.userId;
     let actions = "";
-    if (self) actions = `<p class="account-note">You can't change your own account. Another Super Admin has to do it.</p>`;
+    if (self) actions = `<p class="account-note">You can't change your own role or status. Another Super Admin has to do it.</p>`;
     else if (a.disabled) actions = `<p class="account-note">This user is disabled on the server.</p>`;
     else if (a.status === "pending" || a.status === "legacy") actions = `<form class="account-action" data-action="acct-approve-form"><label>Role<select name="role" required><option value="" selected disabled>Choose a role…</option>${this.roleOptions(null)}</select></label><button class="button primary">Approve account</button></form>${a.status === "legacy" ? `<p class="account-note">This person signed in before Account Management. Approving keeps their current workspace access, limited by the role you choose.</p>` : ""}<button type="button" class="button danger-button" data-action="acct-block">Block</button>`;
     else if (a.status === "active") actions = `<form class="account-action" data-action="acct-role-form"><label>Role<select name="role">${this.roleOptions(a.role)}</select></label><button class="button secondary">Change role</button></form><button type="button" class="button danger-button" data-action="acct-block">Block account</button>`;
@@ -106,13 +107,26 @@ class AccountsPanel {
     const workspaces = a.role === "SUPER_ADMIN" ? `<p class="account-note">A Super Admin can open every workspace.</p>` : "";
     const list = a.workspaces.length ? `<ul class="account-workspaces">${a.workspaces.map((w) => `<li><span><strong>${this.esc(w.name || "Workspace")}</strong>${w.effectiveRole !== w.role ? `<small>Limited to ${this.esc(this.wsRoleLabel(w.effectiveRole))} by the account role</small>` : ""}</span>${canAssign ? `<select data-action="acct-ws-role" data-ws="${this.esc(w.workspaceId)}" aria-label="Role in ${this.esc(w.name || "workspace")}">${this.wsRoleOptions(a, w.role)}${AccountsPanel.RANK[w.role] > (a.status === "legacy" ? 3 : AccountsPanel.CAP[a.role] || 0) ? `<option value="${this.esc(w.role)}" selected disabled>${this.esc(this.wsRoleLabel(w.role))}</option>` : ""}</select><button type="button" class="button secondary" data-action="acct-ws-remove" data-ws="${this.esc(w.workspaceId)}" data-name="${this.esc(w.name || "this workspace")}">Remove</button>` : `<em>${this.esc(this.wsRoleLabel(w.role))}</em>`}</li>`).join("")}</ul>` : `<p class="account-note">No workspace access yet.</p>`;
     const add = canAssign && spaces.length ? `<form class="account-action" data-action="acct-ws-add-form"><label>Workspace<select name="workspaceId" required>${spaces.map((w) => `<option value="${this.esc(w.id)}">${this.esc(w.name)}</option>`).join("")}</select></label><label>Access<select name="role">${this.wsRoleOptions(a, "VIEWER")}</select></label><button class="button secondary">Give access</button></form>` : !canAssign && a.status === "pending" ? `<p class="account-note">Approve the account before giving it workspace access.</p>` : "";
+    const apiKeys = this.apiKeysHtml(a);
     const facts = [["Role", this.roleLabel(a.role)], ["First login", this.date(a.firstLoginAt)], ["Last login", this.date(a.lastLoginAt)], ["Approved", a.approvedAt ? `${this.date(a.approvedAt)}${a.approvedBy?.name ? ` by ${this.esc(a.approvedBy.name)}` : ""}` : "Not yet"]];
     this.view.overlay(`<div class="modal account-modal" role="dialog" aria-labelledby="account-title"><div class="modal-head"><div><div class="eyebrow">Account Management</div><h2 id="account-title">${this.esc(a.displayName)}</h2><p>${this.esc(a.email || "No email")} ${this.badge(a)}</p></div>${this.view.closeButton()}</div>
       <dl class="account-facts">${facts.map(([k, v]) => `<div><dt>${k}</dt><dd>${v}</dd></div>`).join("")}</dl>
       <section aria-label="Account"><h3>Access</h3><div class="account-actions">${actions}</div></section>
+      ${apiKeys}
       <section aria-label="Workspaces"><h3>Workspaces</h3>${workspaces}${list}${add}</section>
       <section aria-label="History"><h3>Role change history</h3>${history.length ? `<ol class="account-history">${history.map((h) => this.describe(h)).join("")}</ol>` : `<p class="account-note">No changes yet.</p>`}</section>
       <div class="modal-actions"><button type="button" class="button secondary" data-action="acct-back">Back to all accounts</button></div></div>`, "account-overlay");
+  }
+
+  // External API (doc 03 §9): "May create API keys" (POST /accounts/:id/api-keys). Shown for active accounts (also the Super
+  // Admin's own: the server allows that one self-change), and for any account that still holds the permission, so it can be
+  // removed. A switch button (Space / Enter), no hover text; the server re-checks everything.
+  static API_KEYS_HELP = "Lets this person create and manage their own JARC API keys (read-only or read/write records, never more than their own access). It doesn't make them an API administrator.";
+  apiKeysHtml(a) {
+    const on = a.apiKeys === true, canGrant = a.status === "active" && !a.disabled;
+    if (!canGrant && !on) return "";
+    const note = !canGrant ? `<p class="account-note">This account isn't active, so the permission has no effect now. You can still remove it.</p>` : "";
+    return `<section aria-label="API keys"><h3>API keys</h3><div class="account-apikeys"><button type="button" class="account-switch" role="switch" aria-checked="${on}" aria-describedby="account-apikeys-help" data-action="acct-apikeys"><span class="account-switch-track" aria-hidden="true"><span class="account-switch-thumb"></span></span><span class="account-switch-label">May create API keys</span></button><p id="account-apikeys-help" class="account-note">${this.esc(AccountsPanel.API_KEYS_HELP)}</p>${note}</div></section>`;
   }
 
   // ---- Confirmations (typed phrase for blocking and Super Admin)
@@ -167,6 +181,13 @@ class AccountsPanel {
     }
     if (action === "acct-block" && a) {
       this.confirm({ title: `Block ${a.displayName}?`, text: "They are signed out everywhere at once and can't sign in to JARC until a Super Admin reactivates them.", label: "Block account", phrase: AccountsPanel.CONFIRM.block, run: (phrase) => this.change({ url: `/${a.id}/block` }, { expectedVersion: a.version, confirm: phrase }, "Account blocked") });
+      return;
+    }
+    if (action === "acct-apikeys" && a) {
+      const allow = a.apiKeys !== true, self = a.id === this.c.auth?.userId, who = self ? "you" : a.displayName;
+      this.confirm(allow
+        ? { title: `Allow ${who} to create API keys?`, text: `${AccountsPanel.API_KEYS_HELP} This is recorded in the account history.`, label: "Allow", run: () => this.change({ url: `/${a.id}/api-keys` }, { apiKeys: true, expectedVersion: a.version }, "API keys allowed") }
+        : { title: `Stop ${who} creating API keys?`, text: `${self ? "You" : "They"} can no longer create or rotate API keys. Existing keys keep working until ${self ? "you" : "they"} or an API administrator revoke them in Developer → API Keys.`, label: "Remove permission", run: () => this.change({ url: `/${a.id}/api-keys` }, { apiKeys: false, expectedVersion: a.version }, "API key permission removed") });
       return;
     }
     if (action === "acct-ws-remove" && a) {
