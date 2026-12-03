@@ -330,7 +330,10 @@ own when the person is already signed in. Both return to `/auth/blank.html`, an 
 same one-time check; then the frame reloads, signed in. Sign-out inside the frame ends the JARC session only (OneJarc
 owns the Microsoft sign-out). JARC's session cookie is `SameSite=Strict`, so it reaches the frame only when OneJarc and
 JARC share a registrable domain (`onejarc.jarcgroup.ph` and `database.jarcgroup.ph` do; two `*.up.railway.app` addresses
-don't), and the browser must allow pop-ups for this site the first time.
+don't), and the browser must allow pop-ups for this site the first time. On two different sites (e.g. both on `*.up.railway.app`) set also `FRAME_COOKIES=partitioned`: JARC's
+session and sign-in cookies then become `SameSite=None; Partitioned`, kept in a separate cookie jar per top-level site (inside
+OneJarc only for JARC-in-OneJarc, on its own only for JARC). The CSRF token and the Origin check are unchanged; clearing a
+cookie clears both kinds. It needs a browser with partitioned cookies (Chrome and Edge; check Safari) and `FRAME_ANCESTORS`.
 
 ## Temporary parts
 

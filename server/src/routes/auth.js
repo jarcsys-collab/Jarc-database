@@ -19,7 +19,7 @@ const express = require("express");
 const { allowOnly, requireBody } = require("../validation/common");
 const { userToApi } = require("../api/serialize");
 const { InvalidTokenError, AuthUnavailableError } = require("../auth/entra-token");
-const { readCookie, cookieHeader, clearCookie, csrfTokenFor, originAllowed, randomSecret, adminFreshUntil, adminReauthMs, SESSION_COOKIE, SIGN_IN_COOKIE } = require("../auth/session");
+const { readCookie, cookieHeader, clearCookie, cookieOptionsOf, csrfTokenFor, originAllowed, randomSecret, adminFreshUntil, adminReauthMs, SESSION_COOKIE, SIGN_IN_COOKIE } = require("../auth/session");
 const { sendError } = require("../middleware/errors");
 const { accountOf, isActiveSuperAdmin } = require("../auth/accounts");
 const { adminFlags, readinessVerified, READINESS_ACTION } = require("../auth/admin-policy");
@@ -60,13 +60,14 @@ function signInRoutes({ entra, verify, repos, access, accounts = null, logger = 
   const router = express.Router();
   const sessionLifetimeMs = entra.sessionMaxHours * 60 * 60 * 1000;
   const idleMs = entra.sessionIdleMinutes * 60 * 1000;
+  const cookies = cookieOptionsOf(entra); // SameSite=Strict, or partitioned for OneJarc's frame
 
   router.post("/auth/sign-in/start", async (req, res) => {
     allowOnly(req.query, [], "the query");
     if (!originAllowed(req, entra.appOrigin)) return sendError(res, 403, "CSRF_INVALID", "This request didn't come from JARC.");
     const attemptSecret = randomSecret(), nonce = randomSecret();
     await repos.sessions.createAttempt({ attemptSecret, nonce, now: new Date(), ttlMs: SIGN_IN_ATTEMPT_MS });
-    res.append("Set-Cookie", cookieHeader(SIGN_IN_COOKIE, attemptSecret, SIGN_IN_ATTEMPT_MS / 1000));
+    res.append("Set-Cookie", cookieHeader(SIGN_IN_COOKIE, attemptSecret, SIGN_IN_ATTEMPT_MS / 1000, cookies));
     res.set("Cache-Control", "no-store").json({ nonce });
   });
 
@@ -76,7 +77,7 @@ function signInRoutes({ entra, verify, repos, access, accounts = null, logger = 
     const body = requireBody(req.body);
     allowOnly(body, ["idToken"], "the sign-in"); // e.g. a browser-supplied email or name is refused, not ignored
     const attemptSecret = readCookie(req, SIGN_IN_COOKIE);
-    res.append("Set-Cookie", clearCookie(SIGN_IN_COOKIE));
+    res.append("Set-Cookie", clearCookie(SIGN_IN_COOKIE, cookies));
     const nonce = attemptSecret ? await repos.sessions.consumeAttempt(attemptSecret, new Date()) : null;
     if (!nonce) return sendError(res, 401, "UNAUTHENTICATED", "This sign-in has expired or was already used. Start again.");
     let identity;
@@ -104,7 +105,7 @@ function signInRoutes({ entra, verify, repos, access, accounts = null, logger = 
     // the sign-in goes on (the P3 guard then relies on the earlier record and live sessions).
     try { await repos.users.recordAdminRole?.(user, identity.isSystemAdmin === true, now); }
     catch (error) { logger?.error?.(`[auth] couldn't record the JARC.Admin role seen at sign-in: ${error?.name || "Error"}`); }
-    res.append("Set-Cookie", cookieHeader(SESSION_COOKIE, sessionSecret, sessionLifetimeMs / 1000));
+    res.append("Set-Cookie", cookieHeader(SESSION_COOKIE, sessionSecret, sessionLifetimeMs / 1000, cookies));
     // The same rules the session check applies to every later request (auth/session.js).
     // JARC_ADMIN_POLICY observe: two counters, after the decision, never fatal and never changing it.
     try { adminObserver?.observe({ claim: identity.isSystemAdmin === true, tenantId: identity.tenantId, objectId: identity.objectId }); } catch { /* counters only */ }
@@ -124,7 +125,7 @@ function signInRoutes({ entra, verify, repos, access, accounts = null, logger = 
 // Mounted after session authentication.
 // onSignedOut (optional): (userId) → re-check that person's live streams on THIS instance at once (app.js: the events router's
 // recheckUser). It needs no counter, so this instance's streams of the session end even when the epoch increment fails.
-function sessionRoutes({ repos, access, accounts = null, logger = console, onSignedOut = null }) {
+function sessionRoutes({ repos, access, accounts = null, logger = console, onSignedOut = null, entra = null }) {
   const router = express.Router();
   router.get("/auth/session", async (req, res) => {
     allowOnly(req.query, [], "the query");
@@ -136,7 +137,7 @@ function sessionRoutes({ repos, access, accounts = null, logger = console, onSig
     await repos.sessions.remove(req.actor.sessionId);
     await sessionEnded(repos, logger); // live-auth-fix: live streams of this session (any tab, any instance) end now
     try { await onSignedOut?.(req.actor.userId); } catch (error) { logger?.error?.(`[auth] live streams not re-checked at sign-out: ${error?.name || "Error"}`); }
-    res.append("Set-Cookie", clearCookie(SESSION_COOKIE));
+    res.append("Set-Cookie", clearCookie(SESSION_COOKIE, cookieOptionsOf(entra)));
     res.set("Cache-Control", "no-store").json({ signedOut: true });
   });
   return router;
