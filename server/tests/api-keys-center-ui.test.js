@@ -207,9 +207,9 @@ describe("Create API key: accessibility, large workspaces and limits (real app)"
       return { legend: fs_?.querySelector("legend")?.textContent, read: box("read").checked, write: box("read_write").checked, writeDisabled: box("read_write").disabled, reason: f.querySelector("#apikey-write-reason")?.textContent || "", titles: fs_.querySelectorAll("[title]").length + (fs_.hasAttribute("title") ? 1 : 0), type: box("read").type }; })()`);
     // 1. Write switched off: the choice is visible, disabled, with the server's reason written out; Read only stays chosen.
     await openDeveloper();
-    await steer({ options: { writeAvailable: false, writeReason: "Write access is paused while the employee directory can't be checked." } });
+    await steer({ options: { canCreateKeys: true, isKeyAdmin: true, writeAvailable: false, writeReason: "Write access is paused while the Microsoft account check is being set up." } });
     await wz.open();
-    assert.ok(await wait(`/employee directory/.test(document.querySelector("#apikey-write-reason")?.textContent || "")`, 5000), "the server's reason is shown");
+    assert.ok(await wait(`/Microsoft account check/.test(document.querySelector("#apikey-write-reason")?.textContent || "")`, 5000), "the server's reason is shown");
     let a = await access();
     assert.deepEqual([a.legend, a.type, a.read, a.write, a.writeDisabled, a.titles], ["Access", "radio", true, false, true, 0], "a radio group, Read only preselected, write disabled, no hover text");
     assert.match(a.reason, /^Not available: Write access is paused/);
@@ -217,12 +217,13 @@ describe("Create API key: accessibility, large workspaces and limits (real app)"
     await wz.cancel(); await steer(null);
     // 2. Write available: chosen with the arrow key (a native radio group), the focus is visible, and the limits are explained.
     await openDeveloper();
-    await steer({ options: { writeAvailable: true, write: { ratePerMinute: 30, maxBodyBytes: 32768, ownerSignInMaxDays: 14 } } });
+    await steer({ options: { canCreateKeys: true, isKeyAdmin: true, writeAvailable: true, writeReason: null, write: { ratePerMinute: 30, maxBodyBytes: 32768 } } });
     await wz.open();
     assert.ok(await wait(`document.querySelector('form.apikey-wizard input[name="access"][value="read_write"]')?.disabled === false`, 5000), "enabled once the answer arrives");
     a = await access();
     assert.deepEqual([a.read, a.write], [true, false], "still Read only until chosen");
-    assert.match(a.reason, /30 writes a minute[\s\S]*14 days/);
+    assert.match(a.reason, /30 writes a minute[\s\S]*Microsoft account is still enabled/);
+    assert.doesNotMatch(a.reason, /sign in|days/, "no periodic sign-in rule");
     await b.evaluate(`document.querySelector('form.apikey-wizard input[name="access"][value="read"]').focus()`);
     await b.key("ArrowDown");
     a = await access();
@@ -292,6 +293,57 @@ describe("Create API key: accessibility, large workspaces and limits (real app)"
     await shot("access-05-connection-details-write");
     await b.evaluate(`(() => { const A = ResourceApiAdapter.prototype; if (A.__real) A.request = A.__real; })()`);
     await click('[data-action="apitok-conn-close"]');
+  });
+
+  // Self-service keys. This test server predates them, so its answers are stood in for in the page: /options with canCreateKeys
+  // and isKeyAdmin, a synthetic colleague's key in the list (as an administrator would receive it), and write audit events.
+  test("self-service: My keys for everyone, creation only when permitted, All keys only for key administrators, write events labelled", async () => {
+    const steer = (options) => b.evaluate(`(() => { const A = ResourceApiAdapter.prototype; A.__real = A.__real || A.request; const o = ${q(options)};
+      A.request = function (m, p, ...rest) { const path = String(p), real = () => A.__real.call(this, m, p, ...rest);
+        if (m === "GET" && path.endsWith("/me/api-tokens/options")) return real().then((r) => ({ ...r, ...o }));
+        if (m === "GET" && /\\/me\\/api-tokens$/.test(path)) return real().then((r) => ({ ...r, items: [...r.items, { ...r.items[0], id: "0000000000000000000c0ffe", name: "Synthetic colleague key", prefix: "jarc_0000", mine: false, canRotate: false, status: "active", owner: { id: "0000000000000000000000aa", name: "Synthetic Colleague" } }] }));
+        if (m === "GET" && path.endsWith("/me/api-tokens/activity")) return real().then((r) => ({ ...r, items: [{ action: "api_token.write.record_created", at: new Date().toISOString(), token: { id: r.items[0]?.token?.id || "x", name: "Synthetic write key", prefix: "jarc_1111" } }, { action: "api_token.write.refused", reason: "OWNER_STATUS_UNAVAILABLE", at: new Date().toISOString(), token: { id: "y", name: "Synthetic write key", prefix: "jarc_1111" } }, ...r.items] }));
+        return real(); }; })()`);
+    const reopen = async () => {
+      await b.key("Escape"); assert.ok(await wait("!document.querySelector('.developer-window')", 3000));
+      await click('[data-action="profile-menu"]'); await wait("!!document.querySelector('.profile-popover [data-action=\"developer\"]')", 3000); await click('.profile-popover [data-action="developer"]');
+      assert.ok(await wait("!!document.querySelector('.developer-window #apitok-root')", 5000));
+      await click('.developer-window .settings-nav [data-action="apitok-tab"][data-tab="tokens"]');
+      assert.ok(await wait("!!document.querySelector('#apikey-list') || !!document.querySelector('#apitok-root .apitok-intro')", 8000));
+    };
+    const cards = () => b.evaluate(`[...document.querySelectorAll("#apikey-list .apikey-card")].map((c) => ({ name: c.querySelector("h3").textContent, rotate: !!c.querySelector('[data-action="apitok-rotate"]'), revoke: !!c.querySelector('[data-action="apitok-revoke"]') }))`);
+    // 1. An employee who may not create keys: their own keys (view, revoke, activity), no Create, the reason, no All keys.
+    await openDeveloper();
+    await steer({ canCreateKeys: false, isKeyAdmin: false });
+    await reopen();
+    assert.equal(await has('#apitok-root [data-action="apitok-new"]'), false, "no Create API key");
+    assert.match(await text("#apitok-root"), /Your account isn't permitted to create API keys\. Ask the JARC Super Admin to allow it in Account Management\./);
+    assert.equal(await has('#apitok-root [data-action="apitok-keys-view"]'), false, "no All keys");
+    let shown = await cards();
+    assert.ok(shown.length > 0 && !shown.some((c) => c.name === "Synthetic colleague key"), "only their own keys");
+    assert.ok(shown.every((c) => c.revoke && !c.rotate), "they can revoke their own keys, but not rotate without permission");
+    await shot("self-01-my-keys-not-permitted");
+    await click('.developer-window [data-action="apitok-tab"][data-tab="activity"]');
+    assert.ok(await wait("!!document.querySelector('#apikey-events')", 5000));
+    assert.match(await text("#apitok-root"), /Your keys' use/);
+    const events = await text("#apikey-events");
+    assert.match(events, /Record created/); assert.match(events, /Write refused/);
+    assert.doesNotMatch(events, /api_token\.write/, "labels, not raw action names");
+    await shot("self-02-activity-write-events");
+    // 2. A key administrator: My keys by default, All keys on request (a colleague's key: revoke, never rotate).
+    await steer({ canCreateKeys: true, isKeyAdmin: true });
+    await reopen();
+    assert.equal(await has('#apitok-root [data-action="apitok-new"]'), true, "Create API key");
+    assert.equal(await b.evaluate(`document.querySelector('[data-action="apitok-keys-view"][data-view="mine"]').getAttribute("aria-pressed")`), "true");
+    assert.ok(!(await cards()).some((c) => c.name === "Synthetic colleague key"), "My keys first");
+    await click('[data-action="apitok-keys-view"][data-view="all"]');
+    assert.equal(await b.evaluate(`document.activeElement?.dataset.view`), "all", "focus stays on the switch");
+    shown = await cards();
+    const colleague = shown.find((c) => c.name === "Synthetic colleague key");
+    assert.ok(colleague && colleague.revoke && !colleague.rotate, "an administrator revokes, the owner rotates");
+    assert.ok(shown.some((c) => c.rotate), "their own keys can be rotated");
+    await shot("self-03-all-keys-admin");
+    await b.evaluate(`(() => { const A = ResourceApiAdapter.prototype; if (A.__real) A.request = A.__real; })()`);
   });
 
   test("creating, the secret screen and connection details: timings and screenshots (desktop and phone)", async () => {

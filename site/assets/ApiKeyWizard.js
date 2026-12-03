@@ -84,8 +84,8 @@
     writeState() {
       const info = this.write, limits = info?.limits || {};
       if (info?.available) {
-        const rate = Number(limits.ratePerMinute) || 30, days = Number(limits.ownerSignInMaxDays) || 14;
-        return { enabled: true, reason: `Write keys allow ${rate} writes a minute. They stop writing (reads go on) if you stop being an API administrator, your account can't be confirmed as active in the employee directory, or you don't sign in to JARC for ${days} days.` };
+        const rate = Number(limits.ratePerMinute) || 30;
+        return { enabled: true, reason: `Write keys allow ${rate} writes a minute. Before each write JARC checks that your Microsoft account is still enabled and that you can still edit the board; if not, the key stops writing (reads go on).` };
       }
       if (info?.known) return { enabled: false, reason: `Not available: ${info.reason || "write access is switched off on this server, so new keys can only read."}` };
       if (this.options || this.wiz?.loadError) return { enabled: false, reason: "Not available: this server doesn't offer write access, so new keys can only read." };
