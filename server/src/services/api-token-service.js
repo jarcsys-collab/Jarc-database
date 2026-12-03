@@ -159,7 +159,8 @@ class ApiTokenService {
   }
 
   // Attached when the routes are mounted, like Account Management: the access rules and the key come from the app's settings.
-  // write: config.apiTokens.write ({ enabled, ratePerMinute, maxBodyBytes }); omitted = write off.
+  // write: config.apiTokens.write ({ enabled, ratePerMinute, maxBodyBytes, boardIds }); omitted = write off. boardIds: null (every
+  // board) or { objectIds, publicIds } (JARC_FEATURE_API_WRITE=restricted), used only while enabled.
   // accountPermissions: { mayCreateApiKeys(user) → boolean } (auth/accounts.js mayCreateApiKeys(user, mode) bound to the configured
   // account mode: staged/enforced, users.status active, account active, account.apiKeys true); omitted = nobody but the API
   // administrators may create keys.
@@ -351,6 +352,12 @@ class ApiTokenService {
     if (!pending.length || !allowed.publicIds.size) return pending.map(hex);
     const numbers = new Map((await this.repos.boards.findManyByIds(pending, { _id: 1, publicId: 1 })).map((b) => [hex(b._id), b.publicId]));
     return pending.map(hex).filter((id) => !allowed.publicIds.has(numbers.get(id)));
+  }
+  // 403 WRITE_BOARD_NOT_ALLOWED unless writes may land on this board: the board a write actually targets, re-read at the write
+  // point (services/record-writes.js update → afterLinks). Nothing is read and nothing refused while writes aren't restricted.
+  async requireWriteBoard(board) {
+    if (!this.writeBoards) return;
+    if (!(board?._id instanceof ObjectId) || (await this.boardsOutsideWriteList([board._id])).length) throw boardNotAllowed();
   }
 
   // ---- Write access at issuance (create, rotate)

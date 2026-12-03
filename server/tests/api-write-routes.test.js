@@ -852,4 +852,37 @@ describe("restricted writes: only the boards in JARC_API_WRITE_BOARD_IDS", () =>
       try { assert.equal(await outcome(doc, f.two.board.id), "WRITE_DISABLED", "switch first"); } finally { s.write = ws; }
     } finally { allBoards(); }
   });
+
+  test("review L1: the record's board changes between the route's check and the write → 403 at the write point, nothing written", async () => {
+    const f = await t.workspace("Restricted race");
+    const k = await t.key(people.admin, f, [f.one, f.two]);
+    const s = t.app.dataLayer.services.apiTokens, real = s.authorizeWrite;
+    let moveTo = null;
+    // Lets the route's check pass on the listed board, then moves the record to the unlisted one before writes.update re-reads it.
+    s.authorizeWrite = async function (...args) {
+      const result = await real.apply(this, args);
+      if (moveTo) { await records().updateOne({ _id: moveTo.id }, { $set: { boardId: moveTo.board } }); moveTo = null; }
+      return result;
+    };
+    restrict(f.one.board.id);
+    try {
+      for (const [i, [path, body]] of [[`/values`, { expectedVersion: 1, values: { amount: 7 } }], ["/archive", { expectedVersion: 1 }]].entries()) {
+        const rec = (await create(t, k.secret, f.one.board.id, { values: { serial: `Race ${i}`, amount: 1 } })).body.record;
+        moveTo = { id: new ObjectId(rec.id), board: new ObjectId(f.two.board.id) };
+        const url = path === "/archive" ? `/records/${rec.id}/archive` : `/records/${rec.id}`;
+        const res = await t.call(k.secret, url, { method: path === "/archive" ? "POST" : "PATCH", body });
+        assert.equal(moveTo, null, "the record was moved after the route's check");
+        assert.deepEqual(notAllowed(res), NOT_ALLOWED, `${path}: ${res.text}`);
+        const stored = await records().findOne({ _id: new ObjectId(rec.id) });
+        assert.deepEqual([stored.version, stored.values.amount, Boolean(stored.archived)], [1, 1, false], `${path}: nothing written`);
+        assert.equal(await t.app.db.collection(COLLECTIONS.activities).countDocuments({ recordId: stored._id, action: "record.updated" }), 0);
+      }
+      // Not restricted ("true"): the same move changes nothing about the answer (the write goes ahead as before).
+      allBoards();
+      const rec = (await create(t, k.secret, f.one.board.id, { values: { serial: "Race true", amount: 1 } })).body.record;
+      moveTo = { id: new ObjectId(rec.id), board: new ObjectId(f.two.board.id) };
+      const res = await t.call(k.secret, `/records/${rec.id}`, { method: "PATCH", body: { expectedVersion: 1, values: { amount: 8 } } });
+      assert.equal(res.status, 200, res.text);
+    } finally { s.authorizeWrite = real; allBoards(); }
+  });
 });

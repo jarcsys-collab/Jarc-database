@@ -231,7 +231,8 @@ function withinTokenLimit(res, { limiter, tokens, doc, what = "requests" }) {
 // failures: optionally a failed-attempt limiter shared with another token API (routes/external-fabric.js), so that both count
 // against the same budget per address.
 // Writes (all optional; without them the write routes answer 403 WRITE_DISABLED, as with the switch off):
-//   write     config.apiTokens.write: { enabled, ratePerMinute, maxBodyBytes } (JARC_FEATURE_API_WRITE and its limits)
+//   write     config.apiTokens.write: { enabled, ratePerMinute, maxBodyBytes, boardIds } (JARC_FEATURE_API_WRITE and its limits;
+//             boardIds, the restricted-writes list, is enforced by tokens.authorizeWrite and tokens.requireWriteBoard)
 //   services  the data layer's services: records (the write path) and idempotency (runCreate, read at request time)
 //   access    the app's Access; features.connectBoards and relations as for the session API (routes/resources.js)
 //   writeRunning  how many writes may run at once per key (default 2; excess → 429 at once)
@@ -468,6 +469,13 @@ function externalApiRoutes({ tokens, repos, environment = "development", rate = 
     const via = actor?.via?.kind === "api_token" ? actor.via : { kind: "api_token", tokenId: doc._id, tokenName: doc.name };
     return { actor: { ...actor, isSystemAdmin: false, via }, via, board: authorized.board || board };
   };
+  // Restricted writes, again at the write point: writes.update re-reads the record and its board after the checks above, so the
+  // board the update actually targets is checked against the list there (afterLinks), before anything is written. A no-op
+  // unless JARC_FEATURE_API_WRITE=restricted.
+  const listedTarget = (req) => async (target) => {
+    try { await tokens.requireWriteBoard(target); }
+    catch (error) { if (error instanceof ApiError && error.status === 403) tokens.auditOnce(req.apiToken.doc, "api_token.write.refused", error.code); throw error; }
+  };
   // Connect checks for a key: the owner's view of the linked board AND the board in this key (a token authorization context).
   const tokenCtx = (req, actor) => access.context(actor, { mode: "token", boardIds: req.apiToken.boardIds, workspaceIds: req.apiToken.workspaceIds });
   // The session path's refusals in this API's terms: a stale version, and no write access.
@@ -551,7 +559,7 @@ function externalApiRoutes({ tokens, repos, environment = "development", rate = 
     checkValues(board, body.values);
     const ctx = tokenCtx(req, actor);
     let result;
-    try { result = await runWithVia(via, () => writes.update({ actor, ctx, recordId: record._id, body: { expectedVersion, values: { ...body.values } } })); }
+    try { result = await runWithVia(via, () => writes.update({ actor, ctx, recordId: record._id, body: { expectedVersion, values: { ...body.values } }, afterLinks: listedTarget(req) })); }
     catch (error) { throw writeError(error, "record"); }
     send(res, { record: await writtenRecord(req, result.board, result.doc) });
   });
@@ -564,7 +572,7 @@ function externalApiRoutes({ tokens, repos, environment = "development", rate = 
     if (record.archived) throw new ApiError(409, "ALREADY_ARCHIVED", "This record is already archived.", { currentVersion: record.version });
     const ctx = tokenCtx(req, actor);
     let result;
-    try { result = await runWithVia(via, () => writes.update({ actor, ctx, recordId: record._id, body: { expectedVersion, archived: true } })); }
+    try { result = await runWithVia(via, () => writes.update({ actor, ctx, recordId: record._id, body: { expectedVersion, archived: true }, afterLinks: listedTarget(req) })); }
     catch (error) { throw writeError(error, "record"); }
     send(res, { record: await writtenRecord(req, result.board, result.doc) });
   });
