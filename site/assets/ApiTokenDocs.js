@@ -166,7 +166,7 @@ const ApiTokenDocs = {
       <li>${c("403")}: the key is valid, but it may not do this: a Read only key tried to write, its owner can no longer read or edit the board or use JARC, writes are switched off, or plain http was used.</li>
       <li>${c("404")}: the board, record or column doesn't exist, <em>or</em> isn't one of the key's boards. JARC answers both the same way, so nothing outside the key can be discovered.</li>
       <li>${c("405")}: this method isn't allowed on this path (reads are ${c("GET")} and ${c("HEAD")}; writes only on the three write paths). ${c("POST")} or ${c("PATCH")} on a write path is checked for a valid key first, so without one it answers ${c("401")}, also while writes are switched off.</li>
-      <li>${c("409")}: a write conflicted: the record changed since you read it, it is already archived, or an ${c("Idempotency-Key")} is in use or was used for another request.</li>
+      <li>${c("409")}: a write conflicted: the record changed since you read it, it is already archived, a column it names is being converted or changed type meanwhile, or an ${c("Idempotency-Key")} is in use or was used for another request.</li>
       <li>${c("413")} / ${c("415")}: the body is larger than 32 KB, or isn't ${c("application/json")}.</li>
       <li>${c("429")}: too many requests. Wait the number of seconds in ${c("Retry-After")}.</li>
       <li>${c("503")}: JARC is briefly unavailable. Wait and retry; for a create, use the same ${c("Idempotency-Key")}.</li></ul>
@@ -193,6 +193,8 @@ const ApiTokenDocs = {
         ["405", c("METHOD_NOT_ALLOWED"), "Use GET or HEAD to read; POST or PATCH only on the write paths."],
         ["409", c("VERSION_CONFLICT"), "The record changed since you read it (details.currentVersion). Read it again and decide."],
         ["409", c("ALREADY_ARCHIVED"), "The record is already archived. Nothing to do."],
+        ["409", c("COLUMN_CONVERTING"), "A column you are writing (details.columns) is being converted to another type. Nothing was written. Retry when it finishes; for a create, with the same Idempotency-Key. Writes to other columns work meanwhile."],
+        ["409", c("COLUMN_CHANGED"), "A column changed type (or a conversion started or finished) while saving. Nothing was written. Read the board's columns again, check your values, then retry; for a create, with the same Idempotency-Key."],
         ["409", c("IDEMPOTENCY_KEY_REUSED"), "This Idempotency-Key was used for a different request. Use a new key for a new record. If this was a retry of an earlier create, reconcile before using a new key. With details.reason record_deleted: the record created with this key no longer exists (it was deleted); decide whether to create it again, and if so, use a new key."],
         ["409", c("IDEMPOTENCY_IN_PROGRESS"), "The first attempt with this key is still running. Retry the same request with the same Idempotency-Key after Retry-After seconds; do not use a new key."],
         ["413", c("PAYLOAD_TOO_LARGE"), "The body is over 32 KB. Send fewer or shorter values."],

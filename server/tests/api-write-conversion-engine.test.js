@@ -8,7 +8,8 @@
 //   - O10: an idempotent create during the conversion of a column WITH a default is created without it, noted on the job and
 //     given the converted default at publish; a replay of the same Idempotency-Key returns the record as stored now;
 //   - a publish between validation and commit (the validatedOn / columnMeta.<key>.rev path) refuses create and PATCH in the
-//     write's own transaction (nothing written; a fresh create's reservation is released);
+//     write's own transaction (nothing written; a fresh create's reservation is released), answered 409 COLUMN_CHANGED
+//     (proposed contract; the session API keeps 409 CONFLICT unchanged);
 //   - a COLUMN_CONVERTING refusal after an idempotency TAKEOVER keeps the reservation (never released: the earlier attempt may
 //     still write its record under it), with the same recordId.
 // Synthetic data only.
@@ -195,7 +196,8 @@ describe("external API writes during a real column conversion (R5 engine)", () =
     try {
       const res = await t.patch(empty._id, empty.version, { kind: "b" });
       assert.equal(res.status, 409, res.text);
-      assert.equal(code(res), "VERSION_CONFLICT", "today's mapping of the guard's CONFLICT (see the proposal commit)");
+      assert.equal(code(res), "COLUMN_CHANGED", "the column changed, not the record (proposed contract)");
+      assert.match(res.body.error.message, /Nothing was written/);
       assert.deepEqual(res.body.error.details, { columns: ["kind"] });
       const stored = await fresh(empty._id);
       assert.deepEqual([stored.version, stored.values.kind ?? ""], [empty.version, empty.values.kind ?? ""], "nothing written");
@@ -215,10 +217,20 @@ describe("external API writes during a real column conversion (R5 engine)", () =
     try {
       const res = await t.create({ serial: "Race create", kind: ["a"] }, idemKey);
       assert.equal(res.status, 409, res.text);
-      assert.equal(code(res), "VERSION_CONFLICT", "today's mapping (a create has no version: see the proposal commit)");
+      assert.equal(code(res), "COLUMN_CHANGED", "a create has no version: never VERSION_CONFLICT (proposed contract)");
+      assert.match(res.body.error.message, /same Idempotency-Key/);
       assert.deepEqual(res.body.error.details, { columns: ["kind"] }, "the rev check named the column");
       assert.equal((await t.all()).length, count, "no record");
       assert.equal(await reservations().countDocuments({ key: idemKey }), 0, "a fresh create's reservation is released (4xx, nothing written)");
+    } finally { service.checkPeople = real; }
+    // The session API is unchanged: the same race answers 409 CONFLICT with the same message and details, and no extra field.
+    const now = await fresh(empty._id);
+    publishMeanwhile();
+    try {
+      const res = await session("PATCH", `/records/${now._id}`, { expectedVersion: now.version, values: { kind: "b" } });
+      assert.equal(res.status, 409, res.text);
+      assert.deepEqual(Object.keys(res.body.error).sort(), ["code", "details", "message"]);
+      assert.deepEqual([res.body.error.code, res.body.error.message, res.body.error.details], ["CONFLICT", "Kind changed type while saving. Reload and try again.", { columns: ["kind"] }]);
     } finally { service.checkPeople = real; }
   });
 
