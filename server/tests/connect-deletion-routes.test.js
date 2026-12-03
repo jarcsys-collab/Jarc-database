@@ -13,6 +13,7 @@ const RG = require("../src/services/relation-guard");
 const { toEvent } = require("../src/realtime/activity-stream");
 
 const { hex, fakeCtx, fakeRecordsRepo } = W;
+const ON = { connect: true }; // relation-guard.activityOut with JARC_FEATURE_CONNECT_BOARDS on (the routes pass the switch)
 
 function world() {
   const target = { _id: new ObjectId(), workspaceId: new ObjectId(), name: "Clients", columns: [{ key: "serial", type: "text", label: "Item" }, { key: "amount", type: "number", label: "Amount" }], groups: [] };
@@ -148,7 +149,7 @@ describe("Connect deletion: what readers see", () => {
   test("cascade activity for a reader WITHOUT the target board: the Connect change is redacted (no IDs)", async () => {
     const w = world();
     const ctx = fakeCtx([w.host, w.target], { visible: (b) => b.name === "Orders" });
-    const [out] = await RG.activityOut(ctx, [cascadeEntry(w, [hex(w.live._id), hex(w.deletedId)], [hex(w.live._id)])]);
+    const [out] = await RG.activityOut(ctx, [cascadeEntry(w, [hex(w.live._id), hex(w.deletedId)], [hex(w.live._id)])], ON);
     assert.deepEqual(out.changes, [{ field: "values.client", from: null, to: null, restricted: true }]);
     assert.doesNotMatch(JSON.stringify(out), new RegExp(`${hex(w.live._id)}|${hex(w.deletedId)}`));
     assert.equal(out.summary, "Linked records removed", "owner decision 2026-12-01: a reader without the board gets the generic fixed text (no record names, no deleted/moved/board distinction)");
@@ -156,22 +157,38 @@ describe("Connect deletion: what readers see", () => {
 
   test("cascade activity for a reader WITH the target board: IDs only (no names, no cell values of the deleted record)", async () => {
     const w = world();
-    const [out] = await RG.activityOut(fakeCtx([w.host, w.target]), [cascadeEntry(w, [hex(w.deletedId)], [])]);
+    const [out] = await RG.activityOut(fakeCtx([w.host, w.target]), [cascadeEntry(w, [hex(w.deletedId)], [])], ON);
     assert.deepEqual(out.changes, [{ field: "values.client", from: [hex(w.deletedId)], to: [] }]);
     assert.doesNotMatch(JSON.stringify(out), /Live client|Archived client/);
   });
 
   test("cascade activity after the target BOARD was deleted, or after the Connect column was retired: redacted for everyone", async () => {
     const w = world();
-    const goneBoard = await RG.activityOut(fakeCtx([w.host]), [cascadeEntry(w, [hex(w.deletedId)], [], "Linked board deleted")]);
+    const goneBoard = await RG.activityOut(fakeCtx([w.host]), [cascadeEntry(w, [hex(w.deletedId)], [], "Linked board deleted")], ON);
     assert.equal(goneBoard[0].changes[0].restricted, true);
     assert.equal(goneBoard[0].summary, "Linked board deleted", "authorized for the deleted board's former context: the specific text");
-    const unauthorized = await RG.activityOut(fakeCtx([w.host], { former: () => false }), [cascadeEntry(w, [hex(w.deletedId)], [], "Linked board deleted")]);
+    const unauthorized = await RG.activityOut(fakeCtx([w.host], { former: () => false }), [cascadeEntry(w, [hex(w.deletedId)], [], "Linked board deleted")], ON);
     assert.equal(unauthorized[0].summary, "Linked records removed", "owner decision 2026-12-01: anyone else gets the generic text");
     assert.deepEqual(unauthorized[0].changes, goneBoard[0].changes);
     const retiredHost = { ...w.host, columns: w.host.columns.filter((c) => c.key === "serial"), retiredColumns: [{ key: "client", type: "connect", at: new Date() }] };
-    const retired = await RG.activityOut(fakeCtx([retiredHost, w.target]), [cascadeEntry(w, [hex(w.deletedId)], [])]);
+    const retired = await RG.activityOut(fakeCtx([retiredHost, w.target]), [cascadeEntry(w, [hex(w.deletedId)], [])], ON);
     assert.equal(retired[0].changes[0].restricted, true);
+  });
+
+  // Review (e8f9584) item 3: with the switch OFF the activity read is the S0-B one of 3da5a98 — the change is still redacted, but no
+  // tombstone read is made and the stored summary is returned as stored.
+  test("switch OFF: cascade activity is redacted as before Connect — no tombstone read, no summary rewrite", async () => {
+    const w = world();
+    let tombstone = 0;
+    const ctx = fakeCtx([w.host], { former: () => { tombstone += 1; return false; } });
+    const off = await RG.activityOut(ctx, [cascadeEntry(w, [hex(w.deletedId)], [], "Linked board deleted")]);
+    assert.equal(off[0].changes[0].restricted, true, "still redacted");
+    assert.equal(off[0].summary, "Linked board deleted", "stored summary as stored (no rewrite)");
+    const hidden = await RG.activityOut(fakeCtx([w.host, w.target], { visible: (b) => b.name === "Orders" }), [cascadeEntry(w, [hex(w.live._id)], [])], { connect: false });
+    assert.equal(hidden[0].summary, "Linked record deleted");
+    assert.equal(tombstone, 0, "no tombstone read with the switch off");
+    const routes = require("fs").readFileSync(require("path").join(__dirname, "..", "src", "routes", "resources.js"), "utf8");
+    assert.equal((routes.match(/activityOut\(ctxOf\(req\), .*\{ connect: Boolean\(features\.connectBoards\) \}\)/g) || []).length, 2, "both activity routes pass the switch");
   });
 
   test("live events (SSE) of cascade entries carry IDs of the CHANGED record only — never the change list, linked IDs or names", () => {

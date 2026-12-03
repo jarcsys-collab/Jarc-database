@@ -127,10 +127,12 @@ async function recordsOut(ctx, board, docs) {
 // reader who can't open the linked board can't tell a deleted board from deleted or moved records. "Linked board deleted" stays only
 // for a reader authorized for the deleted board's former context (connectStates broken; + the one tombstone read, made only when
 // such an entry is in the page).
+// options.connect: whether JARC_FEATURE_CONNECT_BOARDS is on (routes). Off (the default): no tombstone read and no summary rewrite —
+// exactly the S0-B redaction of 3da5a98 (restricted Connect changes are still redacted).
 const CLEANUP_SUMMARIES = new Set(["Linked board deleted", "Linked record deleted", "Linked record moved"]);
 const GENERIC_CLEANUP = "Linked records removed";
 const ID_LIST = (v) => Array.isArray(v) && v.length > 0 && v.every((x) => typeof x === "string" && HEX.test(x));
-async function activityOut(ctx, entries) {
+async function activityOut(ctx, entries, { connect = false } = {}) {
   const valueKey = (field) => (typeof field === "string" && field.startsWith("values.") ? field.slice(7) : null);
   const touched = entries.filter((e) => (e.changes || []).some((c) => valueKey(c.field) !== null));
   if (!touched.length) return entries.map(activityToApi);
@@ -138,7 +140,7 @@ async function activityOut(ctx, entries) {
   const boardIds = [...new Set(touched.map((e) => hexOf(e.boardId)).filter((id) => id && HEX.test(id)))];
   const boards = boardIds.length ? await ctx.boards(boardIds, { columns: 1, retiredColumns: 1 }) : new Map();
   const present = [...boards.values()].filter(Boolean);
-  const states = await connectStates(ctx, present, { broken: touched.some((e) => e.summary === "Linked board deleted") });
+  const states = await connectStates(ctx, present, { broken: connect && touched.some((e) => e.summary === "Linked board deleted") });
   return entries.map((entry) => {
     const out = activityToApi(entry);
     if (!(entry.changes || []).some((c) => valueKey(c.field) !== null)) return out;
@@ -158,7 +160,7 @@ async function activityOut(ctx, entries) {
       if (hide && !broken.has(key)) hiddenUndisclosed = true;
       return hide ? { field: change.field, from: null, to: null, restricted: true } : change;
     });
-    if (hiddenUndisclosed && CLEANUP_SUMMARIES.has(entry.summary) && Object.prototype.hasOwnProperty.call(out, "summary")) out.summary = GENERIC_CLEANUP;
+    if (connect && hiddenUndisclosed && CLEANUP_SUMMARIES.has(entry.summary) && Object.prototype.hasOwnProperty.call(out, "summary")) out.summary = GENERIC_CLEANUP;
     return out;
   });
 }

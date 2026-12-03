@@ -330,7 +330,7 @@ function resourceRoutes({ services, access, features = { personalViews: true, co
   });
   router.get("/boards/:boardId/activity", async (req, res) => {
     const { board } = await access.board(req.actor, boardId(req), "VIEWER");
-    const items = await activityOut(ctxOf(req), await services.boards.activity(board._id, req.query));
+    const items = await activityOut(ctxOf(req), await services.boards.activity(board._id, req.query), { connect: Boolean(features.connectBoards) });
     // Members-only (owner MO1 fix 4): a board moved out of a listed workspace keeps its history; entries recorded while it was in a
     // workspace this viewer can't see are left out (restricted history), and board moves are redacted as in GET /activity.
     if (!(access.membersOnlyIds?.size > 0)) return send(res, 200, { items });
@@ -400,7 +400,7 @@ function resourceRoutes({ services, access, features = { personalViews: true, co
     const workspaceIds = roles ? [...roles.keys()].map((id) => new ObjectId(id)) : null;
     const items = workspaceIds && !workspaceIds.length ? [] : await services.activity.recent({ workspaceIds, limit: limitText === undefined ? 50 : Number(limitText), before });
     // R6 (S0-B) first: activityOut redacts restricted Connect changes; then the members-only redaction (movedRedaction).
-    send(res, 200, { items: (await activityOut(ctxOf(req), items)).map(movedRedaction(roles)) });
+    send(res, 200, { items: (await activityOut(ctxOf(req), items, { connect: Boolean(features.connectBoards) })).map(movedRedaction(roles)) });
   });
 
   // ---- People who can be assigned in a workspace (People columns). development_shared, and the local developer:
