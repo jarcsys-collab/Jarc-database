@@ -544,7 +544,7 @@ describe("LOW-2: a retry with the same Idempotency-Key never becomes a 400 or a 
     assert.equal(await records().countDocuments({ "values.serial": "Order 10" }), 0);
   });
 
-  test("pending, no record, lease expired: the retry takes it over and creates the reserved record; invalid values now → 400 and released", async () => {
+  test("pending, no record, lease expired: the retry takes it over and creates the reserved record; invalid values now → 400, reservation kept", async () => {
     const f = await t.workspace("Takeover");
     const { secret, id } = await t.key(people.admin, f, [f.one]);
     const body = { values: { serial: "Order 11", status: "New" } };
@@ -553,13 +553,16 @@ describe("LOW-2: a retry with the same Idempotency-Key never becomes a 400 or a 
     assert.equal(res.status, 201, res.text);
     assert.equal(res.body.record.id, left.recordId.toHexString(), "the reserved _id");
     assert.equal((await reservations().findOne({ _id: left._id })).state, "done");
-    // The same, but the option it uses was removed while it was stale: taken over, refused by the values check, released.
+    // The same, but the option it uses was removed while it was stale: taken over and refused by the values check, but the
+    // reservation is KEPT under its recordId (the stalled first attempt might still write it), and the retry is IN_PROGRESS.
     const bad = { values: { serial: "Order 12", status: "Done" } };
     const stale = await leave(id, "order-12", f.one.board.id, bad, { ageMs: LEASE_MS + 1000 });
     await dropOption(f.one.board.id, "Done");
     const refused = await create(t, secret, f.one.board.id, bad, "order-12");
     assert.deepEqual([refused.status, code(refused)], [400, "VALIDATION_ERROR"], refused.text);
-    assert.equal(await reservations().findOne({ _id: stale._id }), null, "released as on the 4xx path");
+    const kept = await reservations().findOne({ _id: stale._id });
+    assert.ok(kept && kept.state === "pending" && kept.recordId.equals(stale.recordId), "never released after a takeover");
+    assert.ok(inProgress(await create(t, secret, f.one.board.id, bad, "order-12")), "the same key answers for the earlier attempt");
     assert.equal(await records().countDocuments({ _id: stale.recordId }), 0);
     assert.equal(await records().countDocuments({ "values.serial": { $in: ["Order 11", "Order 12"] } }), 1);
   });

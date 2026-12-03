@@ -15,8 +15,10 @@
 // - Every retry is authorized again first (a revoked or expired key, or an owner without MEMBER access, is refused before any
 //   replay). An existing reservation is then answered BEFORE the body is checked against the board as it is now (preflight), so a
 //   column or option removed in between never turns a retry into a 400.
-// - A create refused as invalid (400, 403, 404 …) leaves no reservation: fix the request and send it with a NEW key (the same
-//   key with the same invalid body is simply refused again).
+// - A create refused as invalid (400, 403, 404 …) on its FIRST attempt leaves no reservation: fix the request and send it with a
+//   NEW key (the same key with the same invalid body is simply refused again). A RETRY refused that way may follow an earlier
+//   attempt (timed out, lost) that could still have created the record: its reservation is kept, so the same key keeps answering
+//   for that attempt. Use a new key only once you know the earlier attempt created nothing (check the board's records).
 // - After 24 hours the key is forgotten, and the same key would create a new record. Retry within minutes, not days.
 //
 // Mechanism (02-WRITE-API-DESIGN.md §4; no cross-collection transaction): the reservation (apiIdempotencyKeys, unique on
@@ -27,7 +29,8 @@
 //      a crash or an uncertain outcome) take it over with a conditional update on the updatedAt seen, and create.
 //   2. create(recordId) through the normal record path; duplicate _id → it was created already → replay.
 //   3. mark done (state, status 201). If that fails, the next retry recovers through step 1 (the record exists → replay).
-//   4. a client error (4xx) from create and no record written → the reservation is deleted.
+//   4. a client error (4xx) from create and no record written → the reservation is deleted, but only by the request that
+//      inserted it and only while nobody has taken it over; a taken-over reservation is never deleted (one key, one recordId).
 const crypto = require("crypto");
 const { ObjectId } = require("mongodb");
 const { ApiError } = require("../middleware/errors");
@@ -86,7 +89,7 @@ class ApiIdempotencyService {
       const reservation = { _id: new ObjectId(), tokenId, key, boardId, operation: OPERATION, payloadHash: hash, recordId: new ObjectId(), state: "pending", status: null, createdAt: now, updatedAt: now, expiresAt: new Date(now.getTime() + RETENTION_MS) };
       let reserved = true;
       try { await this.repos.apiIdempotency.insert(reservation); } catch (error) { if (!isDuplicate(error)) throw error; reserved = false; }
-      if (reserved) return this.execute(reservation, create);
+      if (reserved) return this.execute(reservation, create, { fresh: true });
       const existing = await this.repos.apiIdempotency.findByTokenKey(tokenId, key);
       if (existing) return this.resolve(existing, { hash, boardId }, create);
     }
@@ -98,7 +101,8 @@ class ApiIdempotencyService {
   // lead the client to a new key and a duplicate record). A reservation is answered until MongoDB's TTL removes it.
   //   → null: no reservation (call runCreate; create() checks the values under the reservation, never before it).
   //   → { takeover: true }: this same request, pending, no record, lease expired. Call runCreate WITHOUT checking the values
-  //     first: it takes the lease over and create() checks them; a 4xx from create() releases the reservation.
+  //     first: it takes the lease over and create() checks them; a 4xx from create() is answered but the taken-over
+  //     reservation is NOT released (the earlier attempt may still write its record under it).
   //   → { replayed: true, record }: this same request, done; or pending with its record already written (marked done now).
   //   throws 409 IDEMPOTENCY_KEY_REUSED (another payload or board, or its record was deleted), or 409 IDEMPOTENCY_IN_PROGRESS
   //   (pending, no record, lease still running; error.retryAfter in seconds).
@@ -127,10 +131,15 @@ class ApiIdempotencyService {
     const now = this.now();
     // (settle() has already found the lease expired; takeOver is conditional on the updatedAt seen, so only one request wins.)
     if (!(await this.repos.apiIdempotency.takeOver(existing._id, existing.updatedAt, now))) throw inProgress();
-    return this.execute({ ...existing, updatedAt: now }, create);
+    // A taken-over reservation is NEVER released (fresh: false): the earlier attempt may still insert its record late, under
+    // this reservation's recordId, and a release would let a later retry reserve again with a new recordId (a second record).
+    return this.execute({ ...existing, updatedAt: now }, create, { fresh: false });
   }
 
-  async execute(reservation, create) {
+  // fresh: true only for the request that inserted this reservation itself. Only that request may release it after a client
+  // error, and only while nobody has taken it over since (release is conditional on the updatedAt it set). One (tokenId, key)
+  // therefore maps to one recordId for the reservation's whole life.
+  async execute(reservation, create, { fresh = false } = {}) {
     let record;
     try {
       record = await create(reservation.recordId);
@@ -139,13 +148,16 @@ class ApiIdempotencyService {
         const existing = await this.repos.records.findById(reservation.recordId);
         if (existing) { await this.finish(reservation); return { replayed: true, record: existing }; }
       }
-      if (isClientError(error)) {
+      if (fresh && isClientError(error)) {
         // Never release a key whose record exists: a later request with it would get a new recordId (a second record).
         const written = await this.repos.records.findById(reservation.recordId).catch(() => undefined);
         if (written === null) await this.repos.apiIdempotency.release(reservation._id, reservation.updatedAt).catch((e) => this.logger.warn?.(`[api] idempotency release failed: ${e?.name || "Error"}`));
       }
       throw error;
     }
+    // Invariant: the record carries the reservation's recordId (the _id guard depends on it). Anything else is a programming
+    // error: the reservation stays pending, so no retry can reserve the key with another recordId.
+    if (!(record?._id instanceof ObjectId) || !record._id.equals(reservation.recordId)) throw new Error("idempotency invariant: create() must insert the record with the reserved recordId.");
     await this.finish(reservation);
     return { replayed: false, record };
   }
