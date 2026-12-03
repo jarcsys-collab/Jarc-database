@@ -500,7 +500,7 @@ function externalApiRoutes({ tokens, repos, environment = "development", rate = 
   // written; details.columns names the column when known. A create can be retried with the SAME Idempotency-Key.
   const writeError = (error, what) => {
     if (!(error instanceof ApiError)) return error;
-    if (error.status === 409 && error.code === "CONFLICT" && error.reason === "COLUMN_CHANGED") return new ApiError(409, "COLUMN_CHANGED", "A column of this board changed (its type, or a conversion started or finished) while saving. Nothing was written. Read the board's columns again, check your values, then retry (for a create, with the same Idempotency-Key).", error.details);
+    if (error.status === 409 && error.code === "CONFLICT" && error.reason === "COLUMN_CHANGED") return new ApiError(409, "COLUMN_CHANGED", "A column of this board changed (its type, or a conversion started or finished) while saving. Nothing was written. Read the board's columns again, check your values, then retry (for a create, with the same Idempotency-Key and the same body).", error.details);
     if (error.status === 409 && error.code === "CONFLICT") return new ApiError(409, "VERSION_CONFLICT", "This record has changed since that version. Read it again and retry with its current version.", error.details);
     if (error.status === 403 && (error.code === "FORBIDDEN" || error.code === "READ_ONLY_BOARD")) return new ApiError(403, "WRITE_NOT_PERMITTED", error.message);
     if (error.status === 404 && error.code === "NOT_FOUND") return missing(what);

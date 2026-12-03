@@ -234,6 +234,29 @@ describe("external API writes during a real column conversion (R5 engine)", () =
     } finally { service.checkPeople = real; }
   });
 
+  test("the two 409s side by side: a stale expectedVersion → VERSION_CONFLICT (unchanged); a type change mid-save → COLUMN_CHANGED", async () => {
+    state.on = true;
+    const t = await setup({ count: 1 });
+    const { insertedId } = await records().insertOne({ ...(await t.all())[0], _id: new ObjectId(), values: { serial: "Pair" }, version: 1 });
+    // Genuine conflict: someone else changed the record after our read.
+    const read = await fresh(insertedId);
+    assert.equal((await t.patch(read._id, read.version, { note: "someone else" })).status, 200);
+    let res = await t.patch(read._id, read.version, { note: "mine" });
+    assert.equal(res.status, 409, res.text);
+    assert.deepEqual(res.body.error, { code: "VERSION_CONFLICT", message: "This record has changed since that version. Read it again and retry with its current version.", details: { currentVersion: read.version + 1 } }, "the existing contract, exactly");
+    // A column changed type between validation and commit (the record itself did not change).
+    const current = await fresh(insertedId);
+    const service = app.dataLayer.services.records;
+    const real = service.checkPeople;
+    service.checkPeople = async function (...args) { service.checkPeople = real; const id = await convert(t.board); await svc.tick(); assert.equal((await jobDoc(id)).state, "done"); return real.apply(this, args); };
+    try { res = await t.patch(current._id, current.version, { kind: "b" }); } finally { service.checkPeople = real; }
+    assert.equal(res.status, 409, res.text);
+    assert.equal(res.body.error.code, "COLUMN_CHANGED");
+    assert.deepEqual(res.body.error.details, { columns: ["kind"] });
+    assert.doesNotMatch(res.body.error.message, /\bversion\b/i, "no version wording (also used for creates)");
+    assert.equal((await fresh(insertedId)).version, current.version, "nothing written");
+  });
+
   test("COLUMN_CONVERTING after an idempotency takeover keeps the reservation (same recordId, nothing written)", async () => {
     state.on = true;
     const t = await setup();
