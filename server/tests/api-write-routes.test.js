@@ -517,6 +517,21 @@ describe("LOW-2: a retry with the same Idempotency-Key never becomes a 400 or a 
     } finally { aGo.fire(); bGo.fire(); aFinish.fire(); service.preflight = realPre; service.runCreate = realRun; }
   });
 
+  test("the documented list-and-compare lookup (columns + includeArchived + updatedSince) works on the real records list; a value filter doesn't exist", async () => {
+    const f = await t.workspace("Lookup");
+    const { secret } = await t.key(people.admin, f, [f.one]);
+    const firstAttemptAt = new Date(Date.now() - 1000);
+    const made = await create(t, secret, f.one.board.id, { values: { serial: "ORDER-1042" } });
+    assert.equal(made.status, 201);
+    assert.equal((await t.call(secret, `/records/${made.body.record.id}/archive`, { method: "POST", body: { expectedVersion: 1 } })).status, 200);
+    const since = new Date(firstAttemptAt.getTime() - 60000).toISOString();
+    const list = await t.call(secret, `/boards/${f.one.board.id}/records?${new URLSearchParams({ columns: "serial", includeArchived: "true", updatedSince: since, limit: "500" })}`);
+    assert.equal(list.status, 200, list.text);
+    assert.ok(list.body.items.some((r) => r.id === made.body.record.id && r.values.serial === "ORDER-1042"), "found, archived included");
+    const filtered = await t.call(secret, `/boards/${f.one.board.id}/records?serial=ORDER-1042`);
+    assert.equal(filtered.status, 400, "no filter by value: the docs say list and compare");
+  });
+
   test("a brand-new invalid body → 400 with no reservation left behind and nothing written", async () => {
     const f = await t.workspace("Invalid");
     const { secret, id } = await t.key(people.admin, f, [f.one]);

@@ -89,8 +89,53 @@ describe("Documentation: Node.js read example", () => {
 });
 
 describe("Documentation: Node.js write example", () => {
-  const names = ["createRecord", "updateRecord", "archiveRecord"];
+  const names = ["createRecord", "updateRecord", "archiveRecord", "findByReference"];
   const record = (over = {}) => ({ id: RECORD, boardId: BOARD, archived: false, version: 3, values: { status: "Working on it" }, ...over });
+
+  test("findByReference lists and compares (no value filter exists): every page, archived too, changed since just before the first attempt", async () => {
+    const seen = [];
+    const pages = [
+      { items: [{ id: "r1", values: { order: "ORDER-1" } }, { id: "r2", values: { order: null } }], pagination: { nextCursor: "c1" } },
+      { items: [{ id: "r3", values: { order: "ORDER-1042" } }], pagination: { nextCursor: null } }
+    ];
+    const fetch = async (url, init) => { const u = new URL(String(url)); seen.push({ method: init.method, path: u.pathname, q: Object.fromEntries(u.searchParams), key: init.headers["Idempotency-Key"] }); return response(200, pages[seen.length - 1]); };
+    const { findByReference } = load("js-write", names, { fetch, setTimeout: fakeTimers().setTimeout });
+    const first = new Date("2026-03-02T08:15:00.000Z");
+    assert.equal((await findByReference(BOARD, "order", "ORDER-1042", first)).id, "r3");
+    assert.equal(seen.length, 2);
+    for (const s of seen) {
+      assert.equal(s.method, "GET"); assert.equal(s.path, `/api/v1/external/boards/${BOARD}/records`); assert.equal(s.key, undefined, "a lookup never sends a key");
+      assert.deepEqual([s.q.columns, s.q.includeArchived, s.q.updatedSince, s.q.limit], ["order", "true", "2026-03-02T08:14:00.000Z", "500"]);
+      // Only query parameters the records list really accepts (routes/external-api.js parseRecordQuery + columns).
+      assert.ok(Object.keys(s.q).every((k) => ["limit", "cursor", "groupId", "includeArchived", "updatedSince", "columns"].includes(k)), Object.keys(s.q).join());
+    }
+    assert.deepEqual(seen.map((s) => s.q.cursor), [undefined, "c1"]);
+    const none = load("js-write", names, { fetch: async () => response(200, { items: [{ id: "x", values: { order: "OTHER" } }], pagination: { nextCursor: null } }), setTimeout: fakeTimers().setTimeout });
+    assert.equal(await none.findByReference(BOARD, "order", "ORDER-1042", first), null);
+  });
+
+  test("the example never switches keys by itself: a create that keeps failing throws, with the key unchanged on every attempt", async () => {
+    const timers = fakeTimers(), keys = [];
+    let made = 0;
+    const { createRecord } = load("js-write", names, { fetch: async (url, init) => { keys.push(init.headers["Idempotency-Key"]); throw new TypeError("fetch failed"); }, setTimeout: timers.setTimeout, require: () => ({ randomUUID: () => `k-${made++}` }) });
+    await assert.rejects(createRecord(BOARD, { status: "x" }), /fetch failed/);
+    assert.equal(made, 1); assert.equal(keys.length, 5); assert.ok(keys.every((k) => k === "k-0"));
+    assert.ok(timers.waits.reduce((a, b) => a + b, 0) <= 5 * 60 * 1000, "a bounded retry budget, far inside 24 hours");
+  });
+
+  test("the docs state the 24-hour boundary and the safe recovery order", () => {
+    const source = fs.readFileSync(path.resolve(__dirname, "..", "..", "site", "assets", "ApiTokenDocs.js"), "utf8");
+    const sandbox = { window: {} };
+    vm.runInNewContext(source, sandbox);
+    const html = sandbox.window.ApiTokenDocs.html((v) => String(v ?? ""), BASE);
+    assert.match(html, /The guarantee lasts 24 hours from the key's first use/);
+    assert.match(html, /After 24 hours JARC forgets the key\.<\/strong> The same key then acts like a new one and <strong>can create a second record/);
+    assert.match(html, /expire while a very slow request is still running/);
+    assert.match(html, /retry with the same key first/);
+    assert.match(html, /The API can't search by value, so list and compare/);
+    assert.match(html, /Create again, with a <strong>new<\/strong> key, only when the list shows no such record/);
+    assert.match(html, /retry with the same key before you ever switch keys/);
+  });
 
   test("create: one Idempotency-Key, reused on a network error, 429, 503 and IDEMPOTENCY_IN_PROGRESS; the replay is accepted", async () => {
     const timers = fakeTimers(), seen = [];
