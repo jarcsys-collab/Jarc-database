@@ -1,7 +1,7 @@
 // Small helpers shared by the resource services.
 const { ApiError } = require("../middleware/errors");
 const { redact } = require("../db/connection");
-const { currentRequestId } = require("../monitoring/request-context");
+const { currentRequestId, currentVia } = require("../monitoring/request-context");
 
 const notFound = (what) => new ApiError(404, "NOT_FOUND", `This ${what} doesn't exist or was deleted.`);
 const conflict = (what, current) => new ApiError(409, "CONFLICT", `This ${what} was changed by someone else. Reload it and try again.`, { currentVersion: current.version });
@@ -20,6 +20,10 @@ function activityEntry({ workspaceId, boardId = null, recordId = null, actorUser
   const entry = { workspaceId, boardId, recordId, actorUserId, actorName: typeof actorName === "string" && actorName ? actorName.slice(0, 200) : null, action, entityType, entityId, changes, summary, createdAt: now };
   const requestId = currentRequestId();
   if (requestId) entry.requestId = requestId;
+  // via: an external API write (routes/external-api.js) is recorded as its key's owner, plus the key that made it. Only the
+  // fields below are stored, whatever the context holds.
+  const via = currentVia();
+  if (via?.kind === "api_token") entry.via = { kind: "api_token", tokenId: via.tokenId ?? null, tokenName: typeof via.tokenName === "string" ? via.tokenName.slice(0, 200) : null };
   return entry;
 }
 

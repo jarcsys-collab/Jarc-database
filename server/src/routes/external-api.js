@@ -15,9 +15,22 @@
 //   GET /external/records/:recordId
 // A board's ID and a column's ID are identifiers, not secrets: knowing one grants nothing without a token that covers the board.
 //
+// Three WRITE routes, for keys with the records.write scope while JARC_FEATURE_API_WRITE is on (off: 403 WRITE_DISABLED), one
+// record at a time (design contract 02-WRITE-API-DESIGN §2 and §5):
+//   POST  /external/boards/:boardId/records        { groupId?, values }               Idempotency-Key header required → 201 (replay 200)
+//   PATCH /external/records/:recordId              { expectedVersion, values }        → 200
+//   POST  /external/records/:recordId/archive      { expectedVersion }                → 200
+// They are the only non-GET/HEAD requests this API accepts (readOnlyGuard), the only ones with a body (JSON only, at most 32 KB by
+// default, parsed after authentication), and they have their own limits per key: 30 a minute and 2 at once by default. Each write
+// is authorized again on every request (tokens.authorizeWrite: scope, the switch, the key's boards, the owner's current write
+// access) and then goes through exactly the session API's write path (services/record-writes.js) as the key's owner: the same
+// access check, read-only boards, Connect checks, validation, version checks, People rule and activity entry, which carries
+// "via: API key <name>" and feeds live updates. Responses use the read API's record shape.
+//
 // These paths are separate from the session API on purpose: a token can't reach any session route (those read only the cookie),
 // and a cookie means nothing here, so CSRF doesn't apply and no browser session can be borrowed. No CORS headers are sent, so
-// JavaScript on other sites can't call this API. Nothing here changes data except the token's own usage metadata.
+// JavaScript on other sites can't call this API. Nothing here changes data except the token's own usage metadata and, through
+// the write routes above, single records.
 //
 // Each request: the method, HTTPS, no token in the URL, the token (existence, secret, revocation, expiry), the rate limit, then the
 // owner's current access (services/api-token-service.js). Anything outside the token's boards, or in a workspace of the token that
@@ -26,11 +39,15 @@
 // A column hidden on the board is a display choice, not a permission: it is returned, marked visible: false. JARC has no column-level or
 // board-level permissions, so the workspace role decides access to everything in a board.
 const express = require("express");
-const { allowOnly, parseId, queryString, fail, isSafeKey } = require("../validation/common");
-const { groupColumnOf } = require("../domain/board-schema");
+const { allowOnly, parseId, queryString, fail, isSafeKey, isObject, requireBody, version } = require("../validation/common");
+const { groupColumnOf, OPTION_TYPES, USER_REF, effectiveOptions } = require("../domain/board-schema");
 const { ApiError, sendError, apiNotFound } = require("../middleware/errors");
 const { hex, iso, connectRestrictions } = require("../api/serialize");
 const { LOOKS_LIKE_TOKEN } = require("../auth/api-token");
+const { recordWrites, writable } = require("../services/record-writes");
+const { RelatedService } = require("../services/related-service");
+const { runWithVia } = require("../monitoring/request-context");
+const { inFlightLimiter } = require("./in-flight");
 // The token's workspaces: its workspaceIds when it covers several, else its one workspaceId (services/api-token-service.js).
 const workspacesOf = (doc) => (Array.isArray(doc.workspaceIds) && doc.workspaceIds.length ? doc.workspaceIds : [doc.workspaceId]).filter(Boolean);
 
@@ -39,6 +56,21 @@ const QUERY_TIME_MS = 15000;
 const RATE = Object.freeze({ perWindow: 120, windowMs: 60 * 1000 });
 const FAILED_AUTH = Object.freeze({ perWindow: 30, windowMs: 60 * 1000 });
 const TOKEN_QUERY_NAMES = new Set(["token", "access_token", "accesstoken", "api_key", "apikey", "api_token", "apitoken", "key", "bearer", "authorization", "auth"]);
+
+// ---- Writes (records.write keys). The defaults of config.apiTokens.write (JARC_FEATURE_API_WRITE, JARC_API_WRITE_RATE_PER_MINUTE).
+const WRITE_DEFAULTS = Object.freeze({ enabled: false, ratePerMinute: 30, maxBodyBytes: 32 * 1024, inFlightPerKey: 2 });
+// The three write routes, by path relative to /external (Express matches paths case-insensitively, with an optional trailing
+// slash; so do these). The value: the methods each path accepts besides GET and HEAD.
+const WRITE_PATHS = Object.freeze([
+  [/^\/boards\/[^/]+\/records\/?$/i, "POST"],
+  [/^\/records\/[^/]+\/?$/i, "PATCH"],
+  [/^\/records\/[^/]+\/archive\/?$/i, "POST"]
+]);
+const writeMethodOf = (path) => WRITE_PATHS.find(([pattern]) => pattern.test(path))?.[1] ?? null;
+const IDEMPOTENCY_KEY = /^[A-Za-z0-9._:-]{1,128}$/;
+// Column types a key may write. Files (uploads), Mirror (worked out from another board) and the group column (set with groupId)
+// never; Connect only while Connect is on (JARC_FEATURE_CONNECT_BOARDS), and then only to boards the key also covers.
+const WRITABLE_TYPES = new Set(["text", "number", "status", "dropdown", "checkbox", "priority", "owner", "date", "email", "phone", "link"]);
 
 // A fixed window per key: { allowed, limit, remaining, resetSeconds }.
 function windowLimiter({ perWindow, windowMs }) {
@@ -148,10 +180,17 @@ const clientKey = (req) => String(req.get("x-forwarded-for") || req.ip || "unkno
 
 // ---- Shared by every token-authenticated API (this one and routes/external-fabric.js).
 // The method (GET/HEAD only), HTTPS in production, and no token in the query string. Sets Cache-Control: no-store.
-function readOnlyGuard({ environment = "development" } = {}) {
+// writeMethodOf (the board API only): path → the one other method that path accepts (its write route), or null. A request using it
+// is marked req.apiWrite = true; every other method stays 405 (OPTIONS included: there is no CORS). The Fabric API passes none,
+// so it stays GET/HEAD only.
+function readOnlyGuard({ environment = "development", writeMethodOf: writeOf = null } = {}) {
   return (req, res, next) => {
     res.set("Cache-Control", "no-store");
-    if (req.method !== "GET" && req.method !== "HEAD") { res.set("Allow", "GET, HEAD"); return sendError(res, 405, "METHOD_NOT_ALLOWED", "This API is read-only."); }
+    if (req.method !== "GET" && req.method !== "HEAD") {
+      const writeMethod = writeOf ? writeOf(req.path) : null;
+      if (!writeMethod || req.method !== writeMethod) { res.set("Allow", writeMethod ? `GET, HEAD, ${writeMethod}` : "GET, HEAD"); return sendError(res, 405, "METHOD_NOT_ALLOWED", writeMethod ? "This method isn't accepted here." : "This API is read-only."); }
+      req.apiWrite = true;
+    }
     // Railway's edge ends TLS and forwards the original scheme; a direct connection to the app isn't encrypted at all.
     if (environment === "production") {
       if (String(req.get("x-forwarded-proto") || "").split(",")[0].trim() !== "https") return sendError(res, 403, "HTTPS_REQUIRED", "Use https:// for this API.");
@@ -176,35 +215,66 @@ async function verifiedToken(req, res, { tokens, failures }) {
   return doc;
 }
 // Counts this request against the token's limit and sets the X-RateLimit-* headers. False once a 429 has been sent.
-function withinTokenLimit(res, { limiter, tokens, doc }) {
+// what: "requests" (reads, and the Fabric API) or "writes" (the write limiter of the board API).
+function withinTokenLimit(res, { limiter, tokens, doc, what = "requests" }) {
   const usage = limiter(doc.publicId);
   res.set({ "X-RateLimit-Limit": String(usage.limit), "X-RateLimit-Remaining": String(usage.remaining), "X-RateLimit-Reset": String(usage.resetSeconds) });
   if (usage.allowed) return true;
-  tokens.auditOnce(doc, "token.rate_limited", "over the request limit");
+  tokens.auditOnce(doc, "token.rate_limited", what === "writes" ? "over the write limit" : "over the request limit");
   res.set("Retry-After", String(usage.resetSeconds));
-  sendError(res, 429, "RATE_LIMITED", `This API token is limited to ${usage.limit} requests per minute. Wait ${usage.resetSeconds} seconds and try again.`);
+  sendError(res, 429, "RATE_LIMITED", `This API token is limited to ${usage.limit} ${what} per minute. Wait ${usage.resetSeconds} seconds and try again.`);
   return false;
 }
 
 // failures: optionally a failed-attempt limiter shared with another token API (routes/external-fabric.js), so that both count
 // against the same budget per address.
-function externalApiRoutes({ tokens, repos, environment = "development", rate = RATE, failedAuth = FAILED_AUTH, failures = windowLimiter(failedAuth) }) {
+// Writes (all optional; without them the write routes answer 403 WRITE_DISABLED, as with the switch off):
+//   write     config.apiTokens.write: { enabled, ratePerMinute, maxBodyBytes } (JARC_FEATURE_API_WRITE and its limits)
+//   services  the data layer's services: records (the write path) and idempotency (runCreate, read at request time)
+//   access    the app's Access; features.connectBoards and relations as for the session API (routes/resources.js)
+//   writeRunning  how many writes may run at once per key (default 2; excess → 429 at once)
+function externalApiRoutes({ tokens, repos, environment = "development", rate = RATE, failedAuth = FAILED_AUTH, failures = windowLimiter(failedAuth), write = null, services = null, access = null, features = { connectBoards: false }, relations = null, writeRunning = null }) {
   const router = express.Router();
   const limiter = windowLimiter(rate);
   const send = (res, body) => res.status(200).json(body);
+  const writeConfig = { ...WRITE_DEFAULTS, ...(write || {}) };
+  const writesOn = () => Boolean(writeConfig.enabled && services?.records && access);
+  const writeLimiter = windowLimiter({ perWindow: writeConfig.ratePerMinute, windowMs: 60 * 1000 });
+  const running = writeRunning || inFlightLimiter({ perKey: writeConfig.inFlightPerKey, global: 200, queueMs: 0, maxQueuedPerKey: 0, maxQueued: 0 });
+  const related = services?.records ? new RelatedService({ repos: services.records.repos, access, relations }) : null;
+  const writes = services?.records && access ? recordWrites({ services, access, related, features: { connectBoards: Boolean(features?.connectBoards) } }) : null;
+  const writeParser = express.json({ limit: writeConfig.maxBodyBytes, strict: true, inflate: false, type: "application/json" });
 
-  router.use(readOnlyGuard({ environment }));
+  router.use(readOnlyGuard({ environment, writeMethodOf }));
 
   router.use(async (req, res, next) => {
     const doc = await verifiedToken(req, res, { tokens, failures });
     if (!doc) return undefined;
-    if (!withinTokenLimit(res, { limiter, tokens, doc })) return undefined;
+    // Writes count against their own limit per key (reads keep theirs), and only while writing is on.
+    if (req.apiWrite) {
+      if (!writesOn()) throw new ApiError(403, "WRITE_DISABLED", "Writing through the JARC API is switched off on this server.");
+      if (!withinTokenLimit(res, { limiter: writeLimiter, tokens, doc, what: "writes" })) return undefined;
+    } else if (!withinTokenLimit(res, { limiter, tokens, doc })) return undefined;
     // Refuses when the owner has lost access to every workspace of the token, whatever the token says; otherwise names the
     // token's workspaces the owner can read right now. Only those are ever reached.
     const { workspaceIds } = await tokens.authorize(doc);
     await tokens.recordUse(doc);
     req.apiToken = { doc, boardIds: new Set(doc.boardIds.map(hex)), workspaceIds: new Set(workspaceIds.map(hex)), workspaceList: workspaceIds };
-    return next();
+    if (!req.apiWrite) return next();
+    // A read-only key is refused before its body is read (tokens.authorizeWrite checks this again with everything else).
+    if (!Array.isArray(doc.scopes) || !doc.scopes.includes("records.write")) {
+      tokens.auditOnce(doc, "api_token.write.refused", "INSUFFICIENT_SCOPE");
+      throw new ApiError(403, "INSUFFICIENT_SCOPE", "This API key is read-only. Create a key with \"Read and write records\" to write.");
+    }
+    const release = await running(doc.publicId);
+    if (!release) {
+      res.set("Retry-After", "1");
+      return sendError(res, 429, "RATE_LIMITED", `This API key may run at most ${writeConfig.inFlightPerKey} writes at once. Wait for one to finish and try again.`);
+    }
+    res.once("finish", release);
+    res.once("close", release);
+    if (!req.is("application/json")) return sendError(res, 415, "UNSUPPORTED_MEDIA_TYPE", "Send the body as JSON, with Content-Type: application/json.");
+    return writeParser(req, res, next);
   });
 
   const noQuery = (req) => allowOnly(req.query, [], "the query");
@@ -352,8 +422,140 @@ function externalApiRoutes({ tokens, repos, environment = "development", rate = 
     send(res, { record: recordToExternal(record, board, board.columns, await restrictedFor(req, board)) });
   });
 
+  // ---- Writes. The order of every write: the key's scope over the board (404 when outside it, as for reads), then
+  // tokens.authorizeWrite (records.write, the switch, the board in the key, the owner's current write access: 403), then the body's
+  // fields and values, then the session write path as the owner (services/record-writes.js).
+  const writeBody = (req, allowed) => { const body = requireBody(req.body); allowOnly(body, allowed, "the body"); return body; };
+  const expectedVersionOf = (body) => {
+    if (body.expectedVersion === undefined) fail("expectedVersion is required: the record's version as this API last returned it.");
+    return version(body.expectedVersion);
+  };
+  // Values a key may write: existing columns of supported types; status / dropdown / priority labels the column already offers
+  // (no option is ever added); People only as "user:<JARC user ID>" (the record service then requires real, assignable users).
+  const checkValues = (board, values) => {
+    if (!isObject(values)) fail("values must be an object keyed by column ID.");
+    const groupKey = groupColumnOf(board.columns)?.key;
+    for (const [key, value] of Object.entries(values)) {
+      const column = isSafeKey(key) ? board.columns.find((c) => c.key === key) : null;
+      if (!column) fail(`"${String(key).slice(0, 40)}" isn't a column of this board.`);
+      const name = column.label || column.key;
+      if (key === groupKey || column.type === "group") fail(`Set the record's group with groupId, not values.${key}.`);
+      const connectOff = column.type === "connect" && !features?.connectBoards;
+      if (connectOff || (column.type !== "connect" && !WRITABLE_TYPES.has(column.type))) {
+        throw new ApiError(400, "UNSUPPORTED_COLUMN", connectOff ? `"${name}" is a Connect column: links can't be written while Connect is switched off.` : `"${name}" is a ${column.type} column, which can't be written through the API.`, { columnId: column.key, type: column.type });
+      }
+      if (value === null || value === "") continue;
+      const items = Array.isArray(value) ? value : [value];
+      if (OPTION_TYPES.includes(column.type)) {
+        const options = effectiveOptions(column);
+        for (const item of items) if (typeof item !== "string" || !options.includes(item)) fail(`"${String(item).slice(0, 60)}" isn't an option of "${name}". The API doesn't add options: use one of the column's options exactly.`);
+      }
+      if (column.type === "owner") for (const item of items) if (typeof item !== "string" || !USER_REF.test(item)) fail(`People in "${name}" must be given as "user:<JARC user ID>".`);
+    }
+  };
+  // tokens.authorizeWrite → the owner as a session-equivalent actor (never a system administrator here), with via: the key.
+  const writer = async (req, board, operation) => {
+    let actor;
+    try { ({ actor } = await tokens.authorizeWrite(req.apiToken, board, operation)); }
+    catch (error) { if (error instanceof ApiError && error.status === 403) tokens.auditOnce(req.apiToken.doc, "api_token.write.refused", error.code); throw error; }
+    const { doc } = req.apiToken;
+    const via = actor?.via?.kind === "api_token" ? actor.via : { kind: "api_token", tokenId: doc._id, tokenName: doc.name };
+    return { actor: { ...actor, isSystemAdmin: false, via }, via };
+  };
+  // Connect checks for a key: the owner's view of the linked board AND the board in this key (a token authorization context).
+  const tokenCtx = (req, actor) => access.context(actor, { mode: "token", boardIds: req.apiToken.boardIds, workspaceIds: req.apiToken.workspaceIds });
+  // The session path's refusals in this API's terms: a stale version, and no write access.
+  const writeError = (error, what) => {
+    if (!(error instanceof ApiError)) return error;
+    if (error.status === 409 && error.code === "CONFLICT") return new ApiError(409, "VERSION_CONFLICT", "This record has changed since that version. Read it again and retry with its current version.", error.details);
+    if (error.status === 403 && (error.code === "FORBIDDEN" || error.code === "READ_ONLY_BOARD")) return new ApiError(403, "WRITE_NOT_PERMITTED", error.message);
+    if (error.status === 404 && error.code === "NOT_FOUND") return missing(what);
+    return error;
+  };
+  const audit = (req, action, board, record) => {
+    const { doc } = req.apiToken;
+    Promise.resolve(repos.apiTokens?.appendAudit({ action, tokenId: doc._id, ownerUserId: doc.ownerUserId, actorUserId: doc.ownerUserId, workspaceId: board.workspaceId, boardId: board._id, recordId: record._id }))
+      .catch((error) => tokens.logger?.error?.(`[api-tokens] couldn't record a write audit entry: ${error?.name || "Error"}`));
+  };
+  const writtenRecord = async (req, board, record) => recordToExternal(record, board, board.columns, await restrictedFor(req, board));
+  // A record this key may write: on one of its boards, where the board is NOW (archived records included: they can be edited, and
+  // archiving one again is a 409). An archived board is out of reach, as for reads.
+  const keyRecord = async (req) => {
+    const id = parseId(req.params.recordId, "recordId");
+    const record = await repos.records.findById(id);
+    if (!record || !req.apiToken.boardIds.has(hex(record.boardId))) throw missing("record");
+    const board = await scopedBoard(req, record.boardId).catch((error) => { throw error instanceof ApiError && error.status === 404 ? missing("record") : error; });
+    return { record, board };
+  };
+
+  router.post("/boards/:boardId/records", async (req, res) => {
+    const id = boardParam(req);
+    noQuery(req);
+    const key = req.get("idempotency-key");
+    if (typeof key !== "string" || !IDEMPOTENCY_KEY.test(key)) throw new ApiError(400, "IDEMPOTENCY_KEY_REQUIRED", "Send an Idempotency-Key header (1–128 letters, digits, \".\", \"_\", \":\" or \"-\"), unique for each new record. Retry with the same key to never create it twice.");
+    const board = await scopedBoard(req, id);
+    const { actor, via } = await writer(req, board, "record.create");
+    const body = writeBody(req, ["groupId", "values"]);
+    if (body.values === undefined) fail("values is required.");
+    checkValues(board, body.values);
+    const payload = { ...(body.groupId !== undefined ? { groupId: body.groupId } : {}), values: body.values };
+    const idempotency = services?.idempotency;
+    if (!idempotency?.runCreate) throw new ApiError(503, "SERVICE_UNAVAILABLE", "Writing records through the API isn't available right now. Try again later.");
+    // A replay returns the stored record without the write path's checks, so they run here first, for every request: the owner's
+    // MEMBER access to the board now, and a board that isn't read-only.
+    try { const { board: current } = await access.board(actor, board._id, "MEMBER"); writable(current); }
+    catch (error) { throw writeError(error, "board"); }
+    const ctx = tokenCtx(req, actor);
+    let created;
+    try {
+      created = await runWithVia(via, () => idempotency.runCreate({ tokenId: req.apiToken.doc._id, key, boardId: board._id, payload }, async (recordId) => {
+        try { return (await writes.create({ actor, ctx, boardId: board._id, body: { ...payload, values: { ...payload.values } }, id: recordId })).doc; }
+        catch (error) { throw writeError(error, "board"); }
+      }));
+    } catch (error) {
+      if (error instanceof ApiError && error.code === "IDEMPOTENCY_IN_PROGRESS") res.set("Retry-After", String(error.retryAfter ?? 2));
+      throw error;
+    }
+    const { replayed, record } = created;
+    // The key's earlier record must be on this board (the idempotency service compares boards too; this doesn't rely on it alone).
+    if (!record || hex(record.boardId) !== hex(board._id)) throw new ApiError(409, "IDEMPOTENCY_KEY_REUSED", "This Idempotency-Key was already used for a different request. Use a new key for a new record.");
+    if (!replayed) audit(req, "api_token.write.record_created", board, record);
+    if (replayed) res.set("Idempotency-Replayed", "true");
+    res.status(replayed ? 200 : 201).json({ record: await writtenRecord(req, board, record) });
+  });
+
+  router.patch("/records/:recordId", async (req, res) => {
+    noQuery(req);
+    const { record, board } = await keyRecord(req);
+    const { actor, via } = await writer(req, board, "record.edit");
+    const body = writeBody(req, ["expectedVersion", "values"]);
+    const expectedVersion = expectedVersionOf(body);
+    if (body.values === undefined) fail("values is required.");
+    checkValues(board, body.values);
+    const ctx = tokenCtx(req, actor);
+    let result;
+    try { result = await runWithVia(via, () => writes.update({ actor, ctx, recordId: record._id, body: { expectedVersion, values: { ...body.values } } })); }
+    catch (error) { throw writeError(error, "record"); }
+    audit(req, "api_token.write.record_updated", result.board, result.doc);
+    send(res, { record: await writtenRecord(req, result.board, result.doc) });
+  });
+
+  router.post("/records/:recordId/archive", async (req, res) => {
+    noQuery(req);
+    const { record, board } = await keyRecord(req);
+    const { actor, via } = await writer(req, board, "record.archive");
+    const expectedVersion = expectedVersionOf(writeBody(req, ["expectedVersion"]));
+    if (record.archived) throw new ApiError(409, "ALREADY_ARCHIVED", "This record is already archived.", { currentVersion: record.version });
+    const ctx = tokenCtx(req, actor);
+    let result;
+    try { result = await runWithVia(via, () => writes.update({ actor, ctx, recordId: record._id, body: { expectedVersion, archived: true } })); }
+    catch (error) { throw writeError(error, "record"); }
+    audit(req, "api_token.write.record_archived", result.board, result.doc);
+    send(res, { record: await writtenRecord(req, result.board, result.doc) });
+  });
+
   router.use(apiNotFound);
   return router;
 }
 
-module.exports = { externalApiRoutes, windowLimiter, readOnlyGuard, verifiedToken, withinTokenLimit, bearerToken, clientKey, FAILED_AUTH, columnsOf, groupsOf, boardSummary, cellToExternal, parseColumns, projectionFor, recordToExternal, connectRestrictions, PAGE, RATE, QUERY_TIME_MS };
+module.exports = { externalApiRoutes, windowLimiter, readOnlyGuard, writeMethodOf, WRITE_DEFAULTS, verifiedToken, withinTokenLimit, bearerToken, clientKey, FAILED_AUTH, columnsOf, groupsOf, boardSummary, cellToExternal, parseColumns, projectionFor, recordToExternal, connectRestrictions, PAGE, RATE, QUERY_TIME_MS };

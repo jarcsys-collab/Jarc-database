@@ -82,6 +82,8 @@ function activityToApi(doc) {
     // The name snapshot taken when the change was made (older entries: the imported legacy name, or none).
     actorName: doc.actorName ?? doc.legacyActor ?? null, summary: doc.summary || "",
     changes: (doc.changes || []).map((c) => ({ field: c.field, from: plain(c.from), to: plain(c.to) })),
+    // Made through the external API: the key's name (never its ID, prefix or secret). Absent for every other change.
+    ...(doc.via?.kind === "api_token" ? { via: { kind: "api_token", tokenName: doc.via.tokenName ?? null } } : {}),
     createdAt: iso(doc.createdAt)
   };
 }

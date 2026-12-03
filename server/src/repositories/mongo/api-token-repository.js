@@ -4,8 +4,12 @@
 // failed or refused use expire after 90 days (they can be frequent).
 const { COLLECTIONS } = require("../../db/bootstrap");
 
-const AUDIT_ACTIONS = Object.freeze(["token.created", "token.rotated", "token.revoked", "token.auth_failed", "token.use_refused", "token.rate_limited"]);
-const SECURITY_ACTIONS = new Set(["token.auth_failed", "token.use_refused", "token.rate_limited"]);
+// api_token.write.*: writes made with a key through the external API (routes/external-api.js): one entry per record created,
+// updated or archived, and refused writes (at most one per key and reason in 10 minutes, like other refusals). Kept 90 days, like
+// the security entries; the record's own Activity keeps the change itself (with "via API key").
+const WRITE_AUDIT_ACTIONS = Object.freeze(["api_token.write.record_created", "api_token.write.record_updated", "api_token.write.record_archived", "api_token.write.refused"]);
+const AUDIT_ACTIONS = Object.freeze(["token.created", "token.rotated", "token.revoked", "token.auth_failed", "token.use_refused", "token.rate_limited", ...WRITE_AUDIT_ACTIONS]);
+const SECURITY_ACTIONS = new Set(["token.auth_failed", "token.use_refused", "token.rate_limited", ...WRITE_AUDIT_ACTIONS]);
 const SECURITY_RETENTION_MS = 90 * 24 * 60 * 60 * 1000;
 // PRODUCTS. Board tokens (every token issued before Fabric Data) have no product field; Fabric Data tokens have product: "fabric"
 // (services/api-token-service.js FabricTokenService). Lists, counts, lookups by ID, revoke and rotate are limited to one product,
@@ -59,9 +63,10 @@ class ApiTokenRepository {
 
   // workspaceIds: only for a token covering several workspaces (workspaceId is then the first of them).
   // product: "fabric" for an entry about a Fabric token; a board token's entry is stored exactly as before.
-  async appendAudit({ action, tokenId = null, ownerUserId = null, actorUserId = null, actorName = null, workspaceId = null, workspaceIds = null, reason = null, at = new Date(), product = null }, { session } = {}) {
+  // boardId / recordId: only on api_token.write.* entries (the board and record written).
+  async appendAudit({ action, tokenId = null, ownerUserId = null, actorUserId = null, actorName = null, workspaceId = null, workspaceIds = null, reason = null, at = new Date(), product = null, boardId = null, recordId = null }, { session } = {}) {
     if (!AUDIT_ACTIONS.includes(action)) throw new TypeError(`Unknown API token audit action: ${action}`);
-    const doc = { action, tokenId, ownerUserId, actorUserId, actorName, workspaceId, ...(Array.isArray(workspaceIds) && workspaceIds.length > 1 ? { workspaceIds } : {}), ...(reason ? { reason } : {}), ...(product === FABRIC ? { product: FABRIC } : {}), at, ...(SECURITY_ACTIONS.has(action) ? { expiresAt: new Date(at.getTime() + SECURITY_RETENTION_MS) } : {}) };
+    const doc = { action, tokenId, ownerUserId, actorUserId, actorName, workspaceId, ...(Array.isArray(workspaceIds) && workspaceIds.length > 1 ? { workspaceIds } : {}), ...(reason ? { reason } : {}), ...(boardId ? { boardId } : {}), ...(recordId ? { recordId } : {}), ...(product === FABRIC ? { product: FABRIC } : {}), at, ...(SECURITY_ACTIONS.has(action) ? { expiresAt: new Date(at.getTime() + SECURITY_RETENTION_MS) } : {}) };
     await this.audit.insertOne(doc, { session });
     return doc;
   }

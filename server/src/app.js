@@ -178,7 +178,8 @@ function createApp({ securityHeadersOptions = {}, employees: employeesOption = n
     api.use((req, res, next) => { res.set("X-JARC-Version", shell.version); next(); });
     api.get("/version", (req, res) => res.status(200).set("Cache-Control", "no-store").json({ version: shell.version }));
   }
-  // The token API takes no request bodies, so it comes before the body parser. Filled in below when API tokens are on.
+  // The token API comes before the body parser: only its three write routes take a body, read by their own small JSON parser
+  // (routes/external-api.js), never by the app-wide 10 MB one below. Filled in below when API tokens are on.
   const external = express.Router();
   api.use("/external", external);
   // inflate: false — compressed (gzip/deflate/br) request bodies are refused with 415 before anything is read or
@@ -263,7 +264,10 @@ function createApp({ securityHeadersOptions = {}, employees: employeesOption = n
       // /external/fabric first, so its requests never reach the board token middleware (it ends with its own JSON 404). Failed
       // sign-in attempts are counted once per address across both APIs.
       if (fabricTokens) external.use("/fabric", externalFabricRoutes({ tokens: tokenService, fabricPermissions: fabricTokens.permissions, fabricDataRouter: fabricDataRouter({ service: fabric.service, logger, invoiceViews: false }), environment, rate: { perWindow: fabric.config.apiRatePerMinute, windowMs: 60 * 1000 }, failures: fabricTokens.failures }));
-      external.use(externalApiRoutes({ tokens: tokenService, repos: dataLayer.repos, environment, ...(apiTokens.perMinute ? { rate: { perWindow: apiTokens.perMinute, windowMs: 60 * 1000 } } : {}), ...(apiTokens.failedAuth ? { failedAuth: apiTokens.failedAuth } : {}), ...(fabricTokens ? { failures: fabricTokens.failures } : {}) }));
+      // Writes (records.write keys, JARC_FEATURE_API_WRITE): the external router parses the bodies of its three write routes itself
+      // (JSON only, apiTokens.write.maxBodyBytes, after authentication), and writes through the session API's write path as the
+      // key's owner (services/record-writes.js) with the same access, Connect switch and link index status as the session routes.
+      external.use(externalApiRoutes({ tokens: tokenService, repos: dataLayer.repos, environment, ...(apiTokens.perMinute ? { rate: { perWindow: apiTokens.perMinute, windowMs: 60 * 1000 } } : {}), ...(apiTokens.failedAuth ? { failedAuth: apiTokens.failedAuth } : {}), ...(fabricTokens ? { failures: fabricTokens.failures } : {}), write: apiTokens.write || null, services: dataLayer.services, access, features: enabled, relations: enabled.connectBoards ? relations : null }));
       api.use(identify, apiTokenRoutes({ tokens: tokenService, access, repos: dataLayer.repos, ...(apiTokens.issuePerHour ? { limiter: createSearchLimiter({ perWindow: apiTokens.issuePerHour, windowMs: 60 * 60 * 1000 }) } : {}) }));
     }
     // Fabric API token management (session + CSRF; Fabric API administrators only), before the GET-only data router.

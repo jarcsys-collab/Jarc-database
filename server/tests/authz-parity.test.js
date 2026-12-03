@@ -323,7 +323,11 @@ describe("route-minimum inventory (a new access.board/record call needs a row he
   // file → "kind minimum" → count. Kinds: board / record / workspace (Access), formFor / forComment (route helpers).
   // resources.js "board VIEWER" 6: T2 added GET /boards/:id/records/facets (BOARD_VIEW, the same minimum as records/count).
   const INVENTORY = {
-    "routes/resources.js": { "workspace VIEWER": 3, "workspace WORKSPACE_ADMIN": 2, "workspace MEMBER": 1, "board VIEWER": 6, "board VIEWER|MEMBER": 1, "board MEMBER": 7, "board WORKSPACE_ADMIN": 4, "record VIEWER": 1, "record MEMBER": 2 },
+    // API write: POST /boards/:id/records and PATCH /records/:id moved into services/record-writes.js (shared with the external API).
+    "routes/resources.js": { "workspace VIEWER": 3, "workspace WORKSPACE_ADMIN": 2, "workspace MEMBER": 1, "board VIEWER": 6, "board VIEWER|MEMBER": 1, "board MEMBER": 6, "board WORKSPACE_ADMIN": 4, "record VIEWER": 1, "record MEMBER": 1 },
+    "services/record-writes.js": { "board MEMBER": 1, "record MEMBER": 1 },
+    // The external create checks the owner's MEMBER access before an idempotent replay (which skips the write path).
+    "routes/external-api.js": { "board MEMBER": 1 },
     "routes/comments.js": { "record <var>": 1, "record VIEWER": 2, "record MEMBER": 2, "forComment MEMBER": 1, "forComment VIEWER": 1, "board VIEWER": 1 },
     "routes/files.js": { "board VIEWER": 1, "record VIEWER": 2, "record MEMBER": 2 },
     "routes/forms.js": { "board <var>": 1, "board VIEWER": 1, "board WORKSPACE_ADMIN": 1, "formFor VIEWER": 1, "formFor WORKSPACE_ADMIN": 2, "formFor MEMBER": 2 },
