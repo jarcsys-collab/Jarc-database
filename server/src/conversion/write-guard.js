@@ -2,7 +2,9 @@
 // services/record-service.js (single and batch create/update — the browser, quick create, client undo, record copy/move,
 // forms and SuperForm submissions go through them), services/import-job-service.js (spreadsheet imports),
 // integrations/monday/service.js (monday.com sync), the schema paths (board-service.js PATCH, board-schema-service.js) and
-// board delete/move and workspace delete. The token API is read-only (nothing to guard).
+// board delete/move and workspace delete. The external (token) API's record writes (create / PATCH / archive) go through
+// services/record-writes.js into the same record-service.js create / update, so they are guarded exactly like session writes;
+// its Idempotency-Key reservation (services/api-idempotency-service.js) uses no transaction, so nothing nests.
 // Spec: JARC-Column-System-Plan/18-G4-INTEGRATION-AND-DATABASE-SPEC.md §1–§2.
 //
 // 1. The lock. A running conversion sets board.columnMeta.<key>.lock = { jobId, kind, since, to, writes } (conversion
