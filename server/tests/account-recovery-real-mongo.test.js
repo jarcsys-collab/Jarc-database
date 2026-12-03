@@ -34,6 +34,9 @@ describe("account-recovery on the local test MongoDB", { concurrency: false }, a
   const epoch = async () => Number((await db.collection(COLLECTIONS.counters).findOne({ _id: "liveAccountEpoch" }))?.value || 0);
   const snapshot = async () => JSON.stringify({ users: await db.collection(COLLECTIONS.users).find({}).sort({ _id: 1 }).toArray(), audit: await db.collection(COLLECTIONS.accountAudit).countDocuments({}), sessions: await db.collection(COLLECTIONS.sessions).countDocuments({}), members: await db.collection(COLLECTIONS.workspaceMembers).find({}).toArray(), tokens: await db.collection(COLLECTIONS.apiTokens).find({}).toArray(), epoch: await epoch() });
   const args = (over = {}) => ({ user: ids.wrong.toHexString(), expectRole: "SUPER_ADMIN", operator: "Synthetic Operator", reason: REASON, accountManagement: "staged", configuredIdentity: { tenantId: TENANT, objectId: oid(2) }, entraAdminRoleRemoved: true, apply: false, expectedVersion: null, confirm: null, ...over });
+  // The server's variables as `railway run` would inject them (synthetic): staged, identity = the right person (oid 2).
+  const ENV = { NODE_ENV: "production", DATA_STORE: "mongodb", MONGODB_URI: "mongodb://fake.invalid", MONGODB_DB_NAME: "jarc_database", AUTH_MODE: "entra", ENTRA_TENANT_ID: TENANT, ENTRA_SPA_CLIENT_ID: "22222222-2222-2222-2222-222222222222", ENTRA_REDIRECT_URI: "https://jarc.example.invalid/", ACCOUNT_MANAGEMENT: "staged", JARC_SUPER_ADMIN_TENANT_ID: TENANT, JARC_SUPER_ADMIN_OBJECT_ID: oid(2) };
+  const rr = (c, over = {}, envOver = {}) => recovery.run(c, args(over), undefined, { ...ENV, ...envOver });
 
   before(async () => {
     client = new MongoClient(uri, { serverSelectionTimeoutMS: 5000 });
@@ -63,11 +66,19 @@ describe("account-recovery on the local test MongoDB", { concurrency: false }, a
   });
 
   test("dry run and refusals write nothing", async () => {
-    const before = await snapshot();
-    const dry = await recovery.run(ctx, args());
-    assert.deepEqual([dry.exitCode, dry.output.eligible, dry.output.accountVersion, dry.output.sessions, dry.output.activeKeysOwned, dry.output.apiKeysGrant, dry.output.adminRoleRecordedAsHeld], [0, true, 4, 2, 1, true, true]);
-    for (const [over, codeName] of [[{ user: ids.blk.toHexString() }, "TARGET_NOT_ACTIVE_SUPER_ADMIN"], [{ accountManagement: "off" }, "ACCOUNT_MANAGEMENT_NOT_TRACKING"], [{ configuredIdentity: { tenantId: TENANT, objectId: oid(1) } }, "CONFIGURED_IDENTITY_IS_TARGET"], [{ apply: true, expectedVersion: 3, confirm: recovery.confirmPhrase(ids.wrong.toHexString()) }, "VERSION_MISMATCH"]]) {
-      const r = await recovery.run(ctx, args(over));
+    let before = await snapshot();
+    for (const over of [{}, { apply: true, expectedVersion: 4, confirm: recovery.confirmPhrase(ids.wrong.toHexString()) }]) {
+      const r = await rr(ctx, over);
+      assert.deepEqual([r.exitCode, r.output.refusals, r.output.activeKeysOwned], [1, ["ACTIVE_KEYS_REMAIN"], 1], "keys first, no override");
+    }
+    assert.equal(await snapshot(), before);
+    // An API administrator revokes the target's key (the runbook step before the script; done directly here).
+    await db.collection(COLLECTIONS.apiTokens).updateOne({ ownerUserId: ids.wrong }, { $set: { revokedAt: new Date() } });
+    before = await snapshot();
+    const dry = await rr(ctx);
+    assert.deepEqual([dry.exitCode, dry.output.eligible, dry.output.accountVersion, dry.output.sessions, dry.output.activeKeysOwned, dry.output.apiKeysGrant, dry.output.adminRoleRecordedAsHeld, dry.output.targetTenantMatchesEntra], [0, true, 4, 2, 0, true, true, true]);
+    for (const [over, codeName, envOver] of [[{ user: ids.blk.toHexString() }, "TARGET_NOT_ACTIVE_SUPER_ADMIN"], [{ accountManagement: "enforced" }, "ACCOUNT_MANAGEMENT_NOT_STAGED", { ACCOUNT_MANAGEMENT: undefined }], [{ configuredIdentity: { tenantId: TENANT, objectId: oid(1) } }, "CONFIGURED_IDENTITY_IS_TARGET", { JARC_SUPER_ADMIN_OBJECT_ID: oid(1) }], [{}, "CONFIGURED_IDENTITY_FLAG_DISAGREES", { JARC_SUPER_ADMIN_OBJECT_ID: oid(1) }], [{ apply: true, expectedVersion: 3, confirm: recovery.confirmPhrase(ids.wrong.toHexString()) }, "VERSION_MISMATCH"]]) {
+      const r = await rr(ctx, over, envOver);
       assert.equal(r.exitCode, 1);
       assert.ok(r.output.refusals.includes(codeName), codeName);
     }
@@ -81,7 +92,7 @@ describe("account-recovery on the local test MongoDB", { concurrency: false }, a
       if (!raced) { raced = true; await db.collection(COLLECTIONS.users).updateOne({ _id: ids.wrong }, { $set: { "account.version": 5 } }); }
       return ctx.withTransaction(fn);
     } };
-    const r = await recovery.run(racing, args({ apply: true, expectedVersion: 4, confirm: recovery.confirmPhrase(ids.wrong.toHexString()) }));
+    const r = await rr(racing, { apply: true, expectedVersion: 4, confirm: recovery.confirmPhrase(ids.wrong.toHexString()) });
     assert.equal(r.exitCode, 1);
     assert.ok(r.output.refusals.includes("VERSION_MISMATCH"));
     const after = JSON.parse(await snapshot()), was = JSON.parse(before);
@@ -97,7 +108,7 @@ describe("account-recovery on the local test MongoDB", { concurrency: false }, a
     const e0 = await epoch();
     const argv = ["--user", ids.wrong.toHexString(), "--expect-role", "SUPER_ADMIN", "--operator", "Synthetic Operator", "--reason", REASON, "--account-management", "staged", "--configured-identity", `${TENANT}:${oid(2)}`, "--entra-admin-role-removed", "--uri-env", "RECOVERY_TEST_URI", "--db", dbName, "--remote-confirm", dbName];
     const lines = [];
-    const env = { RECOVERY_TEST_URI: uri };
+    const env = { ...ENV, RECOVERY_TEST_URI: uri };
     assert.equal(await recovery.main([...argv, "--apply", "--expected-version", "4", "--confirm", recovery.confirmPhrase(ids.wrong.toHexString())], (s) => lines.push(s), env), 0, lines.join("\n"));
     const out = JSON.parse(lines.pop());
     assert.deepEqual([out.applied, out.sessionsEnded, out.adminRoleObservationCleared, out.auditEntriesWritten], [true, 2, true, 1]);

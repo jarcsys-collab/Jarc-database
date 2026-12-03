@@ -5,16 +5,31 @@
 // against production without the owner's separate, explicit approval of that exact run. Dry-run by default.
 //
 //   node scripts/account-recovery.js --user <JARC user id> --expect-role SUPER_ADMIN --operator "<name>" --reason "<text>"
-//        --account-management staged|enforced --configured-identity none|<tenantId>:<objectId>
+//        --account-management staged --configured-identity none|<tenantId>:<objectId>
 //        (--local --db <name> | --uri-env <VARIABLE> --db <name> --remote-confirm <name>)
 //        [--entra-admin-role-removed]
 //        [--apply --expected-version <n> --confirm "REMOVE SUPER ADMIN <user id>"]
 //
-//   --account-management   what the server is configured with (this script can't read the server's variables): refused
-//                          unless staged or enforced (under off nothing reads accounts and blocked accounts are open anyway).
-//   --configured-identity  the JARC_SUPER_ADMIN_TENANT_ID:OBJECT_ID the server has NOW (or "none"). Refused when it is the target:
-//                          with no Super Admin left, the target could simply claim again (accounts.js superAdminEligibility).
-//                          Point it at the right person (or unset it) first (04 §8 R1). This script never bootstraps anyone.
+// STAGED ONLY. AUTHORITATIVE CONFIGURATION PREFLIGHT: the server's configuration is read from the environment this script runs in
+// and parsed with the app's own loader (config/index.js loadConfig: the same validation as start-up). Production runs (only with
+// the owner's approval) use `railway run --service <id> --environment production -- node scripts/account-recovery.js …`, which
+// injects the service's real variables. Refused (exit 1, nothing read from or written to the database's users) when:
+//   the configuration doesn't load (CONFIGURATION_INVALID: the loader's message is NOT printed, it could echo a value), AUTH_MODE
+//   isn't entra, ACCOUNT_MANAGEMENT isn't exactly staged, the configured JARC_SUPER_ADMIN_* identity is the target, the target's
+//   tenant isn't ENTRA_TENANT_ID, or the operator's flags disagree with the environment.
+//   --account-management   the operator's explicit cross-check: must be "staged" AND equal the environment's ACCOUNT_MANAGEMENT.
+//   --configured-identity  the operator's explicit cross-check: must equal the environment's JARC_SUPER_ADMIN_TENANT_ID:OBJECT_ID
+//                          (or "none" when unset). With no Super Admin left, a configured identity equal to the target could simply
+//                          claim again (accounts.js superAdminEligibility): point it at the right person (or unset it) first
+//                          (04 §8 R1). This script never bootstraps anyone.
+// Also refused: the target still owns active JARC / Fabric keys (ACTIVE_KEYS_REMAIN, no override: an API administrator revokes
+// them first); an "already removed" rerun while the identity variables still point at the target (CONFIGURED_IDENTITY_IS_TARGET).
+// --db must pass the app's assertJarcDatabaseName (exactly jarc_database); the only exception is a loopback connection to a
+// throwaway test database (jarc_migration_test_t<12 hex>).
+// Runbook order: identity variables changed and REDEPLOYED (SUCCESS) → the target's keys revoked → this script (dry run, apply).
+// LIMITATION: the environment holds the service's CURRENT variables, which can differ from what the RUNNING server loaded when they
+// were changed but not yet redeployed. Procedure: change the identity variables → wait until that deployment is SUCCESS (the
+// running server uses them) → only then run this script (dry run, then apply).
 //   --entra-admin-role-removed  the operator attests that the target's JARC.Admin app-role assignment was removed in Entra. Only
 //                          then is the "JARC.Admin seen at the last sign-in" observation cleared (users.adminRoleClearedAt), so
 //                          Employee Management Suspend / Revoke stops refusing them on that basis (accounts.js adminRoleHeld). A
@@ -36,8 +51,12 @@ const { COLLECTIONS } = require("../src/db/bootstrap");
 const { AccountAuditRepository } = require("../src/repositories/mongo/account-audit-repository");
 const { adminRoleHeld } = require("../src/auth/accounts");
 const { connectionString } = require("./record-links-collection");
+const { loadConfig, assertJarcDatabaseName } = require("../src/config");
 
 const ACTION = "account.super_admin_removed_by_operator";
+const KEYS_FIRST = "The target still owns active API keys (JARC or Fabric). Have an API administrator revoke them in Developer → API Keys first, then run this again. There is no override.";
+// A loopback-only throwaway test database (scripts/migration-test-db.js naming); every other --db must be the JARC database.
+const THROWAWAY_TEST_DB = /^jarc_migration_test_t[0-9a-f]{12}$/;
 const confirmPhrase = (userId) => `REMOVE SUPER ADMIN ${userId}`;
 const GUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const lower = (v) => (typeof v === "string" ? v.toLowerCase() : null);
@@ -84,19 +103,21 @@ function parseIdentity(v) {
 }
 
 // Everything the decision needs, read from the stored documents. Counts / booleans only leave this function's caller.
-async function inspect(db, id, { configuredIdentity }, now, session) {
+async function inspect(db, id, { configuredIdentity, entraTenantId }, now, session) {
   const opts = session ? { session } : {};
   const users = db.collection(COLLECTIONS.users);
   const target = await users.findOne({ _id: id }, opts);
   const isEntra = Boolean(target && target.source === "entra");
   const account = target?.account && typeof target.account === "object" ? target.account : null;
   const activeSuperAdmin = Boolean(isEntra && account && account.status === "active" && account.role === "SUPER_ADMIN");
-  const configuredIsTarget = Boolean(configuredIdentity && isEntra && lower(target.tenantId) === configuredIdentity.tenantId && lower(target.entraObjectId) === configuredIdentity.objectId);
+  const configuredIsTarget = Boolean(configuredIdentity && isEntra && lower(target.tenantId) === lower(configuredIdentity.tenantId) && lower(target.entraObjectId) === lower(configuredIdentity.objectId));
   const configuredUser = configuredIdentity ? await users.countDocuments({ tenantId: configuredIdentity.tenantId, entraObjectId: configuredIdentity.objectId }, opts) : 0;
+  const tenantMatches = Boolean(isEntra && entraTenantId && lower(target.tenantId) === lower(entraTenantId));
   return {
-    target, account, activeSuperAdmin, configuredIsTarget,
+    target, account, activeSuperAdmin, configuredIsTarget, tenantMatches,
     report: {
       targetFound: isEntra,
+      targetTenantMatchesEntra: tenantMatches,
       targetIsActiveSuperAdmin: activeSuperAdmin,
       targetAccountStatus: account ? (["pending", "active", "blocked"].includes(account.status) ? account.status : "unknown") : (isEntra ? "legacy" : null),
       targetUserActive: Boolean(target && target.status === "active"),
@@ -112,23 +133,55 @@ async function inspect(db, id, { configuredIdentity }, now, session) {
   };
 }
 
-// → { exitCode, output } ; ctx: { db, withTransaction(fn(session)) }
-async function run(ctx, args, now = new Date()) {
+// The authoritative configuration preflight: the environment parsed by the app's own loader (start-up validation), cross-checked
+// against the operator's flags. Pure. → { preflight (booleans only), refusals, entraTenantId, superAdmin }
+const sameIdentity = (a, b) => (a && b ? lower(a.tenantId) === lower(b.tenantId) && lower(a.objectId) === lower(b.objectId) : !a && !b);
+function preflight(env, args) {
+  const p = { configurationValid: false, authModeEntra: false, accountManagementStaged: false, superAdminIdentityConfigured: false, accountManagementFlagMatches: false, configuredIdentityFlagMatches: false };
+  const refusals = [];
+  let config = null;
+  try { config = loadConfig(env); p.configurationValid = true; } catch { refusals.push("CONFIGURATION_INVALID"); } // message never printed
+  const superAdmin = config?.accounts?.superAdmin || null;
+  if (config) {
+    p.authModeEntra = config.authMode === "entra" && Boolean(config.entra?.tenantId);
+    p.accountManagementStaged = config.accounts.mode === "staged";
+    p.superAdminIdentityConfigured = Boolean(superAdmin);
+    p.accountManagementFlagMatches = args.accountManagement === config.accounts.mode;
+    p.configuredIdentityFlagMatches = sameIdentity(args.configuredIdentity, superAdmin);
+    if (!p.authModeEntra) refusals.push("AUTH_MODE_NOT_ENTRA");
+    if (!p.accountManagementFlagMatches) refusals.push("ACCOUNT_MANAGEMENT_FLAG_DISAGREES");
+    if (!p.configuredIdentityFlagMatches) refusals.push("CONFIGURED_IDENTITY_FLAG_DISAGREES");
+  }
+  if (!p.accountManagementStaged || args.accountManagement !== "staged") refusals.push("ACCOUNT_MANAGEMENT_NOT_STAGED");
+  return { preflight: p, refusals, entraTenantId: config?.entra?.tenantId || null, superAdmin };
+}
+
+// → { exitCode, output } ; ctx: { db, withTransaction(fn(session)) } ; env: the environment the script runs in (the server's
+// variables under `railway run`).
+async function run(ctx, args, now = new Date(), env = process.env) {
   const { db } = ctx;
   const id = new ObjectId(args.user);
-  const refusals = [];
-  if (!["staged", "enforced"].includes(args.accountManagement)) refusals.push("ACCOUNT_MANAGEMENT_NOT_TRACKING");
+  const pf = preflight(env, args);
+  const refusals = [...pf.refusals];
   if (args.expectRole !== "SUPER_ADMIN") refusals.push("EXPECTED_ROLE_MUST_BE_SUPER_ADMIN");
-  const seen = await inspect(db, id, args, now);
-  const output = { dryRun: !args.apply, applied: false, alreadyRemoved: false, ...seen.report, refusals };
+  // A failed preflight reads nothing from the database.
+  if (pf.refusals.length) return { exitCode: 1, output: { dryRun: !args.apply, applied: false, alreadyRemoved: false, eligible: false, preflight: pf.preflight, refusals } };
+  const scope = { configuredIdentity: pf.superAdmin, entraTenantId: pf.entraTenantId };
+  const seen = await inspect(db, id, scope, now);
+  const output = { dryRun: !args.apply, applied: false, alreadyRemoved: false, preflight: pf.preflight, ...seen.report, refusals };
   // Idempotent rerun: this script already removed this person's Super Admin role and nobody granted it again.
   if (seen.report.targetFound && !seen.activeSuperAdmin && await db.collection(COLLECTIONS.accountAudit).countDocuments({ targetUserId: id, action: ACTION }) > 0) {
     output.alreadyRemoved = true;
+    // Already removed, but the identity variables still point at them: they could claim again at once. Not a success.
+    if (seen.configuredIsTarget) refusals.push("CONFIGURED_IDENTITY_IS_TARGET");
     return { exitCode: refusals.length ? 1 : 0, output };
   }
   if (!seen.report.targetFound) refusals.push("TARGET_NOT_FOUND");
   else if (!seen.activeSuperAdmin) refusals.push("TARGET_NOT_ACTIVE_SUPER_ADMIN"); // includes blocked, pending, legacy, other roles
+  if (seen.report.targetFound && !seen.tenantMatches) refusals.push("TARGET_TENANT_MISMATCH");
   if (seen.configuredIsTarget) refusals.push("CONFIGURED_IDENTITY_IS_TARGET");
+  // Keys first (no override): an API administrator revokes the target's active JARC / Fabric keys before this runs.
+  if (seen.report.activeKeysOwned > 0) { refusals.push("ACTIVE_KEYS_REMAIN"); output.nextStep = KEYS_FIRST; }
   if (args.apply) {
     if (args.expectedVersion !== seen.report.accountVersion) refusals.push("VERSION_MISMATCH");
     if (args.confirm !== confirmPhrase(args.user)) refusals.push("CONFIRMATION_MISMATCH");
@@ -141,8 +194,10 @@ async function run(ctx, args, now = new Date()) {
   try {
     result = await ctx.withTransaction(async (session) => {
       // Re-checked inside the transaction: nothing decided above is trusted.
-      const again = await inspect(db, id, args, now, session);
+      const again = await inspect(db, id, scope, now, session);
       if (!again.activeSuperAdmin) throw new Refused("TARGET_NOT_ACTIVE_SUPER_ADMIN");
+      if (!again.tenantMatches) throw new Refused("TARGET_TENANT_MISMATCH");
+      if (again.report.activeKeysOwned > 0) throw new Refused("ACTIVE_KEYS_REMAIN");
       if (again.configuredIsTarget) throw new Refused("CONFIGURED_IDENTITY_IS_TARGET");
       if (again.report.accountVersion !== args.expectedVersion) throw new Refused("VERSION_MISMATCH");
       const clearRole = args.entraAdminRoleRemoved && again.report.adminRoleRecordedAsHeld;
@@ -155,7 +210,7 @@ async function run(ctx, args, now = new Date()) {
       return { sessionsEnded: ended, adminRoleObservationCleared: clearRole };
     });
   } catch (error) {
-    if (error instanceof Refused) { refusals.push(error.code); output.eligible = false; return { exitCode: 1, output }; }
+    if (error instanceof Refused) { refusals.push(error.code); if (error.code === "ACTIVE_KEYS_REMAIN") output.nextStep = KEYS_FIRST; output.eligible = false; return { exitCode: 1, output }; }
     throw error;
   }
   Object.assign(output, { applied: true, sessionsEnded: result.sessionsEnded, adminRoleObservationCleared: result.adminRoleObservationCleared, auditEntriesWritten: 1, accountVersion: args.expectedVersion + 1, targetIsActiveSuperAdmin: false, targetAccountStatus: "pending", apiKeysGrant: false, sessions: 0 });
@@ -165,11 +220,17 @@ async function run(ctx, args, now = new Date()) {
 async function main(argv = process.argv.slice(2), out = (s) => process.stdout.write(`${s}\n`), env = process.env) {
   let args;
   try { args = parseArgs(argv); } catch (error) { out(JSON.stringify({ error: error.message })); return 2; }
-  const client = new MongoClient(connectionString(args, env), { serverSelectionTimeoutMS: 8000 });
+  const uri = connectionString(args, env);
+  // --db: the app's own rule (exactly the JARC database), except a throwaway test database on THIS machine (loopback only).
+  const loopback = uri.replace(/^mongodb(\+srv)?:\/\//, "").split("@").pop().split("/")[0].split(",").every((h) => ["127.0.0.1", "localhost"].includes(h.split(":")[0].toLowerCase()));
+  if (!(loopback && THROWAWAY_TEST_DB.test(args.db))) {
+    try { assertJarcDatabaseName(args.db); } catch { out(JSON.stringify({ error: "--db must be the JARC database (jarc_database)." })); return 2; }
+  }
+  const client = new MongoClient(uri, { serverSelectionTimeoutMS: 8000 });
   await client.connect();
   try {
     const withTransaction = async (fn) => { const s = client.startSession(); try { return await s.withTransaction(() => fn(s), { readConcern: { level: "snapshot" }, writeConcern: { w: "majority" } }); } finally { await s.endSession(); } };
-    const { exitCode, output } = await run({ db: client.db(args.db), withTransaction }, args);
+    const { exitCode, output } = await run({ db: client.db(args.db), withTransaction }, args, new Date(), env);
     out(JSON.stringify({ database: args.db, ...output }, null, 2));
     return exitCode;
   } finally { await client.close(); }
@@ -179,4 +240,4 @@ if (require.main === module) {
   main().then((code) => { process.exitCode = code; }, (error) => { process.stderr.write(`account-recovery: ${error?.name || "Error"}${error?.code !== undefined ? ` ${String(error.code).slice(0, 40)}` : ""}\n`); process.exitCode = 1; });
 }
 
-module.exports = { ACTION, confirmPhrase, parseArgs, run, main };
+module.exports = { ACTION, confirmPhrase, parseArgs, preflight, run, main };
