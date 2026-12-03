@@ -68,6 +68,14 @@ describe("Operator recovery of a wrongly claimed Super Admin (staged kept on, bl
   const external = async (secret) => { const res = await fetch(`${app.url}/api/v1/external/boards/${S.board.id}/records`, { headers: { Authorization: `Bearer ${secret}` } }); const text = await res.text(); return { status: res.status, body: text ? JSON.parse(text) : null }; };
   const epoch = async () => Number((await app.db.collection("counters").findOne({ _id: "liveAccountEpoch" }))?.value || 0);
   const snapshot = async () => JSON.stringify({ users: await app.db.collection("users").find({}).toArray(), audit: await app.db.collection("accountAudit").countDocuments({}), sessions: await app.db.collection("sessions").countDocuments({}), members: await app.db.collection("workspaceMembers").find({}).toArray(), tokens: await app.db.collection("apiTokens").find({}).toArray(), epoch: await epoch() });
+  // The server's variables as `railway run` would inject them (synthetic): staged, identity = the right person.
+  const serverEnv = (over = {}) => {
+    const env = { NODE_ENV: "production", DATA_STORE: "mongodb", MONGODB_URI: "mongodb://fake.invalid", MONGODB_DB_NAME: "jarc_database", AUTH_MODE: "entra", ENTRA_TENANT_ID: issuer.config.tenantId, ENTRA_SPA_CLIENT_ID: "22222222-2222-2222-2222-222222222222", ENTRA_REDIRECT_URI: "https://jarc.example.invalid/", ACCOUNT_MANAGEMENT: "staged", JARC_SUPER_ADMIN_TENANT_ID: issuer.config.tenantId, JARC_SUPER_ADMIN_OBJECT_ID: P.right.oid, ...over };
+    for (const [k, v] of Object.entries(env)) if (v === undefined) delete env[k];
+    return env;
+  };
+  const wrongIdentity = () => ({ tenantId: issuer.config.tenantId.toLowerCase(), objectId: P.wrong.oid.toLowerCase() });
+  const rec = (over = {}, envOver = {}) => recovery.run(app.ctx, args(over), undefined, serverEnv(envOver));
   const args = (over = {}) => ({ user: S.wrongId, expectRole: "SUPER_ADMIN", operator: "Synthetic Operator", reason: REASON, accountManagement: "staged", configuredIdentity: { tenantId: issuer.config.tenantId.toLowerCase(), objectId: P.right.oid.toLowerCase() }, entraAdminRoleRemoved: false, apply: false, expectedVersion: null, confirm: null, ...over });
   const assertBlkOut = async (label) => {
     const again = await signIn(P.blk);
@@ -128,15 +136,14 @@ describe("Operator recovery of a wrongly claimed Super Admin (staged kept on, bl
       [{ user: blkId }, "TARGET_NOT_ACTIVE_SUPER_ADMIN"],
       [{ user: otherId }, "TARGET_NOT_ACTIVE_SUPER_ADMIN"],
       [{ user: new ObjectId().toHexString() }, "TARGET_NOT_FOUND"],
-      [{ accountManagement: "off" }, "ACCOUNT_MANAGEMENT_NOT_TRACKING"],
       [{ expectRole: "ADMIN" }, "EXPECTED_ROLE_MUST_BE_SUPER_ADMIN"],
-      [{ configuredIdentity: { tenantId: issuer.config.tenantId.toLowerCase(), objectId: P.wrong.oid.toLowerCase() } }, "CONFIGURED_IDENTITY_IS_TARGET"],
+      [{ configuredIdentity: wrongIdentity() }, "CONFIGURED_IDENTITY_IS_TARGET", { JARC_SUPER_ADMIN_OBJECT_ID: P.wrong.oid }],
       [{ apply: true, expectedVersion: wrongVersion - 1, confirm: recovery.confirmPhrase(S.wrongId) }, "VERSION_MISMATCH"],
       [{ apply: true, expectedVersion: wrongVersion, confirm: "yes" }, "CONFIRMATION_MISMATCH"],
       [{ apply: true, user: blkId, expectedVersion: (await userOf("blk")).account.version, confirm: recovery.confirmPhrase(blkId) }, "TARGET_NOT_ACTIVE_SUPER_ADMIN"]
     ];
-    for (const [over, expected] of cases) {
-      const { exitCode, output } = await recovery.run(app.ctx, args(over));
+    for (const [over, expected, envOver] of cases) {
+      const { exitCode, output } = await rec(over, envOver);
       assert.equal(exitCode, 1, expected);
       assert.ok(output.refusals.includes(expected), `${expected}: ${output.refusals}`);
       assert.equal(output.applied, false);
@@ -147,13 +154,72 @@ describe("Operator recovery of a wrongly claimed Super Admin (staged kept on, bl
     for (const argv of [[], ["--user", S.wrongId], ["--user", S.wrongId, "--expect-role", "SUPER_ADMIN", "--operator", "Op", "--reason", "R", "--configured-identity", "nope", "--local", "--db", "x"], ["--user", S.wrongId, "--expect-role", "SUPER_ADMIN", "--operator", "Op", "--reason", "R", "--configured-identity", "none", "--apply", "--local", "--db", "x"]]) {
       assert.equal(await recovery.main(argv, (s) => lines.push(s)), 2, JSON.stringify(argv));
     }
+    // --db: the app's assertJarcDatabaseName; only a loopback throwaway test database is the exception (exit 2, no connection made:
+    // the ports below have nothing listening).
+    const cli = ["--user", S.wrongId, "--expect-role", "SUPER_ADMIN", "--operator", "Op", "--reason", "R", "--account-management", "staged", "--configured-identity", "none", "--uri-env", "X"];
+    for (const [db, uri] of [["other_app", "mongodb://127.0.0.1:1"], ["jarc_migration_test_tabc", "mongodb://127.0.0.1:1"], ["jarc_migration_test_t0123456789ab", "mongodb://db.example.invalid:1"], ["JARC_DATABASE", "mongodb://db.example.invalid:1"]]) {
+      lines.length = 0;
+      assert.equal(await recovery.main([...cli, "--db", db, "--remote-confirm", db], (s) => lines.push(s), { X: uri }), 2, db);
+      assert.match(lines[0], /--db must be the JARC database/);
+    }
+  });
+
+  test("ACTIVE_KEYS_REMAIN: refused (dry run and apply, no override) while the target owns an active key; nothing written", async () => {
+    const before = await snapshot();
+    for (const over of [{}, { apply: true, expectedVersion: (await userOf("wrong")).account.version, confirm: recovery.confirmPhrase(S.wrongId) }]) {
+      const { exitCode, output } = await rec(over);
+      assert.equal(exitCode, 1);
+      assert.deepEqual(output.refusals, ["ACTIVE_KEYS_REMAIN"]);
+      assert.equal(output.activeKeysOwned, 1);
+      assert.match(output.nextStep, /API administrator revoke them/);
+    }
+    assert.equal(await snapshot(), before);
+    // The runbook: an API administrator revokes the target's keys first.
+    ok(await moved(S.owner).request("POST", `/api/v1/me/api-tokens/${S.keyIds.wrong}/revoke`), "API admin revokes");
+    const k = await external(S.keys.wrong);
+    assert.deepEqual([k.status, code(k)], [401, "TOKEN_REVOKED"]);
+  });
+
+  test("configuration preflight: the environment, parsed by the app's own loader, decides; staged only; flags must agree; a failed preflight reads nothing", async () => {
+    const before = await snapshot();
+    const cases = [
+      [{}, { ACCOUNT_MANAGEMENT: "enforced", NODE_ENV: "test" }, ["ACCOUNT_MANAGEMENT_FLAG_DISAGREES", "ACCOUNT_MANAGEMENT_NOT_STAGED"]],
+      [{ accountManagement: "enforced" }, { ACCOUNT_MANAGEMENT: "enforced", NODE_ENV: "test" }, ["ACCOUNT_MANAGEMENT_NOT_STAGED"]],
+      [{ accountManagement: "enforced" }, {}, ["ACCOUNT_MANAGEMENT_FLAG_DISAGREES", "ACCOUNT_MANAGEMENT_NOT_STAGED"]],
+      [{ accountManagement: "off" }, { ACCOUNT_MANAGEMENT: undefined }, ["ACCOUNT_MANAGEMENT_NOT_STAGED"]],
+      [{}, { ACCOUNT_MANAGEMENT: undefined }, ["ACCOUNT_MANAGEMENT_FLAG_DISAGREES", "ACCOUNT_MANAGEMENT_NOT_STAGED"]],
+      [{}, { ACCOUNT_MANAGEMENT: "enforced" }, ["CONFIGURATION_INVALID", "ACCOUNT_MANAGEMENT_NOT_STAGED"]], // production refuses enforced
+      [{}, { ACCOUNT_MANAGEMENT: "on" }, ["CONFIGURATION_INVALID", "ACCOUNT_MANAGEMENT_NOT_STAGED"]],
+      [{}, { JARC_SUPER_ADMIN_OBJECT_ID: undefined }, ["CONFIGURATION_INVALID", "ACCOUNT_MANAGEMENT_NOT_STAGED"]], // half an identity
+      [{}, { JARC_SUPER_ADMIN_TENANT_ID: "0f0f0f0f-0000-4000-8000-0000000000ff" }, ["CONFIGURATION_INVALID", "ACCOUNT_MANAGEMENT_NOT_STAGED"]], // cross-tenant
+      [{}, { ENTRA_TENANT_ID: undefined }, ["CONFIGURATION_INVALID", "ACCOUNT_MANAGEMENT_NOT_STAGED"]],
+      [{}, { JARC_SUPER_ADMIN_TENANT_ID: undefined, JARC_SUPER_ADMIN_OBJECT_ID: undefined }, ["CONFIGURED_IDENTITY_FLAG_DISAGREES"]],
+      [{ configuredIdentity: null }, {}, ["CONFIGURED_IDENTITY_FLAG_DISAGREES"]],
+      [{ configuredIdentity: wrongIdentity() }, {}, ["CONFIGURED_IDENTITY_FLAG_DISAGREES"]], // the operator's statement no longer decides
+      [{}, { JARC_SUPER_ADMIN_OBJECT_ID: P.wrong.oid }, ["CONFIGURED_IDENTITY_FLAG_DISAGREES"]] // vars point at the target, flag says otherwise
+    ];
+    for (const [over, envOver, expected] of cases) {
+      const { exitCode, output } = await rec(over, envOver);
+      assert.equal(exitCode, 1, JSON.stringify(envOver));
+      assert.deepEqual(output.refusals, expected, JSON.stringify([over, envOver]));
+      assert.equal(output.targetFound, undefined, "nothing read from the database");
+      assert.ok(Object.values(output.preflight).every((v) => typeof v === "boolean"), "booleans only");
+    }
+    // Upper-case identity in the environment and the flag: same validation and normalisation as the app (accepted).
+    const upper = await rec({ configuredIdentity: { tenantId: issuer.config.tenantId.toUpperCase(), objectId: P.right.oid.toUpperCase() } }, { JARC_SUPER_ADMIN_OBJECT_ID: P.right.oid.toUpperCase() });
+    assert.deepEqual([upper.exitCode, upper.output.refusals], [0, []]);
+    assert.deepEqual(upper.output.preflight, { configurationValid: true, authModeEntra: true, accountManagementStaged: true, superAdminIdentityConfigured: true, accountManagementFlagMatches: true, configuredIdentityFlagMatches: true });
+    // The loader's message is never printed (it could echo a value).
+    assert.ok(!JSON.stringify((await rec({}, { ENTRA_TENANT_ID: "not-a-guid-secretish" })).output).includes("secretish"));
+    assert.equal(await snapshot(), before, "nothing changed");
   });
 
   test("dry run (default): eligible, reports counts / booleans only, changes nothing", async () => {
     const before = await snapshot();
-    const { exitCode, output } = await recovery.run(app.ctx, args());
+    const { exitCode, output } = await rec();
     assert.equal(exitCode, 0);
-    assert.deepEqual([output.dryRun, output.eligible, output.applied, output.targetIsActiveSuperAdmin, output.apiKeysGrant, output.adminRoleRecordedAsHeld, output.configuredIdentityIsTarget, output.configuredIdentityHasUser, output.otherUsableSuperAdmins, output.activeKeysOwned], [true, true, false, true, true, true, false, true, 0, 1]);
+    assert.equal(output.targetTenantMatchesEntra, true);
+    assert.deepEqual([output.dryRun, output.eligible, output.applied, output.targetIsActiveSuperAdmin, output.apiKeysGrant, output.adminRoleRecordedAsHeld, output.configuredIdentityIsTarget, output.configuredIdentityHasUser, output.otherUsableSuperAdmins, output.activeKeysOwned], [true, true, false, true, true, true, false, true, 0, 0]);
     assert.ok(output.sessions >= 1);
     const text = JSON.stringify(output);
     for (const secret of [S.wrongId, P.wrong.oid, P.right.oid, "Synthetic", issuer.config.tenantId]) assert.ok(!text.includes(secret), "no IDs or names in the output");
@@ -166,7 +232,7 @@ describe("Operator recovery of a wrongly claimed Super Admin (staged kept on, bl
     const members = JSON.stringify(await app.db.collection("workspaceMembers").find({}).toArray());
     const tokens = JSON.stringify(await app.db.collection("apiTokens").find({}).toArray());
     const e0 = await epoch(), status0 = (await userOf("wrong")).status;
-    const { exitCode, output } = await recovery.run(app.ctx, args({ apply: true, expectedVersion: S.version, confirm: recovery.confirmPhrase(S.wrongId) }));
+    const { exitCode, output } = await rec({ apply: true, expectedVersion: S.version, confirm: recovery.confirmPhrase(S.wrongId) });
     assert.equal(exitCode, 0, JSON.stringify(output.refusals));
     assert.deepEqual([output.applied, output.auditEntriesWritten, output.adminRoleObservationCleared], [true, 1, false]);
     assert.ok(output.sessionsEnded >= 1);
@@ -186,8 +252,14 @@ describe("Operator recovery of a wrongly claimed Super Admin (staged kept on, bl
   test("rerun is idempotent: already removed, nothing written", async () => {
     const before = await snapshot();
     for (const over of [{}, { apply: true, expectedVersion: S.version, confirm: recovery.confirmPhrase(S.wrongId) }]) {
-      const { exitCode, output } = await recovery.run(app.ctx, args(over));
+      const { exitCode, output } = await rec(over);
       assert.deepEqual([exitCode, output.alreadyRemoved, output.applied], [0, true, false]);
+    }
+    // L4: already removed, but the identity variables (environment and flag, tenant in another case) now point at the target: refused.
+    const wrongUpper = { tenantId: issuer.config.tenantId.toUpperCase(), objectId: P.wrong.oid };
+    for (const over of [{}, { apply: true, expectedVersion: S.version, confirm: recovery.confirmPhrase(S.wrongId) }]) {
+      const { exitCode, output } = await rec({ ...over, configuredIdentity: wrongUpper }, { JARC_SUPER_ADMIN_TENANT_ID: issuer.config.tenantId.toUpperCase(), JARC_SUPER_ADMIN_OBJECT_ID: P.wrong.oid.toUpperCase() });
+      assert.deepEqual([exitCode, output.alreadyRemoved, output.refusals], [1, true, ["CONFIGURED_IDENTITY_IS_TARGET"]]);
     }
     assert.equal(await snapshot(), before);
   });
@@ -217,9 +289,7 @@ describe("Operator recovery of a wrongly claimed Super Admin (staged kept on, bl
     assert.deepEqual([w.status, w.role, w.apiKeys], ["pending", null, false], "the wrong person waits in the review queue");
     const history = (await S.right.request("GET", `/api/v1/accounts/${w.id}`)).body.history;
     assert.ok(history.some((h) => h.action === recovery.ACTION && h.actorName === "Synthetic Operator"), "visible in the account history");
-    // Keys: still working until revoked (separate step), then refused.
-    assert.equal((await external(S.keys.wrong)).status, 200, "the script doesn't revoke keys");
-    ok(await moved(S.owner).request("POST", `/api/v1/me/api-tokens/${S.keyIds.wrong}/revoke`), "API admin revokes");
+    // Keys: revoked before the script (runbook), still refused.
     const k = await external(S.keys.wrong);
     assert.deepEqual([k.status, code(k)], [401, "TOKEN_REVOKED"]);
     // The owner removed JARC.Admin in Entra. The session opened WITH the role still counts as "role" until it ends: End sessions
@@ -238,18 +308,39 @@ describe("Operator recovery of a wrongly claimed Super Admin (staged kept on, bl
   });
 });
 
-describe("--entra-admin-role-removed: the operator's attestation clears the JARC.Admin observation (in-memory)", () => {
-  test("held observation cleared in the same transaction; P3 basis becomes not_seen; audited", async () => {
+describe("--entra-admin-role-removed and the target's tenant (in-memory)", () => {
+  const TENANT = "0a0a0a0a-0000-4000-8000-000000000001";
+  const ENV = { NODE_ENV: "production", DATA_STORE: "mongodb", MONGODB_URI: "mongodb://fake.invalid", MONGODB_DB_NAME: "jarc_database", AUTH_MODE: "entra", ENTRA_TENANT_ID: TENANT, ENTRA_SPA_CLIENT_ID: "22222222-2222-2222-2222-222222222222", ENTRA_REDIRECT_URI: "https://jarc.example.invalid/", ACCOUNT_MANAGEMENT: "staged" };
+  const world = async () => {
     const fake = new FakeMongoClient();
     const connection = new MongoConnection({ uri: "mongodb://fake.invalid", dbName: "jarc_database", createClient: () => fake, monitor: null });
     await connection.connect();
     await ensureDatabase(connection.db);
-    const db = connection.db, id = new ObjectId(), at = new Date(Date.now() - 60000);
-    await db.collection("users").insertOne({ _id: id, source: "entra", tenantId: "0a0a0a0a-0000-4000-8000-000000000001", entraObjectId: "0b0b0b0b-0000-4000-8000-000000000002", displayName: "Synthetic Claimer", status: "active", adminRoleSeenAt: at, account: { status: "active", role: "SUPER_ADMIN", version: 3, apiKeys: false } });
-    const ctx = { db, withTransaction: (fn) => connection.withTransaction(fn) };
-    const base = { user: id.toHexString(), expectRole: "SUPER_ADMIN", operator: "Synthetic Operator", reason: REASON, accountManagement: "enforced", configuredIdentity: null, entraAdminRoleRemoved: true };
+    return { connection, db: connection.db, ctx: { db: connection.db, withTransaction: (fn) => connection.withTransaction(fn) } };
+  };
+  const base = (id) => ({ user: id.toHexString(), expectRole: "SUPER_ADMIN", operator: "Synthetic Operator", reason: REASON, accountManagement: "staged", configuredIdentity: null, entraAdminRoleRemoved: true });
+
+  test("a stored Super Admin of ANOTHER tenant than ENTRA_TENANT_ID is refused (TARGET_TENANT_MISMATCH), nothing written", async () => {
+    const { connection, db, ctx } = await world();
+    const id = new ObjectId();
+    await db.collection("users").insertOne({ _id: id, source: "entra", tenantId: "0e0e0e0e-0000-4000-8000-0000000000ee", entraObjectId: "0b0b0b0b-0000-4000-8000-000000000003", displayName: "Synthetic Foreign", status: "active", account: { status: "active", role: "SUPER_ADMIN", version: 2 } });
+    for (const extra of [{}, { apply: true, expectedVersion: 2, confirm: recovery.confirmPhrase(id.toHexString()) }]) {
+      const { exitCode, output } = await recovery.run(ctx, { ...base(id), ...extra }, undefined, ENV);
+      assert.equal(exitCode, 1);
+      assert.deepEqual(output.refusals, ["TARGET_TENANT_MISMATCH"]);
+      assert.equal(output.targetTenantMatchesEntra, false);
+    }
+    assert.equal((await db.collection("users").findOne({ _id: id })).account.role, "SUPER_ADMIN");
+    assert.equal(await db.collection("accountAudit").countDocuments({}), 0);
+    await connection.close();
+  });
+
+  test("held observation cleared in the same transaction; P3 basis becomes not_seen; audited", async () => {
+    const { connection, db, ctx } = await world();
+    const id = new ObjectId(), at = new Date(Date.now() - 60000);
+    await db.collection("users").insertOne({ _id: id, source: "entra", tenantId: TENANT, entraObjectId: "0b0b0b0b-0000-4000-8000-000000000002", displayName: "Synthetic Claimer", status: "active", adminRoleSeenAt: at, account: { status: "active", role: "SUPER_ADMIN", version: 3, apiKeys: false } });
     assert.equal(jarcAdminStatus({ user: await db.collection("users").findOne({ _id: id }) }), "super_admin");
-    const { exitCode, output } = await recovery.run(ctx, { ...base, apply: true, expectedVersion: 3, confirm: recovery.confirmPhrase(id.toHexString()) });
+    const { exitCode, output } = await recovery.run(ctx, { ...base(id), apply: true, expectedVersion: 3, confirm: recovery.confirmPhrase(id.toHexString()) }, undefined, ENV);
     assert.equal(exitCode, 0, JSON.stringify(output.refusals));
     assert.equal(output.adminRoleObservationCleared, true);
     const u = await db.collection("users").findOne({ _id: id });
