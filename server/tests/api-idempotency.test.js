@@ -294,7 +294,7 @@ describe("runCreate: failures", () => {
 describe("preflight: an existing reservation is answered before the values are checked (LOW-2)", () => {
   const pre = (w, key, p, { boardId = w.board._id, token = w.tokenId } = {}) => w.service.preflight({ tokenId: token, key, boardId, payload: p });
 
-  test("no reservation → null (the caller checks the values, then runCreate); a bad key is refused first", async () => {
+  test("no reservation → null (the caller runs runCreate, which checks the values inside create); a bad key is refused first", async () => {
     const w = await world();
     assert.equal(await pre(w, "k-none", payload()), null);
     await assert.rejects(pre(w, "bad key", payload()), code("VALIDATION_ERROR"));

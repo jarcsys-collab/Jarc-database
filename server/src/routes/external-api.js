@@ -511,6 +511,9 @@ function externalApiRoutes({ tokens, repos, environment = "development", rate = 
     // record). Same body and board: done, or pending with its record written → the stored record (200, replayed); pending with no
     // record and its lease running → 409 IN_PROGRESS + Retry-After; lease expired → runCreate takes it over and the values are
     // checked inside create (a 400 there releases the reservation). Another body or board → 409 REUSED.
+    // The values are checked ONLY inside create, under the reservation, never before it: a check before reserving could see a
+    // column removed while a concurrent first attempt with this key reserved and wrote, and answer 400 instead of IN_PROGRESS /
+    // replay. A brand-new invalid request therefore reserves, fails inside create, and its reservation is released (nothing written).
     const tokenId = req.apiToken.doc._id;
     const ctx = tokenCtx(req, actor);
     let created;
@@ -518,11 +521,8 @@ function externalApiRoutes({ tokens, repos, environment = "development", rate = 
       const existing = idempotency.preflight ? await idempotency.preflight({ tokenId, key, boardId: board._id, payload }) : null;
       if (existing?.replayed) created = existing;
       else {
-        // No reservation yet: refuse invalid values before reserving the key (nothing to release).
-        if (!existing) checkValues(board, body.values);
         created = await runWithVia(via, () => idempotency.runCreate({ tokenId, key, boardId: board._id, payload }, async (recordId) => {
-          // Checked again here, under the reservation: a takeover (or a reservation made by a concurrent request in between)
-          // reaches create without the check above; a 400 from here is a client error, so the reservation is released.
+          // A 400 from here is a client error with nothing written, so runCreate releases the reservation.
           checkValues(board, body.values);
           try { return (await writes.create({ actor, ctx, boardId: board._id, body: { ...payload, values: { ...payload.values } }, id: recordId })).doc; }
           catch (error) { throw writeError(error, "board"); }

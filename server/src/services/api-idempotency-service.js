@@ -96,7 +96,7 @@ class ApiIdempotencyService {
   // An EXISTING reservation for (tokenId, key), answered after authorization and BEFORE the request's values are checked against
   // the board as it is now: a column or option removed since the first attempt must never turn a retry into a 400 (which would
   // lead the client to a new key and a duplicate record). A reservation is answered until MongoDB's TTL removes it.
-  //   → null: no reservation (check the values, then runCreate).
+  //   → null: no reservation (call runCreate; create() checks the values under the reservation, never before it).
   //   → { takeover: true }: this same request, pending, no record, lease expired. Call runCreate WITHOUT checking the values
   //     first: it takes the lease over and create() checks them; a 4xx from create() releases the reservation.
   //   → { replayed: true, record }: this same request, done; or pending with its record already written (marked done now).
@@ -125,7 +125,7 @@ class ApiIdempotencyService {
     const settled = await this.settle(existing, { hash, boardId });
     if (settled) return settled;
     const now = this.now();
-    if (now.getTime() - existing.updatedAt.getTime() < LEASE_MS) throw inProgress();
+    // (settle() has already found the lease expired; takeOver is conditional on the updatedAt seen, so only one request wins.)
     if (!(await this.repos.apiIdempotency.takeOver(existing._id, existing.updatedAt, now))) throw inProgress();
     return this.execute({ ...existing, updatedAt: now }, create);
   }

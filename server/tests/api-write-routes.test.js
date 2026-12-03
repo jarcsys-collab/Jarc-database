@@ -477,6 +477,59 @@ describe("LOW-2: a retry with the same Idempotency-Key never becomes a 400 or a 
     assert.equal(await records().countDocuments({ "values.serial": "Order 9" }), 1);
   });
 
+  test("LOW-A race: A holds the key inside create, an option is removed, retry B with the same key → 409 IN_PROGRESS (never 400), then a 200 replay", async () => {
+    const f = await t.workspace("Race");
+    const { secret } = await t.key(people.admin, f, [f.one]);
+    const body = { values: { serial: "Order 13", status: "Done" } };
+    const service = t.app.dataLayer.services.idempotency, realRun = service.runCreate, realPre = service.preflight;
+    const latch = () => { let fire; const p = new Promise((r) => { fire = r; }); return { p, fire }; };
+    const aPreflighted = latch(), aGo = latch(), aInside = latch(), aFinish = latch(), bPreflighted = latch(), bGo = latch();
+    // The exact window: A read the board (with "Done") and found no reservation; the option is removed; B reads the board
+    // (without "Done") and ALSO finds no reservation; only then does A reserve the key and enter create (held there); then B goes on.
+    let pre = 0, run = 0;
+    service.preflight = async (input) => {
+      const n = ++pre, answer = await realPre.call(service, input);
+      if (n === 1) { aPreflighted.fire(); await aGo.p; }
+      if (n === 2) { bPreflighted.fire(); await bGo.p; }
+      return answer;
+    };
+    service.runCreate = async (input, make) => realRun.call(service, input, async (recordId) => {
+      if (++run === 1) { aInside.fire(); await aFinish.p; }
+      return make(recordId);
+    });
+    try {
+      const a = create(t, secret, f.one.board.id, body, "order-13");
+      await aPreflighted.p;
+      await dropOption(f.one.board.id, "Done");
+      const bPending = create(t, secret, f.one.board.id, body, "order-13");
+      await bPreflighted.p; // B's preflight found no reservation
+      aGo.fire();
+      await aInside.p; // A has reserved the key and is inside create
+      bGo.fire();
+      const b = await bPending;
+      assert.ok(inProgress(b), `B must be IN_PROGRESS, never 400: ${b.status} ${b.text}`);
+      aFinish.fire();
+      const first = await a;
+      assert.equal(first.status, 201, first.text);
+      const again = await create(t, secret, f.one.board.id, body, "order-13");
+      assert.deepEqual([again.status, again.headers.get("idempotency-replayed"), again.body.record.id], [200, "true", first.body.record.id]);
+      assert.equal(await records().countDocuments({ "values.serial": "Order 13" }), 1, "never a second record");
+    } finally { aGo.fire(); bGo.fire(); aFinish.fire(); service.preflight = realPre; service.runCreate = realRun; }
+  });
+
+  test("a brand-new invalid body → 400 with no reservation left behind and nothing written", async () => {
+    const f = await t.workspace("Invalid");
+    const { secret, id } = await t.key(people.admin, f, [f.one]);
+    for (const [k, body] of [["bad-1", { values: { serial: "Bad", status: "Nope" } }], ["bad-2", { values: { nope: 1 } }], ["bad-3", { values: [] }]]) {
+      const res = await create(t, secret, f.one.board.id, body, k);
+      assert.deepEqual([res.status, code(res)], [400, "VALIDATION_ERROR"], `${k} ${res.text}`);
+      assert.equal(await reservations().findOne({ tokenId: new ObjectId(id), key: k }), null, `${k}: released`);
+    }
+    assert.equal(await records().countDocuments({ boardId: new ObjectId(f.one.board.id), "values.serial": "Bad" }), 0);
+    // The same key with a fixed body then creates normally.
+    assert.equal((await create(t, secret, f.one.board.id, { values: { serial: "Good", status: "New" } }, "bad-1")).status, 201);
+  });
+
   test("pending, no record, lease running (with an option removed meanwhile): 409 IN_PROGRESS + Retry-After + same-key guidance", async () => {
     const f = await t.workspace("Lease");
     const { secret, id } = await t.key(people.admin, f, [f.one]);
