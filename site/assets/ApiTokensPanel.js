@@ -244,10 +244,19 @@ class ApiTokensPanel {
     const spaces = this.keyWorkspaces(t), named = spaces.map((w) => w.name), boardCount = ApiTokensPanel.shownBoards(t).length;
     const live = t.status === "active" || t.status === "rotating" || t.status === "no_access" || t.status === "access_unknown";
     const id = this.esc(t.id), btn = (action, text, extra = "") => `<button type="button" class="button secondary small ${extra}" data-action="${action}" data-id="${id}">${text}</button>`;
-    // Rotate: the owner only. Revoke: the owner, or any API administrator. The API Explorer is for administrators.
-    const actions = `${btn("apitok-details", "Connection details")}${this.admin() ? btn("apitok-key-explorer", "API Explorer") : ""}${btn("apitok-key-activity", "Activity")}${t.status === "active" && t.mine && t.canRotate !== false && this.mayCreateKeys() ? btn("apitok-rotate", "Rotate") : ""}${live && (t.mine || this.admin()) ? btn("apitok-revoke", "Revoke", "danger-text") : ""}`;
     const revoked = t.status === "revoked" && t.revokedBy?.name ? ` <small>by ${this.esc(t.revokedBy.name)}</small>` : "";
     const meta = (term, value) => `<div data-meta="${term}"><dt>${term}</dt><dd>${value}</dd></div>`;
+    // Your own key whose every workspace and board you can't see now (members-only): the server names none of them (reach
+    // "none_visible"), so neither does this card. Its owner can always revoke it.
+    if (t.reach === "none_visible") {
+      return `<article class="apikey-card is-reachless" data-id="${id}" data-reach="none_visible" aria-labelledby="apikey-name-${id}">
+      <header class="apikey-card-head"><div class="apikey-card-title"><h3 id="apikey-name-${id}">${this.esc(t.name)}</h3><code>${this.esc(t.prefix)}…</code></div><span class="apikey-status">${this.accessBadge(t)}<span class="account-badge is-${tone}">${label}</span>${revoked}</span></header>
+      <p class="account-note apikey-reachless" role="note">This key reaches no boards you can see now.</p>
+      <dl class="apikey-meta">${meta("Created", this.date(t.createdAt))}${meta("Expires", t.status === "revoked" ? "—" : this.date(t.expiresAt))}${meta("Last used", this.dateTime(t.lastUsedAt))}${meta("Access", this.esc(ApiTokensPanel.accessLabel(t)))}</dl>
+      <div class="apikey-card-actions">${live && t.mine ? btn("apitok-revoke", "Revoke", "danger-text") : ""}</div></article>`;
+    }
+    // Rotate: the owner only. Revoke: the owner, or any API administrator. The API Explorer is for administrators.
+    const actions = `${btn("apitok-details", "Connection details")}${this.admin() ? btn("apitok-key-explorer", "API Explorer") : ""}${btn("apitok-key-activity", "Activity")}${t.status === "active" && t.mine && t.canRotate !== false && this.mayCreateKeys() ? btn("apitok-rotate", "Rotate") : ""}${live && (t.mine || this.admin()) ? btn("apitok-revoke", "Revoke", "danger-text") : ""}`;
     return `<article class="apikey-card" data-id="${id}" aria-labelledby="apikey-name-${id}">
       <header class="apikey-card-head"><div class="apikey-card-title"><h3 id="apikey-name-${id}">${this.esc(t.name)}</h3><code>${this.esc(t.prefix)}…</code></div><span class="apikey-status">${this.accessBadge(t)}<span class="account-badge is-${tone}">${label}</span>${revoked}</span></header>
       ${t.description ? `<p class="apikey-desc">${this.esc(t.description)}</p>` : ""}

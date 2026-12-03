@@ -159,6 +159,11 @@ describe(`MO1 metadata privacy, variables unset: the same answers as ${PARITY_RE
       if (/ \/api\/v1\/me\/api-tokens/.test(key)) {
         if (snaps.old[key].status === 403 && snaps.old[key].body?.error?.code === "API_ADMIN_REQUIRED") continue;
         assert.deepEqual(strip(snaps.new[key]), strip(snaps.old[key]), key);
+      } else if (key === "token /me" && snaps.new[key].body?.token) {
+        // /external/me gained one additive field, access ("read" for this read-only key); everything else, scopes included, as before.
+        const { access, ...rest } = snaps.new[key].body.token;
+        assert.equal(access, "read", key);
+        assert.deepEqual({ ...snaps.new[key], body: { ...snaps.new[key].body, token: rest } }, snaps.old[key], key);
       } else assert.deepEqual(snaps.new[key], snaps.old[key], key);
     }
   });

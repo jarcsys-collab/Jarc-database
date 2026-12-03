@@ -419,7 +419,9 @@ class ApiTokenService {
   // An eligible owner's own keys, or every owner's keys for an API administrator (mayAdministerKeys). Each token's status and names
   // follow its OWNER's current access (that is what the token can reach), and the people involved are named. Members-only
   // metadata privacy applies to every viewer and every key, their own included: a workspace (and its boards) the viewer may not
-  // see is left out, and a key entirely in such workspaces isn't listed.
+  // see is left out, and ANOTHER person's key entirely in such workspaces isn't listed. The viewer's OWN key entirely in such
+  // workspaces is listed in the reach-less form (hiddenOwnKey: its own name, status and dates, no workspace or board at all), so
+  // its owner can always revoke it (owner requirement 2026-12-03).
   async list(sessionActor) {
     const owner = await this.requireOwner(sessionActor);
     const admin = this.mayAdministerKeys(sessionActor);
@@ -436,7 +438,27 @@ class ApiTokenService {
     const context = await this.scopeContext(docs);
     const hidden = await this.hiddenIn(sessionActor, docs, context);
     const restricted = await this.restrictedViewer(sessionActor);
-    return Promise.all(docs.filter((doc) => !ApiTokenService.allHidden(doc, hidden)).map((doc) => this.describe(doc, owners.get(hex(doc.ownerUserId)), new Map(workspacesOf(doc).map((w) => [hex(w), roles.get(`${hex(doc.ownerUserId)}:${hex(w)}`) ?? null])), { viewerUserId: sessionActor.userId, people, context, hidden, restricted, mayCreate })));
+    const own = (doc) => Boolean(sessionActor.userId && doc.ownerUserId?.equals?.(sessionActor.userId));
+    return Promise.all(docs.filter((doc) => own(doc) || !ApiTokenService.allHidden(doc, hidden)).map((doc) => (ApiTokenService.allHidden(doc, hidden)
+      ? this.hiddenOwnKey(doc, people)
+      : this.describe(doc, owners.get(hex(doc.ownerUserId)), new Map(workspacesOf(doc).map((w) => [hex(w), roles.get(`${hex(doc.ownerUserId)}:${hex(w)}`) ?? null])), { viewerUserId: sessionActor.userId, people, context, hidden, restricted, mayCreate }))));
+  }
+  // The viewer's OWN key whose every workspace the viewer may not see now (members-only, MO1): only what the key itself is, never
+  // where it reaches. No workspace or board name, ID, placeholder or count; status never tells whether it still reaches anything
+  // ("access_unknown" while live; "revoked" / "expired" are the key's own state). It can't be rotated (that would need its scope),
+  // only revoked. reach: "none_visible" (absent on every other key).
+  hiddenOwnKey(doc, people) {
+    const now = new Date();
+    const status = doc.revokedAt ? "revoked" : doc.expiresAt <= now ? "expired" : "access_unknown";
+    return {
+      id: hex(doc._id), name: doc.name, description: doc.description || "", prefix: displayPrefix(doc.publicId), status, canRotate: false, mine: true, scopes: [...doc.scopes], access: accessOf(doc.scopes),
+      reach: "none_visible",
+      owner: { id: hex(doc.ownerUserId), name: people.get(hex(doc.ownerUserId)) ?? null },
+      workspace: { id: null, name: null }, workspaces: [], boards: [],
+      createdAt: iso(doc.createdAt), expiresAt: iso(doc.expiresAt), lastUsedAt: iso(doc.lastUsedAt), revokedAt: iso(doc.revokedAt), requestCount: doc.requestCount || 0,
+      revokedBy: doc.revokedByUserId ? { id: hex(doc.revokedByUserId), name: people.get(hex(doc.revokedByUserId)) ?? null } : null,
+      rotatedFromId: null, rotatedToId: null
+    };
   }
   // The list response: { items, isKeyAdmin, canCreateKeys } (routes/api-tokens.js).
   async listResponse(sessionActor) {
@@ -560,17 +582,23 @@ class ApiTokenService {
     const admin = this.mayAdministerKeys(sessionActor);
     const now = new Date();
     const listed = this.access.membersOnlyIds?.size > 0;
+    let hiddenOwn = false;
     if (!admin || listed) {
       const existing = await this.repos.apiTokens.findById(tokenId);
-      if (!admin && (!existing || !existing.ownerUserId?.equals?.(owner.actor.userId))) throw new ApiError(404, "NOT_FOUND", "This token doesn't exist.");
-      // Members-only metadata privacy (everyone, own keys included, as the list): a key entirely in workspaces this viewer may not
-      // see answers exactly like an unknown key and is not revoked by them. Only while something is listed.
-      if (listed && existing && ApiTokenService.allHidden(existing, await this.hiddenFrom(sessionActor, workspacesOf(existing)))) throw new ApiError(404, "NOT_FOUND", "This token doesn't exist.");
+      const own = Boolean(existing?.ownerUserId?.equals?.(owner.actor.userId));
+      if (!admin && !own) throw new ApiError(404, "NOT_FOUND", "This token doesn't exist.");
+      // Members-only metadata privacy (as the list): ANOTHER person's key entirely in workspaces this viewer may not see answers
+      // exactly like an unknown key and is not revoked by them (administrators included). The viewer's OWN such key is always
+      // revocable by its owner; the answer then names no workspace or board (hiddenOwnKey). Only while something is listed.
+      const allHidden = listed && existing && ApiTokenService.allHidden(existing, await this.hiddenFrom(sessionActor, workspacesOf(existing)));
+      if (allHidden && !own) throw new ApiError(404, "NOT_FOUND", "This token doesn't exist.");
+      hiddenOwn = Boolean(allHidden && own);
     }
     const revoked = await this.repos.apiTokens.revokeAny(tokenId, sessionActor.userId, now);
     if (revoked) await this.repos.apiTokens.appendAudit({ action: "token.revoked", tokenId, ownerUserId: revoked.ownerUserId, actorUserId: sessionActor.userId, actorName: sessionActor.displayName ?? null, workspaceId: revoked.workspaceId, workspaceIds: revoked.workspaceIds, at: now });
     const doc = revoked || await this.repos.apiTokens.findById(tokenId);
     if (!doc) throw new ApiError(404, "NOT_FOUND", "This token doesn't exist.");
+    if (hiddenOwn) return { token: this.hiddenOwnKey(doc, await this.peopleNamed([doc.ownerUserId, doc.revokedByUserId])) };
     const context = await this.scopeContext([doc]);
     return { token: await this.describe(doc, await this.ownerActor(doc.ownerUserId), undefined, { viewerUserId: sessionActor.userId, context, hidden: await this.hiddenIn(sessionActor, [doc], context), restricted: await this.restrictedViewer(sessionActor) }) };
   }

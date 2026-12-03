@@ -72,13 +72,18 @@ describe("members-only metadata privacy on key management (self-service and admi
     }
   });
 
-  test("My keys (an ordinary owner without a membership): their own hidden key isn't listed; the mixed key shows only the open side", async () => {
+  test("My keys (an ordinary owner without a membership): their own hidden key is listed with no reach at all; the mixed key shows only the open side", async () => {
     const res = await as(people.olive, "GET", "/api/v1/me/api-tokens");
     assert.equal(res.status, 200);
     assert.deepEqual(leaks(res.body), []);
     assert.deepEqual([res.body.isKeyAdmin, res.body.canCreateKeys], [false, true]);
-    assert.deepEqual(res.body.items.map((t) => t.id).sort(), [keys.oliveMixed, keys.oliveOpen].sort());
+    assert.deepEqual(res.body.items.map((t) => t.id).sort(), [keys.oliveHidden, keys.oliveMixed, keys.oliveOpen].sort());
     assert.ok(res.body.items.every((t) => t.mine));
+    // Owner requirement: the key's own name, status and dates; no workspace or board name, ID, placeholder or count.
+    const hidden = res.body.items.find((t) => t.id === keys.oliveHidden);
+    assert.deepEqual([hidden.name, hidden.status, hidden.reach, hidden.canRotate, hidden.access], ["Olive hidden key", "access_unknown", "none_visible", false, "read_write"]);
+    assert.deepEqual([hidden.workspace, hidden.workspaces, hidden.boards, hidden.rotatedFromId, hidden.rotatedToId], [{ id: null, name: null }, [], [], null, null]);
+    assert.ok(res.body.items.filter((t) => t.id !== keys.oliveHidden).every((t) => t.reach === undefined), "reach only on reach-less keys");
     const mixed = res.body.items.find((t) => t.id === keys.oliveMixed);
     assert.deepEqual(mixed.workspaces.map((w) => [w.id, w.boardCount]), [[open.id, 1]]);
     assert.deepEqual(mixed.boards.map((b) => b.id), [oBoard.id]);
@@ -108,15 +113,24 @@ describe("members-only metadata privacy on key management (self-service and admi
     assert.ok(own.every((e) => !e.token || [keys.oliveMixed, keys.oliveOpen].includes(e.token.id)), "an owner sees only their own keys' entries");
   });
 
-  test("revoke: a hidden key answers 404 like an unknown key (own or another's); a mixed key's answer names only the open side", async () => {
+  test("revoke: another person's hidden key answers 404 like an unknown key (administrators too); the owner revokes their own hidden key; a mixed key's answer names only the open side", async () => {
     const unknown = (await as(people.nora, "POST", `/api/v1/me/api-tokens/${"0".repeat(24)}/revoke`)).body;
-    for (const [p, id] of [[people.nora, keys.wadeHidden], [people.nora, keys.oliveHidden], [people.olive, keys.oliveHidden], [people.olive, keys.wadeMixed]]) {
+    for (const [p, id] of [[people.nora, keys.wadeHidden], [people.nora, keys.oliveHidden], [people.olive, keys.wadeMixed]]) {
       const res = await as(p, "POST", `/api/v1/me/api-tokens/${id}/revoke`);
       assert.equal(res.status, 404, `${p.name} ${id}`);
       assert.deepEqual(res.body, unknown, "same answer as an unknown key");
     }
     const { ObjectId } = require("mongodb");
     for (const id of [keys.wadeHidden, keys.oliveHidden, keys.wadeMixed]) assert.equal((await app.db.collection("apiTokens").findOne({ _id: new ObjectId(id) })).revokedAt, null, "not revoked");
+    // Owner requirement: Olive always revokes her OWN key, even though every workspace and board of it is hidden from her.
+    const own = await as(people.olive, "POST", `/api/v1/me/api-tokens/${keys.oliveHidden}/revoke`);
+    assert.equal(own.status, 200, own.text);
+    assert.deepEqual(leaks(own.body), []);
+    assert.deepEqual([own.body.token.status, own.body.token.reach, own.body.token.workspaces, own.body.token.boards, own.body.token.workspace], ["revoked", "none_visible", [], [], { id: null, name: null }]);
+    assert.ok((await app.db.collection("apiTokens").findOne({ _id: new ObjectId(keys.oliveHidden) })).revokedAt, "revoked");
+    const listed = (await as(people.olive, "GET", "/api/v1/me/api-tokens")).body.items.find((t) => t.id === keys.oliveHidden);
+    assert.deepEqual([listed.status, listed.reach], ["revoked", "none_visible"]);
+    assert.equal((await as(people.nora, "GET", "/api/v1/me/api-tokens")).body.items.find((t) => t.id === keys.oliveHidden), undefined, "still not shown to an administrator who can't see it");
     for (const [p, id] of [[people.olive, keys.oliveMixed], [people.nora, keys.wadeMixed]]) {
       const res = await as(p, "POST", `/api/v1/me/api-tokens/${id}/revoke`);
       assert.equal(res.status, 200, res.text);
