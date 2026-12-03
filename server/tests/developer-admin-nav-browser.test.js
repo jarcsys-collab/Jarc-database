@@ -104,7 +104,7 @@ describe("Developer → Administration (real app, headless browser)", { skip: BR
   // What the Developer window offers.
   const devNav = () => json(`(() => { const n = document.querySelector(".developer-window .settings-nav"); return { tabs: [...n.querySelectorAll('[data-action="apitok-tab"]')].map((x) => x.dataset.tab), admin: [...n.querySelectorAll('[data-action="apitok-admin"]')].map((x) => x.dataset.target), sep: !!n.querySelector(".apitok-nav-sep"), caption: !!n.querySelector(".apitok-nav-caption"), title: document.querySelector("#apitok-title")?.textContent || "", current: n.querySelector('[aria-current="page"]')?.dataset.tab || "" }; })()`);
   const sidebarHasAdmin = () => b.evaluate(`!!document.querySelector('#sidebar [data-screen="system-health"], #sidebar [data-screen="employees"]')`);
-  const ALL_API = ["overview", "tokens", "explorer", "directory", "docs", "activity"], EMPLOYEE_API = ["overview", "directory", "docs"];
+  const ALL_API = ["overview", "tokens", "explorer", "directory", "docs", "activity"], EMPLOYEE_API = ["overview", "tokens", "directory", "docs", "activity"]; // self-service: own keys + own key activity
 
   before(async () => {
     issuer = await createTokenIssuer();
