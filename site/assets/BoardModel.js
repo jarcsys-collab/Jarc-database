@@ -501,7 +501,7 @@ class BoardModel {
       this.addServerPage(boardId,page);
       page.ids.forEach((id)=>{if(!view.order.has(String(id)))view.order.set(String(id),view.order.size);});
       entry.cursor=page.nextCursor; entry.done=!page.nextCursor; entry.count+=page.ids.length; entry.loading=false;
-      this.statusChanged(group===null?undefined:name);
+      this.statusChanged(group===null||(entry.done&&this.textHereOnly)?undefined:name); // a group searched to its end may now hide: the whole board
       return true;
     }catch{ entry.loading=false; if(view.token===this.serverViewToken){view.error=true;this.statusChanged();} return false; }
   }
@@ -529,6 +529,22 @@ class BoardModel {
     return true;
   }
   get serverViewComplete(){const v=this.serverView;return !v||(v.total!==null&&v.order.size>=v.total);}
+  // Rows kept in reserve below a group's loaded rows for those still on the server (the view leaves them out while a search
+  // applied here shows nothing at all: BoardGroups.boardGroupsView, searchEmpty).
+  groupReservedRows(name,shown){return this.groupHasMore(name)?Math.max(0,this.groupDisplayCount(name,shown)-shown-1):0;}
+  // Search text the server isn't given (its search index is off, or one letter): applied to the loaded rows here only, so the
+  // server's counts don't count it.
+  get textHereOnly(){const v=this.serverView,text=this.query.trim();return Boolean(v&&text&&!v.query.q&&!(this.serverBacked&&BoardModel.isRecordId(text)));}
+  get serverPageLoading(){const v=this.serverView;return Boolean(v&&[...v.perGroup.values()].some((e)=>e.loading));}
+  // Searched here to the end: every page of the group has arrived (not loading, not failed), so its matches are all shown.
+  groupSearchedEmpty(name){const v=this.serverView;return Boolean(v&&this.textHereOnly&&!v.error&&v.total!==null&&!v.flat&&!this.groupHasMore(name));}
+  // Such a search that shows nothing yet, while pages are still to come: the loaded records the text has been checked against (all
+  // of them, again, after the text changes), and the view's total, already shown in the records indicator, only when it is
+  // consistent with them (else null: a count from before records were added or removed). null when not searching (the count not
+  // in yet, an error, searched to the end). Reads only what is here: it never asks the server for anything.
+  get searchProgress(){const v=this.serverView;if(!v||!this.textHereOnly||v.error||v.total===null||v.flat||!(this.serverPageLoading||this.activeGroups.some((g)=>this.groupHasMore(g))))return null;const checked=this.rowsBeforeText().length;return {checked,total:checked<=v.total?v.total:null};}
+  // Such a search has an answer once the count is in and nothing failed (each group's own end: groupSearchedEmpty).
+  get searchSettled(){const v=this.serverView;return Boolean(v&&!v.error&&v.total!==null);}
   // The group's count: every matching record on the server, plus rows added here since.
   groupDisplayCount(name,shown){const v=this.serverView;return v&&v.total!==null?Math.max(v.groups[name]??0,shown):shown;}
   // Keeps the totals right after edits here or by colleagues.
@@ -672,7 +688,14 @@ class BoardModel {
   get visibleRows() {
     if (this.viewAccess()) return []; // S0-B: a refused (or not yet checked) condition shows no records under the view's name
     const query = this.query.trim().toLowerCase();
-    const place = new Map(this.rows.map((row, i) => [row, i])), server = this.serverView, serverOrder = server ? server.order : null, orderBy = this.liveOrderBy, viewMatch = this.viewFilterMatcher();
+    const place = new Map(this.rows.map((row, i) => [row, i])), server = this.serverView, serverOrder = server ? server.order : null, orderBy = this.liveOrderBy;
+    return this.rowsBeforeText()
+      .filter((row) => !query || this.board.columns.some((column) => this.valueText(column, row[column.key]).toLowerCase().includes(query)) || (BoardModel.isRecordId(query) && this.recordIdOf(row) === query))
+      .sort(this.rowComparator(place, server, serverOrder, orderBy));
+  }
+  // The loaded rows the view shows before its search text is applied: what the text is checked against.
+  rowsBeforeText() {
+    const server = this.serverView, viewMatch = this.viewFilterMatcher();
     return [...this.rows]
       .filter((row) => !server || server.order.has(String(row.id)) || !server.known.has(String(row.id)))
       .filter(viewMatch)
@@ -680,9 +703,7 @@ class BoardModel {
       .filter((row) => this.status === "All" || !this.statusColumn || row[this.statusColumn.key] === this.status)
       .filter((row) => this.matchesQuickFilter(row))
       .filter((row) => !this.personFilter || !this.ownerColumn || this.valueList(row[this.ownerColumn.key]).includes(this.personFilter))
-      .filter((row) => this.matchesColumnFilter(row))
-      .filter((row) => !query || this.board.columns.some((column) => this.valueText(column, row[column.key]).toLowerCase().includes(query)) || (BoardModel.isRecordId(query) && this.recordIdOf(row) === query))
-      .sort(this.rowComparator(place, server, serverOrder, orderBy));
+      .filter((row) => this.matchesColumnFilter(row));
   }
   // The order of visibleRows. Same order as comparing with localeCompare(…, { numeric: true }), but with one shared collator
   // (localeCompare builds a new one on every call) and each row's sort text worked out once, not on every comparison:
