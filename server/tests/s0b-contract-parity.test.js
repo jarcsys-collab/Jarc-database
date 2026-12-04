@@ -58,11 +58,18 @@ const mask = (v, k = "") => {
 //  I2  /related: two new keys, unavailableReasons {} and partial {} (additive; restricted [] and unavailable [] unchanged).
 //  I3  session API: a Mirror cell is left out of a record's values (the stored placeholder is never presented as a worked-out
 //      value and is never changed; JARC's screens take Mirror values from /related).
+//  I4  token API GET /me ("token me"): one additive field, token.access ("read" | "read_write", worked out from the scopes; 4b09d94,
+//      in production since 00a3352, documented in the API docs as "New field access"), right after scopes. Nothing else.
 //  (Only when something IS restricted or dropped, which this suite never has: restrictedColumns on record pages, droppedLinks on
 //  writes, restricted lists on records / cells, connectStatus on /features. Asserted absent here.)
 const MIRRORS = ["total"];
 const isTokenOrExplorer = (name) => name.startsWith("token ") || name.includes("explorer");
+const accessOfScopes = (scopes) => (scopes.includes("records.write") ? "read_write" : "read");
 function intendedOld(name, r) {
+  if (name === "token me" && r?.body?.token && !("access" in r.body.token)) {
+    const { id, name: tokenName, scopes, ...rest } = r.body.token;
+    r = { ...r, body: { ...r.body, token: { id, name: tokenName, scopes, access: accessOfScopes(scopes), ...rest } } };
+  }
   if (!isTokenOrExplorer(name)) return JSON.parse(JSON.stringify(r), function (k, x) {
     if (k === "values" && x && typeof x === "object" && !Array.isArray(x)) { const v = { ...x }; for (const m of MIRRORS) delete v[m]; return v; }
     return x;
@@ -219,6 +226,15 @@ describe(`S0-B keeps the non-restricted contracts of ${PARITY_REF} (same databas
     const diffs = names.filter((n) => JSON.stringify(intendedNew(n, snaps.newWrites[n])) !== JSON.stringify(intendedOld(n, snaps.oldWrites[n])));
     assert.deepEqual(diffs, [], diffs.map((n) => `${n}\n  S0-B: ${JSON.stringify(snaps.newWrites[n]).slice(0, 800)}\n  ${PARITY_REF}: ${JSON.stringify(snaps.oldWrites[n]).slice(0, 800)}`).join("\n"));
     for (const [n, r] of Object.entries(snaps.oldWrites)) assert.ok(r.status === 200 || r.status === 201, `${n} ${r.status}`);
+  });
+
+  test("I4: the token API's GET /me adds exactly one field, access (\"read\" for this read-only key), after scopes", () => {
+    const now = snaps.newReads["token me"].body.token, older = snaps.oldReads["token me"].body.token;
+    assert.equal(now.access, "read");
+    assert.equal("access" in older, false, `${PARITY_REF} had no access field`);
+    const keys = Object.keys(now);
+    assert.deepEqual(keys.filter((k) => k !== "access"), Object.keys(older), "no other field added, removed or reordered");
+    assert.equal(keys.indexOf("access"), keys.indexOf("scopes") + 1);
   });
 
   test("intended: no restrictedColumns / droppedLinks / restricted lists appear where nothing is restricted or dropped", () => {
