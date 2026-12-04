@@ -167,18 +167,19 @@ describe("Connect deleted-board disclosure (owner decision 2026-12-01)", () => {
     assert.doesNotMatch(JSON.stringify(v), new RegExp(boardId));
   });
 
-  test("UI: Connect on shows the generic 'Linked board unavailable' for restricted columns (cell, drawer, toasts, settings, CSV); switch off keeps the S0-B texts", () => {
+  test("UI: restricted columns show 'Restricted' everywhere, Connect on or off (owner decision 2026-12-04; cell, drawer, toasts, settings, CSV)", () => {
     const site = (f) => fs.readFileSync(path.join(__dirname, "..", "..", "site", "assets", f), "utf8");
     const view = site("AppView.js"), ctl = site("AppController.js"), settings = site("ColumnSettings.js"), model = site("BoardModel.js"), docs = site("ApiTokenDocs.js");
     assert.match(model, /get connectOn\(\)\{return this\.features\?\.connectBoards===true;\}/);
-    assert.match(view, /model\.connectOn\?`<span class="cell-empty relation-locked" title="Linked board unavailable"/);
-    assert.match(view, /:`<span class="cell-empty relation-locked" title="You can't open the linked board">\$\{icon\("lock"\)\}<\/span>`/, "switch-off text unchanged");
-    assert.match(ctl, /this\.model\.connectOn\?"Linked board unavailable: links can't be shown or changed":"You can't open the board these records are on"/);
-    assert.match(ctl, /this\.model\.connectOn\?"Linked board unavailable":"You can't open the board this column mirrors"/);
-    assert.match(ctl, /m\.connectOn\?"\[unavailable\]":"\[restricted\]"/);
+    assert.match(view, /if\(access==="restricted"\)return `<span class="cell-empty relation-locked" title="Restricted" aria-label="Restricted">/);
+    assert.doesNotMatch(view, /title="You can't open the linked board"/, "superseded 2026-12-04");
+    assert.match(ctl, /if\(a==="restricted"\)\{this\.view\.toast\("Restricted: links can't be shown or changed"\)/);
+    assert.match(ctl, /this\.view\.toast\(a==="restricted"\?"Restricted":/);
+    assert.match(ctl, /if\(access==="restricted"\)return this\.csvCell\("\[restricted\]"\);/);
+    assert.doesNotMatch(ctl, /Linked board unavailable/, "no longer said to restricted readers");
     // Column settings: no link section at all with the switch off (connect-switch-off-ui-parity.test.js renders it against 3da5a98).
     assert.match(settings, /if \(!model\.connectOn \|\| \(c\.type !== "connect" && c\.type !== "mirror"\)\) return "";/);
-    assert.match(settings, /text = "Linked board unavailable\./);
+    assert.match(settings, /text = "Restricted\. Its links can't be shown or changed here\."/);
     assert.match(docs, /\$\{connectOn \? " A linked board that was deleted is answered the same way: the API never tells a deleted board from one this key can't read\." : ""\}/);
   });
 });

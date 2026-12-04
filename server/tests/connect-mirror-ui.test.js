@@ -162,12 +162,12 @@ describe("Connect boards and Mirror columns (real app, headless browser)", { ski
         // RFC 4180: a quoted field may hold commas (the Clients cell is "Acme, Initech"), so the file is parsed, not split on ",".
         const csv = await admin.evaluate("window.__csv"), rows = parseCsv(csv.replace(/^﻿/, "")), header = rows[0], alpha = rows.find((r) => r.includes("Alpha"));
         assert.equal(alpha[header.indexOf("Total value")], "[unavailable]", csv);
-        // The colleague who can't open Clients: the lock and "Linked board unavailable", never the mode.
+        // The colleague who can't open Clients: the lock and "Restricted" (owner decision 2026-12-04), never the mode.
         await openBoard(mia, "Projects");
         assert.ok(await mia.waitFor("!!document.querySelector('td[data-column-key=total] .relation-locked')", 8000), "locked");
         assert.equal(await mia.evaluate("document.querySelectorAll('.relation-mirror-state').length"), 0);
         await mia.evaluate(`[...document.querySelectorAll('tr[data-record-context]')].find((t) => t.textContent.includes('Alpha'))?.querySelector('[data-action=edit]')?.click()`);
-        assert.ok(await mia.waitFor("/Linked board unavailable/.test(document.querySelector('.record-drawer .drawer-relation[data-column-key=total]')?.textContent || '')", 5000), "drawer: Linked board unavailable");
+        assert.ok(await mia.waitFor("/Restricted/.test(document.querySelector('.record-drawer .drawer-relation[data-column-key=total]')?.textContent || '')", 5000), "drawer: Restricted (owner decision 2026-12-04)");
         assert.ok(!/Mirror columns/.test(await mia.evaluate("document.body.textContent")), "the mode is never shown to her");
         await mia.evaluate("document.querySelector('.record-drawer [data-action=close-overlay]')?.click()");
       } finally {

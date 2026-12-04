@@ -74,9 +74,10 @@ describe("Mirror UI states (D-35-2)", () => {
       for (const s of LEAKS) { assert.ok(!strip(cell).includes(s), `${key} cell: ${s}`); assert.ok(!strip(drawer).includes(s), `${key} drawer: ${s}`); }
       assert.doesNotMatch(cell, /can't be shown \(it points/, "not the generic text");
     }
-    // Restricted readers keep "Linked board unavailable" (they never learn the mode).
+    // Restricted readers see "Restricted" (owner decision 2026-12-04; they never learn the mode).
     const locked = await model(answer({}, { restricted: ["client", "total", "n"] }));
-    assert.match(view.relationDisplay(rows[0], col("total"), locked, { drawer: true }), /Linked board unavailable/);
+    assert.match(view.relationDisplay(rows[0], col("total"), locked, { drawer: true }), /<span class="relation-locked-text">Restricted<\/span>/);
+    assert.doesNotMatch(view.relationDisplay(rows[0], col("total"), locked, { drawer: true }), /Linked board unavailable|Mirror columns/);
     // Generic unavailable keeps its text.
     const generic = await model(answer({ total: "source-type" }));
     assert.match(view.relationDisplay(rows[0], col("total"), generic), /This mirror can't be shown/);
@@ -90,7 +91,7 @@ describe("Mirror UI states (D-35-2)", () => {
     assert.match(scope, /Mirror columns aren&#39;t available for this board yet|Mirror columns aren't available for this board yet/);
     for (const s of ["Secret Board", "Hidden Workspace", hex(9), hex(77)]) { assert.ok(!off.includes(s), s); assert.ok(!scope.includes(s), s); }
     const locked = await model(answer({}, { restricted: ["client", "total", "n"] }));
-    assert.match(settings.linkSection(locked, col("total")), /Linked board unavailable\. Its links can&#39;t be shown|Linked board unavailable\. Its links can't be shown/);
+    assert.match(settings.linkSection(locked, col("total")), /Restricted\. Its links can(&#39;|')t be shown/);
   });
 
   test("clicking a Mirror cell: the toast uses the same fixed texts; restricted keeps its text (the mode is never revealed)", async () => {
@@ -99,8 +100,8 @@ describe("Mirror UI states (D-35-2)", () => {
     assert.deepEqual(toast(m, "total"), ["Mirror columns are switched off"]);
     assert.deepEqual(toast(m, "n"), ["Mirror columns aren't available for this board yet"]);
     const locked = await model(answer({ total: "mirror-off", n: "mirror-out-of-scope" }, { restricted: ["client", "total", "n"] }));
-    assert.deepEqual(toast(locked, "total"), ["Linked board unavailable"]);
-    assert.deepEqual(toast(locked, "n"), ["Linked board unavailable"]);
+    assert.deepEqual(toast(locked, "total"), ["Restricted"]);
+    assert.deepEqual(toast(locked, "n"), ["Restricted"]);
     const fine = await model(answer({}, { values: { total: 30, n: 1 } }));
     assert.deepEqual(toast(fine, "total"), ["Mirrored from a linked board: edit it there"], "unchanged otherwise");
   });

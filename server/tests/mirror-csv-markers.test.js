@@ -190,7 +190,7 @@ describe("Mirror CSV before any /related answer and after a failed one", () => {
   for (const connectOn of [false, true]) for (const fail of [false, true]) {
     test(`Connect ${connectOn ? "on" : "off"}, ${fail ? "after a failed /related" : "before any answer"}: restricted → [restricted]; authorized Mirror → [not loaded]`, async () => {
       assert.equal(line(await model({ connectOn, fail, restricted: ["client", "total"] }), restrictedRow), '"Alpha","[restricted]","[restricted]"');
-      assert.equal(line(await model({ connectOn, fail }), authorizedRow), '"Alpha","linked record","[not loaded]"');
+      assert.equal(line(await model({ connectOn, fail }), authorizedRow), '"Alpha","[not loaded]","[not loaded]"');
     });
   }
 });

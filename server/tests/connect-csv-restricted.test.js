@@ -103,9 +103,10 @@ describe("CSV before any /related answer, and after a failed one: the records pa
       const m = await model({ connectOn, fail, restricted: ["client", "total"] });
       assert.equal(line(m, restrictedRow), '"Alpha","[restricted]","[restricted]"');
     });
-    test(`${when}: an authorized Connect cell gives "linked record" placeholders (names not loaded yet), an empty one a blank`, async () => {
+    test(`${when}: an authorized Connect cell whose names aren't loaded gives [not loaded] (never "linked record"), an empty one a blank`, async () => {
       const m = await model({ connectOn, fail });
-      assert.match(line(m, authorizedRows[0]), /^"Alpha","linked record, linked record",/, "not blank: the stored links are known, their names aren't loaded");
+      assert.match(line(m, authorizedRows[0]), /^"Alpha","\[not loaded\]",/, "the stored links are known, their names aren't loaded");
+      assert.doesNotMatch(line(m, authorizedRows[0]), /linked record/);
       assert.match(line(m, authorizedRows[1]), /^"Beta","",/, "a stored empty Connect cell is a confirmed empty value");
     });
   }

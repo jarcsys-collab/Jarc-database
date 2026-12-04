@@ -1665,9 +1665,8 @@ class AppController {
       // through the adapter), so a restricted column is "[restricted]" even before the first /related answer or after one fails.
       // That list also holds deleted-board columns (left out of the cells alike); only the server's brokenColumns, sent solely to a
       // reader authorized for the deleted board's former context, turns one into "[linked board deleted]". Nothing is inferred here.
-      const known=m.storage?.restrictedColumns?.(m.board.id);
-      if(known?.has?.(field.key)){const gone=m.storage?.brokenColumns?.(m.board.id);return this.csvCell(gone?.has?.(field.type==="mirror"?field.mirror?.via:field.key)?"[linked board deleted]":"[restricted]");}
-      const access=m.relatedAccess?.(field.key);
+      // (BoardModel.accessState: the same state the cells, toasts and column settings show.)
+      const access=m.accessState?m.accessState(field.key):m.relatedAccess?.(field.key);
       if(access==="restricted")return this.csvCell("[restricted]");
       if(access==="broken"||access==="connect-broken")return this.csvCell("[linked board deleted]");
       // A Mirror that can't be shown (switched off, not available for this board, or unavailable for another reason): marked, never
@@ -1698,7 +1697,15 @@ class AppController {
         const values=m.relatedCached?.(row); // a failed request is cached as { values: {}, error: true }: no key → not loaded
         if(!values||!Object.hasOwn(values,field.key))return this.csvCell(values&&m.relatedPartial?.(row,field.key)?"[partial]":"[not loaded]");
       }
-      let text=field.type==="connect"?m.valueText(field,row[field.key]):(()=>{const v=m.relatedCached?.(row)?.[field.key];return Array.isArray(v)?v.join(", "):v===null||v===undefined?"":String(v);})();
+      // An authorized Connect cell whose linked names aren't here for this row (no complete /related answer for it, no bound
+      // reason): "[not loaded]", never the screen's "linked record" placeholders, which read like names. With a complete answer a
+      // link without a name is a record that no longer exists (left out, as on screen); with a bound hit the names known so far
+      // are exported with "[partial]" (below).
+      if(field.type==="connect"&&typeof m.valueList==="function"&&typeof m.linkedName==="function"){
+        const ids=m.valueList(row[field.key]),named=ids.map((id)=>m.linkedName(id)?.name).filter((n)=>typeof n==="string"&&n);
+        if(named.length<ids.length&&!m.relatedKnown?.(row,field.key)&&!m.relatedPartial?.(row,field.key))return this.csvCell("[not loaded]");
+      }
+      let text=field.type==="connect"?(typeof m.linkedName==="function"?m.valueList(row[field.key]).map((id)=>m.linkedName(id)?.name).filter((n)=>typeof n==="string"&&n).join(", "):m.valueText(field,row[field.key])):(()=>{const v=m.relatedCached?.(row)?.[field.key];return Array.isArray(v)?v.join(", "):v===null||v===undefined?"":String(v);})();
       // m-2 (review 32b): linked names shortened for display (Connect on, > 200 characters) are marked in the export too.
       if(field.type==="connect"&&m.connectOn&&(m.valueList?.(row[field.key])||[]).some((id)=>m.linkedName?.(id)?.truncated))text=`${text}${text?" ":""}[shortened]`;
       const cut=field.type==="mirror"&&m.connectOn?m.relatedListTruncated?.(row,field.key):null;
@@ -2439,8 +2446,9 @@ class AppController {
     if(!row||!column)return;
     if(column.type==="checkbox"){this.model.updateCell(id,field,!row[field]);this.patchCell(id,field,true);return;}
     if(column.type==="files"){button.scrollIntoView({block:"nearest",inline:"nearest"});this.openFiles(id,field);return;}
-    if(column.type==="mirror"){const a=this.model.relatedAccess(field);this.view.toast(a==="restricted"?(this.model.connectOn?"Linked board unavailable":"You can't open the board this column mirrors"):a==="connect-broken"?"The board this column mirrors was deleted":a==="mirror-off"||a==="mirror-out-of-scope"?AppView.MIRROR_STATE_TEXT[a]:"Mirrored from a linked board: edit it there");return;}
-    if(column.type==="connect"){if(this.model.relatedAccess(field)==="restricted"){this.view.toast(this.model.connectOn?"Linked board unavailable: links can't be shown or changed":"You can't open the board these records are on");return;}if(this.model.relatedAccess(field)==="broken"){this.view.toast("The linked board was deleted: links can't be added");return;}if(!this.model.relationsAvailable){this.view.toast("Connect columns are switched off for now: links can't be changed");return;}this.openConnectPicker(row,column);return;}
+    // Owner decision 2026-12-04: "Restricted" for a column this person isn't authorized for, Connect on or off (authorization first).
+    if(column.type==="mirror"){const a=this.model.accessState(field);this.view.toast(a==="restricted"?"Restricted":a==="connect-broken"?"The board this column mirrors was deleted":a==="mirror-off"||a==="mirror-out-of-scope"?AppView.MIRROR_STATE_TEXT[a]:"Mirrored from a linked board: edit it there");return;}
+    if(column.type==="connect"){const a=this.model.accessState(field);if(a==="restricted"){this.view.toast("Restricted: links can't be shown or changed");return;}if(a==="broken"){this.view.toast("The linked board was deleted: links can't be added");return;}if(!this.model.relationsAvailable){this.view.toast("Connect columns are switched off for now: links can't be changed");return;}this.openConnectPicker(row,column);return;}
     if(this.view.isChoiceColumn(column)){
       button.scrollIntoView({block:"nearest",inline:"nearest"});
       const needPeople=column.type==="owner"&&this.model.storage.adapter.loadPeople&&!this.model.peopleLoaded;

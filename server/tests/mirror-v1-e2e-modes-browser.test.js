@@ -177,7 +177,7 @@ describe("Mirror D-35-2 end to end: real server per JARC_MIRROR_COLUMNS value, h
     for (const key of ["total", "outside"]) assert.equal((await waitCell(mia, "Alpha", key, (x) => x.locked))?.locked, true, key);
     assert.doesNotMatch(await mia.evaluate("document.body.textContent"), /Mirror columns|Acme|Initech|3,?150|777/);
     await mia.evaluate(`[...document.querySelectorAll('tr[data-record-context]')].find((t) => t.textContent.includes('Alpha'))?.querySelector('[data-action=edit]')?.click()`);
-    assert.ok(await mia.waitFor("/Linked board unavailable/.test(document.querySelector('.record-drawer .drawer-relation[data-column-key=total]')?.textContent || '')", 5000), "drawer: Linked board unavailable");
+    assert.ok(await mia.waitFor("/Restricted/.test(document.querySelector('.record-drawer .drawer-relation[data-column-key=total]')?.textContent || '')", 5000), "drawer: Restricted (owner decision 2026-12-04)");
     await mia.evaluate("document.querySelector('.record-drawer [data-action=close-overlay]')?.click()");
     t.diagnostic(`workspaces: eve total ${J(total)}, outside ${J(outside)}`);
   });
