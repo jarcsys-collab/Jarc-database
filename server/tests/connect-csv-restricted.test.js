@@ -77,3 +77,41 @@ describe("CSV: permission denied is always [restricted] (owner decision 2026-12-
     assert.equal(line(fine, 0), '"Alpha","Acme","30"');
   });
 });
+
+// Review of 5788b06 / 9bd4ba2 (MAJOR): the records page's server-supplied restrictedColumns are checked FIRST, so a restricted
+// column is "[restricted]" before the board's first /related answer and after a failed one too (Connect on and off).
+describe("CSV before any /related answer, and after a failed one: the records page's restrictedColumns decide first", () => {
+  const ctx = load();
+  const columns = [{ key: "serial", label: "Item", type: "text" }, { key: "client", label: "Clients", type: "connect", link: { boardId: hex(9) } },
+    { key: "total", label: "Total", type: "mirror", mirror: { via: "client", column: "value", show: "sum" } }];
+  // As the records page serves them: a restricted Connect cell is left out; an authorized one holds the linked record IDs.
+  const restrictedRow = { id: hex(1), serial: "Alpha" }, authorizedRows = [{ id: hex(1), serial: "Alpha", client: [hex(100), hex(101)] }, { id: hex(2), serial: "Beta", client: [] }];
+  // restricted / broken: what the server's records page said (ResourceApiAdapter.noteRestricted); fail: /related throws.
+  const model = async ({ connectOn, restricted = [], broken = [], fail = false }) => {
+    const m = Object.create(ctx.BoardModel.prototype);
+    Object.defineProperties(m, { board: { value: { id: hex(7), columns } }, rows: { value: [restrictedRow, ...authorizedRows] }, connectOn: { value: connectOn },
+      storage: { value: { adapter: { mode: "resource" }, restrictedColumns: () => new Set(restricted), brokenColumns: () => new Set(broken),
+        related: async () => { throw new Error("synthetic /related failure"); } } } });
+    if (fail) { m.relatedState().wanted = new Set([hex(1), hex(2)]); await m.flushRelated(); }
+    return m;
+  };
+  const line = (m, row) => { const c = Object.create(ctx.AppController.prototype); c.model = m; return c.csvLine(row); };
+
+  for (const connectOn of [false, true]) for (const fail of [false, true]) {
+    const when = `Connect ${connectOn ? "on" : "off"}, ${fail ? "after a failed /related" : "before any /related answer"}`;
+    test(`${when}: restricted Connect and Mirror cells → [restricted]`, async () => {
+      const m = await model({ connectOn, fail, restricted: ["client", "total"] });
+      assert.equal(line(m, restrictedRow), '"Alpha","[restricted]","[restricted]"');
+    });
+    test(`${when}: an authorized Connect cell gives "linked record" placeholders (names not loaded yet), an empty one a blank`, async () => {
+      const m = await model({ connectOn, fail });
+      assert.match(line(m, authorizedRows[0]), /^"Alpha","linked record, linked record",/, "not blank: the stored links are known, their names aren't loaded");
+      assert.match(line(m, authorizedRows[1]), /^"Beta","",/, "a stored empty Connect cell is a confirmed empty value");
+    });
+  }
+
+  test("Connect on: a reader authorized for a deleted board's former context gets [linked board deleted] before /related too", async () => {
+    const m = await model({ connectOn: true, restricted: ["client", "total"], broken: ["client"] });
+    assert.equal(line(m, restrictedRow), '"Alpha","[linked board deleted]","[linked board deleted]"');
+  });
+});

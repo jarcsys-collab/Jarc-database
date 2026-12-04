@@ -1661,6 +1661,12 @@ class AppController {
   // "[linked board deleted]" for a broken column / its Mirrors only for someone authorized for the deleted board's former context.
   csvLine(row){const m=this.model;return m.board.columns.map((field)=>{
     if(field.type==="connect"||field.type==="mirror"){
+      // FIRST, before any /related state: the server's restrictedColumns for this board (records pages, and /related answers
+      // through the adapter), so a restricted column is "[restricted]" even before the first /related answer or after one fails.
+      // That list also holds deleted-board columns (left out of the cells alike); only the server's brokenColumns, sent solely to a
+      // reader authorized for the deleted board's former context, turns one into "[linked board deleted]". Nothing is inferred here.
+      const known=m.storage?.restrictedColumns?.(m.board.id);
+      if(known?.has?.(field.key)){const gone=m.storage?.brokenColumns?.(m.board.id);return this.csvCell(gone?.has?.(field.type==="mirror"?field.mirror?.via:field.key)?"[linked board deleted]":"[restricted]");}
       const access=m.relatedAccess?.(field.key);
       if(access==="restricted")return this.csvCell("[restricted]");
       if(access==="broken"||access==="connect-broken")return this.csvCell("[linked board deleted]");
@@ -1669,7 +1675,9 @@ class AppController {
       if(field.type==="mirror"&&(access==="unavailable"||access==="mirror-off"||access==="mirror-out-of-scope"))return this.csvCell("[unavailable]");
       // Mirror export precedence (no-leak order; Column plan doc 43 §8.3). Each step is decided only if the ones before it didn't:
       //   1. restricted (column-level; the server decides it before anything else) → "[restricted]", Connect on or off (owner
-      //      decision 2026-12-04), whatever this row's load state and whatever the source's state (exists, deleted, missing, valued);
+      //      decision 2026-12-04), whatever this row's load state and whatever the source's state (exists, deleted, missing, valued).
+      //      Checked first from the server's restrictedColumns (records page; above), so it holds before the first /related answer
+      //      and after a failed one, then from the /related answer;
       //   2. broken / connect-broken (Connect on) → "[linked board deleted]";
       //   3. unavailable for any server reason (its Connect or source column missing, a source type it can't show, relations
       //      unavailable, JARC_MIRROR_COLUMNS off / out of scope) → "[unavailable]";

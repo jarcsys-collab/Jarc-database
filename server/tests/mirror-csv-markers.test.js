@@ -171,3 +171,26 @@ describe("Mirror CSV export markers: restricted / unavailable / not loaded / bla
     }
   });
 });
+
+// Review of 5788b06 / 9bd4ba2: before the board's first /related answer, or after a failed one, the records page's server-supplied
+// restrictedColumns decide first; an authorized reader's Mirror is "[not loaded]" in that window (never a blank).
+describe("Mirror CSV before any /related answer and after a failed one", () => {
+  const ctx = load();
+  const columns = [{ key: "serial", label: "Item", type: "text" }, { key: "client", label: "Clients", type: "connect", link: { boardId: hex(9) } },
+    { key: "total", label: "Total", type: "mirror", mirror: { via: "client", column: "value", show: "sum" } }];
+  const restrictedRow = { id: hex(1), serial: "Alpha" }, authorizedRow = { id: hex(1), serial: "Alpha", client: [hex(100)] };
+  const model = async ({ connectOn, restricted = [], fail = false }) => {
+    const m = Object.create(ctx.BoardModel.prototype);
+    Object.defineProperties(m, { board: { value: { id: hex(7), columns } }, rows: { value: [authorizedRow] }, connectOn: { value: connectOn },
+      storage: { value: { adapter: { mode: "resource" }, restrictedColumns: () => new Set(restricted), brokenColumns: () => new Set(), related: async () => { throw new Error("synthetic failure"); } } } });
+    if (fail) { m.relatedState().wanted = new Set([hex(1)]); await m.flushRelated(); }
+    return m;
+  };
+  const line = (m, row) => { const c = Object.create(ctx.AppController.prototype); c.model = m; return c.csvLine(row); };
+  for (const connectOn of [false, true]) for (const fail of [false, true]) {
+    test(`Connect ${connectOn ? "on" : "off"}, ${fail ? "after a failed /related" : "before any answer"}: restricted → [restricted]; authorized Mirror → [not loaded]`, async () => {
+      assert.equal(line(await model({ connectOn, fail, restricted: ["client", "total"] }), restrictedRow), '"Alpha","[restricted]","[restricted]"');
+      assert.equal(line(await model({ connectOn, fail }), authorizedRow), '"Alpha","linked record","[not loaded]"');
+    });
+  }
+});
