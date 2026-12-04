@@ -14,7 +14,7 @@ Object.assign(AppView.prototype, {
     const byGroup = new Map(model.board.groups.map((name) => [name, []])), loose = [];
     for (const r of rows) { const list = byGroup.get(model.groupOf(r)); if (list) list.push(r); else loose.push(r); }
     const sections = model.activeGroups.map((name) => ({ name, rows: byGroup.get(name) }))
-      .filter((s) => !filtering || s.rows.length || model.groupDisplayCount?.(s.name, 0) > 0);
+      .filter((s) => !filtering || s.rows.length || (model.groupDisplayCount?.(s.name, 0) > 0 && !model.groupSearchedEmpty?.(s.name)));
     const shown = [...sections.flatMap((s) => (model.isGroupCollapsed(s.name) ? [] : s.rows)), ...loose];
     // Large board: only the rows near the viewport are in the page; the rest are spacers (see groupRowsHtml).
     const large = !this.printAll && (rows.length >= AppView.VIRTUAL_ROWS || Boolean(model.serverView));
@@ -27,9 +27,10 @@ Object.assign(AppView.prototype, {
     // the group headings, so they stay in view however far the table is scrolled sideways. Editors only, as before.
     const endButtons = `${editable ? `<button type="button" class="add-group-button" data-action="group-new">${icon("plus")}<span>Add new group</span></button>` : ""}${archived.size ? `<button type="button" class="link-button archived-groups-button" data-action="group-archived" aria-haspopup="menu">${archived.size} archived group${archived.size === 1 ? "" : "s"}${hiddenCount ? ` · ${hiddenCount} record${hiddenCount === 1 ? "" : "s"}` : ""}</button>` : ""}`;
     const end = endButtons ? `<div class="board-end-actions">${endButtons}</div>` : "";
-    const endBody = end ? `<tbody class="board-end-actions-body"><tr class="board-end-row"><td colspan="${model.visibleColumns.length + model.systemColumnCount + 3}">${end}</td></tr></tbody>` : "";
-    const table = bodies ? this.table(shown, model, "", bodies + endBody) :`<div class="quiet-empty">${icon("records")}<span><strong>No records match</strong></span></div>${end}`;
-    return `<section class="data-region board-groups">${table}</section>`;
+    // No group to show (nothing matches): the message, then the end actions, in the same table and list as always.
+    const endCell = (bodies ? "" : `<div class="quiet-empty">${icon("records")}<span><strong>No records match</strong></span></div>`) + end;
+    const endBody = endCell ? `<tbody class="board-end-actions-body"><tr class="board-end-row"><td colspan="${model.visibleColumns.length + model.systemColumnCount + 3}">${endCell}</td></tr></tbody>` : "";
+    return `<section class="data-region board-groups">${this.table(shown, model, "", bodies + endBody)}</section>`;
   },
   groupHeaderRow(model, { name, label, color, count, collapsed, loose = false, editable = true, note = "", toggle = true, ids = [] }) {
     const span = model.visibleColumns.length + model.systemColumnCount + 3;
@@ -49,7 +50,7 @@ Object.assign(AppView.prototype, {
     const start = Math.min(range[0], rows.length), end = Math.min(range[1], rows.length);
     this.virtual.set(key, { name, count: rows.length, start, end });
     const spacer = (n) => (n > 0 ? `<tr class="row-spacer" aria-hidden="true" data-rows="${n}"><td colspan="${span}" style="height:${this.spacerHeight(n)}px"></td></tr>` : "");
-    const more = model.groupHasMore?.(name), reserved = more ? Math.max(0, model.groupDisplayCount(name, rows.length) - rows.length - 1) : 0;
+    const more = model.groupHasMore?.(name), reserved = more ? model.groupReservedRows(name, rows.length) : 0;
     return spacer(start) + rows.slice(start, end).map((row) => this.row(row, model)).join("") + spacer(rows.length - end) + (more ? `<tr class="rows-loading" data-more-group="${this.attr(name)}"><td></td><td colspan="${span - 1}"><span class="empty-table-note">Loading more records…</span></td></tr>` : "") + (reserved > 0 ? `<tr class="row-spacer row-reserved" aria-hidden="true" data-rows="${reserved}"><td colspan="${span}" style="height:${this.spacerHeight(reserved)}px;background-size:100% ${this.rowPitch || h}px"></td></tr>` : "");
   },
   // Moves a group's window by adding and removing only the rows that enter and leave, so a wide board doesn't redraw rows that

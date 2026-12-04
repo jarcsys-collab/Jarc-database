@@ -501,7 +501,7 @@ class BoardModel {
       this.addServerPage(boardId,page);
       page.ids.forEach((id)=>{if(!view.order.has(String(id)))view.order.set(String(id),view.order.size);});
       entry.cursor=page.nextCursor; entry.done=!page.nextCursor; entry.count+=page.ids.length; entry.loading=false;
-      this.statusChanged(group===null?undefined:name);
+      this.statusChanged(group===null||(entry.done&&this.textHereOnly)?undefined:name); // a group searched to its end may now hide: the whole board
       return true;
     }catch{ entry.loading=false; if(view.token===this.serverViewToken){view.error=true;this.statusChanged();} return false; }
   }
@@ -530,6 +530,14 @@ class BoardModel {
   }
   get serverViewComplete(){const v=this.serverView;return !v||(v.total!==null&&v.order.size>=v.total);}
   // The group's count: every matching record on the server, plus rows added here since.
+  // Rows kept in reserve below a group's loaded rows for those still on the server. Only when the server's count is of what will
+  // be shown: search text the server isn't given (index off, one letter) is applied to the loaded rows here, so its count would
+  // reserve every unloaded row although few or none will match (a blank list far taller than the result). The group then shows
+  // what has matched so far and keeps loading ("Loading more records…") until it is done.
+  groupReservedRows(name,shown){if(!this.groupHasMore(name)||this.textHereOnly)return 0;return Math.max(0,this.groupDisplayCount(name,shown)-shown-1);}
+  get textHereOnly(){const v=this.serverView,text=this.query.trim();return Boolean(v&&text&&!v.query.q&&!(this.serverBacked&&BoardModel.isRecordId(text)));}
+  // Searched here to the end: every page of the group has arrived (not loading, not failed), so its matches are all shown.
+  groupSearchedEmpty(name){const v=this.serverView;return Boolean(v&&this.textHereOnly&&!v.error&&v.total!==null&&!v.flat&&!this.groupHasMore(name));}
   groupDisplayCount(name,shown){const v=this.serverView;return v&&v.total!==null?Math.max(v.groups[name]??0,shown):shown;}
   // Keeps the totals right after edits here or by colleagues.
   scheduleViewCount(){
