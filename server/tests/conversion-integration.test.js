@@ -64,10 +64,10 @@ describe("conversion routes, write guard and kill switch (development API, fake 
   after(async () => { svc.stopWorker(); await app.close(); });
 
   test("the variable: unset, empty or false = off; true = on; anything else stops startup", () => {
-    assert.deepEqual(loadColumnConversion({}), { enabled: false });
-    assert.deepEqual(loadColumnConversion({ JARC_FEATURE_COLUMN_CONVERSION: "" }), { enabled: false });
-    assert.deepEqual(loadColumnConversion({ JARC_FEATURE_COLUMN_CONVERSION: "false" }), { enabled: false });
-    assert.deepEqual(loadColumnConversion({ JARC_FEATURE_COLUMN_CONVERSION: "true" }), { enabled: true });
+    assert.deepEqual(loadColumnConversion({}), { enabled: false, boardIds: [] });
+    assert.deepEqual(loadColumnConversion({ JARC_FEATURE_COLUMN_CONVERSION: "" }), { enabled: false, boardIds: [] });
+    assert.deepEqual(loadColumnConversion({ JARC_FEATURE_COLUMN_CONVERSION: "false" }), { enabled: false, boardIds: [] });
+    assert.deepEqual(loadColumnConversion({ JARC_FEATURE_COLUMN_CONVERSION: "true" }), { enabled: true, boardIds: [] });
     assert.throws(() => loadColumnConversion({ JARC_FEATURE_COLUMN_CONVERSION: "on" }), /must be true or false/);
   });
 

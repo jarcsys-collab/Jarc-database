@@ -17,11 +17,19 @@
 // Kill switch (JARC_FEATURE_COLUMN_CONVERSION, config/index.js): enabled() is read before every start, resume and step.
 // Off: start / resume of a convert job → 503 CONVERSION_DISABLED; running convert jobs pause between batches (state paused,
 // SWITCHED_OFF, lock held); cancel, undo (and its job), backup resolution, lock repair and backup retention keep working.
+//
+// Board list (JARC_COLUMN_CONVERSION_BOARD_IDS, decision R5-3 A, plan 21 §3 "C1"): with the switch on, preview / start and
+// resume of a convert job are allowed only on a listed board; any other board → 403 CONVERSION_BOARD_NOT_ENABLED before any
+// write (also the session type-change route, which starts through here). Empty list = no board (fail closed). A running convert
+// job whose board is no longer listed pauses between two batches (BOARD_NOT_ENABLED, lock held). Cancel, undo, undo preview,
+// backup resolution, progress and recovery never consult the list (decision R5-1 A). boardIds null = no list (tests only;
+// createDataLayer always passes config's array).
 // On again: a paused job stays paused until a person presses Resume (explicit, never automatic).
 const { ObjectId } = require("mongodb");
 const { ConversionEngine, TERMINAL } = require("../conversion/engine");
 const { CONVERSION_COLLECTIONS: CC, verifyConversionCollections } = require("../conversion/collections");
 const { MAX_CLOCK_SKEW_MS } = require("../conversion/write-guard");
+const BOARDS = require("../db/bootstrap").COLLECTIONS.boards;
 const { capWorkspaceRole, accountOf, isActiveSuperAdmin } = require("../auth/accounts");
 const { ADMIN_REAUTH_MINUTES } = require("../auth/session");
 
@@ -37,6 +45,7 @@ const { isObject, fail } = require("../validation/common");
 
 const TOKEN = /^[0-9a-f]{32}$/;
 const disabled = () => new ApiError(503, "CONVERSION_DISABLED", "Column conversions are switched off on this server. Nothing was changed.");
+const notListed = () => new ApiError(403, "CONVERSION_BOARD_NOT_ENABLED", "Column conversions aren't turned on for this board. Nothing was changed.");
 const unavailable = () => new ApiError(503, "CONVERSION_UNAVAILABLE", "Column conversions aren't available on this server yet (its database isn't prepared). Nothing was changed.");
 
 function parseTarget(body, { needToken = false } = {}) {
@@ -61,11 +70,12 @@ function parseTarget(body, { needToken = false } = {}) {
 class ConversionService {
   // enabled: boolean or () => boolean (the kill switch). accountMode: as auth/access.js. environment: "production" refuses the
   // development actor. engineOptions / now / sleep / instanceId: passed to the engine (tests shorten the grace).
-  constructor({ repos, connection, logger = console, searchIndex = null, enabled = false, accountMode = "off", environment = "development", engineOptions = {}, now = () => new Date(), sleep = null, instanceId = null, clockSkewLimitMs = MAX_CLOCK_SKEW_MS }) {
+  constructor({ repos, connection, logger = console, searchIndex = null, enabled = false, boardIds = null, accountMode = "off", environment = "development", engineOptions = {}, now = () => new Date(), sleep = null, instanceId = null, clockSkewLimitMs = MAX_CLOCK_SKEW_MS }) {
     Object.assign(this, { repos, connection, logger, accountMode, environment, now, clockSkewLimitMs });
     this.switch = typeof enabled === "function" ? enabled : () => enabled === true;
+    this.setBoardList(boardIds);
     this.engine = new ConversionEngine({
-      connection, options: engineOptions, now, sleep, instanceId, logger, enabled: () => this.enabled(),
+      connection, options: engineOptions, now, sleep, instanceId, logger, enabled: () => this.enabled(), boardAllowed: (boardId) => this.boardListed(boardId),
       canConvert: (userId, job) => this.stillAllowed(userId, job),
       onPublished: (boardId) => searchIndex?.refreshBoard?.(boardId) // one paced re-index after publication (design §3.6)
     });
@@ -75,6 +85,19 @@ class ConversionService {
   }
 
   enabled() { return this.switch() === true; }
+  // The board list: null = no list (tests), else a Set of board _id hex strings (empty = no board may convert).
+  setBoardList(ids) { this.boardList = ids === null || ids === undefined ? null : new Set([...ids].map(String)); return this; }
+  boardListed(boardId) { return this.boardList === null || this.boardList.has(String(boardId)); }
+  enabledFor(boardId) { return this.enabled() && this.boardListed(boardId); }
+  assertBoardListed(board) { if (!this.boardListed(board._id)) throw notListed(); }
+  // Start-up line and System Health: how many boards are listed and how many of them don't exist (counts only, never IDs).
+  async boardListSummary() {
+    if (this.boardList === null) return null;
+    const ids = [...this.boardList];
+    if (!ids.length) return { listed: 0, notFound: 0 };
+    const found = await this.connection.db.collection(BOARDS).countDocuments({ _id: { $in: ids.map((id) => new ObjectId(id)) } });
+    return { listed: ids.length, notFound: ids.length - found };
+  }
   // app.js: the account mode and environment the routes run with (they decide how memberships are capped and whether the
   // development actor exists).
   configure({ accountMode, environment, access } = {}) { if (accountMode) this.accountMode = accountMode; if (environment) this.environment = environment; if (access) this.access = access; return this; }
@@ -136,8 +159,9 @@ class ConversionService {
   }
 
   // What the browser needs to offer the feature on this board: on / ready / may this person control conversions here.
+  // enabled is false on a board that isn't listed (plan 21 §3); boardListed says why.
   async capabilities(actor, board) {
-    return { enabled: this.enabled(), ready: this.ready !== false, canControl: Boolean(await this.controlRight(actor, board)) };
+    return { enabled: this.enabledFor(board._id), boardListed: this.boardListed(board._id), ready: this.ready !== false, canControl: Boolean(await this.controlRight(actor, board)) };
   }
 
   async list(actor, board) {
@@ -151,6 +175,7 @@ class ConversionService {
 
   async preview(actor, board, key, body) {
     if (!this.enabled()) throw disabled();
+    this.assertBoardListed(board);
     await this.requireControl(actor, board);
     await this.assertReady();
     const { target } = parseTarget(body);
@@ -164,6 +189,7 @@ class ConversionService {
   // rules stay the validation layer: the engine re-checks every value after the grace period (blocked if one doesn't fit).
   async start(actor, board, key, body) {
     if (!this.enabled()) throw disabled();
+    this.assertBoardListed(board);
     await this.requireControl(actor, board);
     await this.assertReady();
     const { target, previewToken, confirmApiImpact, previewTotal } = parseTarget(body, { needToken: true });
@@ -296,8 +322,13 @@ class ConversionService {
   //   held     backups still kept with no expiry: summed from the job documents' counters (no backup scan)
   //   backups  estimatedDocumentCount (collection metadata, no scan) and the collection's storage from collStats
   async healthSummary() {
-    if (this.isDormant()) return { enabled: false, dormant: true }; // switched off, never used here: no database call
+    // Switched off, never used here: no database call (a set board list is only counted; it is inert while off).
+    if (this.isDormant()) return { enabled: false, dormant: true, ...(this.boardList?.size ? { boards: { listed: this.boardList.size, notFound: null } } : {}) };
     const now = this.now();
+    // The board list (counts only, never IDs). Switch on with no board listed: a problem (fail closed: nothing can convert).
+    let boards = null;
+    try { boards = await this.boardListSummary(); } catch { boards = this.boardList ? { listed: this.boardList.size, notFound: null } : null; }
+    const boardProblems = !boards ? [] : [...(this.enabled() && boards.listed === 0 ? ["conversion on, no boards listed"] : []), ...(boards.notFound ? [`${boards.notFound} listed board${boards.notFound === 1 ? "" : "s"} not found`] : [])];
     const active = await this.jobs.find({ active: true }, { hint: "uniq_active_board", projection: { boardId: 1, columnKey: 1, kind: 1, state: 1, counts: 1, lockedAt: 1, lastError: 1, target: 1, pendingDefaults: 1 }, limit: 200 }).toArray();
     // Terminal jobs whose backups have no expiry yet (cancelled with conflicts, or awaiting retention): their counters say how many.
     const held = await this.jobs.find({ active: { $exists: false }, backupsReleasedAt: { $exists: false }, "counts.changed": { $gt: 0 } }, { projection: { counts: 1 }, limit: 1000 }).toArray();
@@ -309,7 +340,7 @@ class ConversionService {
     const sum = (rows, f) => rows.reduce((n, r) => n + (Number(f(r)) || 0), 0);
     const activeBackups = sum(active, (j) => (j.counts?.changed || 0) + (j.counts?.defaults || 0));
     return {
-      enabled: this.enabled(), ready: this.ready !== false, problems: [...(this.problems || [])], skewMs: Number.isFinite(this.skewMs) ? Math.round(this.skewMs) : null,
+      enabled: this.enabled(), ready: this.ready !== false, problems: [...(this.problems || []), ...boardProblems], ...(boards ? { boards } : {}), skewMs: Number.isFinite(this.skewMs) ? Math.round(this.skewMs) : null,
       checkedAt: this.checkedAt ? this.checkedAt.toISOString() : null,
       active: active.map((j) => ({ id: j._id.toHexString(), boardId: j.boardId.toHexString(), columnKey: j.columnKey, kind: j.kind, state: j.state, to: describeTarget(j.target), percent: progressOf(j), since: j.lockedAt ? j.lockedAt.toISOString() : null, stale: Boolean(j.lockedAt && now - j.lockedAt > this.engine.options.staleMs), lastError: j.lastError?.code ?? null, pendingDefaults: (j.pendingDefaults || []).length })),
       counts: { active: active.length, running: active.filter((j) => !["paused", "failed"].includes(j.state)).length, paused: active.filter((j) => j.state === "paused").length, failed: active.filter((j) => j.state === "failed").length, lockedColumns },

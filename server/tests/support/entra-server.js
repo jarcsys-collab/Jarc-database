@@ -18,7 +18,8 @@
 //   POST /__test/google-drive { connect, revoke }  → store a (mock) connection directly / make Google refuse it
 //   JARC_TEST_CONVERSION=1: the column conversion engine (collections created, switch on, a 1 s grace, no pacing, no worker
 //   timer); POST /__test/conversion { on, tick, fail, unready } → set the switch / run the worker once / make the next
-//   check fail (failed state) / report collections missing
+//   check fail (failed state) / report collections missing; { boards: [ids] | null } → the board list
+//   (JARC_COLUMN_CONVERSION_BOARD_IDS; null = no list, the default here)
 const express = require("express");
 const { ObjectId } = require("mongodb");
 const { MongoConnection } = require("../../src/db/connection");
@@ -140,6 +141,7 @@ const PUBLIC = new Set(["GET /health", "GET /health/ready", "GET /auth/config", 
     if (!conversion) return res.status(404).json({ error: "conversions not enabled" });
     const svc = dataLayer.services.conversions;
     if (typeof req.body.on === "boolean") conversion.on = req.body.on;
+    if (req.body.boards === null || Array.isArray(req.body.boards)) svc.setBoardList(req.body.boards);
     if (req.body.fail) conversion.failNext = true;
     let ran = 0;
     if (req.body.tick) for (let i = 0; i < (req.body.tick === true ? 1 : Number(req.body.tick)); i += 1) ran += (await svc.tick()).ran;

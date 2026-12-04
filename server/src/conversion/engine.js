@@ -85,6 +85,7 @@ const DEFAULTS = Object.freeze({
 // cancelling keep running: recovery never depends on the switch.
 const SWITCHABLE = new Set(["grace", "checking", "applying", "verifying"]);
 const disabled = () => new ApiError(503, "CONVERSION_DISABLED", "Column conversions are switched off on this server. Nothing was changed.");
+const notListed = () => new ApiError(403, "CONVERSION_BOARD_NOT_ENABLED", "Column conversions aren't turned on for this board. Nothing was changed.");
 
 const TERMINAL = new Set(["blocked", "done", "cancelled", "undone"]);
 const RUNNABLE = Object.freeze(["grace", "checking", "applying", "verifying", "publishing", "cancelling"]);
@@ -157,9 +158,12 @@ class ConversionEngine {
   // faults(point): test hook; throwing a Crash simulates the process dying at that point. onPublished(boardId): e.g. the
   // search index refresh. sleep(ms): how run() waits (tests pass a no-op).
   // enabled(): the kill switch (JARC_FEATURE_COLUMN_CONVERSION), read before every start, resume and step.
-  constructor({ connection, options = {}, now = () => new Date(), instanceId = null, canConvert = async () => true, faults = null, onPublished = null, sleep = null, enabled = () => true, logger = null } = {}) {
+  // boardAllowed(boardId): the board list (JARC_COLUMN_CONVERSION_BOARD_IDS), read with the switch before every start, resume
+  // and step of a convert job; never for cancel, undo or recovery.
+  constructor({ connection, options = {}, now = () => new Date(), instanceId = null, canConvert = async () => true, faults = null, onPublished = null, sleep = null, enabled = () => true, boardAllowed = () => true, logger = null } = {}) {
     this.connection = connection;
     this.enabled = enabled;
+    this.boardAllowed = boardAllowed;
     this.logger = logger;
     this.options = { ...DEFAULTS, ...options };
     if (this.options.graceMs < MIN_GRACE_MS && !options.allowShortGrace) throw new Error(`graceMs must be at least ${MIN_GRACE_MS} (write fence + clock skew + commit slack).`);
@@ -276,6 +280,7 @@ class ConversionEngine {
   // expectedVersion is accepted for older browsers and ignored.
   async start({ boardId, key, target, previewToken, actor, previewTotal = null }) {
     if (!this.enabled()) throw disabled();
+    if (!this.boardAllowed(boardId)) throw notListed();
     target = { type: target.type, multiple: target.multiple === true };
     if (typeof previewToken !== "string" || !/^[0-9a-f]{32}$/.test(previewToken)) throw new ApiError(400, "PREVIEW_REQUIRED", "Check the column first (preview), then start the conversion with the preview's token.");
     const now = this.now();
@@ -351,6 +356,7 @@ class ConversionEngine {
     const job = await this.jobs.findOne({ _id: jobId });
     if (!job || !["paused", "failed"].includes(job.state)) throw new ApiError(409, "NOT_RESUMABLE", "Only a paused or failed conversion can be resumed.");
     if (job.kind === "convert" && !this.enabled()) throw disabled(); // cancel stays available while off
+    if (job.kind === "convert" && !this.boardAllowed(job.boardId)) throw notListed(); // and while the board isn't listed
     const to = resumeTarget(job);
     // Back to the phase it stopped in. A check that didn't complete (no definition to publish yet) is run again from the
     // start, with the O9 counter re-check; applying starts a new pass over the board (cells already written are recognised
@@ -457,6 +463,8 @@ class ConversionEngine {
       if (job.pauseRequested) { await this.move(job, "paused", { resumeState: job.state, leaseOwner: null, leaseUntil: null }); return { stop: true }; }
       // Kill switch off: a convert job stops here, between two batch transactions (never inside one), lock held.
       if (job.kind === "convert" && SWITCHABLE.has(job.state) && !this.enabled()) { await this.move(job, "paused", { resumeState: job.state, lastError: { code: "SWITCHED_OFF", at: now }, leaseOwner: null, leaseUntil: null }); this.log(job, "paused (switched off)"); return { stop: true }; }
+      // Board no longer listed (JARC_COLUMN_CONVERSION_BOARD_IDS changed): the same pause, lock held; Resume refused while unlisted.
+      if (job.kind === "convert" && SWITCHABLE.has(job.state) && !this.boardAllowed(job.boardId)) { await this.move(job, "paused", { resumeState: job.state, lastError: { code: "BOARD_NOT_ENABLED", at: now }, leaseOwner: null, leaseUntil: null }); this.log(job, "paused (board not listed)"); return { stop: true }; }
       if (!await this.canConvert(job.resumedBy?.at(-1) || job.createdBy, job)) { await this.move(job, "paused", { resumeState: job.state, lastError: { code: "ACTOR_LOST", at: now }, leaseOwner: null, leaseUntil: null }); return { stop: true }; }
     }
     switch (job.state) {

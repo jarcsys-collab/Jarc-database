@@ -116,6 +116,11 @@ async function main() {
   const conversions = dataLayer?.services.conversions || null;
   if (conversions) {
     conversions.startWorker().then(({ dormant }) => console.log(dormant ? "Column conversions: off." : `Column conversions ${config.columnConversion.enabled ? "on" : "off (JARC_FEATURE_COLUMN_CONVERSION is not \"true\": no new conversion starts; recovery still runs)"}.`));
+    // Board list (JARC_COLUMN_CONVERSION_BOARD_IDS, R5-3 A): counts only, never IDs. Unset with the switch off: nothing logged.
+    const listed = config.columnConversion.boardIds.length;
+    if (config.columnConversion.enabled && !listed) console.warn("Column conversions are on, but JARC_COLUMN_CONVERSION_BOARD_IDS lists no board: no board can convert (fail closed).");
+    else if (listed && !config.columnConversion.enabled) console.log(`Column conversion boards: ${listed} listed (inert while conversions are off).`);
+    else if (listed) conversions.boardListSummary().then((s) => console.log(`Column conversion boards: ${s.listed} listed, ${s.notFound} not found.`)).catch(() => console.log(`Column conversion boards: ${listed} listed (not checked).`));
   }
 
   let stopping = false;

@@ -155,8 +155,9 @@ function viewerView(full) {
     jobs: {
       integration: partView(full.jobs.integration, (j) => ({ monday: { queued: num(j.monday?.queued), running: num(j.monday?.running), retry: num(j.monday?.retry), failed: num(j.monday?.failed) } })),
       imports: partView(full.jobs.imports, (j) => ({ active: num(j.active), failed: num(j.failed) })),
-      // Column conversions: switch, readiness and counts only (no board, column or job identifiers for viewers).
-      conversions: partView(full.jobs.conversions, (c) => (c.dormant === true ? { enabled: false, dormant: true } : { enabled: bool(c.enabled), ready: bool(c.ready), active: num(c.counts?.active), running: num(c.counts?.running), paused: num(c.counts?.paused), failed: num(c.counts?.failed), lockedColumns: num(c.counts?.lockedColumns), recoveryAt: isoText(c.recovery?.at), recoveryOk: bool(c.recovery?.ok), backupDocuments: num(c.backups?.documents), backupsHeld: num(c.backups?.heldWithoutExpiry), backupStorageBytes: num(c.backups?.storageBytes) })),
+      // Column conversions: switch, readiness and counts only (no board, column or job identifiers for viewers). The board list
+      // (JARC_COLUMN_CONVERSION_BOARD_IDS) as two counts, only when one is configured.
+      conversions: partView(full.jobs.conversions, (c) => ({ ...(c.dormant === true ? { enabled: false, dormant: true } : { enabled: bool(c.enabled), ready: bool(c.ready), active: num(c.counts?.active), running: num(c.counts?.running), paused: num(c.counts?.paused), failed: num(c.counts?.failed), lockedColumns: num(c.counts?.lockedColumns), recoveryAt: isoText(c.recovery?.at), recoveryOk: bool(c.recovery?.ok), backupDocuments: num(c.backups?.documents), backupsHeld: num(c.backups?.heldWithoutExpiry), backupStorageBytes: num(c.backups?.storageBytes) }), ...(c.boards ? { boardsListed: num(c.boards.listed), boardsNotFound: num(c.boards.notFound) } : {}) })),
       searchIndex: full.jobs.searchIndex ? { mode: oneOf(full.jobs.searchIndex.mode, SEARCH_MODES), ready: Boolean(full.jobs.searchIndex.ready) } : null,
       recentFailures: { count: (full.jobs.recentFailures || []).length, byKind: countBy(full.jobs.recentFailures, (f) => (/^[a-z0-9._-]{1,60}$/i.test(f.kind || "") ? f.kind : null)) }
     },

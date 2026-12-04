@@ -185,6 +185,26 @@ describe("G4 conversions (real app, headless browser)", { skip: BROWSER ? false 
     await click('.conversion-refused .button.primary');
   });
 
+  // R5-3 A (JARC_COLUMN_CONVERSION_BOARD_IDS): with the switch on, a board that isn't listed gets a clear refusal, no Start,
+  // and nothing changes; listing the board brings the normal preview back.
+  test("board list: an unlisted board shows the refusal (no Start, nothing changed); listed, the preview is offered", async () => {
+    try {
+      await hook({ boards: ["0".repeat(24)] }); // a list that doesn't include this board
+      await openBoard();
+      await chooseType("code", "text"); // Code is Number since the kill-switch test
+      assert.ok(await b.waitFor("/Column type changes aren't turned on for this board yet\\. Nothing was changed\\./.test(document.querySelector('#overlay-root')?.textContent || '')", 8000), "refusal shown");
+      assert.equal(await b.evaluate("!!document.querySelector('[data-action=\"conversion-start\"]')"), false, "no Start");
+      await shot("board-not-listed-1440-light");
+      assert.equal((await api("GET", `/boards/${board.id}`)).body.board.columns.find((c) => c.key === "code").type, "number", "nothing changed");
+      assert.equal((await jobs()).filter((j) => j.active).length, 0, "no job");
+      await click('#overlay-root [data-action="close-overlay"]');
+      await hook({ boards: [board.id] });
+      await chooseType("code", "text");
+      assert.ok(await b.waitFor("!!document.querySelector('.conversion-dialog [data-action=\"conversion-start\"]')", 8000), "listed: the preview with Start");
+      await click('#overlay-root [data-action="close-overlay"]');
+    } finally { await hook({ boards: null }); }
+  });
+
   test("light and dark at 390 and 1440 px: preview dialog and progress bar on screen, no sideways scroll", async () => {
     for (const [width, height] of [[390, 844], [1440, 900]]) {
       for (const theme of ["light", "dark"]) {

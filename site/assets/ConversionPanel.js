@@ -63,6 +63,7 @@ class ConversionPanel {
       CONVERSION_FORBIDDEN: "Only this workspace's admins (with a workspace membership) or a JARC administrator can change a column's type.",
       FRESH_SIGN_IN_REQUIRED: "Changing a column's type needs a recent sign-in. Sign out, sign in again, then try once more.",
       CONVERSION_UNAVAILABLE: "Column conversions aren't available on this server yet.",
+      CONVERSION_BOARD_NOT_ENABLED: "Column type changes aren't turned on for this board yet. Nothing was changed.",
       READ_ONLY_BOARD: "This board is synchronized from monday.com and is read-only in JARC."
     };
     const text = texts[code] || (error?.code === StorageError.CODES.OFFLINE ? "Can't reach the JARC server, so the column's values couldn't be checked." : "JARC couldn't check this column's values just now.");
@@ -92,7 +93,7 @@ class ConversionPanel {
       const code = this.serverCode(error);
       if (error?.code === StorageError.CODES.CONVERSION_REFUSED && error.details && error.details.reason !== "preview_stale") { this.view.showConversionRefused({ column: p.column.label, target: p.target, details: error.details }); return; }
       // PREVIEW_STALE (O9): values of THIS column changed after the preview (edits of other columns never cause it).
-      const texts = { PREVIEW_STALE: "Values in this column changed since you checked it. Refresh the preview: close this and choose the new type again.", CONVERSION_REFUSED: "Some values don't fit the new type.", COLUMN_BUSY: "This column is already being converted.", BOARD_BUSY: "Another column of this board is being converted, or an import is running. Try again when it has finished.", CONFLICT: "The board changed since you checked it. Check it again.", API_CONFIRMATION_REQUIRED: "Confirm that integrations can handle the new type first.", CONVERSION_DISABLED: "Column conversions were just switched off on this server.", FRESH_SIGN_IN_REQUIRED: "Changing a column's type needs a recent sign-in. Sign out and sign in again." };
+      const texts = { CONVERSION_BOARD_NOT_ENABLED: "Column type changes aren't turned on for this board yet.", PREVIEW_STALE: "Values in this column changed since you checked it. Refresh the preview: close this and choose the new type again.", CONVERSION_REFUSED: "Some values don't fit the new type.", COLUMN_BUSY: "This column is already being converted.", BOARD_BUSY: "Another column of this board is being converted, or an import is running. Try again when it has finished.", CONFLICT: "The board changed since you checked it. Check it again.", API_CONFIRMATION_REQUIRED: "Confirm that integrations can handle the new type first.", CONVERSION_DISABLED: "Column conversions were just switched off on this server.", FRESH_SIGN_IN_REQUIRED: "Changing a column's type needs a recent sign-in. Sign out and sign in again." };
       const box = document.querySelector("#overlay-root .dialog-error");
       if (box) { box.hidden = false; box.textContent = `${texts[code] || StorageError.describe(error?.code).message} Nothing was changed.`; } else this.message("Column not changed", `${texts[code] || "The conversion couldn't start."} Nothing was changed.`);
     } finally { this.busy = false; this.view.setBusy?.(button, false); }
@@ -162,7 +163,7 @@ class ConversionPanel {
       grace: `Preparing to convert ${name} to ${to}…`, checking: `Checking ${name} before converting…`, applying: `Converting ${name} to ${to}…`,
       verifying: `Checking the converted values of ${name}…`, publishing: `Finishing the conversion of ${name}…`,
       cancelling: j.kind === "undo" ? `Cancelling the undo of ${name}…` : `Cancelling: restoring the original values of ${name}…`,
-      paused: j.switchedOff ? `The conversion of ${name} is paused: conversions are switched off on this server.` : j.lastError === "ACTOR_LOST" ? `The conversion of ${name} is paused: the person who started it can no longer convert columns.` : `The conversion of ${name} is paused.`,
+      paused: j.switchedOff ? `The conversion of ${name} is paused: conversions are switched off on this server.` : j.lastError === "BOARD_NOT_ENABLED" ? `The conversion of ${name} is paused: conversions aren't turned on for this board any more.` : j.lastError === "ACTOR_LOST" ? `The conversion of ${name} is paused: the person who started it can no longer convert columns.` : `The conversion of ${name} is paused.`,
       failed: `The conversion of ${name} stopped before finishing (${j.lastError || "error"}). Nothing was published; resume it, or cancel to restore the original values.`
     }[j.state] || `Converting ${name}…`;
     const resumeOk = j.resumable && canControl && (j.kind === "undo" || this.available());
@@ -178,7 +179,7 @@ class ConversionPanel {
     try { const res = await this.req("POST", `/boards/${boardId}/conversions/${id}/${kind}`); if (this.track?.job?.id === id) { this.track.job = res.conversion; this.render(); this.schedule(); } }
     catch (error) {
       const code = this.serverCode(error);
-      this.message(kind === "cancel" ? "Not cancelled" : "Not resumed", { CONVERSION_DISABLED: "Conversions are switched off on this server, so it can't be resumed now. You can still cancel it.", CONVERSION_FORBIDDEN: "Only this workspace's admins or a JARC administrator can do this.", FRESH_SIGN_IN_REQUIRED: "This needs a recent sign-in. Sign out and sign in again.", CONVERSION_PUBLISHING: "It is already being published and can no longer be cancelled.", NOT_RESUMABLE: "It isn't paused any more." }[code] || StorageError.describe(error?.code).message);
+      this.message(kind === "cancel" ? "Not cancelled" : "Not resumed", { CONVERSION_BOARD_NOT_ENABLED: "Conversions aren't turned on for this board, so it can't be resumed now. You can still cancel it.", CONVERSION_DISABLED: "Conversions are switched off on this server, so it can't be resumed now. You can still cancel it.", CONVERSION_FORBIDDEN: "Only this workspace's admins or a JARC administrator can do this.", FRESH_SIGN_IN_REQUIRED: "This needs a recent sign-in. Sign out and sign in again.", CONVERSION_PUBLISHING: "It is already being published and can no longer be cancelled.", NOT_RESUMABLE: "It isn't paused any more." }[code] || StorageError.describe(error?.code).message);
     } finally { this.busy = false; this.view.setBusy?.(target, false); }
   }
 
