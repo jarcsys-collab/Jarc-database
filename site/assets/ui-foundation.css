@@ -1541,9 +1541,10 @@ select option, select optgroup { background-color: var(--surface); color: var(--
 .board-group:hover .group-menu-button, .group-menu-button:focus-visible { opacity: 1; }
 .board-group.is-collapsed .group-header { border: 1px solid var(--line); border-left: 4px solid var(--group-accent); border-radius: 8px; padding: 6px 12px 6px 6px; background: var(--surface); min-width: min(420px, 100%); }
 .board-group.is-loose .group-name > span { color: var(--muted); font-style: italic; }
-/* After the last group, inside the list's scroller (BoardGroups.boardGroupsView): reached at the end of the rows, held at the
-   left edge while the table is scrolled sideways, like the group headings. */
+/* The table's last body, after the last group (BoardGroups.boardGroupsView): reached at the end of the rows, held at the left
+   edge while the table is scrolled sideways, like the group headings. Its cell spans the table and is not a record cell. */
 .board-end-actions { position: sticky; left: 0; display: flex; align-items: center; gap: 16px; width: max-content; padding: 14px 0 12px 12px; }
+.board-groups .editable-table tbody.board-end-actions-body > tr.board-end-row:not(.group-header-row):not(.quick-add-row):not(.is-selected) > td { overflow: visible; height: auto; padding: 0; border: 0; background: transparent; box-shadow: none; }
 .add-group-button { display: inline-flex; align-items: center; gap: 6px; padding: 7px 12px; border: 1px dashed var(--line-strong); border-radius: 8px; color: var(--muted); background: transparent; }
 .add-group-button:hover { color: var(--text); background: var(--hover); }
 .archived-groups-button { font-size: 12px; color: var(--muted); }

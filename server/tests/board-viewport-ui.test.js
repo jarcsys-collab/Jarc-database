@@ -37,7 +37,7 @@ const MEASURE_JS = `(() => {
   const inView = (el) => { if (!el || !view) return false; const x = el.getBoundingClientRect(); return x.height > 0 && x.top >= view.top - 1 && x.bottom <= view.bottom + 1 && x.left >= view.left - 1 && x.right <= view.right + 1; };
   const inWindow = (el) => { if (!el) return false; const x = el.getBoundingClientRect(); return x.height > 0 && x.top >= 0 && x.bottom <= innerHeight + 1 && x.left >= 0 && x.right <= innerWidth + 1; };
   const rows = [...document.querySelectorAll('tr[data-record-context]')];
-  const bodies = [...document.querySelectorAll('.board-view-region tbody')], lastBody = bodies.at(-1) || null;
+  const bodies = [...document.querySelectorAll('.board-view-region tbody:not(.board-end-actions-body)')], lastBody = bodies.at(-1) || null;
   const loaders = [...document.querySelectorAll('.board-view-region tr.rows-loading, .board-view-region tr.row-reserved')];
   const follows = (a, b) => !!(a && b && (a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING));
   const hbar = wrap ? wrap.offsetHeight - wrap.clientHeight - wrap.clientTop * 2 : null;
@@ -125,6 +125,9 @@ describe("Board viewport and end-of-groups action (real app, headless browser)",
     await board("VP Empty", [{ name: "Only" }], 0);
     await board("VP Keys", GROUPS.slice(0, 2), 4);
     await board("VP Readonly", GROUPS.slice(0, 2), 4);
+    // Far wider than two list widths: 40 extra columns.
+    const wide = (await api("POST", `/workspaces/${ws.id}/boards`, { name: "VP Wide", columns: [COLUMNS[0], ...Array.from({ length: 40 }, (_, i) => ({ key: `w${i}`, label: `Wide ${i}`, type: "text" }))], groups: GROUPS.slice(0, 2) })).body.board;
+    assert.equal((await api("POST", `/boards/${wide.id}/records/batch`, { records: Array.from({ length: 30 }, (_, i) => ({ values: { serial: `Wide item ${i}`, w0: `a${i}`, w39: `z${i}` }, groupId: wide.groups[i % 2].id })) })).status, 201);
   });
   after(async () => { await b?.close(); server?.kill(); });
 
@@ -212,6 +215,23 @@ describe("Board viewport and end-of-groups action (real app, headless browser)",
       check.done();
     });
   }
+
+  // A board more than twice as wide as the list, scrolled fully right at the end: the action is still in view in the list.
+  test("wide board: at the end and scrolled fully right, Add new group stays in view", async () => {
+    const check = checker();
+    for (const [width, height] of DESKTOP.slice(0, 2)) {
+      const at = `${width}×${height} wide`;
+      await openBoard("VP Wide", width, height); await setCollapsed([]);
+      await toEnd("end");
+      const m = await measure("wide", "right-end");
+      desktopChecks(check, m, at); structureChecks(check, m, at);
+      const listWidth = m.list ? m.list.right - m.list.left : 0;
+      check(m.list && m.list.maxScrollLeft > 2 * listWidth, `${at}: prerequisite: sideways overflow is more than twice the list's width (${m.list?.maxScrollLeft} vs ${listWidth})`);
+      check(m.list && m.list.scrollLeft >= m.list.maxScrollLeft - 1 && m.list.scrollTop >= m.list.maxScrollTop - 1, `${at}: scrolled to the bottom-right corner (${JSON.stringify(m.list && [m.list.scrollLeft, m.list.maxScrollLeft, m.list.scrollTop, m.list.maxScrollTop])})`);
+      check(m.add?.visibleInList, `${at}: Add new group is visible inside the list (${JSON.stringify(m.add?.rect)})`);
+    }
+    check.done();
+  });
 
   test("window resize and sidebar collapse/expand keep the list fitted", async () => {
     const check = checker();

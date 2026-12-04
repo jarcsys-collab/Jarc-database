@@ -21,13 +21,14 @@ Object.assign(AppView.prototype, {
     this.virtual = large ? new Map() : null;
     const bodies = sections.map((s) => this.groupSection(model, s.name, s.rows, { editable, large })).join("") + (loose.length ? this.groupSection(model, "", loose, { editable, loose: true, large }) : "");
     const hiddenCount = [...archived].reduce((n, name) => n + (byGroup.get(name)?.length || 0), 0);
-    // The board's end actions (Add new group, archived groups) follow the last group inside the list's own scroller, after
-    // everything that group still reserves (unloaded pages, "Loading more"), so they show only at the true end of a long board
-    // and right after the content of a short or collapsed one. Sticky on the left, like the group headings, so a sideways
-    // scrolled table still shows them. Editors only, as before.
+    // The board's end actions (Add new group, archived groups) are the table's last <tbody>, after every group and everything
+    // a group still reserves (unloaded pages, "Loading more"), so they show only at the true end of a long board and right
+    // after the content of a short or collapsed one. Their cell spans the whole table and holds them sticky on the left, like
+    // the group headings, so they stay in view however far the table is scrolled sideways. Editors only, as before.
     const endButtons = `${editable ? `<button type="button" class="add-group-button" data-action="group-new">${icon("plus")}<span>Add new group</span></button>` : ""}${archived.size ? `<button type="button" class="link-button archived-groups-button" data-action="group-archived" aria-haspopup="menu">${archived.size} archived group${archived.size === 1 ? "" : "s"}${hiddenCount ? ` · ${hiddenCount} record${hiddenCount === 1 ? "" : "s"}` : ""}</button>` : ""}`;
     const end = endButtons ? `<div class="board-end-actions">${endButtons}</div>` : "";
-    const table = bodies ? this.table(shown, model, "", bodies, end) : `<div class="quiet-empty">${icon("records")}<span><strong>No records match</strong></span></div>${end}`;
+    const endBody = end ? `<tbody class="board-end-actions-body"><tr class="board-end-row"><td colspan="${model.visibleColumns.length + model.systemColumnCount + 3}">${end}</td></tr></tbody>` : "";
+    const table = bodies ? this.table(shown, model, "", bodies + endBody) :`<div class="quiet-empty">${icon("records")}<span><strong>No records match</strong></span></div>${end}`;
     return `<section class="data-region board-groups">${table}</section>`;
   },
   groupHeaderRow(model, { name, label, color, count, collapsed, loose = false, editable = true, note = "", toggle = true, ids = [] }) {
