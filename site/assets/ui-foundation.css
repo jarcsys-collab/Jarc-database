@@ -1803,6 +1803,7 @@ html[data-sticky-column=on] .apitok th:nth-child(2),html[data-sticky-column=on] 
 .apikey-ws-all{flex:none;font-size:12px}
 .apikey-board-list{display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:0 12px;padding:2px 12px 10px 34px;border-top:1px solid var(--line)}.apikey-board-list>.button{grid-column:1/-1;justify-self:start;margin-top:6px}
 .apikey-board{font-size:13px;content-visibility:auto;contain-intrinsic-size:auto 30px}
+.apikey-board.is-disabled{cursor:not-allowed;color:var(--muted)}.apikey-board-note{display:block;font-size:12px;color:var(--muted)}
 .apikey-chosen{display:grid;gap:6px;margin-top:10px}.apikey-chosen:empty{display:none}
 .apikey-chosen-ws{border:1px dashed var(--line);border-radius:10px;padding:6px 10px}.apikey-chosen-ws strong{font-size:12px}.apikey-chosen-ws ul{list-style:none;margin:4px 0 0;padding:0;display:flex;flex-wrap:wrap;gap:6px}
 .apikey-chosen-ws li{display:inline-flex;align-items:center;gap:2px;padding:2px 4px 2px 10px;border-radius:999px;background:var(--selected);font-size:12px;max-width:100%}.apikey-chosen-ws li span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
