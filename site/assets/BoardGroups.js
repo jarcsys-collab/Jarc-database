@@ -33,7 +33,11 @@ Object.assign(AppView.prototype, {
     const end = endButtons ? `<div class="board-end-actions">${endButtons}</div>` : "";
     // Such a search searched to the end with no match: the message, then the end actions, inside the list (full height).
     const quiet = `<div class="quiet-empty">${icon("records")}<span><strong>No records match</strong></span></div>`, inList = !bodies && this.searchEmpty;
-    const endCell = (inList ? quiet : "") + end;
+    // Not before the count is in or after a failure (the records indicator says which). Until then, while pages are still coming:
+    // how many loaded records the text has been checked against, out of the view's total when that's consistent with them.
+    const progress = this.searchEmpty ? model.searchProgress : null, n = (x) => Number(x).toLocaleString();
+    const checking = progress ? `<div class="search-progress" role="status"><span class="loading-spinner" aria-hidden="true"></span><span>Searched ${n(progress.checked)}${progress.total !== null ? ` of ${n(progress.total)}` : ""} record${(progress.total ?? progress.checked) === 1 ? "" : "s"}…</span></div>` : "";
+    const endCell = (inList && model.searchSettled ? quiet : checking) + end;
     const endBody = endCell ? `<tbody class="board-end-actions-body"><tr class="board-end-row"><td colspan="${model.visibleColumns.length + model.systemColumnCount + 3}">${endCell}</td></tr></tbody>` : "";
     const table = bodies || inList ? this.table(shown, model, "", bodies + endBody) : `${quiet}${end}`;
     return `<section class="data-region board-groups">${table}</section>`;

@@ -1544,6 +1544,8 @@ select option, select optgroup { background-color: var(--surface); color: var(--
 /* The table's last body, after the last group (BoardGroups.boardGroupsView): reached at the end of the rows, held at the left
    edge while the table is scrolled sideways, like the group headings. Its cell spans the table and is not a record cell. */
 .board-end-actions-body .quiet-empty { position: sticky; left: 0; width: max-content; padding-left: 12px; }
+.board-end-actions-body .search-progress { position: sticky; left: 0; width: max-content; display: flex; align-items: center; gap: 8px; padding: 10px 12px; font-size: var(--fs-sm); color: var(--muted); }
+.board-end-actions-body .search-progress .loading-spinner { width: 14px; height: 14px; border-width: 2px; }
 .board-end-actions { position: sticky; left: 0; display: flex; align-items: center; gap: 16px; width: max-content; padding: 14px 0 12px 12px; }
 .board-groups .editable-table tbody.board-end-actions-body > tr.board-end-row:not(.group-header-row):not(.quick-add-row):not(.is-selected) > td { overflow: visible; height: auto; padding: 0; border: 0; background: transparent; box-shadow: none; }
 .add-group-button { display: inline-flex; align-items: center; gap: 6px; padding: 7px 12px; border: 1px dashed var(--line-strong); border-radius: 8px; color: var(--muted); background: transparent; }

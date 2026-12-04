@@ -5,6 +5,8 @@
 // message and then Add new group, with no reserved space and the list still full height; clearing the search restores rows and
 // scrolling; while pages are still loading, or after a load error, the groups stay (no early "No records match"); changing the
 // text while pages are pending never hides the new text's matches; a read-only (synced) board has no Add new group.
+// While such a search is still checking pages: "Searched N of M records…" (M only when the total can be trusted), which only
+// grows, starts again for a new text, and gives way to matches, an error or the final message.
 // Synthetic data only.
 const { test, describe, before, after } = require("node:test");
 const assert = require("node:assert/strict");
@@ -22,11 +24,15 @@ const LIST = ".board-view-region .table-wrap";
 
 // Page loads of a group (/records?…group=…) are counted (__pageAsks, __inFlight, __maxInFlight) and can be held
 // (window.__block / __release) or made to fail (window.__fail). __urls: every records request (pages and counts).
-const GATE_JS = `(() => { if (window.__gated) return; window.__gated = true; window.__hold = null; window.__fail = false; window.__pageAsks = 0; window.__inFlight = 0; window.__maxInFlight = 0; window.__urls = [];
+// __progress: each search progress text shown, in order; __progressWithRows: times it showed alongside record rows. __staleTotal: the count's total replaced (a count from before records
+// were added: lower than what is loaded), so the total can't be trusted.
+const GATE_JS = `(() => { if (window.__gated) return; window.__gated = true; window.__hold = null; window.__fail = false; window.__pageAsks = 0; window.__inFlight = 0; window.__maxInFlight = 0; window.__urls = []; window.__progress = []; window.__progressWithRows = 0; window.__staleTotal = null;
+  new MutationObserver(() => { const t = document.querySelector('.search-progress')?.textContent.trim(); if (t && document.querySelector('tr[data-record-context]')) window.__progressWithRows += 1; if (t && t !== window.__progress.at(-1)) window.__progress.push(t); }).observe(document.documentElement, { subtree: true, childList: true, characterData: true });
   window.__block = () => { window.__hold = new Promise((r) => { window.__release = () => { window.__hold = null; r(); }; }); };
-  window.__reset = () => { window.__pageAsks = 0; window.__maxInFlight = window.__inFlight; window.__urls = []; };
+  window.__reset = () => { window.__pageAsks = 0; window.__maxInFlight = window.__inFlight; window.__urls = []; window.__progress = []; window.__progressWithRows = 0; };
   const f = window.fetch; window.fetch = async (u, o) => { const s = String(u && u.url || u);
     if (/\\/records(\\/count)?\\?/.test(s)) window.__urls.push(decodeURIComponent(s));
+    if (/\\/records\\/count\\?/.test(s) && window.__staleTotal !== null) { const r = await f(u, o), j = await r.clone().json(); if (typeof j.total === "number") j.total = window.__staleTotal; return new Response(JSON.stringify(j), { status: r.status, headers: { "Content-Type": "application/json" } }); }
     if (!(/\\/records\\?/.test(s) && /[?&]group=/.test(s))) return f(u, o);
     window.__pageAsks += 1; window.__inFlight += 1; window.__maxInFlight = Math.max(window.__maxInFlight, window.__inFlight);
     try {
@@ -51,7 +57,7 @@ const MEASURE_JS = `(() => {
     note: note ? { visible: inList(note), bottom: Math.round(note.getBoundingClientRect().bottom) } : null,
     add: add ? { visible: inList(add), top: Math.round(add.getBoundingClientRect().top), inList: !!wrap?.contains(add) } : null,
     errorNotice: !!document.querySelector('.partial-notice'), groupNew: document.querySelectorAll('[data-action="group-new"]').length,
-    indicator: (document.querySelector('.records-indicator')?.textContent || '').trim() };
+    indicator: (document.querySelector('.records-indicator')?.textContent || '').trim(), progress: document.querySelector('.search-progress')?.textContent.trim() || null };
 })()`;
 
 describe("Empty search on a large board: no reserved space (real app, headless browser)", { timeout: 300000, skip: BROWSER ? false : "no Chrome or Edge installed" }, () => {
@@ -61,11 +67,12 @@ describe("Empty search on a large board: no reserved space (real app, headless b
   const measure = () => b.evaluate(MEASURE_JS);
   const search = (text) => b.evaluate(`(() => { const i = document.querySelector('#board-search'); i.focus(); i.value = ${JSON.stringify(text)}; i.dispatchEvent(new Event('input', { bubbles: true })); })()`);
   // A fresh page each time (nothing of the board loaded yet), loaded in pages like a large production board.
-  const openBoard = async (name, width = 1440, height = 900) => {
+  const openBoard = async (name, width = 1440, height = 900, setup = "") => {
     await b.open(`${base}/`, { width, height });
     assert.ok(await b.waitFor("!!document.querySelector('#sidebar .tree-item')", 15000), "app shown");
     await b.evaluate("ResourceApiAdapter.FULL_LOAD_LIMIT = 100; ResourceApiAdapter.PAGE_SIZE = 100");
     await b.evaluate(GATE_JS);
+    if (setup) await b.evaluate(setup);
     await b.evaluate(`[...document.querySelectorAll('#sidebar .tree-item')].find((el) => el.textContent.includes(${JSON.stringify(name)}))?.click()`);
     assert.ok(await b.waitFor("document.querySelectorAll('tr[data-record-context]').length > 2", 15000), `${name} opened`);
     assert.ok(await b.waitFor("/records/.test(document.querySelector('.records-indicator')?.textContent || '')", 10000), `${name} is loaded in pages (server view)`);
@@ -110,14 +117,19 @@ describe("Empty search on a large board: no reserved space (real app, headless b
     await sleep(500); await b.evaluate("window.__reset()");
     await search("Item 1");
     assert.ok(await b.waitFor("[...document.querySelectorAll('tr[data-record-context]')].some((r) => r.textContent.includes('Item 1'))", 8000), "matches show");
+    const before = await b.evaluate("window.__progress.length"), noneNow = (await measure()).progress === null;
     await sleep(2000);
     for (const at of ["(w.scrollHeight - w.clientHeight) / 2", "w.scrollHeight"]) { await b.evaluate(`(() => { const w = document.querySelector(${JSON.stringify(LIST)}); w.scrollTop = ${at}; })()`); await sleep(2000); }
+    // Before the first match arrives this search shows nothing (the newest records come first), and then progress is right; once
+    // any match is shown, never: not beside the rows, and not at the middle or the end.
+    assert.equal(await b.evaluate("window.__progressWithRows"), 0, "no search progress beside matching rows, at any step");
+    assert.ok(noneNow && await b.evaluate("window.__progress.length") === before, "no new search progress after the first match, at the middle or the end");
     return b.evaluate("window.__pageAsks");
   };
 
   before(async () => {
     b = await launch(BROWSER);
-    main = await startServer({ JARC_TEST_RECORD_SEARCH: "off" }, [["ES First", 1], ["ES Big", 900], ["ES Err", 300], ["ES Text", 300], ["ES Editor", 300], ["ES Synced", 300], ["ES Match", 900], ["ES Virtual", 900], ["ES Id", 300]]);
+    main = await startServer({ JARC_TEST_RECORD_SEARCH: "off" }, [["ES First", 1], ["ES Big", 900], ["ES Err", 300], ["ES Text", 300], ["ES Editor", 300], ["ES Synced", 300], ["ES Match", 900], ["ES Virtual", 900], ["ES Id", 300], ["ES Stale", 300]]);
     assert.deepEqual((await api("GET", "/search/status")).body, { boardSearch: false }, "prerequisite: the search index is off (text is searched in the browser)");
   });
   after(async () => { await b?.close(); for (const s of servers) s.kill(); });
@@ -139,10 +151,16 @@ describe("Empty search on a large board: no reserved space (real app, headless b
     assert.equal(pending.note, null, "no early 'No records match' while pages are pending");
     assert.ok(pending.list.maxScrollTop < 2000, `no huge blank scroll range while loading (${pending.list.maxScrollTop})`);
     desktopFull(pending, "pending");
+    assert.match(pending.progress || "", /^Searched [\d,]+ of 900 records…$/, `progress, out of the total the indicator shows (${pending.progress} | ${pending.indicator})`);
+    assert.match(pending.indicator, /^900 records/, "prerequisite: the same total is already shown to this user");
     await b.evaluate("window.__release()");
     assert.ok(await b.waitFor("!!document.querySelector('.board-end-actions-body .quiet-empty')", 30000), "every page searched: No records match");
     await sleep(400);
     const m = await measure();
+    const seen = await b.evaluate("window.__progress"), counts = seen.map((t) => Number(t.match(/^Searched ([\d,]+) of 900 records…$/)?.[1].replace(/,/g, "")));
+    assert.ok(counts.length >= 3 && counts.every((n) => Number.isFinite(n)), `progress shown as pages arrive, always "of 900" (${JSON.stringify(seen)})`);
+    assert.ok(counts.every((n, i) => !i || n >= counts[i - 1]) && counts.at(-1) > counts[0] && counts.at(-1) <= 900, `N only grows (${counts})`);
+    assert.equal(m.progress, null, "no progress once searched to the end");
     await shot("empty-search-done");
     assert.equal(m.reserved, 0, "no reserved spacer");
     assert.equal(m.loading, 0, "nothing still loading");
@@ -165,19 +183,23 @@ describe("Empty search on a large board: no reserved space (real app, headless b
     assert.equal(back.groups, 3, "all groups back");
     assert.ok(back.list.maxScrollTop > 5000, `the list scrolls through the board again (${back.list.maxScrollTop})`);
     assert.equal(back.note, null, "no message");
+    assert.equal(back.progress, null, "no progress after clearing");
     desktopFull(back, "cleared");
   });
 
   test("a page load error keeps the error notice and the groups (no 'No records match')", async () => {
     await openBoard("ES Err", 1280, 720);
-    await b.evaluate("window.__fail = true");
+    await b.evaluate("window.__block()");
     await search(NO_MATCH);
+    assert.ok(await b.waitFor("!!document.querySelector('.search-progress')", 10000), "prerequisite: progress while a page is pending");
+    await b.evaluate("window.__fail = true; window.__release()"); // the pending page arrives; the next one fails
     assert.ok(await b.waitFor("!!document.querySelector('.partial-notice')", 15000), "the existing load-error notice");
     await sleep(500);
     const m = await measure();
     await shot("empty-search-error");
     assert.ok(m.groups >= 1, `groups stay (${m.groups})`);
     assert.equal(m.note, null, "no 'No records match' after an error");
+    assert.equal(m.progress, null, "the error replaces the progress (no stale count)");
     assert.equal(m.reserved, 0, "no reserved blank rows");
   });
 
@@ -186,14 +208,24 @@ describe("Empty search on a large board: no reserved space (real app, headless b
     await b.evaluate("window.__block()");
     await search(NO_MATCH);
     await sleep(600);
+    const a = (await measure()).progress;
+    assert.match(a || "", /^Searched [\d,]+ of 300 records…$/, `A: progress while its page is pending (${a})`);
+    // Another text with no match while the same page is pending: its progress starts again from the records loaded here (all
+    // checked against the new text at once), nothing carried over or added from A's.
+    await search(`${NO_MATCH}-other`);
+    await sleep(600);
+    assert.equal((await measure()).progress, a, "A2: the loaded records checked against the new text, not A's count plus more");
     await search("Item 00");
     assert.ok(await b.waitFor("[...document.querySelectorAll('tr[data-record-context]')].some((r) => r.textContent.includes('Item 00'))", 5000), "B's matches show");
+    assert.equal((await measure()).progress, null, "B (matches shown): no progress");
     await b.evaluate("window.__release()");
     await sleep(3000);
     const m = await measure();
     assert.ok(m.rows >= 3, `B's matches stay after the held pages arrive (${m.rows})`);
     assert.equal(m.note, null, "A's (empty) result never hides B's matches");
     assert.equal(m.reserved, 0, "no reserved blank rows while text is searched here");
+    assert.equal(m.progress, null, "B: still no progress");
+    assert.deepEqual(await b.evaluate("window.__progress.filter((t) => !t.startsWith('Searched '))"), [], "only progress texts recorded");
   });
 
   test("group creation: an editor gets Add new group after the message; a read-only (synced) board gets none", async () => {
@@ -223,6 +255,7 @@ describe("Empty search on a large board: no reserved space (real app, headless b
     assert.ok(m.reserved > 0, `rows are still reserved for the unloaded matches (${m.reserved})`);
     assert.ok(m.rows > 5 && m.rows <= 150, `only the rows near the view are drawn (${m.rows})`);
     assert.equal(m.note, null);
+    assert.equal(m.progress, null, "no search progress while matches are shown");
     const asks = await matchSteps("ES Match");
     assert.ok(!(await b.evaluate("window.__urls")).some((u) => /[?&]q=/.test(u)), "the text never reaches the server (index off)");
     if (MATCH_PAGE_CEILING) assert.ok(asks <= MATCH_PAGE_CEILING, `page requests ${asks} ≤ ${MATCH_PAGE_CEILING} (223e3b7)`);
@@ -230,6 +263,25 @@ describe("Empty search on a large board: no reserved space (real app, headless b
       const before = await startServer({ JARC_TEST_RECORD_SEARCH: "off", JARC_TEST_SITE_DIR: process.env.JARC_TEST_BASELINE_SITE_DIR }, [["ES First", 1], ["ES Match", 900]]);
       try { const was = await matchSteps("ES Match"); console.log(`# page requests with matches: ${asks} now, ${was} on the baseline site`); assert.ok(asks <= was, `page requests ${asks} ≤ baseline ${was}`); } finally { await useMain(); }
     } else console.log(`# page requests with matches: ${asks}`);
+  });
+
+  // The only way a server view has pages to load is with its count in (no count: nothing is asked for, and no progress shows), so
+  // a total that can't be trusted is one that disagrees with the records already loaded: a count from before records were added.
+  // Built here by lowering the count's total in the browser (group counts, and so the pages, unchanged).
+  test("progress without a total when the count can't be trusted: 'Searched N records…'", async () => {
+    await openBoard("ES Stale", 1280, 720, "window.__staleTotal = 40");
+    assert.match((await measure()).indicator, /^40 records/, "prerequisite: the (stale) count is in");
+    assert.ok(await b.waitFor("window.__inFlight === 0", 10000)); await b.evaluate("window.__reset()");
+    await b.evaluate("window.__block()");
+    await search(NO_MATCH);
+    assert.ok(await b.waitFor("!!document.querySelector('.search-progress')", 10000), "progress while a page is pending");
+    const p = (await measure()).progress, n = Number(p.match(/^Searched ([\d,]+) records…$/)?.[1].replace(/,/g, ""));
+    assert.ok(n > 40, `N (${p}) is more than the stale total, and no "of" is shown`);
+    await b.evaluate("window.__release()");
+    assert.ok(await b.waitFor("!!document.querySelector('.board-end-actions-body .quiet-empty')", 30000), "every page searched: No records match");
+    const seen = await b.evaluate("window.__progress");
+    assert.ok(seen.length >= 1 && seen.every((t) => /^Searched [\d,]+ records…$/.test(t)), `never "of 40" (${JSON.stringify(seen)})`);
+    assert.equal(await b.evaluate("window.__maxInFlight"), 1, "still one page at a time");
   });
 
   test("a Record ID search is still answered by the server, as before", async () => {
