@@ -23,21 +23,23 @@ const NO_MATCH = "zzqx-no-match-synthetic";
 const LIST = ".board-view-region .table-wrap";
 
 // Page loads of a group (/records?…group=…) are counted (__pageAsks, __inFlight, __maxInFlight) and can be held
-// (window.__block / __release) or made to fail (window.__fail). __urls: every records request (pages and counts).
+// (window.__block / __release; __held: how many are waiting on the hold) or made to fail (window.__fail). __urls: every records
+// request (pages and counts).
 // __progress: each search progress text shown, in order; __progressWithRows: times it showed alongside record rows. __staleTotal: the count's total replaced (a count from before records
 // were added: lower than what is loaded), so the total can't be trusted.
-const GATE_JS = `(() => { if (window.__gated) return; window.__gated = true; window.__hold = null; window.__fail = false; window.__pageAsks = 0; window.__inFlight = 0; window.__maxInFlight = 0; window.__urls = []; window.__progress = []; window.__progressWithRows = 0; window.__staleTotal = null;
+const GATE_JS = `(() => { if (window.__gated) return; window.__gated = true; window.__hold = null; window.__fail = false; window.__pageAsks = 0; window.__inFlight = 0; window.__maxInFlight = 0; window.__urls = []; window.__progress = []; window.__progressWithRows = 0; window.__staleTotal = null; window.__held = 0; window.__statusAnswers = 0;
   new MutationObserver(() => { const t = document.querySelector('.search-progress')?.textContent.trim(); if (t && document.querySelector('tr[data-record-context]')) window.__progressWithRows += 1; if (t && t !== window.__progress.at(-1)) window.__progress.push(t); }).observe(document.documentElement, { subtree: true, childList: true, characterData: true });
   window.__block = () => { window.__hold = new Promise((r) => { window.__release = () => { window.__hold = null; r(); }; }); };
   window.__reset = () => { window.__pageAsks = 0; window.__maxInFlight = window.__inFlight; window.__urls = []; window.__progress = []; window.__progressWithRows = 0; };
   const f = window.fetch; window.fetch = async (u, o) => { const s = String(u && u.url || u);
+    if (/\\/search\\/status/.test(s)) { const r = await f(u, o); window.__statusAnswers += 1; return r; }
     if (/\\/records(\\/count)?\\?/.test(s)) window.__urls.push(decodeURIComponent(s));
     if (/\\/records\\/count\\?/.test(s) && window.__staleTotal !== null) { const r = await f(u, o), j = await r.clone().json(); if (typeof j.total === "number") j.total = window.__staleTotal; return new Response(JSON.stringify(j), { status: r.status, headers: { "Content-Type": "application/json" } }); }
     if (!(/\\/records\\?/.test(s) && /[?&]group=/.test(s))) return f(u, o);
     window.__pageAsks += 1; window.__inFlight += 1; window.__maxInFlight = Math.max(window.__maxInFlight, window.__inFlight);
     try {
       if (window.__fail) return new Response(JSON.stringify({ error: { code: "INTERNAL", message: "synthetic failure" } }), { status: 500, headers: { "Content-Type": "application/json" } });
-      if (window.__hold) await window.__hold;
+      if (window.__hold) { window.__held += 1; try { await window.__hold; } finally { window.__held -= 1; } }
       return await f(u, o);
     } finally { window.__inFlight -= 1; } }; })()`;
 // Page requests a search WITH matches may make for the steps of "a search with matches" (top, middle, end): 7, measured on the
@@ -66,6 +68,11 @@ describe("Empty search on a large board: no reserved space (real app, headless b
   const shot = async (name) => { if (!SHOTS) return; fs.mkdirSync(SHOTS, { recursive: true }); const r = await b.send("Page.captureScreenshot", { format: "png" }); if (r.result?.data) fs.writeFileSync(path.join(SHOTS, `${name}.png`), Buffer.from(r.result.data, "base64")); };
   const measure = () => b.evaluate(MEASURE_JS);
   const search = (text) => b.evaluate(`(() => { const i = document.querySelector('#board-search'); i.focus(); i.value = ${JSON.stringify(text)}; i.dispatchEvent(new Event('input', { bubbles: true })); })()`);
+  // Conditions instead of fixed pauses. The search box applies its text after a short typing pause: its chip shows it then.
+  const applied = (text) => b.waitFor(text ? `[...document.querySelectorAll('.filter-chip[data-key="query"]')].some((c) => c.textContent.trim() === ${JSON.stringify(`Search: ${text}`)})` : "!document.querySelector('.filter-chip[data-key=\"query\"]')", 15000);
+  const frames = () => b.evaluate("new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(() => r(true))))");
+  // No page request in flight (or only the held ones), then two frames for the layout.
+  const settled = async (what, held = 0) => { assert.ok(await b.waitFor(`window.__inFlight === ${held} && window.__held === ${held}`, 30000), `${what}: page requests settled`); await frames(); };
   // A fresh page each time (nothing of the board loaded yet), loaded in pages like a large production board.
   const openBoard = async (name, width = 1440, height = 900, setup = "") => {
     await b.open(`${base}/`, { width, height });
@@ -76,7 +83,9 @@ describe("Empty search on a large board: no reserved space (real app, headless b
     await b.evaluate(`[...document.querySelectorAll('#sidebar .tree-item')].find((el) => el.textContent.includes(${JSON.stringify(name)}))?.click()`);
     assert.ok(await b.waitFor("document.querySelectorAll('tr[data-record-context]').length > 2", 15000), `${name} opened`);
     assert.ok(await b.waitFor("/records/.test(document.querySelector('.records-indicator')?.textContent || '')", 10000), `${name} is loaded in pages (server view)`);
-    await sleep(500);
+    // The first group's first page has arrived and nothing else is loading.
+    assert.ok(await b.waitFor("window.__pageAsks > 0 && window.__inFlight === 0", 15000), `${name}: first page in`);
+    await frames();
   };
   const desktopFull = (m, where) => {
     assert.ok(m.list, `${where}: the list is shown`);
@@ -142,7 +151,9 @@ describe("Empty search on a large board: no reserved space (real app, headless b
     await b.evaluate("window.__reset()");
     await b.evaluate("window.__block()");
     await search(NO_MATCH);
-    await sleep(1500);
+    assert.ok(await applied(NO_MATCH), "the text is applied");
+    assert.ok(await b.waitFor("!!document.querySelector('.search-progress')", 15000), "progress shows");
+    await settled("pending", 1); // one page asked and held
     const pending = await measure();
     await shot("empty-search-pending");
     assert.ok(await b.evaluate("window.__pageAsks") > 0, "prerequisite: pages were asked for while searching");
@@ -155,7 +166,7 @@ describe("Empty search on a large board: no reserved space (real app, headless b
     assert.match(pending.indicator, /^900 records/, "prerequisite: the same total is already shown to this user");
     await b.evaluate("window.__release()");
     assert.ok(await b.waitFor("!!document.querySelector('.board-end-actions-body .quiet-empty')", 30000), "every page searched: No records match");
-    await sleep(400);
+    await settled("no match");
     const m = await measure();
     const seen = await b.evaluate("window.__progress"), counts = seen.map((t) => Number(t.match(/^Searched ([\d,]+) of 900 records…$/)?.[1].replace(/,/g, "")));
     assert.ok(counts.length >= 3 && counts.every((n) => Number.isFinite(n)), `progress shown as pages arrive, always "of 900" (${JSON.stringify(seen)})`);
@@ -177,7 +188,8 @@ describe("Empty search on a large board: no reserved space (real app, headless b
     // Clearing the search: rows, groups, scrolling and full height come back.
     await search("");
     assert.ok(await b.waitFor("document.querySelectorAll('tr[data-record-context]').length > 5", 10000), "rows back");
-    await sleep(500);
+    assert.ok(await applied(""), "the search is cleared");
+    await settled("cleared");
     const back = await measure();
     await shot("empty-search-cleared");
     assert.equal(back.groups, 3, "all groups back");
@@ -194,7 +206,7 @@ describe("Empty search on a large board: no reserved space (real app, headless b
     assert.ok(await b.waitFor("!!document.querySelector('.search-progress')", 10000), "prerequisite: progress while a page is pending");
     await b.evaluate("window.__fail = true; window.__release()"); // the pending page arrives; the next one fails
     assert.ok(await b.waitFor("!!document.querySelector('.partial-notice')", 15000), "the existing load-error notice");
-    await sleep(500);
+    await settled("error");
     const m = await measure();
     await shot("empty-search-error");
     assert.ok(m.groups >= 1, `groups stay (${m.groups})`);
@@ -207,19 +219,24 @@ describe("Empty search on a large board: no reserved space (real app, headless b
     await openBoard("ES Text", 1280, 720);
     await b.evaluate("window.__block()");
     await search(NO_MATCH);
-    await sleep(600);
+    assert.ok(await applied(NO_MATCH), "A is applied");
+    assert.ok(await b.waitFor("!!document.querySelector('.search-progress')", 15000), "A: progress shows");
+    await settled("A pending", 1); // A's next page asked and held
     const a = (await measure()).progress;
     assert.match(a || "", /^Searched [\d,]+ of 300 records…$/, `A: progress while its page is pending (${a})`);
     // Another text with no match while the same page is pending: its progress starts again from the records loaded here (all
     // checked against the new text at once), nothing carried over or added from A's.
     await search(`${NO_MATCH}-other`);
-    await sleep(600);
+    assert.ok(await applied(`${NO_MATCH}-other`), "A2 is applied");
+    await settled("A2 pending", 1); // the same page still held
     assert.equal((await measure()).progress, a, "A2: the loaded records checked against the new text, not A's count plus more");
     await search("Item 00");
     assert.ok(await b.waitFor("[...document.querySelectorAll('tr[data-record-context]')].some((r) => r.textContent.includes('Item 00'))", 5000), "B's matches show");
     assert.equal((await measure()).progress, null, "B (matches shown): no progress");
     await b.evaluate("window.__release()");
-    await sleep(3000);
+    // The held page and every page after it have arrived (nothing is left to load, so nothing is left to reserve).
+    assert.ok(await b.waitFor("window.__held === 0 && window.__inFlight === 0 && !document.querySelector('tr.rows-loading')", 30000), "B: every page arrived");
+    await settled("B, held pages arrived");
     const m = await measure();
     assert.ok(m.rows >= 3, `B's matches stay after the held pages arrive (${m.rows})`);
     assert.equal(m.note, null, "A's (empty) result never hides B's matches");
@@ -250,7 +267,7 @@ describe("Empty search on a large board: no reserved space (real app, headless b
     await openBoard("ES Virtual");
     await search("Item");
     assert.ok(await b.waitFor("document.querySelectorAll('tr[data-record-context]').length > 5", 8000), "matches show");
-    await sleep(1500);
+    await settled("virtual");
     const m = await measure();
     assert.ok(m.reserved > 0, `rows are still reserved for the unloaded matches (${m.reserved})`);
     assert.ok(m.rows > 5 && m.rows <= 150, `only the rows near the view are drawn (${m.rows})`);
@@ -302,6 +319,9 @@ describe("Empty search on a large board: no reserved space (real app, headless b
     try {
       assert.ok(await b.waitFor("fetch('/api/v1/search/status').then((r) => r.json()).then((s) => s.boardSearch === true)", 15000), "prerequisite: the index is on");
       await openBoard("ES Indexed", 1280, 720);
+      // The app asks whether the index is on when it opens a board in pages; a search typed before the answer stays local.
+      assert.ok(await b.waitFor("window.__statusAnswers > 0", 15000), "the app has its answer: the index is on");
+      await frames();
       await b.evaluate("window.__reset()");
       await search(NO_MATCH);
       assert.ok(await b.waitFor("!!document.querySelector('.empty-state')", 15000), "the existing 'No records match this view' block");
