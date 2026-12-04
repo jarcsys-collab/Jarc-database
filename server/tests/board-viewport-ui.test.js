@@ -23,7 +23,10 @@ const EXTRA = Array.from({ length: 12 }, (_, i) => ({ key: `c${i}`, label: `Colu
 const COLUMNS = [{ key: "serial", label: "Name", type: "text", required: true }, { key: "state", label: "Status", type: "status", options: ["Open", "Done"] }, ...EXTRA];
 const GROUPS = [{ name: "North" }, { name: "South" }, { name: "West" }];
 const GAP_MAX = 16; // px between the list's bottom edge and the window's bottom edge on desktop sizes
-const DESKTOP = [[1440, 900], [1280, 720], [1024, 768]];
+// The desktop layout starts at 1025px (ui-foundation.css, kept deliberately): 1024×768 keeps the narrow layout's page
+// scrolling, so it is checked with the narrow expectations (as board-scroll-ui checks its narrow layouts), not the desktop rules.
+const DESKTOP = [[1440, 900], [1280, 720]];
+const NARROW = [["1024×768 compact (below the 1025px desktop layout)", 1024, 768, "compact1024"], ["phone", 390, 844, "phone"], ["200% zoom of a 1280×720 laptop", 640, 360, "zoom200"]];
 const LIST = ".board-view-region .table-wrap", ADD = '.add-group-button[data-action="group-new"]';
 
 // Everything measured in the page at once (one round trip). Rects are in CSS px relative to the window.
@@ -118,7 +121,7 @@ describe("Board viewport and end-of-groups action (real app, headless browser)",
     };
     await board("VP Long", GROUPS, 360);     // ≥ AppView.VIRTUAL_ROWS (100): virtualized
     await board("VP Paged", GROUPS, 360);    // opened once with FULL_LOAD_LIMIT/PAGE_SIZE 100: loaded in pages
-    await board("VP Short", GROUPS.slice(0, 2), 6);
+    await board("VP Short", [{ name: "Only" }], 3); // fits in the list at 720px, so "visible without scrolling" is fair
     await board("VP Empty", [{ name: "Only" }], 0);
     await board("VP Keys", GROUPS.slice(0, 2), 4);
     await board("VP Readonly", GROUPS.slice(0, 2), 4);
@@ -252,14 +255,17 @@ describe("Board viewport and end-of-groups action (real app, headless browser)",
     check.done();
   });
 
-  for (const [label, width, height] of [["phone", 390, 844], ["200% zoom of a 1280×720 laptop", 640, 360]]) {
+  // Narrow layouts (page scrolling kept, as board-scroll-ui checks them): nothing sideways, the rows and the end action reachable.
+  for (const [label, width, height, key] of NARROW) {
     test(`${label}: nothing scrolls sideways; the end action is reachable at the end`, async () => {
       const check = checker();
       await openBoard("VP Long", width, height); await setCollapsed([]);
-      const top = await measure(label.startsWith("phone") ? "phone" : "zoom200", "top");
+      const top = await measure(key, "top");
       check(top.pageOverflowX <= 0, `${label}: no sideways page scroll (${top.pageOverflowX}px)`);
       await toEnd(); await b.evaluate("window.scrollTo(0, document.documentElement.scrollHeight)"); await sleep(400);
-      const end = await measure(label.startsWith("phone") ? "phone" : "zoom200", "end");
+      const end = await measure(key, "end");
+      check(end.scrollY > 0 || end.list?.scrollsY, `${label}: the rows can be scrolled to (page or list)`);
+      check(end.pageOverflowX <= 0, `${label}: still no sideways page scroll (${end.pageOverflowX}px)`);
       check(end.add?.visibleInWindow, `${label}: Add new group reachable at the end (${JSON.stringify(end.add)})`);
       structureChecks(check, end, label);
       check.done();
