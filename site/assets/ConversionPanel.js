@@ -46,13 +46,16 @@ class ConversionPanel {
     const boardId = this.model.board?.id, target = this.typeLabel(type, multiple);
     this.busy = true; this.view.setBusy?.(button, true);
     this.modal(`${this.head(`Change “${column.label}” to ${target}?`)}<p class="conversion-checking" role="status" aria-live="polite">Checking every record on this board…</p>`);
-    let preview = null, list = null, failure = null;
+    let preview = null, list = null, failure = null, listed = null;
     try {
       await this.model.whenSaved?.();
-      [preview, list] = await Promise.all([this.req("POST", `/boards/${boardId}/columns/${encodeURIComponent(column.key)}/conversions/preview`, { type, multiple: Boolean(multiple) }), this.list(boardId).catch(() => null)]);
-      preview = preview?.preview;
+      // Both requests at once; the board's capabilities are awaited even when the preview fails, so a refusal can be read
+      // for THIS board (plan 21 §3) rather than guessed.
+      const asked = this.req("POST", `/boards/${boardId}/columns/${encodeURIComponent(column.key)}/conversions/preview`, { type, multiple: Boolean(multiple) });
+      listed = this.list(boardId).catch(() => null);
+      preview = (await asked)?.preview;
     } catch (error) { failure = error; }
-    finally { this.busy = false; this.view.setBusy?.(button, false); }
+    finally { list = await listed; this.busy = false; this.view.setBusy?.(button, false); }
     if (this.model.board?.id !== boardId) return;
     const undo = list?.items?.find((j) => j.kind === "convert" && j.columnKey === column.key && j.undoAvailable) || null;
     if (failure) return this.previewFailed(failure, column, type, multiple, target);
@@ -66,7 +69,9 @@ class ConversionPanel {
     // This board isn't listed for conversions (plan 21 §3): its type changes stay S0-A's (with S0-A's own rights), the engine
     // stays on for other boards. The engine's right is checked before the list, so "not allowed" can also mean "not listed".
     if (["CONVERSION_DISABLED", "CONVERSION_FORBIDDEN", "FRESH_SIGN_IN_REQUIRED"].includes(code) && this.lists.get(this.model.board?.id)?.boardListed === false) { this.c.changeColumnType(column.key, type, false); return; }
-    if (code === "CONVERSION_DISABLED") { this.model.features = { ...(this.model.features || {}), columnConversion: undefined }; this.c.changeColumnType(column.key, type, false); return; } // switched off meanwhile: the S0-A path
+    // Switched off meanwhile, or this board's capabilities couldn't be read: the S0-A path for THIS board only (remembered per
+    // board, never for the whole session: another board may still use the engine; a reload reads /features again).
+    if (code === "CONVERSION_DISABLED") { const id = this.model.board?.id; if (id) this.lists.set(id, { ...(this.lists.get(id) || {}), enabled: false }); this.c.changeColumnType(column.key, type, false); return; }
     const texts = {
       CONVERSION_FORBIDDEN: "Only this workspace's admins (with a workspace membership) or a JARC administrator can change a column's type.",
       FRESH_SIGN_IN_REQUIRED: "Changing a column's type needs a recent sign-in. Sign out, sign in again, then try once more.",

@@ -111,7 +111,29 @@ describe("ConversionPanel", () => {
     assert.match(t.seen.checkFailed[0].text, /recent sign-in/); assert.equal(t.seen.checkFailed[0].retry, false);
     t = setup({ responses: { "POST /boards/b1/columns/kind/conversions/preview": [503, { error: { code: "CONVERSION_DISABLED" } }] } });
     await t.panel.open(t.model.board.columns[0], "number");
-    assert.deepEqual([...t.seen.messages[0].fallback], ["kind", "number", false]); assert.equal(t.model.features.columnConversion, undefined);
+    // Per board, never for the session (review of 52534a1): this board goes to S0-A, /features stays as it is.
+    assert.deepEqual([...t.seen.messages[0].fallback], ["kind", "number", false]); assert.equal(t.model.features.columnConversion?.enabled, true);
+    assert.equal(t.panel.engineFor("b1"), false);
+  });
+
+  test("a 503 on an unlisted board before its capabilities load stays on that board: a listed board in the same session still converts", async () => {
+    const t = setup({ responses: {
+      "GET /boards/b1/conversions": [500, { error: { code: "INTERNAL" } }], // capabilities not available for b1
+      "POST /boards/b1/columns/kind/conversions/preview": [503, { error: { code: "CONVERSION_DISABLED", message: "x" } }],
+      "GET /boards/b2/conversions": [200, { items: [], enabled: true, boardListed: true, canControl: true, typeChange: { engine: true, legacyMaxRecords: 2000, legacyTooLarge: false } }],
+      "POST /boards/b2/columns/kind/conversions/preview": [200, { preview: PREVIEW }]
+    } });
+    await t.panel.open(t.model.board.columns[0], "number");
+    assert.deepEqual([...t.seen.messages[0].fallback], ["kind", "number", false], "b1: S0-A");
+    assert.equal(t.panel.engineFor("b1"), false);
+    assert.equal(t.panel.available(), true, "the engine stays on for the session");
+    t.model.board = { id: "b2", columns: [{ key: "kind", label: "Kind", type: "dropdown" }] };
+    t.model.storage.adapter.boards.set("b2", { columnState: null });
+    assert.notEqual(t.panel.engineFor("b2"), false, "b2 not affected");
+    await t.panel.open(t.model.board.columns[0], "dropdown", true);
+    assert.match(t.overlay.innerHTML, /Checked all 1,200 records/, "b2: the engine's preview");
+    assert.equal(t.panel.engineFor("b2"), true);
+    assert.equal(t.seen.messages.length, 1, "no S0-A fallback on b2");
   });
 
   test("progress: polls to done → toast with Undo → undo dialog → undo job followed", async () => {

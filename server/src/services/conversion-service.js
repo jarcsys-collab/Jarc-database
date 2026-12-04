@@ -166,10 +166,11 @@ class ConversionService {
   // enabled is false on a board that isn't listed (plan 21 §3); boardListed says why (only about this board, which the caller
   // can already open). typeChange: how a type change runs here — engine (listed, switch on) or S0-A's synchronous change, and
   // whether this board is over S0-A's size limit (then every target needs the engine: unavailable here). The board is
-  // counted only while the switch is on and the board isn't listed (nothing extra otherwise).
+  // counted only while the switch is on and the board isn't listed (nothing extra otherwise), and the count stops at the
+  // limit + 1 (the same filter as countAllForBoard, bounded: it never scans past what the answer needs).
   async capabilities(actor, board) {
     const engine = this.enabledFor(board._id);
-    const legacyTooLarge = !engine && this.enabled() ? (await this.repos.records.countAllForBoard(board._id)) > SYNC_LIMITS.records : false;
+    const legacyTooLarge = !engine && this.enabled() ? (await this.repos.records.collection.countDocuments({ boardId: board._id }, { limit: SYNC_LIMITS.records + 1 })) > SYNC_LIMITS.records : false;
     return { enabled: engine, boardListed: this.boardListed(board._id), ready: this.ready !== false, canControl: Boolean(await this.controlRight(actor, board)), typeChange: { engine, legacyMaxRecords: SYNC_LIMITS.records, legacyTooLarge } };
   }
 
