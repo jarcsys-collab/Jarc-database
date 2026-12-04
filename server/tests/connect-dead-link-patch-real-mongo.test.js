@@ -97,6 +97,7 @@ describe("Connect ON, real MongoDB: PATCH with a link to a deleted record", { co
     const res = await external(issued.body.secret, `/records/${h.id}`, { expectedVersion: h.version, values: { client: ts } });
     assert.equal(res.status, 200, `${res.text} ${JSON.stringify(app.logger.errors.slice(-3))}`);
     assert.deepEqual(res.body.record.values.client, [ts[1], ts[2]]);
+    assert.deepEqual(res.body.droppedLinks, { client: 1 }, "the key is told, per column it sent (counts only)");
     assert.deepEqual((await stored(h.id)).values.client, [ts[1], ts[2]]);
     assert.equal(await rowsFrom(h.id), 2, "index rows match the cell");
   });

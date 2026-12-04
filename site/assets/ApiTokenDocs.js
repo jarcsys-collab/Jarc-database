@@ -121,7 +121,7 @@ const ApiTokenDocs = {
         ["Status, Dropdown, Priority", "Yes, only with one of the column's existing labels (a list for a dropdown that allows several); new labels are never created"],
         ["People", `Yes, as ${c('["user:<JARC user ID>"]')} of existing users`],
         ["Group", `Not in ${c("values")}: set it with ${c("groupId")} when creating`],
-        ["Connect", `Only while Connect is switched on in JARC, and only to records on boards the key also covers; otherwise ${c("400 UNSUPPORTED_COLUMN")}`],
+        ["Connect", `Only while Connect is switched on in JARC, and only to records on boards the key also covers; otherwise ${c("400 UNSUPPORTED_COLUMN")}${connectOn ? `. If a ${c("PATCH")} sends back linked record IDs whose records no longer exist (they were deleted), those links are removed, the rest is saved, and the answer adds how many were removed from each column you sent: ${c('{ "record": …, "droppedLinks": { "COLUMN_ID": 2 } }')}. ${c("droppedLinks")} holds counts only (never record IDs), and it is left out when nothing was removed` : ""}`],
         ["Files, Mirror", `No (${c("400 UNSUPPORTED_COLUMN")})`]
       ])}
       ${code("create", "Create a record", createReq)}

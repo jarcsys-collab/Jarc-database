@@ -18,7 +18,7 @@
 // Three WRITE routes, for keys with the records.write scope while JARC_FEATURE_API_WRITE is on (off: 403 WRITE_DISABLED), one
 // record at a time (design contract 02-WRITE-API-DESIGN §2 and §5):
 //   POST  /external/boards/:boardId/records        { groupId?, values }               Idempotency-Key header required → 201 (replay 200)
-//   PATCH /external/records/:recordId              { expectedVersion, values }        → 200
+//   PATCH /external/records/:recordId              { expectedVersion, values }        → 200 (+ droppedLinks: { columnId: n }, Connect on, n > 0)
 //   POST  /external/records/:recordId/archive      { expectedVersion }                → 200
 // They are the only non-GET/HEAD requests this API accepts (readOnlyGuard), the only ones with a body (JSON only, at most 32 KB by
 // default, parsed after authentication), and they have their own limits per key: 30 a minute and 2 at once by default. Each write
@@ -512,6 +512,18 @@ function externalApiRoutes({ tokens, repos, environment = "development", rate = 
   // (created, revoked, refused, failed) out of API Activity's newest 200 and grow the audit by tens of thousands a day for a busy
   // key (review M1). Refused writes are still audited (api_token.write.refused, throttled per key and code).
   const writtenRecord = async (req, board, record) => recordToExternal(record, board, board.columns, await restrictedFor(req, board));
+  // Connect droppedLinks (doc 42 §5, option A: "the same count" as the browser gets): { [columnId]: n }, how many stored links the
+  // EXISTING tolerant write removed from each Connect cell this PATCH sent, because their linked records no longer exist; the same
+  // shape as the session API (routes/resources.js withDropped). Only columns the request wrote are ever cleaned, and writing one
+  // needs the linked board to be readable through this key (checkLinks: 403 otherwise), so every column ID listed is one the key
+  // sent and can read, and no count covers anything it can't; never record IDs or names. Left out when nothing was removed (as the
+  // session API does), and always while Connect is off. A create or an archive never drops a link (nothing is stored before a
+  // create; an archive carries no values), so only PATCH reports it.
+  const droppedLinksOf = (dropped) => {
+    if (!connectOn || !dropped || typeof dropped !== "object") return {};
+    const counts = Object.fromEntries(Object.entries(dropped).filter(([, v]) => Number.isInteger(v) && v > 0));
+    return Object.keys(counts).length ? { droppedLinks: counts } : {};
+  };
   // A record this key may write: on one of its boards, where the board is NOW (archived records included: they can be edited, and
   // archiving one again is a 409). An archived board is out of reach, as for reads.
   const keyRecord = async (req) => {
@@ -582,7 +594,7 @@ function externalApiRoutes({ tokens, repos, environment = "development", rate = 
     let result;
     try { result = await runWithVia(via, () => writes.update({ actor, ctx, recordId: record._id, body: { expectedVersion, values: { ...body.values } }, afterLinks: listedTarget(req) })); }
     catch (error) { throw writeError(error, "record"); }
-    send(res, { record: await writtenRecord(req, result.board, result.doc) });
+    send(res, { record: await writtenRecord(req, result.board, result.doc), ...droppedLinksOf(result.dropped) });
   });
 
   router.post("/records/:recordId/archive", async (req, res) => {
