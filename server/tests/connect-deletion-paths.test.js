@@ -60,9 +60,28 @@ describe("Connect: every record / board / workspace / column deletion path is cl
     const read = (f) => fs.readFileSync(path.join(SRC, f), "utf8");
     const api = read("routes/external-api.js"), writePath = read("services/record-writes.js");
     // The token API's routes: GETs, and exactly these three writes (API writes are on since 00a3352). No DELETE / PUT / all().
-    const routes = [...api.matchAll(/router\.(get|post|put|patch|delete|all)\(\s*"([^"]+)"/g)].map(([, m, p]) => `${m.toUpperCase()} ${p}`);
+    // Paths in double quotes, single quotes or template literals; a route whose path isn't a literal fails (it can't be classified).
+    const ROUTE = /router\.(get|post|put|patch|delete|all)\(\s*(["'`])([^"'`]+)\2/g;
+    const routeMatches = [...api.matchAll(ROUTE)];
+    assert.equal(routeMatches.length, (api.match(/router\.(get|post|put|patch|delete|all)\(/g) || []).length, "every route has a literal path");
+    const routes = routeMatches.map(([, m, , p]) => `${m.toUpperCase()} ${p}`);
     assert.deepEqual(routes.filter((r) => !r.startsWith("GET ")), ["POST /boards/:boardId/records", "PATCH /records/:recordId", "POST /records/:recordId/archive"], "the token API's write routes");
     assert.doesNotMatch(api, /router\.(put|delete|all)\(|\.route\(/, "no DELETE, PUT or catch-all route");
+    // What a write route's handler may call: an explicit allow-list (strings and comments removed first). Anything else (a new
+    // helper, a repository, a delete) fails until it is classified here.
+    const WRITE_HANDLER_CALLS = new Set(["router.post", "router.patch", "async", "if", "catch", "return", // the registration and keywords
+      "noQuery", "boardParam", "req.get", "IDEMPOTENCY_KEY.test", "ApiError", "fail", "String", "hex", // request checks
+      "writer", "scopedBoard", "keyRecord", "writeBody", "expectedVersionOf", "checkValues", "tokenCtx", "listedTarget", // key scope, authorizeWrite, body
+      "idempotency.preflight", "idempotency.runCreate", "runWithVia", "writes.create", "writes.update", "writeError", // the shared write path
+      "writtenRecord", "send", "res.set", "res.status", ".json"]); // the answer
+    const strip = (t) => t.replace(/\/\/[^\n]*|\/\*[\s\S]*?\*\/|`(?:[^`\\]|\\.)*`|"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'/g, (s) => (s.startsWith("/") ? "" : '""'));
+    for (const m of routeMatches.filter(([, method]) => method !== "get")) {
+      const rest = api.slice(m.index + 1), end = rest.search(/\n\s*router\./);
+      const handler = strip(api.slice(m.index, m.index + 1 + (end < 0 ? rest.length : end)));
+      const calls = new Set([...handler.matchAll(/(?<![\w$.])([A-Za-z_$][\w$]*(?:\s*\.\s*[A-Za-z_$][\w$]*)*)\s*\(/g)].map((c) => c[1].replace(/\s+/g, "")));
+      for (const c of handler.matchAll(/\)\s*\.\s*([A-Za-z_$][\w$]*)\s*\(/g)) calls.add(`.${c[1]}`);
+      assert.deepEqual([...calls].filter((c) => !WRITE_HANDLER_CALLS.has(c)), [], `${m[1].toUpperCase()} ${m[3]}: calls outside the allow-list`);
+    }
     // The method guard (readOnlyGuard's writeMethodOf) lets through only those three, and never DELETE: every other method is 405.
     const guard = /const WRITE_PATHS = Object\.freeze\(\[([\s\S]*?)\]\);/.exec(api);
     assert.ok(guard, "WRITE_PATHS found");
