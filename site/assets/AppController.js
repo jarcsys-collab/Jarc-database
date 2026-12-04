@@ -1644,13 +1644,15 @@ class AppController {
   // Exports are async-shaped so a future server-generated export can replace them without changing callers.
   csvHeader(){return this.model.board.columns.map((field)=>this.csvCell(field.label)).join(",");}
   // Connect / Mirror: the names / mirrored values already loaded, "[partial]" when the server stopped at one of its bounds, and
-  // "[restricted]" for a column whose linked board this person can't open (never IDs or a count). Connect on (owner decision
-  // 2026-12-01): "[unavailable]" for it (deleted or not: the server reports both as restricted to someone not authorized for the
-  // board), "[linked board deleted]" for a broken column / its Mirrors (only someone authorized for the deleted board sees those).
+  // "[restricted]" for a column whose linked board this person can't open (never IDs or a count). Owner decision 2026-12-04
+  // (supersedes the Connect-on "[unavailable]" of 2026-12-01): permission denied is ALWAYS "[restricted]", Connect on or off, and it
+  // is decided FIRST — the server reports a deleted, missing or existing-but-inaccessible linked board alike as restricted to a reader
+  // not authorized for it, and sends no cells, names, counts or values for it, so the cell is the same whatever the source's state.
+  // "[linked board deleted]" for a broken column / its Mirrors only for someone authorized for the deleted board's former context.
   csvLine(row){const m=this.model;return m.board.columns.map((field)=>{
     if(field.type==="connect"||field.type==="mirror"){
       const access=m.relatedAccess?.(field.key);
-      if(access==="restricted")return this.csvCell(m.connectOn?"[unavailable]":"[restricted]");
+      if(access==="restricted")return this.csvCell("[restricted]");
       if(access==="broken"||access==="connect-broken")return this.csvCell("[linked board deleted]");
       let text=field.type==="connect"?m.valueText(field,row[field.key]):(()=>{const v=m.relatedCached?.(row)?.[field.key];return Array.isArray(v)?v.join(", "):v===null||v===undefined?"":String(v);})();
       // m-2 (review 32b): linked names shortened for display (Connect on, > 200 characters) are marked in the export too.
