@@ -382,6 +382,13 @@ class FakeCollection {
         if (!filter || !Object.keys(filter).length) throw new Error("fake-mongo: refusing an unscoped bulk delete");
         const index = this.docs.findIndex((d) => matches(d, filter));
         if (index >= 0) { this.docs = this.docs.filter((_, i) => i !== index); deletedCount += 1; }
+      } else if (operation.deleteMany) {
+        // As MongoDB: every document matching the filter (record-links syncRecords removes stale link rows this way).
+        const { filter } = operation.deleteMany;
+        if (!filter || !Object.keys(filter).length) throw new Error("fake-mongo: refusing an unscoped bulk delete");
+        const before = this.docs.length;
+        this.docs = this.docs.filter((d) => !matches(d, filter));
+        deletedCount += before - this.docs.length;
       } else throw new Error("fake-mongo: unsupported bulkWrite operation");
     }
     return { matchedCount, modifiedCount, deletedCount };
