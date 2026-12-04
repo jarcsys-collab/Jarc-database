@@ -1665,6 +1665,24 @@ class AppController {
       // A Mirror that can't be shown (switched off, not available for this board, or unavailable for another reason): marked, never
       // an empty cell that would look like "no value".
       if(field.type==="mirror"&&(access==="unavailable"||access==="mirror-off"||access==="mirror-out-of-scope"))return this.csvCell("[unavailable]");
+      // Mirror export precedence (no-leak order; Column plan doc 43 §8.3). Each step is decided only if the ones before it didn't:
+      //   1. restricted (column-level; the server decides it before anything else) → "[restricted]" ("[unavailable]" with Connect on,
+      //      owner decision 2026-12-01), whatever this row's load state;
+      //   2. broken / connect-broken (Connect on) → "[linked board deleted]";
+      //   3. unavailable for any server reason (its Connect or source column missing, a source type it can't show, relations
+      //      unavailable, JARC_MIRROR_COLUMNS off / out of scope) → "[unavailable]";
+      //   4. no value in this browser for this row (never drawn on screen, its request pending or failed) → "[not loaded]"; a value the
+      //      server didn't work out because it stopped at a bound → "[partial]" (as before);
+      //   5. loaded, permitted and empty → a blank cell (the ONLY case that exports a blank);
+      //   6. the value (with its [shortened] / [+N more] / [partial] marks).
+      // Steps 4–6 are reached only for a column the server didn't report restricted, so "[not loaded]" vs "[unavailable]" vs a value
+      // never says whether a source this reader can't see exists or holds a value. Before the first answer for this board, access
+      // is unknown and no row is loaded: every Mirror cell is "[not loaded]" for every reader alike. These marks DISCLOSE an
+      // incomplete export; they don't complete it (only rows already loaded on screen have values).
+      if(field.type==="mirror"){
+        const values=m.relatedCached?.(row); // a failed request is cached as { values: {}, error: true }: no key → not loaded
+        if(!values||!Object.hasOwn(values,field.key))return this.csvCell(values&&m.relatedPartial?.(row,field.key)?"[partial]":"[not loaded]");
+      }
       let text=field.type==="connect"?m.valueText(field,row[field.key]):(()=>{const v=m.relatedCached?.(row)?.[field.key];return Array.isArray(v)?v.join(", "):v===null||v===undefined?"":String(v);})();
       // m-2 (review 32b): linked names shortened for display (Connect on, > 200 characters) are marked in the export too.
       if(field.type==="connect"&&m.connectOn&&(m.valueList?.(row[field.key])||[]).some((id)=>m.linkedName?.(id)?.truncated))text=`${text}${text?" ":""}[shortened]`;
