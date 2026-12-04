@@ -33,7 +33,7 @@ function tools(b, base) {
     async open(p) { await b.open(`${base}${p}`, VIEW); assert.ok(await t.wait("!!document.querySelector('.app-shell')", 20000), `app at ${p}`); },
     rows: () => b.evaluate(`JSON.stringify([...document.querySelectorAll("tr[data-record-context] td[data-column-key='serial'] [aria-label^='Name: ']")].map((e) => e.getAttribute("aria-label").slice(6)))`).then(JSON.parse),
     cell: (serial, key) => `tr:has([aria-label="Name: ${serial}"]) td[data-column-key="${key}"]`,
-    loaded: (name) => t.wait(`document.querySelector(".board-title-input")?.value === ${JSON.stringify(name)} && !!document.querySelector("tr[data-record-context]") && !document.querySelector('.skeleton-region[aria-busy="true"]')`),
+    loaded: (name) => t.wait(`document.querySelector(".board-head h1")?.textContent === ${JSON.stringify(name)} && !!document.querySelector("tr[data-record-context]") && !document.querySelector('.skeleton-region[aria-busy="true"]')`),
     current: () => t.wait(`document.querySelector(".board-surface")?.dataset.boardFreshness === "current"`),
     perf: () => b.evaluate("JSON.stringify(window.jarcPerf?.entries || [])").then(JSON.parse),
     // IndexedDB contents, read without ever creating the database (a test opening it first would give it no stores).

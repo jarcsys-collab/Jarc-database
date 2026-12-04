@@ -57,6 +57,8 @@ class KeyboardShortcuts {
     const press = (selector) => { const el = c.root.querySelector(selector); if (!el || el.disabled || el.getAttribute("aria-disabled") === "true" || !el.getClientRects().length) return false; el.click(); return true; };
     const has = (selector) => { const el = c.root.querySelector(selector); return Boolean(el && !el.disabled && el.getClientRects().length); };
     const grid = (x) => onBoard(x);
+    // The top bar's Export, also while narrower widths show it as an item of the board's ⋯ menu instead (hidden there, same control).
+    const exportBoard = () => { const el = c.root.querySelector('.board-actions [data-action="export"]'); if (!el || el.disabled) return false; el.click(); return true; };
     return [
       // System
       { id: "quick-search", group: "System", label: "Quick search: jump to a board", combo: { key: "b", mod: true, code: "KeyB" }, when: (x) => !x.overlay || c.quickSearch?.isOpen, run: () => c.quickSearch?.toggle() },
@@ -90,7 +92,7 @@ class KeyboardShortcuts {
       { id: "new-group", group: "Board actions", label: "New group", combo: { key: "g", mod: true, shift: true, code: "KeyG" }, when: (x) => editable(x) && free(x), run: () => press('[data-action="group-new"]'), available: (x) => editable(x) && has('[data-action="group-new"]') },
       { id: "new-column", group: "Board actions", label: "New column", combo: { key: "c", mod: true, shift: true, code: "KeyC" }, when: (x) => editable(x) && free(x), run: () => press('.editable-table [data-action="add-column"]'), available: (x) => editable(x) && has('.editable-table [data-action="add-column"]'), note: "Some browsers keep this key for their developer tools; the + at the end of the column headers does the same." },
       { id: "activity", group: "Board actions", label: "Activity: what changed in your workspaces", combo: { key: "l", mod: true, shift: true, code: "KeyL" }, when: free, run: () => press('[data-action="notifications"]'), available: () => has('[data-action="notifications"]') },
-      { id: "export", group: "Board actions", label: "Export this board's records (CSV, as Export does)", combo: { key: "e", mod: true, shift: true, code: "KeyE" }, when: (x) => onBoard(x) && free(x), run: () => press('.board-actions [data-action="export"]'), available: (x) => onBoard(x) && has('.board-actions [data-action="export"]') },
+      { id: "export", group: "Board actions", label: "Export this board's records (CSV, as Export does)", combo: { key: "e", mod: true, shift: true, code: "KeyE" }, when: (x) => onBoard(x) && free(x), run: () => exportBoard(), available: (x) => onBoard(x) && Boolean(c.root.querySelector('.board-actions [data-action="export"]:not([disabled])')) },
       { id: "multi-sort", group: "Board actions", label: "Add a column to the sort (again: reverse it)", combo: { display: [["Ctrl", "⌘"], "click a column header"] }, available: grid }
     ];
   }

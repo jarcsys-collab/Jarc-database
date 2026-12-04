@@ -84,7 +84,7 @@ describe("People directory module layout (real app, headless browser)", { skip: 
       context: ctx?.innerText.replace(/\\s+/g, " ").trim() || "", exit: document.querySelector(".module-exit .module-exit-label")?.textContent || "",
       header: ["command-palette", "notifications", "profile-menu"].every((a) => !!document.querySelector('.topbar [data-action="' + a + '"]')),
       pageScrollY: document.documentElement.scrollHeight - document.documentElement.clientHeight, sideways: document.documentElement.scrollWidth - document.documentElement.clientWidth,
-      board: document.querySelector(".board-title-input")?.value ?? null };
+      board: document.querySelector(".board-head h1")?.textContent ?? null };
   })()`);
   const inModule = async (label) => {
     assert.ok(await wait(`document.querySelector(".app-shell")?.getAttribute("data-module") === "employees"`), `${label}: module layout`);
@@ -145,7 +145,7 @@ describe("People directory module layout (real app, headless browser)", { skip: 
   test("1. owner: workspace layout unchanged; the People directory opens as a module; profile, /access and /manage keep it; Back restores the workspace and board", async () => {
     await setRole("admin");
     await openPage(`/boards/${boards.beta.publicId}`);
-    assert.ok(await wait(`document.querySelector(".board-title-input")?.value === ${JSON.stringify(boards.beta.name)}`), "board open");
+    assert.ok(await wait(`document.querySelector(".board-head h1")?.textContent === ${JSON.stringify(boards.beta.name)}`), "board open");
     const jarc = await shell();
     assert.equal(jarc.layout, "jarc"); assert.ok(jarc.sidebarShown, "workspace layout: sidebar shown"); assert.ok(jarc.workspaceSwitch && jarc.boardTree, "workspace switch and boards");
     assert.match(jarc.context, /Synthetic Beta Space/, "workspace layout: the breadcrumb names the workspace");
@@ -177,7 +177,7 @@ describe("People directory module layout (real app, headless browser)", { skip: 
     }
     await shot("after-4-profile-access");
     assert.ok(await click(".module-exit"), "Back");
-    assert.ok(await wait(`document.querySelector(".board-title-input")?.value === ${JSON.stringify(boards.beta.name)}`), "the board is back");
+    assert.ok(await wait(`document.querySelector(".board-head h1")?.textContent === ${JSON.stringify(boards.beta.name)}`), "the board is back");
     s = await shell();
     assert.equal(await b.evaluate(`!!document.querySelector(".developer-window")`), false, "Developer is not reopened");
     assert.equal(s.layout, "jarc"); assert.ok(s.sidebarShown && s.workspaceSwitch, "workspace layout back");
@@ -189,16 +189,16 @@ describe("People directory module layout (real app, headless browser)", { skip: 
   test("2. Back / Forward between a board and the module; Back from a module entered by Back/Forward still returns to the board", async () => {
     await setRole("admin");
     await openPage(`/boards/${boards.alpha.publicId}`);
-    assert.ok(await wait(`document.querySelector(".board-title-input")?.value === ${JSON.stringify(boards.alpha.name)}`), "board");
+    assert.ok(await wait(`document.querySelector(".board-head h1")?.textContent === ${JSON.stringify(boards.alpha.name)}`), "board");
     await openFromDeveloper();
     await inModule("entered");
     await b.evaluate("history.back()");
-    assert.ok(await wait(`document.querySelector(".board-title-input")?.value === ${JSON.stringify(boards.alpha.name)} && !document.querySelector(".app-shell[data-layout]")`), "Back: the board in the workspace layout");
+    assert.ok(await wait(`document.querySelector(".board-head h1")?.textContent === ${JSON.stringify(boards.alpha.name)} && !document.querySelector(".app-shell[data-layout]")`), "Back: the board in the workspace layout");
     await b.evaluate("history.forward()");
     const s = await inModule("Forward");
     assert.equal(s.exit, `Back to ${boards.alpha.name}`, "Forward: the way back names the board");
     await click(".module-exit");
-    assert.ok(await wait(`document.querySelector(".board-title-input")?.value === ${JSON.stringify(boards.alpha.name)}`), "Back to the board");
+    assert.ok(await wait(`document.querySelector(".board-head h1")?.textContent === ${JSON.stringify(boards.alpha.name)}`), "Back to the board");
     await noErrors("history");
   });
 
@@ -224,7 +224,7 @@ describe("People directory module layout (real app, headless browser)", { skip: 
     await openPage("/admin/employees/active");
     await inModule("direct link with a stale way back");
     await click(".module-exit");
-    assert.ok(await wait(`!document.querySelector(".app-shell[data-layout]") && location.pathname === "/" && !document.querySelector(".board-title-input")`), "fallback: Home");
+    assert.ok(await wait(`!document.querySelector(".app-shell[data-layout]") && location.pathname === "/" && !document.querySelector(".board-head h1")`), "fallback: Home");
     await noErrors("direct link");
   });
 

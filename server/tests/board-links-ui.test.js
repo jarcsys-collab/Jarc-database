@@ -30,7 +30,7 @@ function pageTools(b) {
     wait: (expr, ms = 15000) => b.waitFor(expr, ms),
     click: (sel) => b.evaluate(`(() => { const el = document.querySelector(${JSON.stringify(sel)}); if (!el) return false; el.click(); return true; })()`),
     path: () => b.evaluate("location.pathname"),
-    title: () => b.evaluate(`document.querySelector(".board-title-input")?.value ?? null`),
+    title: () => b.evaluate(`document.querySelector(".board-head h1")?.textContent ?? null`),
     workspaceName: () => b.evaluate(`document.querySelector(".top-context > span:not(.context-divider)")?.textContent ?? ""`),
     historyLength: () => b.evaluate("history.length"),
     noSidewaysScroll: () => b.evaluate("document.documentElement.scrollWidth <= window.innerWidth"),
@@ -40,7 +40,7 @@ function pageTools(b) {
     },
     // The named board is on screen with its records, and the address is its link.
     async showsBoard(board, rows = true) {
-      assert.ok(await tools.wait(`document.querySelector(".board-title-input")?.value === ${JSON.stringify(board.name)}`), `${board.name} is open (shown: ${await tools.title()})`);
+      assert.ok(await tools.wait(`document.querySelector(".board-head h1")?.textContent === ${JSON.stringify(board.name)}`), `${board.name} is open (shown: ${await tools.title()})`);
       if (rows) assert.ok(await tools.wait(`[...document.querySelectorAll("tr[data-record-context]")].some((tr) => tr.textContent.includes(${JSON.stringify(`${board.name} row 1`)}))`), `${board.name}'s records are shown`);
       assert.equal(await tools.path(), `/boards/${board.publicId}`);
     },
@@ -117,7 +117,7 @@ describe("Direct board links (real app)", { skip: BROWSER ? false : "no Chrome o
     await t.openPath("/");
     await t.switchWorkspace(spaces.alpha); // the person's saved place is another workspace
     // Every board title rendered while the link loads is recorded from the very first paint.
-    await b.send("Page.addScriptToEvaluateOnNewDocument", { source: `window.__titles = []; new MutationObserver(() => { const v = document.querySelector(".board-title-input")?.value; if (v && window.__titles.at(-1) !== v) window.__titles.push(v); }).observe(document, { childList: true, subtree: true });` }).then((r) => { t.titleWatcher = r.result?.identifier; });
+    await b.send("Page.addScriptToEvaluateOnNewDocument", { source: `window.__titles = []; new MutationObserver(() => { const v = document.querySelector(".board-head h1")?.textContent; if (v && window.__titles.at(-1) !== v) window.__titles.push(v); }).observe(document, { childList: true, subtree: true });` }).then((r) => { t.titleWatcher = r.result?.identifier; });
     await t.openPath(`/boards/${boards.c.id}`);
     await t.showsBoard(boards.c);
     assert.deepEqual(await b.evaluate("window.__titles"), ["Beta Tickets"], "no other board was drawn first");
@@ -143,7 +143,7 @@ describe("Direct board links (real app)", { skip: BROWSER ? false : "no Chrome o
     await t.sidebarBoard("Beta Tickets"); await t.showsBoard(boards.c);
     const length = await t.historyLength();
     await b.evaluate("history.back()");
-    assert.ok(await t.wait(`location.pathname === "/" && !document.querySelector(".board-title-input")`), "Back: the Beta Space Home");
+    assert.ok(await t.wait(`location.pathname === "/" && !document.querySelector(".board-head h1")`), "Back: the Beta Space Home");
     await b.evaluate("history.back()"); await t.showsBoard(boards.b);
     assert.equal(await t.workspaceName(), "Alpha Space", "Back into another workspace: that workspace is active");
     await b.evaluate("history.back()"); await t.showsBoard(boards.a);
@@ -159,7 +159,7 @@ describe("Direct board links (real app)", { skip: BROWSER ? false : "no Chrome o
     await t.switchWorkspace(spaces.alpha);
     await t.holdRecords(boards.a.id, "hold");
     await t.sidebarBoard("Alpha Orders");
-    assert.ok(await t.wait(`document.querySelector(".board-title-input")?.value === "Alpha Orders"`));
+    assert.ok(await t.wait(`document.querySelector(".board-head h1")?.textContent === "Alpha Orders"`));
     await t.sidebarBoard("Alpha Stock");
     await t.showsBoard(boards.b);
     assert.ok(await t.release() >= 0);
@@ -235,16 +235,20 @@ describe("Direct board links (real app)", { skip: BROWSER ? false : "no Chrome o
     await t.click('#overlay-root [data-action="close-overlay"]');
   });
 
-  test("phone and tablet: the board opens from its link, Copy board link is visible inside the header, no sideways scrolling", async () => {
+  // The board's actions are in the top bar (board-header-ui): on a tablet Copy board link is one of them; a phone's top bar
+  // keeps only ⋯, whose menu has Copy board link.
+  test("phone and tablet: the board opens from its link, Copy board link is in the top bar (phone: in its ⋯ menu), no sideways scrolling", async () => {
     for (const [name, viewport] of [["phone", PHONE], ["tablet", TABLET]]) {
       await t.openPath(`/boards/${boards.c.id}`, viewport);
       await t.showsBoard(boards.c, false);
-      const box = JSON.parse(await b.evaluate(`JSON.stringify((() => { const el = document.querySelector('.board-actions [data-action="copy-board-link"]'); if (!el) return null; const r = el.getBoundingClientRect(), s = getComputedStyle(el); return { visible: r.width > 0 && r.height > 0 && s.visibility !== "hidden" && s.display !== "none", inside: r.left >= 0 && r.right <= innerWidth, w: r.width, h: r.height }; })())`));
+      const target = name === "phone" ? '.board-popover [data-action="copy-board-link"]' : '.board-actions [data-action="copy-board-link"]';
+      if (name === "phone") { assert.ok(await b.tapOn('.board-actions [data-action="board-menu"]'), "phone: ⋯ in the top bar"); assert.ok(await t.wait(`!!document.querySelector(${JSON.stringify(target)})`, 3000), "phone: the board menu"); }
+      const box = JSON.parse(await b.evaluate(`JSON.stringify((() => { const el = document.querySelector(${JSON.stringify(target)}); if (!el) return null; const r = el.getBoundingClientRect(), s = getComputedStyle(el); return { visible: r.width > 0 && r.height > 0 && s.visibility !== "hidden" && s.display !== "none", inside: r.left >= 0 && r.right <= innerWidth, w: r.width, h: r.height }; })())`));
       assert.ok(box?.visible && box.inside, `${name}: ${JSON.stringify(box)}`);
       assert.ok(box.w >= 32 && box.h >= 32, `${name}: a usable tap target (${box.w}×${box.h})`);
       assert.equal(await t.noSidewaysScroll(), true, name);
       await t.stubClipboard(false);
-      assert.ok(await b.tapOn('.board-actions [data-action="copy-board-link"]'));
+      assert.ok(await b.tapOn(target));
       assert.ok(await t.wait(`window.__copied[0] === ${JSON.stringify(`${srv.base}/boards/${boards.c.publicId}`)}`, 3000), `${name}: copied`);
       await t.openPath("/boards/not-a-valid-board-id", viewport);
       assert.ok(await t.wait(`!!document.querySelector(".board-link-problem")`));

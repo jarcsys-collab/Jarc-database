@@ -123,7 +123,7 @@ describe("Developer → Administration (real app, headless browser)", { skip: BR
   test("1. owner (tokens on): API sections as before, then Administration; System Health and the People directory launch from it and close it; Back restores the board without reopening Developer", async () => {
     await signIn("on", "owner");
     await open("on", `/boards/${board.publicId}`);
-    assert.ok(await wait(`document.querySelector(".board-title-input")?.value === ${JSON.stringify(board.name)}`), "board");
+    assert.ok(await wait(`document.querySelector(".board-head h1")?.textContent === ${JSON.stringify(board.name)}`), "board");
     assert.equal(await sidebarHasAdmin(), false, "not in the main sidebar");
     assert.ok(await b.evaluate(`["home", "mywork", "integrations"].every((s) => !!document.querySelector('#sidebar [data-action="nav"][data-screen="' + s + '"]')) && !!document.querySelector('#sidebar [data-action="settings"]') && !!document.querySelector('#sidebar [data-action="shortcuts"]') && !!document.querySelector("#sidebar .workspace-switch")`), "the other entries stay");
     await shot("dev-after-1-sidebar");
@@ -146,7 +146,7 @@ describe("Developer → Administration (real app, headless browser)", { skip: BR
     // Back to the board, then the People directory from Developer.
     await b.evaluate("history.back()"); // System Health shares "/" with Home: open the board again instead
     await open("on", `/boards/${board.publicId}`);
-    assert.ok(await wait(`document.querySelector(".board-title-input")?.value === ${JSON.stringify(board.name)}`), "board again");
+    assert.ok(await wait(`document.querySelector(".board-head h1")?.textContent === ${JSON.stringify(board.name)}`), "board again");
     await developer();
     await click('.developer-window [data-action="apitok-admin"][data-target="employees"]');
     assert.ok(await wait(`!document.querySelector(".developer-window") && document.querySelector(".app-shell")?.getAttribute("data-module") === "employees" && location.pathname === "/admin/employees/active"`), "the module, not the modal");
@@ -155,7 +155,7 @@ describe("Developer → Administration (real app, headless browser)", { skip: BR
     assert.ok(await wait(`document.activeElement?.id === "employees-title"`), "focus on the directory heading");
     await shot("dev-after-4-people-module");
     await click(".module-exit");
-    assert.ok(await wait(`document.querySelector(".board-title-input")?.value === ${JSON.stringify(board.name)} && !document.querySelector(".app-shell[data-layout]")`), "the board is back");
+    assert.ok(await wait(`document.querySelector(".board-head h1")?.textContent === ${JSON.stringify(board.name)} && !document.querySelector(".app-shell[data-layout]")`), "the board is back");
     await new Promise((r) => setTimeout(r, 300));
     assert.equal(await b.evaluate(`!!document.querySelector(".developer-window")`), false, "Developer is not reopened");
     await shot("dev-after-5-returned");
@@ -231,12 +231,12 @@ describe("Developer → Administration (real app, headless browser)", { skip: BR
     await open("on", "/admin/employees/active");
     assert.ok(await wait(`document.querySelector(".app-shell")?.getAttribute("data-module") === "employees"`), "direct link");
     await open("on", `/boards/${board.publicId}`);
-    assert.ok(await wait(`document.querySelector(".board-title-input")?.value === ${JSON.stringify(board.name)}`));
+    assert.ok(await wait(`document.querySelector(".board-head h1")?.textContent === ${JSON.stringify(board.name)}`));
     await developer();
     await click('.developer-window [data-action="apitok-admin"][data-target="employees"]');
     assert.ok(await wait(`location.pathname === "/admin/employees/active"`));
     await b.evaluate("history.back()");
-    assert.ok(await wait(`document.querySelector(".board-title-input")?.value === ${JSON.stringify(board.name)} && !document.querySelector(".developer-window")`), "Back: the board, Developer closed");
+    assert.ok(await wait(`document.querySelector(".board-head h1")?.textContent === ${JSON.stringify(board.name)} && !document.querySelector(".developer-window")`), "Back: the board, Developer closed");
     await b.evaluate("history.forward()");
     assert.ok(await wait(`document.querySelector(".app-shell")?.getAttribute("data-module") === "employees"`), "Forward: the module");
     await noErrors("routing");

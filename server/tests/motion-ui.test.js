@@ -111,10 +111,10 @@ describe("Motion, loading states and feedback (real app, headless browser)", { s
     await shape(ana, [{ match: "/records\\?", delay: 300 }]); // slower record loads make overlaps likely
     await ana.evaluate(`(() => { const nav = (sel) => document.querySelector(sel)?.click(); const board = (n) => [...document.querySelectorAll('#sidebar .tree-item')].find((el) => el.textContent.includes(n))?.click();
       board("Beta board"); board("Alpha board"); nav('[data-action="nav"][data-screen="home"]'); nav('[data-action="nav"][data-screen="mywork"]'); board("Beta board"); board("Alpha board"); })()`);
-    assert.ok(await ana.waitFor(`document.querySelector('h1 input')?.value === "Alpha board" && !!document.querySelector(${JSON.stringify(cell("A-2", "notes"))})`, 10000), "ends on Alpha with its records");
+    assert.ok(await ana.waitFor(`document.querySelector('.board-head h1')?.textContent === "Alpha board" && !!document.querySelector(${JSON.stringify(cell("A-2", "notes"))})`, 10000), "ends on Alpha with its records");
     assert.ok(await ana.waitFor("!document.querySelector('[aria-busy=\"true\"]')", 5000), "no loading state left behind");
     await sleep(500);
-    assert.equal(await ana.evaluate("document.querySelector('h1 input')?.value"), "Alpha board", "a late response never switches the screen back");
+    assert.equal(await ana.evaluate("document.querySelector('.board-head h1')?.textContent"), "Alpha board", "a late response never switches the screen back");
     assert.deepEqual(await errors(ana), []);
     await shape(ana, []);
   });

@@ -31,7 +31,7 @@ describe("Board scrolling (real app, headless browser)", { timeout: 300000, skip
   const measure = () => b.evaluate(`(() => {
     const wrap = document.querySelector('.board-view-region .table-wrap'), r = (el) => el ? el.getBoundingClientRect() : null;
     const head = document.querySelector('.board-view-region thead th[data-column-key="c5"]') || document.querySelector('.board-view-region thead th');
-    const tools = r(document.querySelector('.board-tools')), title = r(document.querySelector('.board-title-input')), tabs = r(document.querySelector('.view-tabs'));
+    const tools = r(document.querySelector('.board-tools')), title = r(document.querySelector('.topbar .board-actions')), tabs = r(document.querySelector('.view-tabs'));
     return { inner: innerHeight, width: innerWidth, docScroll: document.documentElement.scrollHeight - innerHeight, docOver: document.documentElement.scrollHeight - document.documentElement.clientHeight, announcer: !!document.querySelector("body > .xt-announce"), sideways: document.documentElement.scrollWidth > innerWidth, scrollY,
       wrap: { top: r(wrap).top, bottom: r(wrap).bottom, scrollTop: wrap.scrollTop, scrollLeft: wrap.scrollLeft, scrolls: wrap.scrollHeight > wrap.clientHeight + 1, hbar: wrap.offsetHeight - wrap.clientHeight },
       headTop: r(head).top, toolsTop: tools.top, toolsBottom: tools.bottom, titleTop: title?.top ?? null, tabsTop: tabs?.top ?? null,

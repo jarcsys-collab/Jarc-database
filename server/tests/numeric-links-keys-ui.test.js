@@ -28,7 +28,7 @@ describe("Numeric board links and keyboard shortcuts (real app)", { skip: BROWSE
     return board;
   };
   const open = async (p, viewport = DESKTOP) => { await b.open(`${base}${p}`, viewport); assert.ok(await wait("!!document.querySelector('.app-shell')", 20000), `app at ${p}`); };
-  const loaded = (name) => wait(`document.querySelector(".board-title-input")?.value === ${JSON.stringify(name)} && !!document.querySelector("tr[data-record-context]") && !document.querySelector('.skeleton-region[aria-busy="true"]')`);
+  const loaded = (name) => wait(`document.querySelector(".board-head h1")?.textContent === ${JSON.stringify(name)} && !!document.querySelector("tr[data-record-context]") && !document.querySelector('.skeleton-region[aria-busy="true"]')`);
   // A real key press. mods: "ctrl" | "shift" | "alt" | "meta", combined with "+".
   const press = async (key, mods = "") => {
     const m = { alt: 1, ctrl: 2, meta: 4, shift: 8 }, modifiers = mods.split("+").filter(Boolean).reduce((s, k) => s | m[k], 0);
@@ -280,7 +280,7 @@ describe("Numeric board links and keyboard shortcuts (real app)", { skip: BROWSE
     assert.equal((await api("GET", `/api/v1/boards/${boards.small.id}`)).body.board.publicId, undefined, "no number, as in production now");
     await open("/");
     await evaluate(`[...document.querySelectorAll("#sidebar .tree-item[data-action='open-board']")].find((e) => e.textContent.trim().startsWith("Inventory"))?.click() ?? (async () => {})()`);
-    if (!(await evaluate(`document.querySelector(".board-title-input")?.value === "Inventory"`))) { await open(`/boards/${boards.long.id}`); }
+    if (!(await evaluate(`document.querySelector(".board-head h1")?.textContent === "Inventory"`))) { await open(`/boards/${boards.long.id}`); }
     assert.ok(await loaded("Inventory"));
     assert.equal(await evaluate("location.pathname"), `/boards/${boards.long.id}`, "the server-ID link, as before");
     await evaluate(`(() => { window.__copied = []; Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText: (t) => { window.__copied.push(t); return Promise.resolve(); } } }); })()`);
@@ -296,7 +296,7 @@ describe("Numeric board links and keyboard shortcuts (real app)", { skip: BROWSE
     const fresh = (await api("POST", `/api/v1/workspaces/${ws}/boards`, { name: "Brand New", columns: COLUMNS })).body.board;
     assert.ok(Number.isSafeInteger(fresh.publicId) && fresh.publicId > boards.long.publicId, "a board created now gets the next number");
     await open(`/boards/${fresh.publicId}`);
-    assert.ok(await wait(`document.querySelector(".board-title-input")?.value === "Brand New"`), "and opens by it");
+    assert.ok(await wait(`document.querySelector(".board-head h1")?.textContent === "Brand New"`), "and opens by it");
   });
 
   test("phone and laptop: Quick search and the shortcut list fit the screen, light and dark", async () => {

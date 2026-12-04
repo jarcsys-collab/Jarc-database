@@ -1329,17 +1329,14 @@ tr.row-exit > td { animation: jarc-row-exit var(--dur-base) var(--ease-in) forwa
   .top-actions { grid-column: 3; justify-self: end; }
   .sidebar .nav-item[data-action="command-palette"] { display: none; } /* one global search: the top bar */
 
-  /* Board header: name + description on one line, actions on the right. */
+  /* Board header: no title row of its own. The board's name is the top bar's location (and the page's h1, visually hidden) and
+     its actions sit in the top bar (AppView.boardActions), so the views bar comes first. */
   .board-head { padding: 10px 20px 0; }
-  .title-row { align-items: center; gap: 12px; }
-  .title-row > div:first-child { display: flex; align-items: baseline; gap: 10px; min-width: 0; flex: 1; }
-  .board-title-input { font-size: 20px; width: auto; min-width: 120px; max-width: 46vw; field-sizing: content; padding: 2px 4px; margin-left: -4px; }
-  .board-description { margin: 0; padding: 2px 6px; font-size: var(--fs-sm); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 36vw; }
-  .board-description.is-empty { display: none; }
-  .board-actions { padding-top: 0; gap: 4px; flex-shrink: 0; }
   .board-actions .header-action { min-height: 30px; height: 30px; padding: 0 10px; font-size: var(--fs-sm); border-color: var(--line); }
   .board-actions .header-action .icon { width: 15px; height: 15px; }
-  .board-actions [data-action="open-form"] { display: none; } /* New record is the toolbar's first button */
+  /* With the board actions: the location keeps 160–300 px (cut short with "…"), the search 200–520 px and the right side what
+     its controls need; the search stays centred while both sides fit. */
+  .topbar:has(.board-actions) { grid-template-columns: minmax(clamp(160px, 20vw, 300px), 1fr) minmax(200px, 520px) minmax(max-content, 1fr); }
 
   /* Views bar */
   .view-tabs { margin-top: 6px; gap: 2px; }
@@ -1989,3 +1986,28 @@ tr:hover .record-id-copy, .record-id-copy:focus-visible { opacity: 1; }
 .form-grid .apikey-access .apikey-access-option.is-disabled{cursor:not-allowed;color:var(--muted)}
 .apikey-access-reason{margin:0 4px;font-size:12px;color:var(--muted)}
 .apikey-status .account-badge+.account-badge{margin-left:6px}
+
+/* Board actions in the top bar (AppView.boardActions): star, link, Import, Export and ⋯, just left of the save status, only on a
+   board. Narrower top bars use the overflow pattern of the toolbar's ⋯ (.overflow-narrow, AppView.overflowNarrowItems): Import
+   and Export become the first items of the board's ⋯ menu (up to 1200 px wide, as before: styles.css; up to 1359 px while the
+   sidebar is open); on phones the star and the link go too (that menu already has Pin and Copy board link). */
+.top-actions .board-actions { display: flex; align-items: center; gap: 4px; flex-shrink: 0; padding: 0; margin-right: 4px; }
+.board-actions .header-action { white-space: nowrap; }
+.board-popover .overflow-narrow { display: none; }
+@media (min-width: 1025px) and (max-width: 1359px) {
+  body:not(.nav-collapsed) .board-actions .header-action { display: none; }
+  body:not(.nav-collapsed) .board-popover button.overflow-narrow { display: flex; }
+  body:not(.nav-collapsed) .board-popover .menu-separator.overflow-narrow { display: block; }
+}
+@media (max-width: 1200px) {
+  .board-popover button.overflow-narrow { display: flex; }
+  .board-popover .menu-separator.overflow-narrow { display: block; }
+}
+/* 900–1024 px: the top bar shows the board's location, so the board doesn't repeat it (narrower top bars cut it short, phones hide it). */
+@media (min-width: 900px) and (max-width: 1024px) { .board-head .board-breadcrumb { display: none; } }
+@media (max-width: 760px) {
+  .board-actions [data-action="toggle-favorite"], .board-actions [data-action="copy-board-link"] { display: none; }
+  #overlay-root .board-popover > button { min-height: 40px; } /* the star's and link's place on phones: full tap targets */
+  .topbar .global-search-button { min-width: 0; }
+  .topbar .global-search-button > span { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+}
