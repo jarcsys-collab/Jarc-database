@@ -20,6 +20,10 @@
   const PAGE = 200; // boards drawn per workspace before "Show more"
   const EXAMPLES = [["powerbi", "Power BI / Power Query"], ["automate", "Power Automate HTTP"], ["n8n", "n8n HTTP Request"], ["apps", "Google Apps Script"], ["fetch", "JavaScript fetch"], ["postman", "Postman"], ["curl", "cURL"]];
 
+  P.WRITE_REASONS = Object.freeze({ WRITE_DISABLED: "write access is switched off on this server, so new keys can only read.", API_KEY_CREATION_NOT_PERMITTED: "your account isn't permitted to create API keys. Ask the JARC Super Admin to allow it in Account Management." });
+  // Up to 10 board names, then "and n more" (names are escaped by the caller).
+  const nameList = (names, esc) => { const shown = names.slice(0, 10).map((n) => `“${esc(n)}”`).join(", "); return names.length > 10 ? `${shown} and ${names.length - 10} more` : shown; };
+
   Object.assign(P.prototype, {
     boardLimit() { return this.limits?.boardsPerToken || 100; },
 
@@ -32,18 +36,70 @@
     },
     async refreshWizard(gen) {
       let failed = "";
+      const before = this.options;
       try { await this.refreshOptions(); } catch (error) { failed = this.message(error); }
       const w = this.wiz;
       if (!w || w.gen !== gen || !this.wizardForm()) return; // closed, or opened again meanwhile: a late answer changes nothing
       w.loadError = failed;
-      if (!failed) this.pruneSelection();
+      // The panel's earlier list lets the person reach Review before this fresh one arrives: a selection it changes is handled
+      // exactly as after a refused create (selectionChanged), never silently.
+      const removed = failed ? [] : this.pruneSelection(before);
+      if (this.selectionChanged(removed)) return;
       if (w.step === 1) this.drawPicker(); else if (w.step === 0) { this.updateNav(); this.drawAccess(); }
     },
-    // Boards that disappeared since they were chosen are dropped (the server would refuse them anyway), and the person is told.
-    pruneSelection() {
-      const w = this.wiz, listed = new Map((this.options || []).flatMap((s) => s.boards.map((b) => [b.id, s])));
-      for (const id of [...w.selected.keys()]) if (!listed.has(id)) { w.selected.delete(id); w.dropped += 1; }
+    // Boards were just removed from the selection (pruneSelection's result). On Review, what the person confirmed is no longer what
+    // would be created: back to Boards, confirmation cleared, the removed boards named. On Boards: drawn again, so they no longer
+    // show as ticked. Returns whether it acted (false: nothing removed, or on Details, where Boards shows the notice later).
+    selectionChanged(removed) {
+      const w = this.wiz;
+      if (!w || !removed.length) return false;
+      if (w.step === 2) {
+        w.confirmed = false; w.step = 1;
+        w.error = `Your selection changed: ${nameList(removed.map((r) => r.name), (v) => v)} ${removed.length === 1 ? "was" : "were"} removed. Check the boards, then continue to Review again.`;
+        this.renderWizard();
+        return true;
+      }
+      if (w.step === 1) { this.drawPicker(); return true; }
+      return false;
     },
+    // Boards that disappeared since they were chosen are dropped (the server would refuse them anyway), and the person is told.
+    // For a write key, boards the server says they can't give write access to (canWrite false) are taken out too, and counted.
+    // Each removed board's name is kept for the notice (from `before`, the list as it was when the board was chosen, for a board
+    // that is no longer listed). Returns the removed boards [{ id, name, why: "gone" | "write" }].
+    pruneSelection(before = this.options) {
+      const w = this.wiz, listed = new Map((this.options || []).flatMap((s) => s.boards.map((b) => [b.id, b])));
+      const names = new Map([...(before || []), ...(this.options || [])].flatMap((s) => s.boards.map((b) => [b.id, b.name])));
+      const removed = [];
+      w.droppedNames = w.droppedNames || []; w.notWritableNames = w.notWritableNames || [];
+      for (const id of [...w.selected.keys()]) {
+        const name = names.get(id) || "A board that is no longer listed";
+        if (!listed.has(id)) { w.selected.delete(id); w.dropped += 1; w.droppedNames.push(name); removed.push({ id, name, why: "gone" }); }
+        else if (!this.writableHere(listed.get(id))) { w.selected.delete(id); w.notWritable = (w.notWritable || 0) + 1; w.notWritableNames.push(name); removed.push({ id, name, why: "write" }); }
+      }
+      return removed;
+    },
+    // After the server refused the create (VALIDATION_ERROR, WRITE_NOT_PERMITTED): read the list again and prune the selection.
+    // If that changed the selection while the person is on Review, what they confirmed is no longer what would be created: they
+    // are sent back to Boards, the confirmation is cleared, and the removed boards are named.
+    // unchanged: what to say when the fresh list removes nothing (optional; the current message stays otherwise).
+    refreshAfterRefusal(gen, { unchanged = "" } = {}) {
+      const before = this.options;
+      return this.refreshOptions().then(() => {
+        const w = this.wiz;
+        if (!w || w.gen !== gen) return;
+        const removed = this.pruneSelection(before);
+        if (!this.selectionChanged(removed) && !removed.length && unchanged) this.say(unchanged);
+      }).catch(() => {});
+    },
+    // JARC_FEATURE_API_WRITE=restricted: /options writeBoardsRestricted. A board outside the server's list is canWrite false too,
+    // and the server doesn't say which reason applies, so the wording stays general.
+    writeRestricted() { return this.write?.restricted === true; },
+    notWritableLabel() { return this.writeRestricted() ? "Not available for write keys: API writes are limited to specific boards right now" : "Read only for you: can't be chosen for a write key"; },
+    // Whether a board may be chosen for the key being made: always for a Read only key; for a write key only when the server's
+    // /options says this person could give it write access now (canWrite: Member or above as the key would act, and not a
+    // read-only synchronized board). The server checks it again when the key is created (403 WRITE_NOT_PERMITTED).
+    writableHere(board) { return this.wiz?.access !== "read_write" || board?.canWrite !== false; },
+    selectableBoards(s) { return s.boards.filter((b) => this.writableHere(b)); },
     wizardForm() { const form = document.querySelector('#overlay-root form.apikey-wizard'); return form && this.wiz && form.dataset.gen === String(this.wiz.gen) ? form : null; },
     spaces() { return (this.options || []).filter((s) => s.boards.length); },
     workspaceOf(id) { return (this.options || []).find((s) => s.id === id) || null; },
@@ -87,7 +143,8 @@
         const rate = Number(limits.ratePerMinute) || 30;
         return { enabled: true, reason: `Write keys allow ${rate} writes a minute. Before each write JARC checks that you can still edit the board; if not, the key stops writing (reads go on).` };
       }
-      if (info?.known) return { enabled: false, reason: `Not available: ${info.reason || "write access is switched off on this server, so new keys can only read."}` };
+      // /options writeReason is the server's refusal CODE (WRITE_DISABLED, API_KEY_CREATION_NOT_PERMITTED): written out in words.
+      if (info?.known) return { enabled: false, reason: `Not available: ${(Object.hasOwn(P.WRITE_REASONS, info.reason) ? P.WRITE_REASONS[info.reason] : "") || info.reason || P.WRITE_REASONS.WRITE_DISABLED}` };
       if (this.options || this.wiz?.loadError) return { enabled: false, reason: "Not available: this server doesn't offer write access, so new keys can only read." };
       return { enabled: false, reason: "Checking whether write access is available…" };
     },
@@ -127,7 +184,7 @@
         <span class="apikey-count" id="apikey-count" role="status" aria-live="polite"></span><button type="button" class="button secondary small" data-action="apitok-wiz-clear">Clear selection</button></div>
         <div class="apikey-workspaces" id="apikey-workspaces" aria-busy="${this.options ? "false" : "true"}"></div>
         <div class="apikey-chosen" id="apikey-chosen"></div>
-        <p class="account-note">The key ${w.access === "read_write" ? "reads, and creates, updates and archives records on," : "reads"} only the boards you select, from as many workspaces as you need (up to ${this.boardLimit()}). Boards created later are never added: create a new key to include them.${w.access === "read_write" ? " For write access you must be able to edit records on every board you select." : ""}</p></div>`;
+        <p class="account-note">The key ${w.access === "read_write" ? "reads, and creates, updates and archives records on," : "reads"} only the boards you select, from as many workspaces as you need (up to ${this.boardLimit()}). Boards created later are never added: create a new key to include them.${w.access === "read_write" ? (this.writeRestricted() ? " API writes are limited to specific boards right now: boards marked <strong>Not available for write keys</strong> can't be chosen for this key. A Read only key can include them." : " For write access you must be able to edit records on every board you select: boards marked <strong>Read only for you</strong> (you can't add or edit records there, or the board is synchronized and read-only) can't be chosen for this key. A Read only key can include them.") : ""}</p></div>`;
     },
     // Enter in the search box applies the search at once; it doesn't submit the form and move on to the review.
     afterPicker() {
@@ -150,7 +207,9 @@
       }
       area.setAttribute("aria-busy", "false");
       const stale = w.loadError ? `<p class="account-empty" role="status">Couldn't refresh the list, so it may be out of date. ${retry}</p>` : "";
-      const dropped = w.dropped ? `<p class="account-alert is-warn" role="status"><span>${w.dropped} selected board${w.dropped === 1 ? " is" : "s are"} no longer available and ${w.dropped === 1 ? "was" : "were"} removed from your selection.</span></p>` : "";
+      const esc = (v) => this.esc(v), named = (list) => (list?.length ? `: ${nameList(list, esc)}` : "");
+      const dropped = (w.dropped ? `<p class="account-alert is-warn" role="status"><span>${w.dropped} selected board${w.dropped === 1 ? " is" : "s are"} no longer available and ${w.dropped === 1 ? "was" : "were"} removed from your selection${named(w.droppedNames)}.</span></p>` : "")
+        + (w.notWritable && w.access === "read_write" ? `<p class="account-alert is-warn" role="status"><span>${w.notWritable} selected board${w.notWritable === 1 ? " is" : "s are"} ${this.writeRestricted() ? "not available for write keys (API writes are limited to specific boards right now)" : "Read only for you"} and ${w.notWritable === 1 ? "was" : "were"} removed from this write key's selection${named(w.notWritableNames)}. A Read only key can include ${w.notWritable === 1 ? "it" : "them"}.</span></p>` : "");
       const spaces = this.spaces();
       if (!spaces.length) { area.innerHTML = `${stale}<p class="account-empty" role="status">There are no boards you can create a key for yet. Boards appear here as soon as they're created or imported.</p>`; this.drawCounts(); return; }
       const q = w.query.trim().toLowerCase();
@@ -161,19 +220,25 @@
         return this.workspaceSectionHtml(s, boards, Boolean(q) || w.expanded.has(s.id));
       }).join("");
       area.innerHTML = `${dropped}${stale}${sections || `<p class="account-empty" role="status">No workspaces or boards match “${this.esc(w.query)}”.</p>`}`;
-      area.querySelectorAll('input[data-action="apitok-wiz-all"]').forEach((box) => { const s = this.workspaceOf(box.value), n = s ? s.boards.filter((b) => w.selected.has(b.id)).length : 0; box.indeterminate = n > 0 && n < (s?.boards.length || 0); });
+      area.querySelectorAll('input[data-action="apitok-wiz-all"]').forEach((box) => { const s = this.workspaceOf(box.value), n = s ? s.boards.filter((b) => w.selected.has(b.id)).length : 0; box.indeterminate = n > 0 && n < (s ? this.selectableBoards(s).length : 0); });
       this.drawCounts();
     },
     workspaceSectionHtml(s, boards, open) {
       const w = this.wiz, id = this.esc(s.id), picked = s.boards.filter((b) => w.selected.has(b.id)).length;
       const limit = w.shown.get(s.id) || PAGE, list = open ? boards.slice(0, limit) : [];
-      const rows = list.map((b) => `<label class="apitok-check apikey-board"><input type="checkbox" name="board" data-action="apitok-wiz-board" value="${this.esc(b.id)}" data-ws="${id}" ${w.selected.has(b.id) ? "checked" : ""}><span>${this.esc(this.withArchived(b))}</span></label>`).join("");
+      // A write key: a board this person can't give write access to stays listed (never silently left out), marked and disabled.
+      const row = (b) => {
+        const ok = this.writableHere(b), note = ok ? "" : `<small class="apikey-board-note" id="apikey-ro-${this.esc(b.id)}">${this.esc(this.notWritableLabel())}</small>`;
+        return `<label class="apitok-check apikey-board${ok ? "" : " is-disabled"}"><input type="checkbox" name="board" data-action="apitok-wiz-board" value="${this.esc(b.id)}" data-ws="${id}" ${w.selected.has(b.id) ? "checked" : ""} ${ok ? "" : `disabled aria-describedby="apikey-ro-${this.esc(b.id)}"`}><span>${this.esc(this.withArchived(b))}${note ? ` ${note}` : ""}</span></label>`;
+      };
+      const rows = list.map(row).join("");
       const more = open && boards.length > limit ? `<button type="button" class="button secondary small" data-action="apitok-wiz-more" data-ws="${id}">Show ${Math.min(PAGE, boards.length - limit)} more of ${boards.length - limit}</button>` : "";
-      const all = picked === s.boards.length;
+      const selectable = this.selectableBoards(s).length;
+      const all = selectable > 0 && picked === selectable;
       return `<section class="apikey-ws ${open ? "is-open" : ""}" data-ws="${id}"><div class="apikey-ws-head">
         <button type="button" class="apikey-ws-toggle" data-action="apitok-wiz-toggle" data-ws="${id}" aria-expanded="${open}" aria-controls="apikey-ws-${id}">${icon(open ? "chevron" : "right")}<strong>${this.esc(this.withArchived(s))}</strong><small>${s.boards.length} board${s.boards.length === 1 ? "" : "s"}</small></button>
         <span class="apikey-ws-picked" data-picked="${id}">${picked ? `${picked} selected` : ""}</span>
-        <label class="apitok-check apikey-ws-all"><input type="checkbox" data-action="apitok-wiz-all" value="${id}" ${all ? "checked" : ""} aria-label="Select all ${s.boards.length} boards in ${this.esc(s.name)}"><span>Select all</span></label></div>
+        <label class="apitok-check apikey-ws-all"><input type="checkbox" data-action="apitok-wiz-all" value="${id}" ${all ? "checked" : ""} ${selectable ? "" : "disabled"} aria-label="Select all ${selectable} ${selectable === s.boards.length ? "" : "selectable "}boards in ${this.esc(s.name)}"><span>Select all</span></label></div>
         <div class="apikey-board-list" id="apikey-ws-${id}" role="group" aria-label="Boards in ${this.esc(s.name)}" ${open ? "" : "hidden"}>${rows}${more}</div></section>`;
     },
     // Counts, the selected boards (grouped by workspace) and each section's "n selected", updated without redrawing the list.
@@ -185,7 +250,8 @@
       for (const s of this.spaces()) {
         const picked = s.boards.filter((b) => w.selected.has(b.id)).length;
         const label = document.querySelector(`#apikey-workspaces [data-picked="${CSS.escape(s.id)}"]`); if (label) label.textContent = picked ? `${picked} selected` : "";
-        const box = document.querySelector(`#apikey-workspaces input[data-action="apitok-wiz-all"][value="${CSS.escape(s.id)}"]`); if (box) { box.checked = picked === s.boards.length; box.indeterminate = picked > 0 && picked < s.boards.length; }
+        const selectable = this.selectableBoards(s).length;
+        const box = document.querySelector(`#apikey-workspaces input[data-action="apitok-wiz-all"][value="${CSS.escape(s.id)}"]`); if (box) { box.checked = selectable > 0 && picked === selectable; box.indeterminate = picked > 0 && picked < selectable; }
       }
     },
     // The selection as [{ workspace, boards }], in the order of the workspace list and of each workspace's boards.
@@ -241,12 +307,14 @@
         // The server's own code (cause.serverCode; the HTTP client reports a 403 as FORBIDDEN): ApiTokensPanel.serverCode.
         const code = ApiTokensPanel.serverCode(error);
         if (code === "VALIDATION_ERROR") {
-          this.say("A selected board is no longer available, or you can no longer create keys for it. Go Back to Boards: the list has been refreshed.");
-          this.refreshOptions().then(() => { if (this.wiz?.gen === gen) this.pruneSelection(); }).catch(() => {});
+          this.say("A selected board is no longer available, or you can no longer create keys for it. Checking the list of boards again…");
+          this.refreshAfterRefusal(gen, { unchanged: "A selected board was refused, but the list of boards, read again just now, still offers every board you chose. Try again, or go Back to Boards and check your selection." });
         } else {
           // Write refused: WRITE_DISABLED (switched off meanwhile: read again, so Back shows the choice disabled) or
           // WRITE_NOT_PERMITTED (the issuer can't edit records on a chosen board). Read only, or other boards, still work.
           if (code === "WRITE_DISABLED") this.refreshOptions().catch(() => {});
+          // Write permission changed since the list was read: read it again, so Back marks the boards that can't be written now.
+          if (code === "WRITE_NOT_PERMITTED") this.refreshAfterRefusal(gen);
           this.say(this.message(error));
         }
         if (button) { button.disabled = !w.confirmed; button.textContent = "Create API key"; }
@@ -257,7 +325,8 @@
     submitWizard(form) {
       const w = this.wiz;
       if (!w || form.dataset.gen !== String(w.gen)) return;
-      if (w.step === 0) { const problem = this.readDetails(form); if (problem) { this.say(problem); return; } w.error = ""; w.step = 1; this.renderWizard(); return; }
+      // Going (back) to Boards with write access chosen: boards that can't be written leave the selection, and the person is told.
+      if (w.step === 0) { const problem = this.readDetails(form); if (problem) { this.say(problem); return; } w.error = ""; w.notWritable = 0; w.notWritableNames = []; if (this.options) this.pruneSelection(); w.step = 1; this.renderWizard(); return; }
       if (w.step === 1) { if (!this.options) return; if (!w.selected.size) { this.say("Select at least one board."); return; } w.error = ""; w.confirmed = false; w.step = 2; this.renderWizard(); return; }
       this.createKey(form);
     },
@@ -270,7 +339,7 @@
       if (action === "apitok-wiz-back") { if (w.busy) return; const form = this.wizardForm(); if (w.step === 0 || !form) return; w.error = ""; w.step -= 1; this.renderWizard(); return; }
       if (action === "apitok-wiz-toggle") { const id = target.dataset.ws; if (w.expanded.has(id)) w.expanded.delete(id); else w.expanded.add(id); this.drawPicker(); document.querySelector(`#apikey-workspaces [data-action="apitok-wiz-toggle"][data-ws="${CSS.escape(id)}"]`)?.focus(); return; }
       if (action === "apitok-wiz-more") { const id = target.dataset.ws; w.shown.set(id, (w.shown.get(id) || PAGE) + PAGE); this.drawPicker(); document.querySelector(`#apikey-workspaces [data-action="apitok-wiz-toggle"][data-ws="${CSS.escape(id)}"]`)?.focus(); return; }
-      if (action === "apitok-wiz-clear") { w.selected.clear(); w.dropped = 0; this.say(""); this.drawPicker(); return; }
+      if (action === "apitok-wiz-clear") { w.selected.clear(); w.dropped = 0; w.notWritable = 0; w.droppedNames = []; w.notWritableNames = []; this.say(""); this.drawPicker(); return; }
       if (action === "apitok-wiz-remove") { w.selected.delete(target.dataset.id); const box = document.querySelector(`#apikey-workspaces input[data-action="apitok-wiz-board"][value="${CSS.escape(target.dataset.id)}"]`); if (box) box.checked = false; this.drawCounts(); document.querySelector('#overlay-root [data-action="apitok-wiz-search"]')?.focus(); }
     },
     onWizardChange(input) {
@@ -280,7 +349,8 @@
       if (change === "apitok-wiz-board") { if (!this.select([input.value], input.checked, input.dataset.ws)) input.checked = false; this.drawCounts(); return; }
       if (change === "apitok-wiz-all") {
         const s = this.workspaceOf(input.value); if (!s) return;
-        if (!this.select(s.boards.map((b) => b.id), input.checked, s.id)) input.checked = false;
+        // On: only the boards that may be chosen for this key; off: every board of the workspace.
+        if (!this.select((input.checked ? this.selectableBoards(s) : s.boards).map((b) => b.id), input.checked, s.id)) input.checked = false;
         document.querySelectorAll(`#apikey-workspaces input[data-action="apitok-wiz-board"][data-ws="${CSS.escape(s.id)}"]`).forEach((box) => { box.checked = w.selected.has(box.value); });
         this.drawCounts(); return;
       }
