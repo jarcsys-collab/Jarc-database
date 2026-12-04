@@ -89,13 +89,13 @@ class ColumnSettings {
   // switch off the panel is exactly as before Connect (no section at all).
   linkSection(model, c) {
     if (!model.connectOn || (c.type !== "connect" && c.type !== "mirror")) return "";
-    const v = this.view, access = model.relatedAccess?.(c.key);
+    const v = this.view, access = model.accessState ? model.accessState(c.key) : model.relatedAccess?.(c.key);
     let text;
     if (access === "broken") text = "The linked board was deleted, so this column's links can't be shown and no new links can be added. You can delete the column, or keep it for its history.";
     else if (access === "connect-broken") text = "This mirror follows a Connect column whose linked board was deleted, so it has nothing to show.";
-    // Owner decision 2026-12-01 (Connect on): the same generic text for a board this person can't open and a deleted one they
-    // aren't authorized for (the server reports both as restricted).
-    else if (access === "restricted") text = "Linked board unavailable. Its links can't be shown or changed here.";
+    // Owner decision 2026-12-04 (supersedes "Linked board unavailable" of 2026-12-01): "Restricted", the same for a board this person
+    // can't open and a deleted one they aren't authorized for (the server reports both as restricted).
+    else if (access === "restricted") text = "Restricted. Its links can't be shown or changed here.";
     else if (c.type === "connect") { const b = (model.linkableBoards || []).find((x) => x.id === String(c.link?.boardId)); text = b ? `Links records of ${b.name} (${b.workspace}). Nothing is copied: the records stay on their own board.` : "Links records of another board."; }
     else return "";
     return `<section class="column-settings-section column-link-info${access === "broken" || access === "connect-broken" ? " is-broken" : ""}" aria-labelledby="column-settings-link"><h3 id="column-settings-link">Linked board</h3><p class="field-note">${v.escape(text)}</p></section>`;

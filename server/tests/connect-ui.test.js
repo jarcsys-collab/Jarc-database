@@ -329,7 +329,7 @@ describe("Connect UI (stream D) in the real app: picker, chips, drawer, deletes,
     await openBoard("Projects");
     assert.ok(await b.waitFor(`!!${row("Alpha")}?.querySelector('td[data-column-key=client] .relation-locked')`, 10000), "lock for Mia");
     miaLockBefore = await b.evaluate(`${row("Alpha")}.querySelector('td[data-column-key=client] .relation-locked').outerHTML`);
-    assert.match(miaLockBefore, /aria-label="Linked board unavailable"/, "owner decision 2026-12-01: the generic text while Connect is on");
+    assert.match(miaLockBefore, /aria-label="Restricted"/, "owner decision 2026-12-04: Restricted, Connect on or off");
     await b.evaluate(`(() => { const btn = document.createElement('button'); btn.dataset.action = 'confirm-move-record'; btn.dataset.id = ${row("Alpha")}.dataset.recordContext; btn.dataset.board = ${JSON.stringify(boards.Archive.id)}; btn.hidden = true; document.querySelector('.board-view-region').append(btn); btn.click(); btn.remove(); })()`);
     assert.ok(await waitToast("/The records weren't moved: they hold links you can't open/", 10000), `refusal toast: ${await toasts()}`);
     assert.ok(await b.waitFor(`!!${row("Alpha")}`, 5000), "Alpha is back on Projects");
@@ -494,7 +494,7 @@ describe("Connect UI (stream D) in the real app: picker, chips, drawer, deletes,
     assert.ok(page1.restrictedColumns === undefined || page1.restrictedColumns.includes("client"));
     await clickAction("column-settings", { key: "client" });
     assert.ok(await b.waitFor("!!document.querySelector('.column-settings-panel .column-link-info')", 5000), "Mia: settings: linked board section");
-    assert.match(await b.evaluate("document.querySelector('.column-link-info').textContent"), /Linked board unavailable/);
+    assert.match(await b.evaluate("document.querySelector('.column-link-info').textContent"), /Restricted\./);
     assert.doesNotMatch(await b.evaluate("document.querySelector('.column-link-info').textContent"), /deleted/);
     await b.key("Escape");
   });

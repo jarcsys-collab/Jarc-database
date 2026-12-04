@@ -117,7 +117,7 @@ describe("partial in CSV export and after a live refresh (S0-B follow-up B)", ()
     const m = model(answer);
     m.relatedState().wanted = new Set([hex(1), hex(2)]); await m.flushRelated();
     const [big, small] = csvFor(m);
-    assert.match(big, /^"Big","Acme, linked record.*\[partial\]","100 \[partial\]"$/);
+    assert.equal(big, '"Big","Acme [partial]","100 [partial]"', "names known so far + [partial]; never the screen's \"linked record\" placeholder");
     assert.equal(small, '"Small","Acme","1"');
   });
 

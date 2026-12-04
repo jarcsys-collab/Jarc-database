@@ -63,7 +63,7 @@ describe("Connect switched off: Column settings and API docs as on 3da5a98", () 
   test("Column settings with the switch ON show the link section (names only for a board this person can open)", () => {
     const now = settingsView(current("ColumnSettings.js"));
     assert.match(now.html(model({ connectOn: true, access: "ok" }), "client"), /column-link-info[\s\S]*Links records of Synthetic Clients/);
-    assert.match(now.html(model({ connectOn: true, access: "restricted" }), "client"), /Linked board unavailable\./);
+    assert.match(now.html(model({ connectOn: true, access: "restricted" }), "client"), /Restricted\. Its links can(&#39;|')t be shown or changed here\./, "owner decision 2026-12-04");
     assert.doesNotMatch(now.html(model({ connectOn: true, access: "restricted" }), "client"), /Synthetic Clients/);
     assert.match(now.html(model({ connectOn: true, access: "broken" }), "client"), /is-broken[\s\S]*was deleted/);
   });

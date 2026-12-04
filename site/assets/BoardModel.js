@@ -1365,8 +1365,8 @@ class BoardModel {
   get relationsReadable(){return Boolean(this.serverBacked&&typeof this.storage?.related==="function");}
   get relationsAvailable(){return this.relationsReadable&&this.features?.connectBoards===true&&this.features?.connectStatus!=="unavailable";}
   // Connect on: record moves between boards go through the server's move route (links kept, ResourceApiAdapter.moveRecords).
-  // JARC_FEATURE_CONNECT_BOARDS on (whatever the link index's readiness): the Connect-on texts (owner decision 2026-12-01: one generic
-  // "Linked board unavailable" for restricted columns, deleted or not); off: the S0-B texts of 197f2d9.
+  // JARC_FEATURE_CONNECT_BOARDS on (whatever the link index's readiness): the Connect-on texts. Restricted columns (deleted or not)
+  // show "Restricted", Connect on or off (owner decision 2026-12-04; superseded the Connect-on "Linked board unavailable" of 2026-12-01).
   get connectOn(){return this.features?.connectBoards===true;}
   // D-35-1 (doc 35 F1): R7 doesn't offer Mirror configuration (the server refuses it: MIRROR_CONFIG_ENABLED). Mirror v1 lifts both.
   get mirrorConfigAvailable(){return false;}
@@ -1407,6 +1407,11 @@ class BoardModel {
   // unavailable (a mirror of a Connect/Mirror column, or of a column that no longer exists).
   // "broken": a Connect column whose linked board was deleted (from /related or the records page's brokenColumns); "connect-broken":
   // a Mirror that follows one. Both are shown empty with an explanation, never as a lock.
+  // The state every screen and the CSV show for a Connect / Mirror column (owner decision 2026-12-04: authorization first, from the
+  // server only). FIRST the server's restrictedColumns (records pages and /related answers, so it holds before the first /related
+  // answer and after a failed one): restricted, or broken / connect-broken only when the server's brokenColumns (sent solely to a
+  // reader authorized for the deleted board's former context) name the column or its Connect column. Then the /related state.
+  accessState(key){const known=this.storage?.restrictedColumns?.(this.board?.id);if(known?.has?.(key)){const column=(this.board?.columns||[]).find((c)=>c.key===key),gone=this.storage?.brokenColumns?.(this.board?.id);if(gone?.has?.(column?.type==="mirror"?column.mirror?.via:key))return column?.type==="mirror"?"connect-broken":"broken";return "restricted";}return this.relatedAccess(key);}
   relatedAccess(key){const a=this.relatedState().access.get(String(this.board?.id));if(a?.restricted.has(key))return "restricted";if(a?.broken?.has(key)||this.storage?.brokenColumns?.(this.board?.id)?.has?.(key))return "broken";if(a?.reasons?.[key]==="connect-broken")return "connect-broken";return a?.unavailable.has(key)?"unavailable":null;}
   linkedBoardArchived(key){const t=String((this.board?.columns||[]).find((c)=>c.key===key)?.link?.boardId||"");if(this.relatedState().access.get(String(this.board?.id))?.archived?.has(key))return true;return this.workspaces.some((w)=>w.boards.some((b)=>String(this.serverId(b.id))===t&&(b.archived||w.archived)));}
   // Did /related answer completely for this row's column (no error, row not cut, no partial reason for the column)? Only then is a
