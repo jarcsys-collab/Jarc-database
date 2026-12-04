@@ -16,6 +16,7 @@ const { ObjectId } = require("mongodb");
 const { allowOnly, queryString, fail, OBJECT_ID } = require("../validation/common");
 const { writeMetrics: defaultWriteMetrics } = require("../monitoring/write-metrics");
 const { monitor: defaultMonitor } = require("../monitoring/monitor");
+const { requestLatency: defaultRequestLatency } = require("../monitoring/request-latency");
 const { redact } = require("../db/connection");
 const { hex, iso } = require("../api/serialize");
 // Pure view builders only (no driver, no connection): safe to load whether Fabric Data is on or off.
@@ -174,7 +175,7 @@ function viewerView(full) {
 // canSeeFabricDetail(actor): a Fabric reader (detailedView); anyone else gets generalView (healthy | degraded | unavailable).
 // adminPolicy / adminObserver / superAdmin: JARC_ADMIN_POLICY (auth/admin-policy.js); counts only, administrators only.
 // Members-only workspaces: counts only (listed, not found), administrators only. Never an ID.
-function systemHealthRoutes({ dataLayer, access, environment, version, monitor = defaultMonitor, writeMetrics = defaultWriteMetrics, canManageDrive = () => false, enabled = {}, viewerObjectIds = [], tenantId = null, fabricHealth = null, canSeeFabricDetail = () => false, adminPolicy = null, adminObserver = null, superAdmin = null, membersOnlyCheck = null }) {
+function systemHealthRoutes({ dataLayer, access, environment, version, monitor = defaultMonitor, writeMetrics = defaultWriteMetrics, requestLatency = defaultRequestLatency, canManageDrive = () => false, enabled = {}, viewerObjectIds = [], tenantId = null, fabricHealth = null, canSeeFabricDetail = () => false, adminPolicy = null, adminObserver = null, superAdmin = null, membersOnlyCheck = null }) {
   const router = express.Router();
   const send = (res, body) => res.status(200).set("Cache-Control", "no-store").json(body);
   const admin = (req) => access.requireSystemAdmin(req.actor);
@@ -239,7 +240,10 @@ function systemHealthRoutes({ dataLayer, access, environment, version, monitor =
       fabric,
       // Write-path metrics (G4 D7): transaction calls / retries / failures by route class, board-queue waits, record and batch
       // write latency, guard refusals (and, with the conversion engine, its failures by reason and recovery problems).
-      writes: writesView(writeMetrics.snapshot())
+      writes: writesView(writeMetrics.snapshot()),
+      // Ordinary-request latency by route class, per minute and over the last hour (monitoring/request-latency.js): counts and
+      // timings only. Administrators only: viewerView is an allow-list and leaves it out.
+      requestLatency: requestLatency.snapshot()
     };
     send(res, viewer ? viewerView(full) : full);
   });
