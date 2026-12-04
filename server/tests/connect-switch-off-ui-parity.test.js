@@ -10,8 +10,11 @@ const { execFileSync } = require("child_process");
 
 const ASSETS = path.resolve(__dirname, "..", "..", "site", "assets");
 const BASE = "3da5a98";
+// API documentation baseline: production 00a3352 (the API UI fix, merged here). R4 never changed ApiTokenDocs.js (identical on
+// 629315f, 3da5a98 and 99bfea0), so "as before Connect" now means "as in production"; 3da5a98 lacks the fix's G1/G3 text.
+const DOCS_BASE = "00a3352";
 const lf = (s) => s.split(String.fromCharCode(13, 10)).join(String.fromCharCode(10));
-const atBase = (file) => { try { return lf(execFileSync("git", ["show", `${BASE}:site/assets/${file}`], { cwd: ASSETS, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] })); } catch { return null; } };
+const atBase = (file, at = BASE) => { try { return lf(execFileSync("git", ["show", `${at}:site/assets/${file}`], { cwd: ASSETS, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] })); } catch { return null; } };
 // Checkouts may use CRLF (core.autocrlf) while git show gives LF: compared with LF line ends (template text spans lines).
 const current = (file) => lf(fs.readFileSync(path.join(ASSETS, file), "utf8"));
 
@@ -46,7 +49,7 @@ const docsOf = (source) => { const c = { window: {} }; vm.createContext(c); vm.r
 const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (ch) => `&#${ch.charCodeAt(0)};`);
 
 describe("Connect switched off: Column settings and API docs as on 3da5a98", () => {
-  const baseSettings = atBase("ColumnSettings.js"), baseDocs = atBase("ApiTokenDocs.js");
+  const baseSettings = atBase("ColumnSettings.js"), baseDocs = atBase("ApiTokenDocs.js", DOCS_BASE);
 
   test("Column settings of Connect / Mirror columns: identical HTML with the switch off (every access state, editor and viewer)", { skip: !baseSettings && `${BASE} not available` }, () => {
     const now = settingsView(current("ColumnSettings.js")), before = settingsView(baseSettings);
