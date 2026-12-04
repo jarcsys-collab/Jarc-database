@@ -211,6 +211,10 @@ describe("Phase 9C: JARC Default theme and personalization (real app)", { skip: 
     assert.ok(await a.waitFor(`fetch("/api/v1/boards/${board.id}").then((r) => r.json()).then((x) => x.board.icon === "icon:rocket")`, 6000), "saved as an icon name");
     // The sidebar's board list shows names only (no icons since 2026-11); Home shows the board's icon.
     assert.ok(await b2.waitFor(`!!document.querySelector('.board-list-row[data-board-context="${board.id}"] .board-tile-icon .entity-icon.is-glyph svg path')`, 12000), "Ben sees it without reloading");
+    // On the open board, About this board (the top bar's name) shows the new icon.
+    await click(a, ".topbar .top-board-name");
+    assert.ok(await a.waitFor(`!!document.querySelector('.board-about .board-about-icon .entity-icon.is-glyph svg path')`, 3000), "Ana's About this board shows the icon");
+    await a.key("Escape"); await sleep(200);
     await iconPicker(); await a.waitFor("!!document.querySelector('.icon-picker')", 3000);
     await click(a, ".icon-picker [data-action=icon-tab][data-tab=emoji]"); await sleep(150);
     await click(a, '.icon-picker [data-action=icon-choose][data-value="📦"]');

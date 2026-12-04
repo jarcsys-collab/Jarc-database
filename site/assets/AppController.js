@@ -964,6 +964,7 @@ class AppController {
     if (action === "clear-filters") { this.model.resetMainView(); this.update(); }
     if (action === "toggle-favorite") { this.model.toggleFavorite(this.model.currentBoardId); this.update(); this.view.toast(this.model.board.favorite?"Board added to favorites":"Board removed from favorites"); }
     if (action === "edit-description") this.view.showDescription(this.model);
+    if (action === "board-about" && this.model.board) { this.lastTrigger = target.closest("#overlay-root") ? (this.root.querySelector('.topbar [data-action="board-menu"]') || target) : target; this.view.showBoardAbout(this.model); return; }
     if (action === "undo") { const label=this.model.undo(); this.update(); this.view.toast(label); }
     if (action === "manage-groups") this.view.showGroupManager(this.model);
     if (action === "save-group") { const input=target.closest(".manager-row").querySelector('[data-role="group-name"]'); if (input.value !== target.dataset.old) { this.model.renameGroup(target.dataset.old,input.value); this.view.showGroupManager(this.model); } }

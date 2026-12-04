@@ -83,7 +83,8 @@ describe("Desktop workspace (real app, headless browser, role_based)", { skip: B
     const m = await mia.evaluate(`(() => { const r = (s) => document.querySelector(s)?.getBoundingClientRect(); const top = r('.topbar'), search = r('.global-search-button'), wrap = r('.table-wrap'), main = r('main.workspace');
       const ctx = r('.top-context'), actions = r('.topbar .board-actions');
       return { tableTop: Math.round(wrap.top), wrapWidth: Math.round(wrap.width), mainWidth: Math.round(main.width), searchCentre: Math.round(search.left + search.width / 2), barCentre: Math.round(top.left + top.width / 2), pageOverflow: document.documentElement.scrollWidth - innerWidth,
-        searchClear: Math.round(ctx.right) <= Math.round(search.left) && Math.round(search.right) <= Math.round(actions.left),
+        searchClear: Math.round(ctx.right) <= Math.round(search.left) && Math.round(search.right) <= Math.round(actions.left), searchWidth: Math.round(search.width), searchInside: search.left >= 0 && search.right <= innerWidth,
+        searchLabelCut: (() => { const l = document.querySelector('.global-search-button > span'); return !l || l.scrollWidth > l.clientWidth + 1 || !l.getClientRects().length; })(),
         searchBoxes: [...document.querySelectorAll('[data-action="command-palette"]')].filter((el) => el.getClientRects().length && getComputedStyle(el).visibility !== 'hidden').length, breadcrumb: !!document.querySelector('.board-breadcrumb')?.getClientRects().length,
         wrapBottom: Math.round(wrap.bottom), viewport: innerHeight }; })()`);
     assert.ok(m.tableTop <= 240, `records table starts at ${m.tableTop}px (was 389px)`);
@@ -92,6 +93,8 @@ describe("Desktop workspace (real app, headless browser, role_based)", { skip: B
     // On a board the board's actions share the top bar (left of the save status), so the search moves left as far as they need:
     // it stays between the location and the actions; on Home (no board actions) it is centred.
     assert.ok(m.searchClear, "the search sits between the location and the board actions, overlapping neither");
+    assert.ok(m.searchInside && m.searchWidth >= 200, `the search is fully visible and keeps at least the 200px the top bar allows (${m.searchWidth}px)`);
+    assert.equal(m.searchLabelCut, false, "the search's label is shown in full");
     assert.equal(m.searchBoxes, 1, "one visible global search entry point");
     assert.equal(m.breadcrumb, false, "no repeated breadcrumb on desktop");
     assert.ok(m.wrapBottom <= m.viewport, "the table fits the window (it scrolls inside the board)");

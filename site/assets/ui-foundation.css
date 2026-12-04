@@ -2011,3 +2011,17 @@ tr:hover .record-id-copy, .record-id-copy:focus-visible { opacity: 1; }
   .topbar .global-search-button { min-width: 0; }
   .topbar .global-search-button > span { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 }
+/* On a board the top bar's name is a button (AppView.boardNameButton): cut short with "…" like the plain location, its full
+   text is its accessible name and the app's tooltip; it opens About this board. Its focus ring stays inside the top bar. */
+.top-context .top-board-name { display: inline-flex; min-width: 0; padding: 2px 4px; border: 0; border-radius: var(--radius-sm); background: none; color: inherit; font: inherit; overflow: hidden; }
+.top-context .top-board-name:hover { background: var(--hover); }
+.top-context .top-board-name:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
+.top-context .top-board-name strong { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+@media (max-width: 760px) { .top-context > .top-board-name { display: none; } }
+/* About this board (AppView.showBoardAbout): read-only details. */
+.board-about h2 { overflow-wrap: anywhere; }
+.board-about-icon { display: inline-flex; vertical-align: middle; }
+.board-about-details { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 8px 16px; margin: 6px 0 4px; }
+.board-about-details dt { color: var(--muted); }
+.board-about-details dd { margin: 0; overflow-wrap: anywhere; }
+.board-about-description.is-empty { color: var(--muted); }

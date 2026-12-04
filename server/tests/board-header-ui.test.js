@@ -40,7 +40,7 @@ const MEASURE_JS = `(() => {
   const rows = [...document.querySelectorAll('tr[data-record-context]')];
   return {
     inner: { width: innerWidth, height: innerHeight }, theme: document.documentElement.dataset.theme, navCollapsed: document.body.classList.contains('nav-collapsed'),
-    bar: r(bar), ctx: r(q('.top-context')), strong: r(strong), strongText: strong?.textContent || null, strongTitle: strong?.getAttribute('title') ?? null, strongCut: strong ? strong.scrollWidth > strong.clientWidth + 1 : null, strongEllipsis: strong ? getComputedStyle(strong).textOverflow : null,
+    bar: r(bar), ctx: r(q('.top-context')), strong: r(strong), strongText: strong?.textContent || null, nameButton: (() => { const n = q('.topbar .top-board-name'); return n ? { tag: n.tagName, text: n.textContent, tooltip: n.dataset.tooltip ?? null, title: n.getAttribute('title'), aria: n.getAttribute('aria-label'), tabbable: n.tabIndex >= 0 && !n.disabled, action: n.dataset.action } : null; })(), strongCut: strong ? strong.scrollWidth > strong.clientWidth + 1 : null, strongEllipsis: strong ? getComputedStyle(strong).textOverflow : null,
     toggle: r(q('.topbar .nav-toggle')), search: r(q('.global-search-button')), actions: r(ba), save: r(save), bell: r(q('.topbar .notification-button')), profile: r(q('.topbar .profile-button')),
     saveText: save?.textContent.trim() || null, actionsBeforeSave: !!ba && ba.nextElementSibling === save, actionsInTopActions: !!ba && ba.parentElement === q('.topbar .top-actions'),
     sets: document.querySelectorAll('.board-actions').length, counts, inBar, visible, itemSizes, dupIds,
@@ -106,7 +106,8 @@ describe("Board header: board actions in the top bar, no title row (real app, he
     check(m.h1s.length === 1 && m.h1s[0] === board.name, `${where}: one h1, the board's name (${JSON.stringify(m.h1s)})`);
     check(!m.titleRow, `${where}: no title row (icon, name field, description)`);
     if (m.strong) {
-      check(m.strongText === board.name && m.strongTitle === board.name, `${where}: the location shows the full name, kept in its title (${m.strongTitle})`);
+      // The name is a button whose text (its accessible name) is the full name; the app's tooltip has it when cut short.
+      check(m.strongText === board.name && m.nameButton?.text === board.name && m.nameButton?.tooltip === board.name && m.nameButton?.aria === null && m.nameButton?.tabbable && m.nameButton?.action === "board-about", `${where}: the location is a keyboard-reachable button named with the full name (${JSON.stringify(m.nameButton)})`);
       if (m.strongCut) check(m.strongEllipsis === "ellipsis", `${where}: a cut-short name ends with "…" (${m.strongEllipsis})`);
     }
   };
@@ -139,16 +140,16 @@ describe("Board header: board actions in the top bar, no title row (real app, he
     assert.equal(await signIn("admin", "Ada Admin", true), 201);
     ws = (await api("POST", "/workspaces", { name: "Header" })).body.workspace;
     for (const [who, role] of [["vic", "VIEWER"], ["eddie", "MEMBER"]]) assert.equal((await api("POST", `/workspaces/${ws.id}/members`, { userId: ids[who], role })).status, 201);
-    const make = async (key, name, count, groups = [{ name: "North" }, { name: "South" }]) => {
-      const made = (await api("POST", `/workspaces/${ws.id}/boards`, { name, columns: COLUMNS, groups })).body.board;
+    const make = async (key, name, count, groups = [{ name: "North" }, { name: "South" }], description = "") => {
+      const made = (await api("POST", `/workspaces/${ws.id}/boards`, { name, columns: COLUMNS, groups, ...(description ? { description } : {}) })).body.board;
       const rec = (i) => ({ values: { serial: `Item ${String(i).padStart(3, "0")}`, state: i % 2 ? "Open" : "Done", ...Object.fromEntries(EXTRA.map((c, k) => [c.key, `v${k}-${i}`])) }, groupId: made.groups[i % made.groups.length].id });
       for (let s = 0; s < count; s += 120) assert.equal((await api("POST", `/boards/${made.id}/records/batch`, { records: Array.from({ length: Math.min(120, count - s) }, (_, k) => rec(s + k)) })).status, 201);
-      boards[key] = { id: made.id, publicId: made.publicId, name };
+      boards[key] = { id: made.id, publicId: made.publicId, name, description };
     };
-    await make("long", LONG, 60);
+    await make("long", LONG, 60, undefined, "Synthetic installs tracked per region.");
     await make("short", "Hdr Short", 4);
     await make("empty", "Hdr Empty", 0);
-    await make("synced", "Hdr Synced", 3);
+    await make("synced", "Hdr Synced", 3, undefined, "Synthetic synced board: read here, changed in monday.com.");
     // The synced (read-only) flag is set on this synthetic board's data as the page receives it (as board-viewport-ui does).
     await b.send("Page.addScriptToEvaluateOnNewDocument", { source: `(() => { const P = JSON.parse; const mark = (o, d) => { if (!o || typeof o !== "object" || d > 8) return; if (Array.isArray(o)) { o.forEach((x) => mark(x, d + 1)); return; } if (o.name === "Hdr Synced" && Array.isArray(o.columns)) o.source = { provider: "monday", sourceBoardId: "synthetic-h", readOnly: true }; for (const k of Object.keys(o)) mark(o[k], d + 1); }; JSON.parse = function (t, r) { const v = P.call(this, t, r); if (typeof t === "string" && t.includes("Hdr Synced")) mark(v, 0); return v; }; })()` });
   });
@@ -320,7 +321,7 @@ describe("Board header: board actions in the top bar, no title row (real app, he
     const none = async (where) => {
       const m = await measure();
       check(m.sets === 0 && Object.values(m.counts).every((n) => n === 0), `${where}: no board actions (${JSON.stringify(m.counts)})`);
-      check(!m.strongTitle, `${where}: the location has no board title`);
+      check(!m.nameButton, `${where}: the location has no board name button`);
       check(m.dupIds.length === 0, `${where}: no duplicate IDs (${m.dupIds.join(", ")})`);
       check(m.saveText === "Saved · Live" && m.bell && m.profile, `${where}: status, bell and profile unchanged`);
     };
@@ -342,6 +343,87 @@ describe("Board header: board actions in the top bar, no title row (real app, he
     m = await measure();
     check(m.sets === 1 && Object.values(m.counts).every((n) => n === 1) && m.dupIds.length === 0, `Settings over the board: still one set, no duplicate IDs (${JSON.stringify(m.counts)}; ${m.dupIds.join(", ")})`);
     await closeMenus();
+    check.done();
+  });
+
+  // About this board: read-only details for every reader; the full name for keyboard and screen-reader users.
+  const about = () => b.evaluate(`(() => { const d = document.querySelector('#overlay-root .board-about'); if (!d) return null; const r = d.getBoundingClientRect(); return { title: d.querySelector('h2')?.textContent.trim(), labelled: d.getAttribute('aria-labelledby') === d.querySelector('h2')?.id, role: d.getAttribute('role'), description: d.querySelector('.board-about-description')?.textContent, empty: !!d.querySelector('.board-about-description.is-empty'), editControls: d.querySelectorAll('input, textarea, select, [contenteditable="true"], [data-action="edit-description"], [data-action="description-form"], form').length, inside: r.left >= 0 && r.top >= 0 && r.right <= innerWidth + .5 && r.bottom <= innerHeight + .5 }; })()`);
+  const openAboutFromMenu = async () => { await b.evaluate(`document.querySelector('.topbar [data-action="board-menu"]').click()`); await sleep(250); await b.evaluate(`document.querySelector('.board-popover [data-action="board-about"]').click()`); await sleep(300); return about(); };
+  const shiftTab = async () => { for (const type of ["rawKeyDown", "keyUp"]) await b.send("Input.dispatchKeyEvent", { type, key: "Tab", code: "Tab", windowsVirtualKeyCode: 9, nativeVirtualKeyCode: 9, modifiers: 8 }); await sleep(120); };
+  // The accessibility tree's view of a node (Chrome's computed role and name).
+  const axOf = async (selector) => {
+    const doc = await b.send("DOM.getDocument", { depth: 0 }), found = await b.send("DOM.querySelector", { nodeId: doc.result.root.nodeId, selector });
+    if (!found.result?.nodeId) return null;
+    const ax = await b.send("Accessibility.getPartialAXTree", { nodeId: found.result.nodeId, fetchRelatives: false });
+    const node = (ax.result?.nodes || []).find((n) => !n.ignored) || ax.result?.nodes?.[0];
+    return node ? { role: node.role?.value, name: node.name?.value, ignored: !!node.ignored } : null;
+  };
+
+  test("the full long name: keyboard-reachable, named in the accessibility tree, cut short visibly, and shown whole in About", async () => {
+    const check = checker();
+    for (const [width, height] of [[1280, 720], [1025, 768]]) {
+      await openBoard(boards.long, width, height);
+      const m = await measure(), where = `${width}×${height}`;
+      check(m.strongCut === true, `${where}: prerequisite: the name is cut short on screen`);
+      const ax = await axOf(".topbar .top-board-name");
+      check(ax && !ax.ignored && ax.role === "button" && ax.name === LONG, `${where}: accessibility tree: a button named with the full name (${JSON.stringify(ax)})`);
+      const h1 = await axOf(".board-head h1");
+      check(h1 && h1.role === "heading" && h1.name === LONG, `${where}: accessibility tree: the h1 has the full name (${JSON.stringify(h1)})`);
+      // Keyboard: Shift+Tab from the search reaches the name, with a visible focus ring; Enter opens About with the full name.
+      await b.evaluate(`document.querySelector('.topbar .global-search-button').focus()`);
+      await shiftTab();
+      const f = await b.evaluate(`(() => { const el = document.activeElement, s = getComputedStyle(el), r = el.getBoundingClientRect(), bar = document.querySelector('.topbar').getBoundingClientRect(); return { cls: el.className, visible: el.matches(':focus-visible'), ring: s.outlineStyle !== 'none' && parseFloat(s.outlineWidth) > 0, inBar: r.top >= bar.top && r.bottom <= bar.bottom }; })()`);
+      check(f.cls === "top-board-name" && f.visible && f.ring && f.inBar, `${where}: Shift+Tab from the search focuses the name with a visible ring (${JSON.stringify(f)})`);
+      await b.key("Enter"); await sleep(300);
+      const a = await about();
+      check(a?.title === LONG && a.labelled && a.role === "dialog" && a.inside, `${where}: Enter opens About with the whole name (${JSON.stringify(a)})`);
+      await shot(`header-about-${width}`);
+      await b.key("Escape"); await sleep(250);
+      check(!(await about()), `${where}: Escape closes About`);
+    }
+    check.done();
+  });
+
+  test("About this board: readers read the description (also on a synced board) with no edit control; editing stays as before", async () => {
+    const check = checker();
+    // A synced (read-only) board: About shows the description; ⋯ → Edit description still refuses, as at 223e3b7.
+    await openBoard(boards.synced, 1440, 900);
+    let a = await openAboutFromMenu();
+    check(a?.title === "Hdr Synced" && a.description === boards.synced.description && a.editControls === 0, `synced: About shows the description, no edit control (${JSON.stringify(a)})`);
+    await closeMenus();
+    await b.evaluate(`document.querySelector('.topbar [data-action="board-menu"]').click()`); await sleep(250);
+    await b.evaluate(`document.querySelector('.board-popover [data-action="edit-description"]').click()`); await sleep(400);
+    check(await b.evaluate(`!document.querySelector('form[data-action="description-form"]') && (document.querySelector('#toast-region')?.textContent || '').includes('read-only')`), "synced: Edit description still answers read-only");
+    await closeMenus();
+    // No description: a neutral empty state.
+    await showBoard(boards.short);
+    a = await openAboutFromMenu();
+    check(a?.empty && a.description === "No description yet." && a.editControls === 0, `no description: neutral empty state (${JSON.stringify(a)})`);
+    await closeMenus();
+    // A workspace VIEWER reads it (top-bar name → About), without edit controls there.
+    assert.equal(await signIn("vic", "Vic Viewer"), 201);
+    await openBoard(boards.long, 1440, 900);
+    await b.evaluate(`document.querySelector('.topbar .top-board-name').click()`); await sleep(300);
+    a = await about();
+    check(a?.title === LONG && a.description === boards.long.description && a.editControls === 0, `viewer: About shows name and description, no edit control (${JSON.stringify(a)})`);
+    await closeMenus();
+    await openBoard(boards.synced, 1440, 900);
+    a = await openAboutFromMenu();
+    check(a?.description === boards.synced.description && a.editControls === 0, `viewer on the synced board: reads the description (${JSON.stringify(a)})`);
+    await closeMenus();
+    // An editor (workspace MEMBER) still edits it from ⋯ → Edit description; About shows the new text.
+    assert.equal(await signIn("eddie", "Eddie Editor"), 201);
+    await openBoard(boards.short, 1440, 900);
+    await b.evaluate(`document.querySelector('.topbar [data-action="board-menu"]').click()`); await sleep(250);
+    await b.evaluate(`document.querySelector('.board-popover [data-action="edit-description"]').click()`);
+    check(await b.waitFor(`!!document.querySelector('form[data-action="description-form"] textarea[name="description"]')`, 3000), "editor: Edit description opens its form");
+    await b.evaluate(`(() => { const t = document.querySelector('form[data-action="description-form"] textarea[name="description"]'); t.value = "Synthetic short board notes."; t.form.requestSubmit(); })()`);
+    check(await b.waitFor(`fetch("/api/v1/boards/${boards.short.id}").then((r) => r.json()).then((x) => x.board.description === "Synthetic short board notes.")`, 6000), "editor: the description is saved");
+    await closeMenus();
+    a = await openAboutFromMenu();
+    check(a?.description === "Synthetic short board notes." && !a.empty, `editor: About shows the edited description (${JSON.stringify(a)})`);
+    await closeMenus();
+    assert.equal(await signIn("admin", "Ada Admin", true), 201);
     check.done();
   });
 
