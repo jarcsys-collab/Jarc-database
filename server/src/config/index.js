@@ -82,6 +82,8 @@ function loadConfig(env = process.env) {
     recordSearchEngine: loadRecordSearchEngine(env),
     // Optional features, each with its own switch: { nativeForms, spreadsheetImports }. Off in production unless turned on.
     features: loadFeatureSwitches(env, nodeEnv),
+    // Mirror column scope (doc 35 §9.3, D-35-2): { mode: read | off | workspaces | on, workspaceIds }. Unset: read (today).
+    mirrorColumns: parseMirrorColumns(env.JARC_MIRROR_COLUMNS),
     // API tokens for other systems: { enabled, perMinute } and a key kept out of logs and inspection.
     apiTokens: loadApiTokenConfig(env, authMode),
     // Fabric Data (read-only sales data from a separate MongoDB, src/fabric/): off everywhere unless JARC_FEATURE_FABRIC_DATA=true.
@@ -130,6 +132,40 @@ function loadFeatureSwitches(env, nodeEnv) {
     out[feature] = value === undefined || value === "" ? nodeEnv !== "production" : value === "true";
   }
   return Object.freeze(out);
+}
+
+// JARC_MIRROR_COLUMNS (doc 35 §9.3, D-35-2): where Mirror columns work. It never enables Mirror CONFIGURATION on its own: the
+// effective permission is the code constant MIRROR_CONFIG_ENABLED (services/related-service.js, false until the reviewed Mirror v1
+// release) AND this value. Stored columns are never modified by any value.
+//   unset / empty / read     read: stored Mirrors read as today; new / changed Mirror columns refused (mirror-not-available)
+//   off                      emergency: no Mirror value is worked out (/related: unavailable mirror-off); changes refused
+//   workspaces:<id>[,<id>…]  only where the CURRENT host board AND the linked (source) board are both in these workspaces: up to 10
+//                            distinct lower-case 24-hex workspace IDs, comma-separated, no spaces. Elsewhere: unavailable
+//                            mirror-out-of-scope at read, refused (mirror-not-available) at configuration
+//   on                       everywhere (configuration still needs the code constant)
+// Anything else (upper case, spaces, an empty / malformed / duplicate / over-long list) stops startup. Logs name the mode only.
+const MIRROR_MODES = Object.freeze(["read", "off", "workspaces", "on"]);
+const MIRROR_WORKSPACES_MAX = 10;
+function parseMirrorColumns(value) {
+  if (value === undefined || value === "" || value === "read") return Object.freeze({ mode: "read", workspaceIds: Object.freeze([]) });
+  const bad = () => new ConfigError("JARC_MIRROR_COLUMNS must be unset, read, off, on, or workspaces:<id>[,<id>…] (up to 10 distinct lower-case 24-hex workspace IDs, no spaces).");
+  if (typeof value !== "string") throw bad();
+  if (value === "off" || value === "on") return Object.freeze({ mode: value, workspaceIds: Object.freeze([]) });
+  const m = /^workspaces:([0-9a-f]{24}(?:,[0-9a-f]{24})*)$/.exec(value);
+  if (!m) throw bad();
+  const ids = m[1].split(",");
+  if (ids.length > MIRROR_WORKSPACES_MAX || new Set(ids).size !== ids.length) throw bad();
+  return Object.freeze({ mode: "workspaces", workspaceIds: Object.freeze(ids) });
+}
+// The same rule for an already-parsed value handed to createApp (tests, server.js): → the frozen value, or throws.
+function normalizeMirrorColumns(option) {
+  if (option === undefined || option === null) return parseMirrorColumns(undefined);
+  const ok = typeof option === "object" && !Array.isArray(option) && Object.keys(option).every((k) => k === "mode" || k === "workspaceIds") && MIRROR_MODES.includes(option.mode);
+  if (!ok) throw new ConfigError("mirrorColumns must be { mode: read | off | workspaces | on, workspaceIds }.");
+  if (option.mode === "read") return parseMirrorColumns(undefined);
+  if (option.mode !== "workspaces") { if (option.workspaceIds !== undefined && !(Array.isArray(option.workspaceIds) && !option.workspaceIds.length)) throw new ConfigError("mirrorColumns: workspaceIds only with mode workspaces."); return parseMirrorColumns(option.mode); }
+  if (!Array.isArray(option.workspaceIds) || option.workspaceIds.some((id) => typeof id !== "string")) throw new ConfigError("mirrorColumns: workspaceIds must be a list of workspace IDs.");
+  return parseMirrorColumns(`workspaces:${option.workspaceIds.join(",")}`);
 }
 
 // API tokens (auth/api-token.js, routes/external-api.js). Off in every environment unless JARC_FEATURE_API_TOKENS=true, because they
@@ -691,4 +727,4 @@ function assertMongoUri(uri) {
   if (pathDb && pathDb !== JARC_DB_NAME) throw new ConfigError(`MONGODB_URI names a different database in its path. Remove it (or use "${JARC_DB_NAME}"); the database always comes from MONGODB_DB_NAME.`);
 }
 
-module.exports = { MAX_MEMBERS_ONLY, FEATURE_SWITCHES, loadConfig, loadAccountConfig, loadApiWriteConfig, describeApiWrite, MAX_API_WRITE_BOARDS, loadMondayConfig, loadGoogleDriveConfig, loadMidAttachmentsConfig, loadAttachmentConfig, loadApiAdminObjectIds, loadFabricDataConfig, loadEmployeeConfig, assertJarcDatabaseName, ConfigError, JARC_DB_NAME, ACCESS_POLICIES };
+module.exports = { MAX_MEMBERS_ONLY, FEATURE_SWITCHES, MIRROR_MODES, parseMirrorColumns, normalizeMirrorColumns, loadConfig, loadAccountConfig, loadApiWriteConfig, describeApiWrite, MAX_API_WRITE_BOARDS, loadMondayConfig, loadGoogleDriveConfig, loadMidAttachmentsConfig, loadAttachmentConfig, loadApiAdminObjectIds, loadFabricDataConfig, loadEmployeeConfig, assertJarcDatabaseName, ConfigError, JARC_DB_NAME, ACCESS_POLICIES };

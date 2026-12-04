@@ -1407,7 +1407,10 @@ class BoardModel {
   // unavailable (a mirror of a Connect/Mirror column, or of a column that no longer exists).
   // "broken": a Connect column whose linked board was deleted (from /related or the records page's brokenColumns); "connect-broken":
   // a Mirror that follows one. Both are shown empty with an explanation, never as a lock.
-  relatedAccess(key){const a=this.relatedState().access.get(String(this.board?.id));if(a?.restricted.has(key))return "restricted";if(a?.broken?.has(key)||this.storage?.brokenColumns?.(this.board?.id)?.has?.(key))return "broken";if(a?.reasons?.[key]==="connect-broken")return "connect-broken";return a?.unavailable.has(key)?"unavailable":null;}
+  // D-35-2 (JARC_MIRROR_COLUMNS): "mirror-off" / "mirror-out-of-scope" come only from the server's unavailableReasons, which it
+  // sends only to a reader who passed host AND linked-board access (restricted comes first there too). Never inferred here.
+  // Precedence: restricted → broken / connect-broken → the two Mirror states → generic unavailable.
+  relatedAccess(key){const a=this.relatedState().access.get(String(this.board?.id));if(a?.restricted.has(key))return "restricted";if(a?.broken?.has(key)||this.storage?.brokenColumns?.(this.board?.id)?.has?.(key))return "broken";const why=a?.reasons?.[key];if(why==="connect-broken")return "connect-broken";if(a?.unavailable.has(key)&&(why==="mirror-off"||why==="mirror-out-of-scope"))return why;return a?.unavailable.has(key)?"unavailable":null;}
   linkedBoardArchived(key){const t=String((this.board?.columns||[]).find((c)=>c.key===key)?.link?.boardId||"");if(this.relatedState().access.get(String(this.board?.id))?.archived?.has(key))return true;return this.workspaces.some((w)=>w.boards.some((b)=>String(this.serverId(b.id))===t&&(b.archived||w.archived)));}
   // Did /related answer completely for this row's column (no error, row not cut, no partial reason for the column)? Only then is a
   // linked ID without a name a record that no longer exists; otherwise its name may simply not have been included.
@@ -1455,6 +1458,8 @@ class BoardModel {
   }
   // After a change here or a live change elsewhere: those rows (or everything) are asked for again.
   invalidateRelated(rowId=null){const s=this.relatedState();if(rowId===null)s.values.clear();else s.values.delete(this.serverId(rowId));}
+  // Every answer counts as expired (asked for again on the next draw) but stays on screen until the fresh one arrives.
+  expireRelated(){for(const hit of this.relatedState().values.values())hit.at=0;}
   // Records of the linked board for the picker: by name (contains), 20 at a time, straight from the server (nothing cached,
   // nothing added to the board on screen).
   // → { items: [{ id, name }], next } (next: the cursor for "Load more", or null).

@@ -328,10 +328,20 @@ class AppController {
       onSessionEnded: () => { this.stopLive(); window.dispatchEvent(new CustomEvent("jarc-session-expired")); },
       // connectAt: when this connection attempt began. A refresh asked for because something failed while disconnected (needsResync)
       // needs data from no earlier than that moment, which the server's own resync fetch already provides (D5 coalescing).
-      onState: (state) => { if (state === "connecting" || state === "reconnecting") this.connectAt = performance.now(); this.liveState = state; this.saveFeedback(); if (state === "live" && this.needsResync) { this.needsResync = false; this.resync(this.connectAt); } }
+      onState: (state) => {
+        if (state === "connecting" || state === "reconnecting") this.connectAt = performance.now();
+        // c541026: back = live again after a lost connection (computed BEFORE liveState changes); the first connection is not a return.
+        const back = state === "live" && this.liveWasLost; this.liveWasLost = state !== "live" && (this.liveWasLost || this.liveState === "live");
+        this.liveState = state; this.saveFeedback(); if (state === "live" && this.needsResync) { this.needsResync = false; this.resync(this.connectAt); }
+        if (back) this.refreshRelatedAfterReconnect();
+      }
     }).start();
     window.addEventListener("pagehide", () => this.stopLive(), { once: true });
   }
+  // Live connection back after a gap (e.g. a server restart with another JARC_MIRROR_COLUMNS value, or access changed meanwhile):
+  // the open board's Connect / Mirror answers are re-asked at once for the rows on screen (one batched /related, ≤ 200 rows per
+  // request), so current authorization and Mirror scope apply. What is shown stays until the server's fresh answer replaces it.
+  refreshRelatedAfterReconnect() { const m = this.model; if (!m.board || !m.relationsReadable) return; m.expireRelated(); this.patchRelationCells(m.board.id); }
   stopLive() { this.live?.stop(); this.live = null; this.liveState = null; clearTimeout(this.remoteTimer); }
   // Reload everything this tab shows (after a gap the server couldn't replay). gapAt (performance.now() time): the data must be
   // fresh from that moment on; processRemote skips a board (or the workspace list) whose full fetch already STARTED at or after it,
@@ -1652,6 +1662,9 @@ class AppController {
       const access=m.relatedAccess?.(field.key);
       if(access==="restricted")return this.csvCell(m.connectOn?"[unavailable]":"[restricted]");
       if(access==="broken"||access==="connect-broken")return this.csvCell("[linked board deleted]");
+      // A Mirror that can't be shown (switched off, not available for this board, or unavailable for another reason): marked, never
+      // an empty cell that would look like "no value".
+      if(field.type==="mirror"&&(access==="unavailable"||access==="mirror-off"||access==="mirror-out-of-scope"))return this.csvCell("[unavailable]");
       let text=field.type==="connect"?m.valueText(field,row[field.key]):(()=>{const v=m.relatedCached?.(row)?.[field.key];return Array.isArray(v)?v.join(", "):v===null||v===undefined?"":String(v);})();
       // m-2 (review 32b): linked names shortened for display (Connect on, > 200 characters) are marked in the export too.
       if(field.type==="connect"&&m.connectOn&&(m.valueList?.(row[field.key])||[]).some((id)=>m.linkedName?.(id)?.truncated))text=`${text}${text?" ":""}[shortened]`;
@@ -2393,7 +2406,7 @@ class AppController {
     if(!row||!column)return;
     if(column.type==="checkbox"){this.model.updateCell(id,field,!row[field]);this.patchCell(id,field,true);return;}
     if(column.type==="files"){button.scrollIntoView({block:"nearest",inline:"nearest"});this.openFiles(id,field);return;}
-    if(column.type==="mirror"){const a=this.model.relatedAccess(field);this.view.toast(a==="restricted"?(this.model.connectOn?"Linked board unavailable":"You can't open the board this column mirrors"):a==="connect-broken"?"The board this column mirrors was deleted":"Mirrored from a linked board: edit it there");return;}
+    if(column.type==="mirror"){const a=this.model.relatedAccess(field);this.view.toast(a==="restricted"?(this.model.connectOn?"Linked board unavailable":"You can't open the board this column mirrors"):a==="connect-broken"?"The board this column mirrors was deleted":a==="mirror-off"||a==="mirror-out-of-scope"?AppView.MIRROR_STATE_TEXT[a]:"Mirrored from a linked board: edit it there");return;}
     if(column.type==="connect"){if(this.model.relatedAccess(field)==="restricted"){this.view.toast(this.model.connectOn?"Linked board unavailable: links can't be shown or changed":"You can't open the board these records are on");return;}if(this.model.relatedAccess(field)==="broken"){this.view.toast("The linked board was deleted: links can't be added");return;}if(!this.model.relationsAvailable){this.view.toast("Connect columns are switched off for now: links can't be changed");return;}this.openConnectPicker(row,column);return;}
     if(this.view.isChoiceColumn(column)){
       button.scrollIntoView({block:"nearest",inline:"nearest"});

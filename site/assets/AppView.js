@@ -717,6 +717,8 @@ class AppView {
   }
   // Why a Connect / Mirror value is incomplete (the server's partial reasons, services/related-service.js LIMITS).
   static PARTIAL_REASONS={"cell-limit":"Only the first 100 linked records are included","linked-limit":"Too many linked records on screen: some are not included","target-boards":"Links to more than 10 boards: some are not included","time-budget":"This took too long: some linked records are not included","mirror-limit":"Too many Mirror columns: this one isn't worked out","rows":"Too many rows at once: scroll to load the rest","payload-limit":"Too much linked data in this row to show here",other:"Some linked records are not included"};
+  // D-35-2 Mirror states (relatedAccess): the cell / drawer text.
+  static MIRROR_STATE_TEXT={"mirror-off":"Mirror columns are switched off","mirror-out-of-scope":"Mirror columns aren't available for this board yet"};
   // Connect cell: the linked records' names (asked for in the background); Mirror cell: the linked board's values.
   // drawer: the record drawer's copy — linked records are buttons that open the linked-record drawer, and states are spelled out.
   relationDisplay(row,column,model,{drawer=false}={}){
@@ -728,6 +730,9 @@ class AppView {
     // C3.0-a: the linked board was deleted — empty (the server leaves the cells out), no chips; the column's settings explain why.
     if(access==="broken")return `<span class="cell-empty relation-broken" title="Linked board was deleted" aria-label="Linked board was deleted">${icon("link")}${drawer?'<span class="relation-broken-text">Linked board was deleted</span>':""}</span>`;
     if(access==="connect-broken")return `<span class="cell-empty relation-broken" title="Its Connect column's linked board was deleted" aria-label="Its Connect column's linked board was deleted">—${drawer?'<span class="relation-broken-text">Linked board was deleted</span>':""}</span>`;
+    // D-35-2: Mirror columns switched off, or not available for this board (JARC_MIRROR_COLUMNS). Fixed texts: no board, column, scope
+    // or workspace is named (restricted readers never get here: they keep the lock above).
+    if(access==="mirror-off"||access==="mirror-out-of-scope"){const t=AppView.MIRROR_STATE_TEXT[access];return `<span class="cell-empty relation-mirror-state" title="${t}" aria-label="${t}">—${drawer?`<span class="relation-mirror-state-text">${t}</span>`:""}</span>`;}
     if(access==="unavailable")return `<span class="cell-empty" title="This mirror can't be shown (it points at a linked or mirrored column, or one that was removed)">—</span>`;
     // S0-B: the server stopped at one of its bounds for this cell: say so, never show a cut list / count / sum as complete.
     const partial=()=>{const why=model.relatedPartial?.(row,column.key);return why?`<span class="relation-partial" title="${this.attr(AppView.PARTIAL_REASONS[why]||AppView.PARTIAL_REASONS.other)}" aria-label="Partial: ${this.attr(AppView.PARTIAL_REASONS[why]||AppView.PARTIAL_REASONS.other)}">partial</span>`:"";};

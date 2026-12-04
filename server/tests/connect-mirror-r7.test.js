@@ -44,7 +44,12 @@ describe("R7: Mirror configuration refused while Connect is on (D-35-1)", () => 
 
   test("the code constant is false (no environment variable); createApp refuses test-only options in production", () => {
     assert.equal(MIRROR_CONFIG_ENABLED, false);
-    assert.doesNotMatch(read(SRC, "config", "index.js"), /[A-Z_]*MIRROR[A-Z_]*/, "no Mirror environment variable in the configuration");
+    // D-35-2 (doc 35 §9.3): exactly ONE Mirror environment variable, JARC_MIRROR_COLUMNS (scope only); the code gate is never read
+    // from the environment, and no value of the variable can enable configuration while the constant is false (mirror-v1-scope).
+    const config = read(SRC, "config", "index.js");
+    assert.deepEqual([...new Set([...config.matchAll(/env(?:\.|\[["'])([A-Z0-9_]*MIRROR[A-Z0-9_]*)/g)].map((m) => m[1]))], ["JARC_MIRROR_COLUMNS"], "the only Mirror environment variable");
+    assert.doesNotMatch(config, /MIRROR_CONFIG_ENABLED["'\]]*\s*[=:)]|env(?:\.|\[["'])MIRROR_CONFIG/, "the code gate is never an environment variable");
+    for (const f of [read(SRC, "app.js"), read(SRC, "server.js"), read(SRC, "routes", "resources.js"), read(SRC, "services", "related-service.js")]) assert.doesNotMatch(f, /process\.env\.[A-Z_]*MIRROR|env\.JARC_MIRROR/, "no other file reads a Mirror variable");
     assert.doesNotMatch(read(SRC, "server.js"), /testOnly/, "server.js never passes test-only options");
   });
 

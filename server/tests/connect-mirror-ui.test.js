@@ -8,6 +8,8 @@ const { spawn } = require("child_process");
 const { findBrowser, launch, sleep, freePort, waitForServer } = require("./support/headless-browser");
 
 const BROWSER = findBrowser();
+// RFC 4180 → rows of unquoted fields (quoted commas, doubled quotes, CRLF or LF line ends).
+const parseCsv = (text) => { const rows = []; let row = [], f = "", q = false; for (let i = 0; i < text.length; i += 1) { const ch = text[i]; if (q) { if (ch === '"' && text[i + 1] === '"') { f += '"'; i += 1; } else if (ch === '"') q = false; else f += ch; } else if (ch === '"') q = true; else if (ch === ",") { row.push(f); f = ""; } else if (ch === "\n" || ch === "\r") { if (ch === "\r" && text[i + 1] === "\n") i += 1; row.push(f); rows.push(row); row = []; f = ""; } else f += ch; } if (f || row.length) { row.push(f); rows.push(row); } return rows; };
 const OIDS = { admin: "0d0d0d0d-0000-4000-8000-000000000071", mia: "0d0d0d0d-0000-4000-8000-000000000072" };
 
 describe("Connect boards and Mirror columns (real app, headless browser)", { skip: BROWSER ? false : "no Chrome or Edge installed" }, () => {
@@ -117,4 +119,60 @@ describe("Connect boards and Mirror columns (real app, headless browser)", { ski
     // The view keeps its condition (nothing stripped by opening it).
     assert.deepEqual((await api(admin, "GET", `/boards/${projects.id}`)).body.board.savedViews.find((v) => v.id === viewId).state.filter, filter);
   });
+
+  // D-35-2 (JARC_MIRROR_COLUMNS off / workspaces:). support/entra-server.js has no scope option (it runs unset = read), so each
+  // page's /related answer is rewritten as the server sends it in those modes: the Mirror key in `unavailable` with the fixed
+  // reason and no value. The rewrite also marks it for the colleague whose answer has it restricted (the server never would), so the
+  // client's own restricted-first order is what keeps her lock.
+  const clickAction = (b, action, data = {}) => b.evaluate(`(() => { const btn = document.createElement('button'); btn.dataset.action = ${JSON.stringify(action)}; Object.assign(btn.dataset, ${JSON.stringify(data)}); btn.hidden = true; document.querySelector('.board-view-region').append(btn); btn.click(); btn.remove(); })()`);
+  const rewriteRelated = (reason) => `(() => { const real = window.fetch.bind(window); window.fetch = async (input, init) => {
+    const res = await real(input, init); const url = String(input?.url || input);
+    if (!/\\/related\\?/.test(url) || !res.ok) return res;
+    const body = await res.clone().json();
+    body.unavailable = [...new Set([...(body.unavailable || []), "total"])];
+    body.unavailableReasons = { ...(body.unavailableReasons || {}), total: ${JSON.stringify(reason)} };
+    for (const id of Object.keys(body.values || {})) delete body.values[id].total;
+    return new Response(JSON.stringify(body), { status: res.status, headers: { "Content-Type": "application/json" } });
+  }; })();`;
+  for (const [reason, text] of [["mirror-off", "Mirror columns are switched off"], ["mirror-out-of-scope", "Mirror columns aren't available for this board yet"]]) {
+    test(`${reason}: fixed text in the cell, drawer, column settings and CSV; a reader without the linked board keeps the lock`, async () => {
+      const scripts = [];
+      for (const b of [admin, mia]) scripts.push([b, (await b.send("Page.addScriptToEvaluateOnNewDocument", { source: rewriteRelated(reason) }))?.result?.identifier]);
+      try {
+        await openBoard(admin, "Projects");
+        const cell = `[...document.querySelectorAll('tr[data-record-context]')].find((t) => t.textContent.includes('Alpha'))?.querySelector('td[data-column-key=total] .relation-mirror-state')`;
+        assert.ok(await admin.waitFor(`${cell}?.getAttribute('title') === ${JSON.stringify(text)}`, 8000), `cell: ${await cellText(admin, "total")}`);
+        assert.ok(!/107|150/.test(await cellText(admin, "total")), "no value");
+        assert.ok(/Acme/.test(await cellText(admin, "client")), "Connect unaffected");
+        // Record drawer: the same fixed text.
+        await admin.evaluate(`[...document.querySelectorAll('tr[data-record-context]')].find((t) => t.textContent.includes('Alpha'))?.querySelector('[data-action=edit]')?.click()`);
+        assert.ok(await admin.waitFor(`(document.querySelector('.record-drawer .drawer-relation[data-column-key=total] .relation-mirror-state-text')?.textContent || '') === ${JSON.stringify(text)}`, 5000), "drawer text");
+        await admin.evaluate("document.querySelector('.record-drawer [data-action=close-overlay]')?.click()");
+        // Column settings: the explanation (names no board, scope or workspace).
+        await clickAction(admin, "column-settings", { key: "total" });
+        assert.ok(await admin.waitFor("!!document.querySelector('.column-settings-panel .column-link-info')", 5000), "settings: explanation shown");
+        const info = await admin.evaluate("document.querySelector('.column-settings-panel .column-link-info').textContent");
+        assert.ok(info.includes(text), info);
+        assert.ok(!/Clients space|Projects space|Clients/.test(info), "no board or workspace named");
+        await admin.evaluate("document.querySelector('#overlay-root').innerHTML = ''");
+        // CSV: [unavailable] in the Mirror column, never an empty cell.
+        await admin.evaluate("(() => { window.__csv = null; URL.createObjectURL = (blob) => { blob.text().then((t) => { window.__csv = t; }); return 'blob:test'; }; HTMLAnchorElement.prototype.click = function () {}; })()");
+        await clickAction(admin, "export");
+        assert.ok(await admin.waitFor("typeof window.__csv === 'string'", 5000), "exported");
+        // RFC 4180: a quoted field may hold commas (the Clients cell is "Acme, Initech"), so the file is parsed, not split on ",".
+        const csv = await admin.evaluate("window.__csv"), rows = parseCsv(csv.replace(/^﻿/, "")), header = rows[0], alpha = rows.find((r) => r.includes("Alpha"));
+        assert.equal(alpha[header.indexOf("Total value")], "[unavailable]", csv);
+        // The colleague who can't open Clients: the lock and "Linked board unavailable", never the mode.
+        await openBoard(mia, "Projects");
+        assert.ok(await mia.waitFor("!!document.querySelector('td[data-column-key=total] .relation-locked')", 8000), "locked");
+        assert.equal(await mia.evaluate("document.querySelectorAll('.relation-mirror-state').length"), 0);
+        await mia.evaluate(`[...document.querySelectorAll('tr[data-record-context]')].find((t) => t.textContent.includes('Alpha'))?.querySelector('[data-action=edit]')?.click()`);
+        assert.ok(await mia.waitFor("/Linked board unavailable/.test(document.querySelector('.record-drawer .drawer-relation[data-column-key=total]')?.textContent || '')", 5000), "drawer: Linked board unavailable");
+        assert.ok(!/Mirror columns/.test(await mia.evaluate("document.body.textContent")), "the mode is never shown to her");
+        await mia.evaluate("document.querySelector('.record-drawer [data-action=close-overlay]')?.click()");
+      } finally {
+        for (const [b, identifier] of scripts) if (identifier) await b.send("Page.removeScriptToEvaluateOnNewDocument", { identifier });
+      }
+    });
+  }
 });
