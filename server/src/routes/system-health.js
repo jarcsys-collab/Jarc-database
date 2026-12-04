@@ -135,6 +135,13 @@ function writesView(w) {
 const countBy = (items, key) => { const out = {}; for (const i of items || []) { const k = key(i); if (k !== null) out[k] = (out[k] || 0) + 1; } return out; };
 const partView = (p, fn) => (p === null || p === undefined ? null : p.unavailable ? { unavailable: true } : fn(p));
 const activityView = (a) => (a ? { ok: num(a.ok), failed: num(a.failed), retries: num(a.retries), timeouts: num(a.timeouts), rateLimited: num(a.rateLimited), lastSuccessAt: isoText(a.lastSuccessAt), lastFailureAt: isoText(a.lastFailureAt), lastErrorCode: a.lastError && CODE.test(a.lastError.code || "") ? a.lastError.code : null, lastErrorStatus: num(a.lastError?.status) } : null);
+const CLEANUP_STATES = ["healthy", "degraded", "unavailable"], INTEGRITY_RESULTS = ["clean", "drift", "pending", "unknown"];
+const relationCleanupView = (p) => ({
+  enabled: bool(p.enabled), ready: bool(p.ready), status: oneOf(p.status, CLEANUP_STATES),
+  pending: num(p.jobs?.pending), running: num(p.jobs?.running), held: num(p.jobs?.held), completed24h: num(p.jobs?.completed24h),
+  oldestPendingAgeSec: num(p.oldestPendingAgeSec), lastSuccessAt: isoText(p.lastSuccessAt),
+  integrity: { result: oneOf(p.integrity?.result, INTEGRITY_RESULTS), at: isoText(p.integrity?.at) }
+});
 function viewerView(full) {
   const { server: s, database: d, api: a } = full;
   const monday = full.integrations.monday, drive = full.integrations.googleDrive;
@@ -156,7 +163,10 @@ function viewerView(full) {
       integration: partView(full.jobs.integration, (j) => ({ monday: { queued: num(j.monday?.queued), running: num(j.monday?.running), retry: num(j.monday?.retry), failed: num(j.monday?.failed) } })),
       imports: partView(full.jobs.imports, (j) => ({ active: num(j.active), failed: num(j.failed) })),
       searchIndex: full.jobs.searchIndex ? { mode: oneOf(full.jobs.searchIndex.mode, SEARCH_MODES), ready: Boolean(full.jobs.searchIndex.ready) } : null,
-      recentFailures: { count: (full.jobs.recentFailures || []).length, byKind: countBy(full.jobs.recentFailures, (f) => (/^[a-z0-9._-]{1,60}$/i.test(f.kind || "") ? f.kind : null)) }
+      recentFailures: { count: (full.jobs.recentFailures || []).length, byKind: countBy(full.jobs.recentFailures, (f) => (/^[a-z0-9._-]{1,60}$/i.test(f.kind || "") ? f.kind : null)) },
+      // Connect relationship cleanup (doc 25 §21.3, only while Connect is on): numbers and fixed words only — never job IDs, error
+      // codes per job, per-invariant counts, the load details or anything else of the administrator's part.
+      ...(full.jobs.relationCleanup !== undefined ? { relationCleanup: partView(full.jobs.relationCleanup, relationCleanupView) } : {})
     },
     // Write-path metrics (counts and timings only): the same allow-list for viewers.
     writes: writesView(full.writes),
@@ -171,7 +181,10 @@ function viewerView(full) {
 // canSeeFabricDetail(actor): a Fabric reader (detailedView); anyone else gets generalView (healthy | degraded | unavailable).
 // adminPolicy / adminObserver / superAdmin: JARC_ADMIN_POLICY (auth/admin-policy.js); counts only, administrators only.
 // Members-only workspaces: counts only (listed, not found), administrators only. Never an ID.
-function systemHealthRoutes({ dataLayer, access, environment, version, monitor = defaultMonitor, writeMetrics = defaultWriteMetrics, canManageDrive = () => false, enabled = {}, viewerObjectIds = [], tenantId = null, fabricHealth = null, canSeeFabricDetail = () => false, adminPolicy = null, adminObserver = null, superAdmin = null, membersOnlyCheck = null }) {
+// recordLinks: the RecordLinkService while JARC_FEATURE_CONNECT_BOARDS is on, else null (no relationCleanup part at all, for anyone).
+// Its full summary (doc 25 §21.2: counts, words, ages, cleanup job IDs, error classes, load) is for JARC administrators; a listed viewer
+// gets the §21.3 subset (relationCleanupView: counts and fixed words only).
+function systemHealthRoutes({ dataLayer, access, environment, version, monitor = defaultMonitor, writeMetrics = defaultWriteMetrics, canManageDrive = () => false, enabled = {}, viewerObjectIds = [], tenantId = null, fabricHealth = null, canSeeFabricDetail = () => false, adminPolicy = null, adminObserver = null, superAdmin = null, membersOnlyCheck = null, recordLinks = null }) {
   const router = express.Router();
   const send = (res, body) => res.status(200).set("Cache-Control", "no-store").json(body);
   const admin = (req) => access.requireSystemAdmin(req.actor);
@@ -183,7 +196,7 @@ function systemHealthRoutes({ dataLayer, access, environment, version, monitor =
     allowOnly(req.query, [], "the query");
     const db = connection.db;
     const memory = process.memoryUsage();
-    const [pingMs, monday, drive, mid, imports, integrationJobs, fabricRaw, membersOnly, adminReadiness] = await Promise.all([
+    const [pingMs, monday, drive, mid, imports, integrationJobs, fabricRaw, membersOnly, adminReadiness, relationCleanup] = await Promise.all([
       connection.pingMs(),
       part(async () => (services.integration ? summariseMonday(await services.integration.status(req.actor)) : null)),
       part(async () => (services.googleDrive ? summariseDrive(await services.googleDrive.status({ canManage: viewer ? false : canManageDrive(req.actor) })) : null)),
@@ -209,7 +222,8 @@ function systemHealthRoutes({ dataLayer, access, environment, version, monitor =
         const verifications = repos.accountAudit?.listRecent ? await repos.accountAudit.listRecent(READINESS_ACTION, new Date(now - READINESS_WINDOW_MS)) : [];
         const named = verifications.length ? await repos.users.findByIds([...new Map(verifications.map((v) => [String(v.targetUserId), v.targetUserId])).values()]) : [];
         return { ...evidence, fresh: freshAdminReadiness(adminPolicy, { verifications, users: named, superAdmin, now, accountMode: access.accountMode }) };
-      })
+      }),
+      part(async () => (recordLinks ? recordLinks.healthSummary() : null))
     ]);
     let fabric = null;
     if (fabricHealth) { let detail = false; try { detail = canSeeFabricDetail(req.actor) === true; } catch { detail = false; } fabric = detail ? detailedView(fabricRaw, { admin: !viewer }) : generalView(fabricRaw); }
@@ -231,7 +245,7 @@ function systemHealthRoutes({ dataLayer, access, environment, version, monitor =
         monday: { ...(monday || { enabled: false }), activity: snap.integrations.monday || null },
         googleDrive: { ...(drive || { enabled: false }), activity: snap.integrations["google-drive"] || null }
       },
-      jobs: { integration: integrationJobs, imports, midAttachments: mid, searchIndex: search ? { mode: search.mode, ready: Boolean(search.ready) } : null, recentFailures: snap.jobFailures },
+      jobs: { integration: integrationJobs, imports, midAttachments: mid, searchIndex: search ? { mode: search.mode, ready: Boolean(search.ready) } : null, recentFailures: snap.jobFailures, ...(recordLinks ? { relationCleanup } : {}) },
       fabric,
       // Write-path metrics (G4 D7): transaction calls / retries / failures by route class, board-queue waits, record and batch
       // write latency, guard refusals (and, with the conversion engine, its failures by reason and recovery problems).

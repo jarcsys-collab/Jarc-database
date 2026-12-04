@@ -16,13 +16,15 @@ const { Access, forbidden, hasValidationMarker, VALIDATION_PREFIX } = require(".
 const { workspaceToApi, boardToApi } = require("../api/serialize");
 const { ApiError } = require("../middleware/errors");
 const { RelatedService } = require("../services/related-service");
-const { authzFor, recordsOut, activityOut, connectsOf, restrictedFor } = require("../services/relation-guard");
+const { authzFor, recordsOut, activityOut, connectsOf, restrictedFor, brokenFor, linksRemovedFor } = require("../services/relation-guard");
+const { moveRecords } = require("../services/record-move");
 const { searchLimiter } = require("./search");
 const { inFlightLimiter } = require("./in-flight");
 const { sendError } = require("../middleware/errors");
 // One record's create and update: the same path as the external API's write routes (services/record-writes.js).
 // readOnly / writable: boards synchronized from monday.com are read-only here (their records and schema change only through the sync).
-const { recordWrites, readOnly, writable, createWrites } = require("../services/record-writes");
+// connectLinkWriter / linking / droppedOf: the C3.1-1 single relationship writer, shared with the external API's writes.
+const { recordWrites, readOnly, writable, createWrites, connectLinkWriter, linking, droppedOf } = require("../services/record-writes");
 
 // features: { personalViews, connectBoards } (config JARC_FEATURE_PERSONAL_VIEWS / JARC_FEATURE_CONNECT_BOARDS). While a switch is off,
 // nothing new of that kind can be made; what already exists keeps working and stays private (see the deployment notes).
@@ -31,7 +33,9 @@ const { recordWrites, readOnly, writable, createWrites } = require("../services/
 // countLimiter / facetLimiter: per person (like search), for filtered counts and Quick filter counts, which read a whole board.
 // countRunning / facetRunning (review 12 I3): how many of those may run AT ONCE, per person and in this process; a request past
 // that waits up to 2 s in line for a slot, then gets 429 + Retry-After (routes/in-flight.js).
-function resourceRoutes({ services, access, features = { personalViews: true, connectBoards: true }, relations = null, countLimiter = searchLimiter({ perWindow: 120, windowMs: 10000 }), facetLimiter = searchLimiter({ perWindow: 40, windowMs: 10000 }), countRunning = inFlightLimiter({ perKey: 4, global: 20 }), facetRunning = inFlightLimiter({ perKey: 2, global: 10 }) }) {
+// testOnly.mirrorConfig: test fixtures only (createApp refuses it in production): lets a test create Mirror columns through the API
+// while R7 refuses them (D-35-1, RelatedService MIRROR_CONFIG_ENABLED).
+function resourceRoutes({ services, access, features = { personalViews: true, connectBoards: true }, relations = null, testOnly = null, countLimiter = searchLimiter({ perWindow: 120, windowMs: 10000 }), facetLimiter = searchLimiter({ perWindow: 40, windowMs: 10000 }), countRunning = inFlightLimiter({ perKey: 4, global: 20 }), facetRunning = inFlightLimiter({ perKey: 2, global: 10 }) }) {
   const router = express.Router();
   const send = (res, status, body) => res.status(status).set("Cache-Control", "no-store").json(body);
   const deleteQuery = (req) => { allowOnly(req.query, ["expectedVersion"], "the query"); return versionParam(req.query.expectedVersion); };
@@ -54,13 +58,17 @@ function resourceRoutes({ services, access, features = { personalViews: true, co
   const personalRepo = services?.records?.repos?.personalViews;
   const boardOut = async (req, doc) => boardToApi(doc, { personal: personalRepo && req.actor?.userId ? await personalRepo.get(doc._id, req.actor.userId) : null });
   // Connect / Mirror columns: cross-board checks and lookups, always for the person asking (services/related-service.js).
-  const related = new RelatedService({ repos: services?.records?.repos, access, relations }); // services is absent only in start-up checks that fail later
-  const writes = recordWrites({ services, access, related, features });
+  const related = new RelatedService({ repos: services?.records?.repos, access, relations, broken: Boolean(features.connectBoards), archived: Boolean(features.connectBoards), ...(testOnly?.mirrorConfig === true ? { mirrorConfig: true } : {}) }); // services is absent only in start-up checks that fail later
+  // C3.1-1 the single relationship writer (services/record-writes.js connectLinkWriter): ONLY while Connect is on AND the record
+  // link index check exists and passed AND the records service has a database connection; otherwise null (R6 behaviour).
+  const linkWriter = connectLinkWriter({ services, features, relations });
+  const writes = recordWrites({ services, access, related, features, linkWriter });
   // S0-B: one authorization context per request (auth/authz-context.js); records leave through recordsOut (restricted Connect
   // cells left out), activity through activityOut (restricted Connect changes redacted).
   const ctxOf = (req) => authzFor(req, access);
   const out = (req, board, docs) => recordsOut(ctxOf(req), board, docs);
   const withDropped = (body, dropped) => (Object.keys(dropped).length ? { ...body, droppedLinks: dropped } : body);
+  const itemWrites = (body) => (isObject(body) && Array.isArray(body.items) ? body.items.filter((i) => isObject(i) && isObject(i.values)).map((i) => ({ values: i.values, current: null })) : []);
   // The writes of a body for checkLinks: create paths carry no stored values (createWrites); update paths the stored values of each record.
   const bulkWrites = async (board, body) => {
     const items = isObject(body) && Array.isArray(body.items) ? body.items.filter((i) => isObject(i) && isObject(i.values)) : [];
@@ -149,7 +157,8 @@ function resourceRoutes({ services, access, features = { personalViews: true, co
     const { board, role } = await access.board(req.actor, boardId(req), viewsOnly ? "VIEWER" : "MEMBER");
     if (board.source?.readOnly && isObject(req.body) && Object.keys(req.body).some((k) => !["expectedVersion", "archived", "savedViews", "position"].includes(k))) throw readOnly(); // only archiving, views and order
     noQuery(req);
-    await related.checkColumns(ctxOf(req), columnsIn(req.body), board.columns, { allowNew: features.connectBoards });
+    // final: columns is a full replacement (the stored list when it is absent or not a list, which validation then refuses).
+    await related.checkColumns(ctxOf(req), columnsIn(req.body), board.columns, { allowNew: features.connectBoards, final: isObject(req.body) && Array.isArray(req.body.columns) ? req.body.columns : board.columns });
     if (isObject(req.body) && req.body.archived !== undefined && !Access.atLeast(role, "WORKSPACE_ADMIN")) throw forbidden("Only workspace admins can archive or restore boards.");
     // canRemoveOptions: removing options through the full column list is for workspace admins, as on PUT …/options. Checked by
     // board-service after its version check, against the exact stored board the write replaces (no race with a concurrent change).
@@ -172,8 +181,10 @@ function resourceRoutes({ services, access, features = { personalViews: true, co
     const page = await services.records.list(board._id, req.query, { ...reading(req), restricted });
     // S0-B: the board's Connect / Mirror columns this reader can't open (only when there are any), so the browser applies the same
     // refusal to saved-view conditions on boards it filters itself. Column keys only: the board already lists those columns.
+    // C3.0-a (Connect on only): the Connect columns whose linked board was deleted (keys only; still left out of the cells as above).
+    const broken = features.connectBoards && restricted.size ? await brokenFor(ctxOf(req), board) : new Set();
     // restarted (review 34 P5): page 1 of the order in use now, because a conversion paused / restored a sort since the cursor.
-    send(res, 200, { items: await out(req, board, page.items), nextCursor: page.nextCursor, limit: page.limit, ...(page.restarted ? { restarted: true } : {}), ...(restricted.size ? { restrictedColumns: [...restricted] } : {}) });
+    send(res, 200, { items: await out(req, board, page.items), nextCursor: page.nextCursor, limit: page.limit, ...(page.restarted ? { restarted: true } : {}), ...(restricted.size ? { restrictedColumns: [...restricted] } : {}), ...(broken.size ? { brokenColumns: [...broken] } : {}) });
   });
   const readerKey = (req) => { const id = req.actor?.userId; return typeof id?.toHexString === "function" ? id.toHexString() : String(id || req.actor?.kind || "anonymous"); };
   // T3: Retry-After (seconds) tells API clients when to ask again; the browser keeps to half of each limit per tab and asks once more
@@ -204,6 +215,7 @@ function resourceRoutes({ services, access, features = { personalViews: true, co
     return oneAtATime(facetRunning, req, res, async () => send(res, 200, await services.records.facets(board._id, req.query, { ...reading(req), restricted, scope })));
   });
   router.post("/boards/:boardId/records", async (req, res) => {
+    // With Connect on, the single writer (record-writes.js linkWriter) stages the links inside the create's transaction.
     const { board, doc, dropped } = await writes.create({ actor: req.actor, ctx: () => ctxOf(req), boardId: boardId(req), body: req.body, afterWritable: () => noQuery(req) });
     const [record] = await out(req, board, [doc]);
     send(res, 201, withDropped({ record }, dropped));
@@ -212,15 +224,20 @@ function resourceRoutes({ services, access, features = { personalViews: true, co
     const { board } = await access.board(req.actor, boardId(req), "MEMBER");
     writable(board);
     noQuery(req);
-    const { dropped } = await related.checkLinks(ctxOf(req), board, createWrites(req.body), { allowWrite: features.connectBoards, mode: "create" });
-    send(res, 201, withDropped({ items: await out(req, board, await services.records.createMany(board._id, req.body, req.actor, peopleRule(req, board.workspaceId))) }, dropped));
+    const linkOpts = linking(linkWriter());
+    const checked = await related.checkLinks(ctxOf(req), board, createWrites(req.body), { allowWrite: features.connectBoards, mode: "create", authorizeOnly: Boolean(linkOpts.links) });
+    const items = await out(req, board, await services.records.createMany(board._id, req.body, req.actor, peopleRule(req, board.workspaceId), linkOpts));
+    send(res, 201, withDropped({ items }, droppedOf(checked, linkOpts)));
   });
   router.patch("/boards/:boardId/records", async (req, res) => {
     const { board } = await access.board(req.actor, boardId(req), "MEMBER");
     writable(board);
     noQuery(req);
-    const { dropped } = await related.checkLinks(ctxOf(req), board, await bulkWrites(board, req.body), { allowWrite: features.connectBoards, mode: "update" });
-    send(res, 200, withDropped({ items: await out(req, board, await services.records.updateMany(board._id, req.body, req.actor, peopleRule(req, board.workspaceId))) }, dropped));
+    const linkOpts = linking(linkWriter());
+    // With the writer, the stored values come from the write transaction itself (no read of them here).
+    const checked = await related.checkLinks(ctxOf(req), board, linkOpts.links ? itemWrites(req.body) : await bulkWrites(board, req.body), { allowWrite: features.connectBoards, mode: "update", authorizeOnly: Boolean(linkOpts.links) });
+    const items = await out(req, board, await services.records.updateMany(board._id, req.body, req.actor, peopleRule(req, board.workspaceId), linkOpts));
+    send(res, 200, withDropped({ items }, droppedOf(checked, linkOpts)));
   });
   router.post("/boards/:boardId/records/delete", async (req, res) => {
     const { board } = await access.board(req.actor, boardId(req), "MEMBER");
@@ -230,7 +247,26 @@ function resourceRoutes({ services, access, features = { personalViews: true, co
     const ids = validate.recordBatchDelete(req.body).map((i) => i.id);
     const gone = (await Promise.all(ids.map(async (id) => (await services.records.exists(id)) ? null : id))).filter(Boolean);
     if (gone.length) { await purgeFiles({ boardId: board._id, recordId: { $in: gone } }); await purgeComments({ boardId: board._id, recordId: { $in: gone } }); }
-    send(res, 200, result);
+    // Connect on: links removed from other records, counted only on boards this person can view (doc 25 §19.4 rows 2 / 8).
+    const linksRemoved = result.pulledByBoard ? await linksRemovedFor(ctxOf(req), result.pulledByBoard) : 0;
+    send(res, 200, linksRemoved ? { ...result, linksRemoved } : result);
+  });
+
+  // C3.1-4 server-side record move with relationship integrity (services/record-move.js). Registered ONLY while Connect is on: with
+  // the switch off this route doesn't exist (404, as in production) and the browser's move (create there + delete here) is unchanged.
+  // MEMBER on both boards; one transaction through the single relationship writer; new IDs on the destination.
+  if (features.connectBoards) router.post("/boards/:boardId/records/move", async (req, res) => {
+    const { board: source } = await access.board(req.actor, boardId(req), "MEMBER");
+    writable(source);
+    noQuery(req);
+    const body = requireBody(req.body);
+    allowOnly(body, ["targetBoardId", "records", "groupId"], "the move");
+    const { board: target } = await access.board(req.actor, parseId(body.targetBoardId, "targetBoardId"), "MEMBER");
+    writable(target);
+    const items = validate.recordBatchDelete({ records: body.records });
+    const moved = await moveRecords({ records: services.records, links: linkWriter(), related, ctx: ctxOf(req), source, target, items, groupId: body.groupId, actor: req.actor, people: peopleRule(req, target.workspaceId) });
+    const linksRemoved = await linksRemovedFor(ctxOf(req), moved.pulledByBoard);
+    send(res, 200, { items: await out(req, target, moved.docs), moved: moved.moved, ...(Object.keys(moved.dropped).length ? { droppedLinks: moved.dropped } : {}), ...(Object.keys(moved.movedTogether || {}).length ? { movedTogetherLinks: moved.movedTogether } : {}), ...(linksRemoved ? { linksRemoved } : {}) });
   });
 
   // ---- Board schema changes (each one transaction; ?dryRun=true → { affected })
@@ -240,7 +276,8 @@ function resourceRoutes({ services, access, features = { personalViews: true, co
     const { board } = await access.board(req.actor, boardId(req), "MEMBER");
     writable(board);
     noQuery(req);
-    await related.checkColumns(ctxOf(req), columnsIn(req.body), board.columns, { allowNew: features.connectBoards });
+    // final: stored + the new column (a duplicate and an Undo re-add send the full column in body.column).
+    await related.checkColumns(ctxOf(req), columnsIn(req.body), board.columns, { allowNew: features.connectBoards, final: [...(board.columns || []), ...(isObject(req.body) && isObject(req.body.column) ? [req.body.column] : [])] });
     const result = await services.schema.addColumn(board._id, req.body, req.actor);
     send(res, 201, { board: await boardOut(req, result.board), recordsChanged: result.recordsChanged });
   });
@@ -293,7 +330,7 @@ function resourceRoutes({ services, access, features = { personalViews: true, co
   });
   router.get("/boards/:boardId/activity", async (req, res) => {
     const { board } = await access.board(req.actor, boardId(req), "VIEWER");
-    const items = await activityOut(ctxOf(req), await services.boards.activity(board._id, req.query));
+    const items = await activityOut(ctxOf(req), await services.boards.activity(board._id, req.query), { connect: Boolean(features.connectBoards) });
     // Members-only (owner MO1 fix 4): a board moved out of a listed workspace keeps its history; entries recorded while it was in a
     // workspace this viewer can't see are left out (restricted history), and board moves are redacted as in GET /activity.
     if (!(access.membersOnlyIds?.size > 0)) return send(res, 200, { items });
@@ -309,6 +346,7 @@ function resourceRoutes({ services, access, features = { personalViews: true, co
     send(res, 200, { record: (await out(req, recordBoard, [record]))[0] });
   });
   router.patch("/records/:recordId", async (req, res) => {
+    // With Connect on, the single writer (record-writes.js linkWriter) stages the links inside the update's transaction.
     const { board: recordBoard, doc, dropped } = await writes.update({ actor: req.actor, ctx: () => ctxOf(req), recordId: recordId(req), body: req.body, afterLinks: () => noQuery(req) });
     const [updated] = await out(req, recordBoard, [doc]);
     send(res, 200, withDropped({ record: updated }, dropped));
@@ -322,13 +360,22 @@ function resourceRoutes({ services, access, features = { personalViews: true, co
     if (ids.length > 200 || ids.some((id) => !/^[0-9a-f]{24}$/.test(id))) fail("ids must be up to 200 record IDs, separated by commas.");
     send(res, 200, await related.resolve(ctxOf(req), board, ids));
   });
+  // C3.1-5 backlinks: the records that link TO this record, from boards this person can open (others are left out, with no count).
+  // Registered only while Connect is on (off: 404, as before). Link index not ready: { items: [], status: "unavailable" }.
+  // Session API only: tokens get no backlinks (D-C-5).
+  if (features.connectBoards) router.get("/records/:recordId/backlinks", async (req, res) => {
+    const { record } = await access.record(req.actor, recordId(req), "VIEWER");
+    noQuery(req);
+    send(res, 200, await related.backlinks(ctxOf(req), record, linkWriter()));
+  });
   router.delete("/records/:recordId", async (req, res) => {
     const { record } = await access.record(req.actor, recordId(req), "MEMBER");
     writable(await services.records.board(record.boardId));
-    await services.records.delete(record._id, deleteQuery(req), req.actor);
+    const done = await services.records.delete(record._id, deleteQuery(req), req.actor);
     await purgeFiles({ recordId: record._id });
     await purgeComments({ recordId: record._id });
-    send(res, 200, { deleted: true });
+    const linksRemoved = done?.pulledByBoard ? await linksRemovedFor(ctxOf(req), done.pulledByBoard) : 0;
+    send(res, 200, linksRemoved ? { deleted: true, linksRemoved } : { deleted: true });
   });
 
   // ---- Migration of a legacy state document or browser backup (creates workspaces): JARC administrators only.
@@ -353,7 +400,7 @@ function resourceRoutes({ services, access, features = { personalViews: true, co
     const workspaceIds = roles ? [...roles.keys()].map((id) => new ObjectId(id)) : null;
     const items = workspaceIds && !workspaceIds.length ? [] : await services.activity.recent({ workspaceIds, limit: limitText === undefined ? 50 : Number(limitText), before });
     // R6 (S0-B) first: activityOut redacts restricted Connect changes; then the members-only redaction (movedRedaction).
-    send(res, 200, { items: (await activityOut(ctxOf(req), items)).map(movedRedaction(roles)) });
+    send(res, 200, { items: (await activityOut(ctxOf(req), items, { connect: Boolean(features.connectBoards) })).map(movedRedaction(roles)) });
   });
 
   // ---- People who can be assigned in a workspace (People columns). development_shared, and the local developer:

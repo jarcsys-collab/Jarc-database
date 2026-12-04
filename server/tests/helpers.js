@@ -12,7 +12,10 @@ const { FakeMongoClient } = require("./support/fake-mongo");
 async function startApp(options = {}) {
   const logger = { errors: [], error(...args) { this.errors.push(args); } };
   const repository = options.repository || new MemoryStateRepository();
-  const app = createApp({ repository, environment: "test", logger, ...options });
+  // D-35-1: R7 refuses Mirror configuration (RelatedService MIRROR_CONFIG_ENABLED). Suites written before it create Mirror columns as
+  // FIXTURES through the API, so test apps allow it unless a test passes testOnly: null (the real R7 behaviour; connect-mirror-r7).
+  const testOnly = options.testOnly !== undefined ? options.testOnly : ((options.environment ?? "test") === "test" ? { mirrorConfig: true } : null);
+  const app = createApp({ repository, environment: "test", logger, ...options, testOnly });
   const server = await new Promise((resolve) => { const s = app.listen(0, "127.0.0.1", () => resolve(s)); });
   // Idle connections outlive the test client's keep-alive (about 4 s): otherwise, under load, a request can be sent on a
   // socket the server is closing at that moment (ECONNRESET; fetch does not retry POSTs).
@@ -79,7 +82,7 @@ const entraEnv = (overrides = {}) => ({ ...TEST_ENTRA, ...overrides });
 // server sessions in the fake MongoDB. No development user exists in this mode.
 // accounts: Account Management settings ({ mode, superAdmin }; off by default). environment: e.g. "production" (no
 // development APIs) to test production behaviour on the fake database.
-async function startEntraApp({ issuer, entra = {}, fake = new FakeMongoClient(), accessPolicy, live, fileStore = new MemoryFileStore(), monday = null, fetch = undefined, betaOpenEditing = false, searchLimiter = null, accounts = null, environment = null, apiTokens = null, googleDrive = null, googleDriveOptions = {}, attachments = null, midAttachments = null, midAttachmentsOptions = {}, relations = null, features = null, app: appOptions = {} } = {}) {
+async function startEntraApp({ issuer, entra = {}, fake = new FakeMongoClient(), accessPolicy, live, fileStore = new MemoryFileStore(), monday = null, fetch = undefined, betaOpenEditing = false, searchLimiter = null, accounts = null, environment = null, apiTokens = null, googleDrive = null, googleDriveOptions = {}, attachments = null, midAttachments = null, midAttachmentsOptions = {}, relations = null, features = null, testOnly = undefined, app: appOptions = {} } = {}) {
   const { createEntraVerifier } = require("../src/auth/entra-token");
   const connection = new MongoConnection({ uri: "mongodb://fake.invalid", dbName: "jarc_database", createClient: () => fake });
   await connection.connect();
@@ -88,7 +91,7 @@ async function startEntraApp({ issuer, entra = {}, fake = new FakeMongoClient(),
   const dataLayer = createDataLayer({ connection, logger, fileStore, monday, googleDrive, googleDriveOptions, midAttachments, midAttachmentsOptions, environment: "test", ...(attachments ? { attachments } : {}), ...(fetch ? { fetch } : {}) });
   const config = { ...issuer.config, ...entra };
   const verify = createEntraVerifier({ ...config, keySet: issuer.keySet });
-  const started = await startApp({ dataLayer, auth: { mode: "entra", entra: config, verify }, logger, ...(accessPolicy ? { accessPolicy } : {}), ...(betaOpenEditing ? { betaOpenEditing } : {}), ...(searchLimiter ? { searchLimiter } : {}), ...(live ? { live } : {}), ...(accounts ? { accounts } : {}), ...(apiTokens ? { apiTokens } : {}), ...(relations ? { relations } : {}), ...(features ? { features } : {}), ...(environment ? { environment, enableDevStateApi: environment !== "production" } : {}), ...appOptions });
+  const started = await startApp({ dataLayer, auth: { mode: "entra", entra: config, verify }, logger, ...(accessPolicy ? { accessPolicy } : {}), ...(betaOpenEditing ? { betaOpenEditing } : {}), ...(searchLimiter ? { searchLimiter } : {}), ...(live ? { live } : {}), ...(accounts ? { accounts } : {}), ...(apiTokens ? { apiTokens } : {}), ...(relations ? { relations } : {}), ...(features ? { features } : {}), ...(testOnly !== undefined ? { testOnly } : {}), ...(environment ? { environment, enableDevStateApi: environment !== "production" } : {}), ...appOptions });
   return { ...started, fake, connection, dataLayer, db: connection.db, logger, entra: config, fileStore };
 }
 

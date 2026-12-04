@@ -111,4 +111,44 @@ describe("record move in the browser model (BoardModel.relationMoveReason)", () 
     assert.equal(model({ columns: src }).relationMoveReason({ columns: [C("serial", "text")] }), "");
     assert.equal(model({ columns: [C("serial", "text")] }).relationMoveReason({ columns: [] }), "");
   });
+  // Connect switched off on a server-backed page (/features connectBoards false): the server refuses link changes and new Connect /
+  // Mirror columns, so the browser refuses those moves first; records with empty Connect cells still move.
+  const offModel = (columns, features = { connectBoards: false }) => {
+    const m = Object.create(ctx.BoardModel.prototype);
+    Object.defineProperties(m, { board: { value: { id: "b1", columns } }, storage: { value: { adapter: { mode: "resource" }, restrictedColumns: () => [] } }, features: { value: features } });
+    m.relatedAccess = () => null;
+    return m;
+  };
+  test("switch off: a record holding links can't move; a single move that would add Connect / Mirror columns can't either", () => {
+    assert.match(offModel(src).relationMoveReason({ columns: src }, [{ client: ["0123456789abcdef01234567"] }]), /switched off: records with links in "client"/);
+    assert.match(offModel(src).relationMoveReason({ name: "Plain", columns: [C("serial", "text")] }, [{ client: [] }], { addsColumns: true }), /switched off: "client" can't be added to Plain/);
+  });
+  test("switch off: empty Connect cells move (same columns there, or a bulk move that adds no columns); switch on / local mode unchanged", () => {
+    assert.equal(offModel(src).relationMoveReason({ columns: src }, [{ client: [] }], { addsColumns: true }), "");
+    assert.equal(offModel(src).relationMoveReason({ columns: [C("serial", "text")] }, [{ client: [] }]), "");
+    assert.equal(offModel(src, { connectBoards: true }).relationMoveReason({ columns: src }, [{ client: ["0123456789abcdef01234567"] }]), "", "switch on: not this rule");
+    assert.equal(model({ columns: src }).relationMoveReason({ columns: src }, [{ client: ["0123456789abcdef01234567"] }]), "", "local mode: not this rule");
+  });
+});
+
+describe("switch off: the browser adapter leaves empty Connect cells out of writes (ResourceApiAdapter.recordFields)", () => {
+  const { loadBrowser } = require("./support/browser-model");
+  const { window } = loadBrowser();
+  const prep = { groupKey: null, groupIds: new Map(), columns: [{ key: "serial", type: "text" }, { key: "client", type: "connect", multiple: true }, { key: "total", type: "mirror" }] };
+  const real = (connectWrites) => Object.assign(Object.create(window.ResourceApiAdapter.prototype), { connectWrites });
+  // The browser realm's arrays / objects → plain ones here (deepEqual compares prototypes).
+  const plain = (v) => (v === undefined ? undefined : JSON.parse(JSON.stringify(v)));
+  const adapter = (w) => { const a = real(w); return { recordFields: (...args) => { const out = a.recordFields(...args); return { full: plain(out.full), diff: plain(out.diff) }; } }; };
+  const ID = "0123456789abcdef01234567";
+  test("off: an empty cell is not sent on create, nor over an empty / missing stored cell; a real change is still sent (the server refuses it)", () => {
+    const a = adapter(false);
+    assert.deepEqual(a.recordFields({ serial: "N", client: [] }, null, prep).full.values, { serial: "N" }, "create: no []");
+    assert.equal(a.recordFields({ serial: "N", client: [] }, { values: { serial: "N" }, archived: false, pinned: false }, prep).diff.values, undefined, "missing stored cell: no []");
+    assert.equal(a.recordFields({ serial: "N", client: [] }, { values: { serial: "N", client: [] }, archived: false, pinned: false }, prep).diff.values, undefined);
+    assert.deepEqual(a.recordFields({ serial: "N", client: [] }, { values: { serial: "N", client: [ID] }, archived: false, pinned: false }, prep).diff.values, { client: [] }, "clearing links is a change: sent");
+    assert.deepEqual(a.recordFields({ serial: "N", client: [ID] }, null, prep).full.values, { serial: "N", client: [ID] }, "links on a copy: sent");
+  });
+  test("on, or /features not read yet: exactly as before ([] sent on create)", () => {
+    for (const w of [true, undefined]) assert.deepEqual(adapter(w).recordFields({ serial: "N", client: [] }, null, prep).full.values, { serial: "N", client: [] }, String(w));
+  });
 });

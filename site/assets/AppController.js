@@ -97,6 +97,8 @@ class AppController {
     // A refresh that waited for a dialog runs once it's closed, unless closing it opened another (a search result opens its record): drawing now would remove that one, so it waits for that one too.
     // A window that names its opener by focus key (data-return-focus-key: Fabric's saved-filter dialogs, whose opener is redrawn
     // while they are open) gets focus back there when no opener element was kept (overlayReturnFocus is only set for board windows).
+    // Connect on: the record drawer gains the "Linked from" panel once the server answers (C3.1-5 backlinks).
+    const originalRecordForm=this.view.showRecordForm.bind(this.view);this.view.showRecordForm=(model,row,...rest)=>{const out=originalRecordForm(model,row,...rest);if(row)this.loadBacklinks(row);return out;};
     const originalClose=this.view.closeOverlay.bind(this.view);this.view.closeOverlay=()=>{const backKey=document.querySelector("#overlay-root [data-return-focus-key]")?.dataset.returnFocusKey||"";originalClose();if(this.pendingRefresh){this.pendingRefresh=false;Promise.resolve().then(()=>{if(document.querySelector("#overlay-root")?.children.length){this.pendingRefresh=true;return;}this.update();});}this.boardMenuWorkspace=null;this.root.querySelector(".app-shell")?.removeAttribute("aria-hidden");if(!this.overlayReturnFocus?.isConnected&&/^[A-Za-z0-9_-]{1,100}$/.test(backKey))document.querySelector('[data-focus-key="'+backKey+'"]')?.focus?.();else this.overlayReturnFocus?.focus?.();this.overlayReturnFocus=null;};
     if (window.jarcStorage.getPreference("navCollapsed")==="1") document.body.classList.add("nav-collapsed");
     if (window.jarcStorage.getPreference("workspaceSectionCollapsed")==="1") document.body.classList.add("workspace-section-collapsed");
@@ -110,6 +112,10 @@ class AppController {
     // protected data is requested before that. Other modes keep the temporary sign-in (AuthModel).
     // Connect: the server removed stored links to records that no longer exist (droppedLinks): say so, never silently.
     if (this.model.storage.adapter.mode === "resource") this.model.storage.adapter.onDroppedLinks = (n) => this.view.toast(`${n} link${n === 1 ? "" : "s"} to deleted records ${n === 1 ? "was" : "were"} removed`);
+    // Connect on, server move: links between the moved records in a column linking the source board can't be kept (review 32 M-1).
+    if (this.model.storage.adapter.mode === "resource") this.model.storage.adapter.onMovedTogetherLinks = (n) => this.view.toast(`${n} link${n === 1 ? "" : "s"} between the moved records ${n === 1 ? "was" : "were"} removed: the column links the original board, and those records left it`);
+    // Connect on: a delete or move took links out of other records (counted only on boards this person can view; no names).
+    if (this.model.storage.adapter.mode === "resource") this.model.storage.adapter.onLinksRemoved = (n) => this.view.toast(n === 1 ? "1 link removed from other records" : `${n} links removed from other records`);
     if (this.model.storage.adapter.mode === "resource" && typeof EntraAuth !== "undefined") {
       let signIn;
       try { signIn = await EntraAuth.prepare(this.model.storage.adapter); }
@@ -919,7 +925,7 @@ class AppController {
     if (action === "new-board") this.view.showBoardForm(null);
     if (action === "rename-board") this.view.showBoardForm(this.model.workspace.boards.find((board) => board.id === target.dataset.id));
     if (action === "duplicate-board") { this.model.duplicateBoard(target.dataset.id); this.view.closeOverlay(); this.update(); this.view.toast("Board duplicated"); }
-    if (action === "delete-board") { const board=this.model.workspaces.flatMap((w)=>w.boards).find((x)=>String(x.id)===String(target.dataset.id)), files=board?.columns?.some((c)=>c.type==="files"); this.view.showConfirm("Delete board?",files?"The board and its records will be removed, and files in its Files columns are deleted permanently. Undo can restore the board but not the files.":"The board and its records will be removed. You can still use Undo afterward.","confirm-delete-board",target.dataset.id); }
+    if (action === "delete-board") { const board=this.model.workspaces.flatMap((w)=>w.boards).find((x)=>String(x.id)===String(target.dataset.id)), files=board?.columns?.some((c)=>c.type==="files"), links=board&&this.model.deletionTouchesLinks(board.id,{board:true}); this.view.showConfirm("Delete board?",`${files?"The board and its records will be removed, and files in its Files columns are deleted permanently. Undo can restore the board but not the files.":"The board and its records will be removed. You can still use Undo afterward."}${links?" "+AppController.BOARD_LINKS_NOTE:""}`,"confirm-delete-board",target.dataset.id); }
     if (action === "confirm-delete-board") this.deleteBoard(target.dataset.payload,target);
     if (action === "archived-view") { this.view.closeOverlay(); this.model.resetMainView(); this.model.currentView="table"; this.model.showArchived=true; this.model.selected.clear(); this.update(); }
     // ---- Views (Phase 5)
@@ -941,6 +947,10 @@ class AppController {
     if (["open-form","new-item"].includes(action)) this.showQuickCreate();
     if (action === "quick-create-more") { const form=target.closest("form"); const name=String(form?.elements.serial?.value||"").trim(), group=form?.elements.group?.value||""; this.view.closeOverlay(); this.view.showRecordForm(this.model,null,{prefill:{serial:name,...(group&&this.model.activeGroups.includes(group)?{[this.model.groupField]:group}:{})}}); return; }
     if (action === "edit") this.view.showRecordForm(this.model,this.model.rows.find((row)=>row.id===this.model.idOf(target.dataset.id)));
+    if (action === "open-linked-record") { this.openLinkedRecord(target); return; }
+    if (action === "linked-record-back") { const row=this.model.rows.find((r)=>String(r.id)===String(target.dataset.id)); if(row)this.view.showRecordForm(this.model,row); else this.view.closeOverlay(); return; }
+    if (action === "open-linked-board") { const board=this.model.workspaces.flatMap((w)=>w.boards).find((b)=>String(this.model.serverId(b.id))===String(target.dataset.board)); this.view.closeOverlay(); if(board){this.model.openBoard(board.id);this.update();} return; }
+    if (action === "connect-more") { this.searchConnect(this.connectDraft?.query||"",{more:true}); return; }
     if (action === "duplicate-record") { const id=this.model.duplicateRecord(target.dataset.id); this.update(); if(id)this.focusItem(id); this.view.toast("Item duplicated"); }
     if (action === "pin-item") { this.model.togglePin(target.dataset.id); this.update(); this.view.toast("Pin updated"); }
     if (action === "archive-item") { const row=this.model.rows.find((item)=>item.id===this.model.idOf(target.dataset.id)); const archive=!row.archived; this.model.archiveItem(target.dataset.id,archive); this.update(); this.view.toast(archive?"Record archived":"Record restored",true); }
@@ -1012,8 +1022,10 @@ class AppController {
       const used=this.model.columnUsage(column.key), files=column.type==="files"?this.model.boardFileCount(this.model.board,{columnKey:column.key}):0;
       // Files are deleted on the server for good: always ask, and say so (Undo can't restore them).
       if(files){this.view.showConfirm(`Delete "${column.label}"?`,`This column holds ${files} file${files===1?"":"s"}. Deleting it permanently deletes ${files===1?"it":"them"} for everyone — Undo can't bring files back.`,"confirm-delete-column",column.key,"Delete column and files");return;}
+      // Connect on: a Connect column's links are removed with it (in the background when there are many): said, no count of links.
+      const links=column.type==="connect"&&this.model.relationsAvailable&&used?" Its links are removed too; Undo can't restore them, and links are being cleaned up in the background.":"";
       if(!used){this.runBusy(target,()=>this.model.deleteColumn(column.key),()=>{this.view.closeOverlay();this.update();this.view.toast(`${column.label} column deleted`,true);});}
-      else this.view.showConfirm(`Delete "${column.label}"?`,`This column contains data in ${used} record${used===1?"":"s"}. Deleting it will remove those values.`,"confirm-delete-column",column.key,"Delete column");
+      else this.view.showConfirm(`Delete "${column.label}"?`,`This column contains data in ${used} record${used===1?"":"s"}. Deleting it will remove those values.${links}`,"confirm-delete-column",column.key,"Delete column");
     }
     if (action === "confirm-delete-column") { const key=target.dataset.payload; this.runBusy(target,()=>this.model.deleteColumn(key),()=>{this.view.closeOverlay();this.update();this.view.toast("Column deleted",true);}); }
     // ---- Table interaction (Stage 4)
@@ -1034,7 +1046,7 @@ class AppController {
     if (action === "inline-add") { this.startInlineAdd(target); return; }
     if (action === "sort-column") { this.applySort(target.dataset.key,target.dataset.direction); return; }
     if (action === "clear-sort") { this.applySort("","desc"); return; }
-    if (action === "filter-column") { this.view.showColumnFilter(this.model,target.dataset.key); return; }
+    if (action === "filter-column") { if(this.model.mirrorQueryOff?.(this.model.board.columns.find((c)=>c.key===target.dataset.key))){this.view.toast("Mirror columns can't be filtered");return;} this.view.showColumnFilter(this.model,target.dataset.key); return; }
     if (action === "clear-column-filter") { const key=target.dataset.key||this.model.columnFilter?.key; if(this.model.columnFilter?.key===key)this.model.columnFilter=null; else if(key)this.model.setColumnRule(key,null); this.view.closeOverlay(); this.update(); return; }
     if (action === "move-column-menu") { const moved=this.model.moveColumn(target.dataset.key,target.dataset.direction); this.view.closeOverlay(); this.update(); if(moved){this.view.toast("Column moved",true);this.root.querySelector(`[data-action="column-menu"][data-key="${CSS.escape(target.dataset.key)}"]`)?.focus();} return; }
     if (action === "show-column" || action === "show-all-columns") { const keys=action==="show-column"?[target.dataset.key]:this.model.board.columns.filter((c)=>!this.model.columnShown(c)).map((c)=>c.key); if(this.model.activeView)keys.forEach((key)=>this.model.setColumnVisible(key,true)); else this.model.updateColumnConfig(Object.fromEntries(keys.map((key)=>[key,{visible:true}]))); this.update(); this.view.showColumnManager(this.model); this.markPanel("columns"); this.view.toast(keys.length===1?"Column shown":`${keys.length} columns shown`,true); return; }
@@ -1120,7 +1132,7 @@ class AppController {
     if (event.target.dataset.action === "workspace-search") { const term=event.target.value.toLowerCase(); document.querySelectorAll(".workspace-list > button").forEach((button)=>{button.hidden=!button.textContent.toLowerCase().includes(term);}); return; }
     if (event.target.dataset.action === "column-picker-search") { this.view.showColumnPicker(this.model,event.target.value); return; }
     if (event.target.dataset.action === "command-search") { this.command?.onInput(event.target.value); return; }
-    if (event.target.dataset.action === "connect-search") { clearTimeout(this.connectSearchTimer); const text=event.target.value; this.connectSearchTimer=setTimeout(()=>this.searchConnect(text),250); return; }
+    if (event.target.dataset.action === "connect-search") { clearTimeout(this.connectSearchTimer); const text=event.target.value; this.connectSearchTimer=setTimeout(()=>this.searchConnect(text),200); return; }
     if (event.target.dataset.action === "column-type-search" && event.target.closest(".column-picker")) { this.view.columnPicker?.filter(event.target.value); return; }
     if (event.target.dataset.action === "column-type-search") {
       const term=event.target.value.trim().toLowerCase(), modal=event.target.closest(".column-chooser"), options=[...modal.querySelectorAll(".chooser-option")];
@@ -1528,6 +1540,7 @@ class AppController {
     if (this.appearance?.onKeydown(event)) return;
     if (event.target.dataset?.action === "comment-input" && this.comments?.onKeydown(event)) return;
     if(this.busy)return;
+    if(event.target.closest?.(".connect-picker")&&this.connectKey(event))return;
     if(event.target.dataset?.action==="row-drag"&&event.altKey&&["ArrowUp","ArrowDown"].includes(event.key)&&this.rowDragBlocked()){event.preventDefault();this.view.toast(this.rowDragBlocked());return;}
     if(event.target.dataset?.action==="row-drag"&&event.altKey&&["ArrowUp","ArrowDown"].includes(event.key)){
       event.preventDefault();const id=this.model.idOf(event.target.dataset.id),rows=this.model.visibleRows,index=rows.findIndex(r=>r.id===id),up=event.key==="ArrowUp",target=rows[index+(up?-1:1)];
@@ -1590,11 +1603,15 @@ class AppController {
     const text=files?`The selected data will be removed from this board, and their ${files} attached file${files===1?"":"s"} will be permanently deleted. Undo can restore the records but not the files.`
       :unknown?"The selected data will be removed from this board. Any files attached to these records will be permanently deleted — Undo can restore the records but not the files."
       :"The selected data will be removed from this board. Undo remains available afterward.";
-    this.view.showConfirm(what,text,"confirm-delete-records",ids.join(","));
+    // Connect on and another board links here: links to the deleted records are removed from the records that hold them
+    // (Undo brings the records back with new IDs, not those links). Board names and counts are not shown.
+    const links=!this.model.deletionTouchesLinks()?"":n===1?" Links from other boards to this record are removed; Undo can't restore them.":" Links from other boards to these records are removed; Undo can't restore them.";
+    this.view.showConfirm(what,text+links,"confirm-delete-records",ids.join(","));
   }
   // Rows leave with a short slide once the server has confirmed the deletion, then the table re-renders.
   deleteRecords(ids,button=null) { if (!ids.length) return; const rows=ids.map((id)=>this.root.querySelector(`tr[data-record-context="${CSS.escape(String(id))}"]`)); this.runBusy(button,()=>this.model.remove(ids),async()=>{this.view.closeOverlay();await this.animateOut(rows.filter((tr)=>tr?.isConnected));this.update();this.view.toast(`${ids.length===1?"Record":`${ids.length} records`} deleted`,true);}); }
-  deleteBoard(id,button=null) { this.runBusy(button,()=>this.model.deleteBoard(id),()=>{this.view.closeOverlay();this.update();this.view.toast("Board deleted",true);}); }
+  static BOARD_LINKS_NOTE="Its links to and from other boards are removed; Undo can't restore them. Links are being cleaned up in the background, so other boards may still show them for a few minutes.";
+  deleteBoard(id,button=null) { const links=this.model.deletionTouchesLinks(id,{board:true}); this.runBusy(button,()=>this.model.deleteBoard(id),()=>{this.view.closeOverlay();this.update();this.view.toast(links?"Board deleted · links are being cleaned up":"Board deleted",true);}); }
   globalSearch(term) { if (!term) return; const match=this.model.allRecords.find((row)=>Object.values(row).some((value)=>String(value||"").toLowerCase().includes(term.toLowerCase()))); if (!match) { this.view.showMessage("No matching items",`No item matched “${term}”.`); return; } this.model.openBoard(match.boardId,match.workspaceId); this.model.query=term; this.view.closeOverlay(); this.update(); }
   runCommand(command) {
     if(this.needsWorkspace(AppController.NO_WORKSPACE_COMMANDS.has(command)))return;
@@ -1627,11 +1644,19 @@ class AppController {
   // Exports are async-shaped so a future server-generated export can replace them without changing callers.
   csvHeader(){return this.model.board.columns.map((field)=>this.csvCell(field.label)).join(",");}
   // Connect / Mirror: the names / mirrored values already loaded, "[partial]" when the server stopped at one of its bounds, and
-  // "[restricted]" for a column whose linked board this person can't open (never IDs or a count).
+  // "[restricted]" for a column whose linked board this person can't open (never IDs or a count). Connect on (owner decision
+  // 2026-12-01): "[unavailable]" for it (deleted or not: the server reports both as restricted to someone not authorized for the
+  // board), "[linked board deleted]" for a broken column / its Mirrors (only someone authorized for the deleted board sees those).
   csvLine(row){const m=this.model;return m.board.columns.map((field)=>{
     if(field.type==="connect"||field.type==="mirror"){
-      if(m.relatedAccess?.(field.key)==="restricted")return this.csvCell("[restricted]");
+      const access=m.relatedAccess?.(field.key);
+      if(access==="restricted")return this.csvCell(m.connectOn?"[unavailable]":"[restricted]");
+      if(access==="broken"||access==="connect-broken")return this.csvCell("[linked board deleted]");
       let text=field.type==="connect"?m.valueText(field,row[field.key]):(()=>{const v=m.relatedCached?.(row)?.[field.key];return Array.isArray(v)?v.join(", "):v===null||v===undefined?"":String(v);})();
+      // m-2 (review 32b): linked names shortened for display (Connect on, > 200 characters) are marked in the export too.
+      if(field.type==="connect"&&m.connectOn&&(m.valueList?.(row[field.key])||[]).some((id)=>m.linkedName?.(id)?.truncated))text=`${text}${text?" ":""}[shortened]`;
+      const cut=field.type==="mirror"&&m.connectOn?m.relatedListTruncated?.(row,field.key):null;
+      if(cut)text=`${text}${text?" ":""}${cut.total>cut.shown?`[+${cut.total-cut.shown} more]`:"[shortened]"}`;
       if(m.relatedPartial?.(row,field.key))text=`${text}${text?" ":""}[partial]`;
       return this.csvCell(text);
     }
@@ -1799,6 +1824,10 @@ class AppController {
       this.view.showConversionRefused({column:column?.label||"",target:to?.label||"",details:detail.details||StorageError.conversionDetails(null)});
       return;
     }
+    // Connect on: a move the server refused (403: links the mover can't open, or no edit right there; 400: columns that don't match).
+    // Nothing moved; retrying can't help, so the attempt is dropped and the reason said once.
+    const moveText=detail?.op==="moveRecord"&&this.model.serverMoves?this.moveRefusalMessage(detail):"";
+    if(moveText){this.model.discardFailedSave?.();this.update();this.saveFeedback();document.querySelectorAll('.toast[data-kind="save-error"]').forEach((t)=>t.remove());const t=this.view.toast(moveText);if(t)t.dataset.kind="save-error";return;}
     this.update();
     // The cell(s) of the refused record change: marked for a few seconds, so the person sees which value went back.
     const refused=this.model.refusedChange;
@@ -1818,6 +1847,17 @@ class AppController {
     if(toast)toast.dataset.kind="save-error";
   }
   retrySave(){ if(this.busy)return; this.model.retryFailedSave(); this.update(); }
+  moveRefusalMessage(detail){
+    const C=StorageError.CODES,why=detail?.details?.reason,label=(key)=>this.model.board?.columns.find((c)=>c.key===key)?.label||key;
+    if(detail.code===C.FORBIDDEN)return "The records weren't moved: they hold links you can't open, or you can't add records on that board.";
+    if(detail.code!==C.VALIDATION_ERROR)return "";
+    if(why==="move-columns"){const cols=Array.isArray(detail.details?.columns)?detail.details.columns.map(label):[];return `The records weren't moved: the other board needs matching column${cols.length===1?"":"s"}${cols.length?`: ${cols.join(", ")}`:""}.`;}
+    if(why==="move-relation-mismatch")return `The records weren't moved: "${label(detail.details?.column)}" links a different board there.`;
+    if(why==="move-files")return "The records weren't moved: records with files can't move between boards yet.";
+    if(why==="move-comments")return "The records weren't moved: records with updates can't move between boards yet.";
+    if(why==="move-archived")return detail.details?.archived==="workspace"?"The records weren't moved: the other board is in an archived workspace.":"The records weren't moved: the other board is archived.";
+    return "The records weren't moved: the other board can't take them as they are.";
+  }
   // Pessimistic operation: the button shows progress and ignores repeat clicks; the screen updates only after the save
   // succeeds. On failure the model has rolled back, the dialog stays open with the reason, and clicking again retries.
   // perform() may return false for "nothing to do" and may throw a validation error.
@@ -2271,25 +2311,55 @@ class AppController {
   // ---- Connect picker: links of one cell, edited as a draft and saved together (one record change; undo as usual).
   openConnectPicker(row,column){
     const board=this.model.linkableBoards.find((b)=>b.id===column.link?.boardId);
-    this.connectDraft={rowId:row.id,key:column.key,label:column.label,multiple:column.multiple===true,ids:[...this.model.valueList(row[column.key])],names:new Map(),query:"",results:[],loading:true,boardName:board?.name||"",column};
+    this.connectDraft={boardArchived:this.model.linkedBoardArchived?.(column.key)===true,rowId:row.id,key:column.key,label:column.label,multiple:column.multiple===true,ids:[...this.model.valueList(row[column.key])],names:new Map(),query:"",results:[],next:null,loading:true,boardName:board?.name||"",column,partial:this.model.relatedPartial?.(row,column.key)||null};
     this.view.showConnectPicker(this.model,this.connectDraft);
     this.searchConnect("");
   }
-  async searchConnect(text){
+  // Search (debounced by the input handler) or, with more, the next 20 of the same search ("Load more").
+  async searchConnect(text,{more=false}={}){
     const d=this.connectDraft;if(!d)return;
-    d.query=text;d.loading=true;d.error="";const token=(this.connectToken=(this.connectToken||0)+1);
-    try{const found=await this.model.linkableRecords(d.column,text);if(token!==this.connectToken||this.connectDraft!==d)return;d.results=found;found.forEach((r)=>d.names.set(r.id,r.name));}
-    catch(error){if(token!==this.connectToken)return;d.results=[];d.error="The linked board's records didn't arrive. You may not be able to open it any more.";}
+    if(more&&(!d.next||d.loading))return;
+    const cursor=more?d.next:null;
+    if(!more){d.query=text;d.results=[];d.next=null;}
+    d.loading=true;d.error="";const token=(this.connectToken=(this.connectToken||0)+1);
+    if(more)this.renderConnectPicker();
+    try{const found=await this.model.linkableRecords(d.column,d.query,cursor);if(token!==this.connectToken||this.connectDraft!==d)return;const seen=new Set(d.results.map((r)=>r.id));d.results=[...d.results,...found.items.filter((r)=>!seen.has(r.id))];d.next=found.next;found.items.forEach((r)=>d.names.set(r.id,r.name));}
+    catch(error){if(token!==this.connectToken)return;if(!more)d.results=[];d.next=null;d.error="The linked board's records didn't arrive. You may not be able to open it any more.";}
     d.loading=false;
-    if(!document.querySelector(".connect-picker"))return;
-    const input=document.querySelector('.connect-picker [data-action="connect-search"]'),at=input?.selectionStart??text.length;
-    this.view.showConnectPicker(this.model,d);
-    const next=document.querySelector('.connect-picker [data-action="connect-search"]');next?.focus();next?.setSelectionRange(at,at);
+    this.renderConnectPicker();
+  }
+  // Redraws the picker's lists only (the search box and the focused control stay where they are).
+  renderConnectPicker(){
+    const d=this.connectDraft,form=document.querySelector(".connect-picker"),body=form?.querySelector(".connect-picker-body");if(!d||!body)return;
+    const active=document.activeElement,link=active?.dataset?.link,slot=active?.dataset?.slot,wasMore=active?.dataset?.action==="connect-more",inBody=body.contains(active);
+    body.innerHTML=this.view.connectPickerBody(this.model,d);
+    if(!inBody)return;
+    const back=(link&&body.querySelector(`[data-link="${CSS.escape(link)}"]`))||(slot!==undefined&&body.querySelector(`[data-slot="${CSS.escape(slot)}"]`))||(wasMore&&(body.querySelector('[data-action="connect-more"]')||body.querySelectorAll('.relation-results [data-action="connect-toggle"]')[d.results.length-1]))||form.querySelector('[data-action="connect-search"]');
+    back?.focus({preventScroll:false});
   }
   toggleConnect(input){
-    const d=this.connectDraft,id=input.dataset.link;if(!d||!/^[0-9a-f]{24}$/.test(id||""))return;
-    if(input.checked){d.ids=d.multiple?[...new Set([...d.ids,id])]:[id];}else d.ids=d.ids.filter((x)=>x!==id); // duplicates can't happen
-    this.view.showConnectPicker(this.model,d);
+    const d=this.connectDraft;if(!d)return;
+    // A locked "Unavailable record" is addressed by its place in the list (its ID is never put on screen).
+    if(input.dataset.slot!==undefined){const i=Number(input.dataset.slot);if(!input.checked&&Number.isInteger(i)&&i>=0&&i<d.ids.length)d.ids=d.ids.filter((_,n)=>n!==i);this.renderConnectPicker();return;}
+    const id=input.dataset.link;if(!/^[0-9a-f]{24}$/.test(id||""))return;
+    if(input.checked){
+      if(d.multiple&&!d.ids.includes(id)&&d.ids.length>=AppView.CONNECT_MAX){input.checked=false;this.view.toast(`A cell can hold at most ${AppView.CONNECT_MAX} links`);return;}
+      d.ids=d.multiple?[...new Set([...d.ids,id])]:[id];
+    }else d.ids=d.ids.filter((x)=>x!==id); // duplicates can't happen
+    this.renderConnectPicker();
+  }
+  // ↓ / ↑ between the search box, the records and Load more; Enter saves (also from a record); Space ticks (native); Esc closes.
+  connectKey(event){
+    const form=event.target.closest(".connect-picker");if(!form)return false;
+    if(event.key==="ArrowDown"||event.key==="ArrowUp"){
+      const stops=[form.querySelector('[data-action="connect-search"]'),...form.querySelectorAll('.connect-picker-body [data-action="connect-toggle"]:not(:disabled), .connect-picker-body [data-action="connect-more"]:not(:disabled)')].filter(Boolean);
+      const at=stops.indexOf(event.target);if(at<0)return false;
+      const next=stops[Math.max(0,Math.min(stops.length-1,at+(event.key==="ArrowDown"?1:-1)))];
+      event.preventDefault();next?.focus();next?.scrollIntoView?.({block:"nearest"});return true;
+    }
+    if(event.key==="Enter"&&event.target.dataset?.action==="connect-toggle"){event.preventDefault();form.requestSubmit();return true;}
+    if(event.key==="Enter"&&event.target.dataset?.action==="connect-search"){event.preventDefault();clearTimeout(this.connectSearchTimer);form.requestSubmit();return true;}
+    return false;
   }
   saveConnect(){
     const d=this.connectDraft;if(!d)return;this.connectDraft=null;
@@ -2298,13 +2368,33 @@ class AppController {
     if(JSON.stringify(this.model.valueList(row[d.key]))!==JSON.stringify(d.ids)){this.model.updateCell(d.rowId,d.key,d.ids);this.model.invalidateRelated(d.rowId);}
     this.view.closeOverlay();this.update();
   }
+  async loadBacklinks(row){
+    if(!this.model.relationsAvailable)return;
+    const id=this.model.serverId(row.id);if(!/^[0-9a-f]{24}$/.test(id))return;
+    const token=(this.backlinksToken=(this.backlinksToken||0)+1);
+    let out=null;try{out=await this.model.storage.backlinks(id);}catch{out=null;}
+    const drawer=document.querySelector(".record-drawer");
+    if(!out||token!==this.backlinksToken||!drawer||String(drawer.querySelector('[name="id"]')?.value)!==String(row.id)||drawer.querySelector(".drawer-backlinks"))return;
+    if(!out.items.length&&!out.partial)return; // nothing visible links here: nothing to show (and nothing hidden is hinted at)
+    const grid=drawer.querySelector(".record-form-grid");if(!grid)return;
+    grid.insertAdjacentHTML("beforeend",this.view.backlinksPanel(out));
+  }
+  // Linked-record drawer: the linked record as the server returns it to this person; never a name or field it didn't send.
+  async openLinkedRecord(button){
+    const id=button.dataset.link,back=button.closest(".record-drawer")?.querySelector('[name="id"]')?.value||this.model.rows.find((r)=>this.model.valueList(r[button.closest("[data-column-key]")?.dataset.columnKey]).includes(id))?.id||null;
+    const board=this.model.linkableBoards.find((b)=>b.id===String(button.dataset.board))||null,token=(this.linkedToken=(this.linkedToken||0)+1);
+    this.view.showLinkedRecord(this.model,{state:"loading",board,back});
+    let record=null;try{record=await this.model.storage.linkedRecord(id);}catch{record=null;}
+    if(token!==this.linkedToken||!document.querySelector(".linked-record-drawer"))return;
+    this.view.showLinkedRecord(this.model,{state:record&&String(record.id)===String(id)?"ready":"unavailable",record,board,back});
+  }
   openCell(button){
     const id=this.model.idOf(button.dataset.id), field=button.dataset.field, row=this.model.rows.find((r)=>r.id===id), column=this.model.board.columns.find((c)=>c.key===field);
     if(!row||!column)return;
     if(column.type==="checkbox"){this.model.updateCell(id,field,!row[field]);this.patchCell(id,field,true);return;}
     if(column.type==="files"){button.scrollIntoView({block:"nearest",inline:"nearest"});this.openFiles(id,field);return;}
-    if(column.type==="mirror"){this.view.toast(this.model.relatedAccess(field)==="restricted"?"You can't open the board this column mirrors":"Mirrored from a linked board: edit it there");return;}
-    if(column.type==="connect"){if(this.model.relatedAccess(field)==="restricted"){this.view.toast("You can't open the board these records are on");return;}if(!this.model.relationsAvailable){this.view.toast("Connect columns are switched off for now: links can't be changed");return;}this.openConnectPicker(row,column);return;}
+    if(column.type==="mirror"){const a=this.model.relatedAccess(field);this.view.toast(a==="restricted"?(this.model.connectOn?"Linked board unavailable":"You can't open the board this column mirrors"):a==="connect-broken"?"The board this column mirrors was deleted":"Mirrored from a linked board: edit it there");return;}
+    if(column.type==="connect"){if(this.model.relatedAccess(field)==="restricted"){this.view.toast(this.model.connectOn?"Linked board unavailable: links can't be shown or changed":"You can't open the board these records are on");return;}if(this.model.relatedAccess(field)==="broken"){this.view.toast("The linked board was deleted: links can't be added");return;}if(!this.model.relationsAvailable){this.view.toast("Connect columns are switched off for now: links can't be changed");return;}this.openConnectPicker(row,column);return;}
     if(this.view.isChoiceColumn(column)){
       button.scrollIntoView({block:"nearest",inline:"nearest"});
       const needPeople=column.type==="owner"&&this.model.storage.adapter.loadPeople&&!this.model.peopleLoaded;
@@ -2476,6 +2566,7 @@ class AppController {
     if(done.changed){const label=(s)=>`${m.board.columns.find((c)=>c.key===s.key)?.label||s.key} ${s.dir==="asc"?"↑":"↓"}`;this.view.toast(draft.length?`Sorted by ${draft.map(label).join(", then ")}`:"Sort cleared");}
   }
   applySort(key,direction){
+    if(key&&this.model.mirrorQueryOff?.(this.model.board.columns.find((c)=>c.key===key))){this.view.toast("Mirror columns can't be sorted");return;}
     this.model.sortKey=key; this.model.sortDirection=direction||"desc";
     this.model.manualSort=key?false:Boolean(this.model.board.manualOrder);
     this.view.closeOverlay(); this.update();

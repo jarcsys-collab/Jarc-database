@@ -20,12 +20,12 @@ class ColumnPicker {
     if (type === "files" && !model.filesAvailable()) return false;
     if (type === "connect" || type === "mirror") {
       if (!model.relationsAvailable) return false;
-      if (type === "mirror" && !model.board.columns.some((c) => c.type === "connect")) return false;
+      if (type === "mirror" && (model.mirrorConfigAvailable !== true || !model.board.columns.some((c) => c.type === "connect"))) return false; // D-35-1
     }
     if (type === "group" && model.board.columns.some((c) => c.type === "group")) return false; // one Group column per board
     return true;
   }
-  ctx(model) { return { relationsAvailable: Boolean(model.relationsAvailable), filesAvailable: Boolean(model.filesAvailable?.()), hasConnectColumn: model.board.columns.some((c) => c.type === "connect") }; }
+  ctx(model) { return { relationsAvailable: Boolean(model.relationsAvailable), filesAvailable: Boolean(model.filesAvailable?.()), hasConnectColumn: model.board.columns.some((c) => c.type === "connect"), mirrorConfig: model.mirrorConfigAvailable === true }; }
   // Connect and Mirror need their setup step (the board to link, or the column to show) before anything is created.
   needsSetup(d) { return Boolean(d.needsSetup) || ["connect", "mirror"].includes(this.typeOf(d)); }
   descriptors(model) {

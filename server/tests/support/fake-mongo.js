@@ -129,6 +129,8 @@ function matches(doc, filter = {}) {
         $in: () => arg.some((x) => inMatch(value, x)), $nin: () => !arg.some((x) => inMatch(value, x)),
         $not: () => !matches({ v: value }, { v: arg }),
         $exists: () => (value !== undefined) === Boolean(arg),
+        // Like MongoDB: some element of the array matches the whole sub-filter (RecordLinkService.guardColumns).
+        $elemMatch: () => Array.isArray(value) && value.some((v) => v !== null && typeof v === "object" && matches(v, arg)),
         // Like MongoDB: a regex matches a string, or any string in an array; $options handled with it.
         $regex: () => { const re = new RegExp(arg, cond.$options || ""); return (Array.isArray(value) ? value : [value]).some((v) => typeof v === "string" && re.test(v)); },
         $options: () => true,

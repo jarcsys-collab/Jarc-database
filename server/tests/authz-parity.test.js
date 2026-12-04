@@ -324,7 +324,11 @@ describe("route-minimum inventory (a new access.board/record call needs a row he
   // resources.js "board VIEWER" 6: T2 added GET /boards/:id/records/facets (BOARD_VIEW, the same minimum as records/count).
   const INVENTORY = {
     // API write: POST /boards/:id/records and PATCH /records/:id moved into services/record-writes.js (shared with the external API).
-    "routes/resources.js": { "workspace VIEWER": 3, "workspace WORKSPACE_ADMIN": 2, "workspace MEMBER": 1, "board VIEWER": 6, "board VIEWER|MEMBER": 1, "board MEMBER": 6, "board WORKSPACE_ADMIN": 4, "record VIEWER": 1, "record MEMBER": 1 },
+    // board MEMBER 8: + 2 for POST /boards/:id/records/move (C3.1-4, Connect on only): MEMBER on the source AND on the destination —
+    // the same minimums as the create-there + delete-here pair it replaces (record.create on the destination, record.delete here).
+    // record VIEWER 2: + 1 for GET /records/:id/backlinks (C3.1-5, Connect on only): record.view on the record; every source board
+    // is then decided through the request's context (ctx.boards + ctx.can BOARD_VIEW / RECORD_VIEW), not access.board.
+    "routes/resources.js": { "workspace VIEWER": 3, "workspace WORKSPACE_ADMIN": 2, "workspace MEMBER": 1, "board VIEWER": 6, "board VIEWER|MEMBER": 1, "board MEMBER": 8, "board WORKSPACE_ADMIN": 4, "record VIEWER": 2, "record MEMBER": 1 },
     "services/record-writes.js": { "board MEMBER": 1, "record MEMBER": 1 },
     // routes/external-api.js has none: the owner's MEMBER access before an idempotent replay is authorizeWrite's (below).
     "routes/comments.js": { "record <var>": 1, "record VIEWER": 2, "record MEMBER": 2, "forComment MEMBER": 1, "forComment VIEWER": 1, "board VIEWER": 1 },

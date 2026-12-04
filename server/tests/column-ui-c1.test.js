@@ -148,7 +148,9 @@ describe("Add Column picker", () => {
     const on = types(view, model({ relations: true }));
     assert.ok(on.includes("connect") && !on.includes("mirror"));
     const withConnect = model({ relations: true }); withConnect.board.columns.push({ key: "link1", label: "Sites", type: "connect", link: { boardId: "b" } });
-    assert.ok(types(view, withConnect).includes("mirror"));
+    assert.ok(!types(view, withConnect).includes("mirror"), "D-35-1: R7 never offers Mirror (mirrorConfigAvailable false)");
+    withConnect.mirrorConfigAvailable = true;
+    assert.ok(types(view, withConnect).includes("mirror"), "Mirror v1 would offer it again");
     assert.ok(!types(view, model({ files: false })).includes("files"));
     const grouped = model(); grouped.board.columns.push({ key: "grp", label: "Group", type: "group" });
     assert.ok(!types(view, grouped).includes("group"));

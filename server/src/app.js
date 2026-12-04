@@ -145,7 +145,16 @@ const resolveFeatures = (features = {}, environment = "development") => { const 
 // apiTokens: { key, perMinute? } turns on API tokens for other systems (config/index.js); Entra sign-in only. Without it their paths don't exist.
 // fabricData: { config, service, limiter? } (config.fabricData with the switch on, and a FabricService from src/fabric) turns on Fabric Data;
 // Entra sign-in only. Without it (or with the switch off) its paths don't exist and /features doesn't mention it.
-function createApp({ securityHeadersOptions = {}, employees: employeesOption = null, fabricData = null, apiTokens = null, features = {}, repository, environment = "development", enableDevStateApi = true, dataLayer = null, devActor = null, auth = null, enableDevResourceApi = Boolean(dataLayer) && !auth, accessPolicy = "role_based", betaOpenEditing = false, accounts = null, adminPolicy = null, membersOnly = null, live = {}, searchLimiter = null, employeeWriteLimiter = null, systemHealth = null, siteDir = DEFAULT_SITE_DIR, logger = console, slowRequestMs = 0, monitor = defaultMonitor, relations = null } = {}) {
+function createApp({ testOnly = null, securityHeadersOptions = {}, employees: employeesOption = null, fabricData = null, apiTokens = null, features = {}, repository, environment = "development", enableDevStateApi = true, dataLayer = null, devActor = null, auth = null, enableDevResourceApi = Boolean(dataLayer) && !auth, accessPolicy = "role_based", betaOpenEditing = false, accounts = null, adminPolicy = null, membersOnly = null, live = {}, searchLimiter = null, employeeWriteLimiter = null, systemHealth = null, siteDir = DEFAULT_SITE_DIR, logger = console, slowRequestMs = 0, monitor = defaultMonitor, relations = null } = {}) {
+  // testOnly: fixtures for tests only (never set by server.js, scripts or any environment variable). Accepted ONLY when createApp
+  // runs with environment exactly "test" (the test convention: tests/helpers.js and the test servers pass it; config.nodeEnv maps
+  // any unknown or mis-spelled NODE_ENV to "development") AND process NODE_ENV, trimmed and lower-cased, isn't "production". Its
+  // only key is mirrorConfig: true. Anything else → refused at start-up.
+  if (testOnly !== null && testOnly !== undefined) {
+    const nodeEnv = String(process.env.NODE_ENV ?? "").trim().toLowerCase();
+    const shapeOk = typeof testOnly === "object" && !Array.isArray(testOnly) && Object.keys(testOnly).every((k) => k === "mirrorConfig") && (testOnly.mirrorConfig === undefined || typeof testOnly.mirrorConfig === "boolean");
+    if (environment !== "test" || nodeEnv.startsWith("prod") || !shapeOk) throw new Error("Test-only options can only be used in tests (environment \"test\").");
+  }
   if (environment === "production" && (enableDevStateApi || enableDevResourceApi)) {
     throw new Error("Development (pre-auth) APIs can't be enabled in production.");
   }
@@ -215,6 +224,12 @@ function createApp({ securityHeadersOptions = {}, employees: employeesOption = n
     if (adminPolicy && adminPolicy.mode !== "claim" && !auth) throw new Error("JARC_ADMIN_POLICY observe / list needs Microsoft Entra ID sign-in.");
     const policy = adminPolicy && adminPolicy.mode !== "claim" ? adminPolicy : null;
     const adminObserver = policy?.mode === "observe" ? new AdminPolicyObserver(policy) : null;
+    // Connect deletion cleanup (doc 25 §19, C3.1-4): ONE RecordLinkService for every deletion path and the cleanup worker, created and
+    // attached ONLY while JARC_FEATURE_CONNECT_BOARDS is on and the startup check ran (relations). Off: nothing is attached, every
+    // delete path is unchanged, no job is queued, the worker never starts, recordLinks / recordLinkCleanups are never touched.
+    const recordLinks = enabled.connectBoards && relations && dataLayer.connection && typeof dataLayer.attachRecordLinks === "function" ? new (require("./relations/record-links").RecordLinkService)({ db: dataLayer.connection.db, connection: dataLayer.connection, status: relations, gate: require("./conversion/write-guard").boardGate }) : null;
+    // G-1: the gate is R4's per-board queue (write-guard boardGate), shared with the counted record writes of this process.
+    if (recordLinks) { dataLayer.attachRecordLinks(recordLinks); app.locals.recordLinks = recordLinks; }
     // P4-0: the usable-workspace-admin rule follows ACCOUNT_MANAGEMENT (blocked / pending / capped admins don't count).
     dataLayer.services?.members?.configure?.({ accountMode });
     const accountService = accountMode !== "off" ? dataLayer.services.accounts.configure({ mode: accountMode, superAdmin: accounts.superAdmin || null, entra: auth.entra, environment, adminPolicy: policy }) : null;
@@ -287,7 +302,7 @@ function createApp({ securityHeadersOptions = {}, employees: employeesOption = n
     // advanced (this session mount only): filter= / orderBy= / searchField=, schema capabilities and GET /:dataset/values.
     if (fabric) api.use("/fabric", identify, requireFabricDataRead({ config: fabric.config, tenantId: auth.entra.tenantId }), fabricDataRouter({ service: fabric.service, logger, invoiceViews: fabric.config.invoiceViews === true, advanced: true, values: fabric.values || null, ...(fabric.limiter ? { limiter: fabric.limiter } : {}) }), apiNotFound);
     if (accountService) api.use(identify, accountRoutes({ services: dataLayer.services, repos: dataLayer.repos }));
-    api.use(identify, meRoutes({ repos: dataLayer.repos, mode: auth ? "entra" : "dev", access }), memberRoutes({ services: dataLayer.services, access, repos: dataLayer.repos }), resourceRoutes({ services: dataLayer.services, access, features: enabled, relations: enabled.connectBoards ? relations : null }));
+    api.use(identify, meRoutes({ repos: dataLayer.repos, mode: auth ? "entra" : "dev", access }), memberRoutes({ services: dataLayer.services, access, repos: dataLayer.repos }), resourceRoutes({ services: dataLayer.services, access, features: enabled, relations: enabled.connectBoards ? relations : null, testOnly }));
     // Files columns (attachments in GridFS).
     if (dataLayer.services?.files) api.use(identify, fileRoutes({ services: dataLayer.services, access }));
     // Global search across the boards the caller may see.
@@ -341,7 +356,7 @@ function createApp({ securityHeadersOptions = {}, employees: employeesOption = n
     // administrators are readers too); everyone else who may see System Health gets the overall status only.
     const fabricHealth = fabric?.health || null;
     const canSeeFabricDetail = fabric ? (actor) => canReadFabric(actor, fabric.config, auth.entra.tenantId) || canManageFabricApi(actor, fabric.config, auth.entra.tenantId) : () => false;
-    api.use(identify, systemHealthRoutes({ dataLayer, access, environment, version, monitor, enabled, canManageDrive: googleDrive ? (actor) => actorCanManageDrive(actor, googleDrive.config, auth.entra.tenantId) : () => false, viewerObjectIds: healthViewers, tenantId: auth?.entra?.tenantId || null, fabricHealth, canSeeFabricDetail, adminPolicy: policy, adminObserver, superAdmin: accounts?.superAdmin || null, membersOnlyCheck: app.locals.membersOnlyCheck }));
+    api.use(identify, systemHealthRoutes({ dataLayer, access, environment, version, monitor, enabled, canManageDrive: googleDrive ? (actor) => actorCanManageDrive(actor, googleDrive.config, auth.entra.tenantId) : () => false, viewerObjectIds: healthViewers, tenantId: auth?.entra?.tenantId || null, fabricHealth, canSeeFabricDetail, adminPolicy: policy, adminObserver, superAdmin: accounts?.superAdmin || null, membersOnlyCheck: app.locals.membersOnlyCheck, recordLinks }));
     const stream = new ActivityStream({ activities: dataLayer.repos.activities, logger, ...(live.pollMs ? { pollMs: live.pollMs } : {}), ...(live.overlapMs ? { overlapMs: live.overlapMs } : {}) });
     app.locals.realtime = stream;
     // Changes made through other server instances: their activity entries drop this instance's cached Quick counts of those boards

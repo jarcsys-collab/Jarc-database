@@ -101,6 +101,7 @@ class ResourceApiAdapter {
   static MEMORY_BOARD_LIMIT = 20;
   static CACHE_FLUSH_MS = 1500;    // a board's saved copy is rewritten this long after its last change
   static BATCH_LIMIT = 5000;       // records per batch request (the server's limit)
+  static MOVE_LIMIT = 500;         // records per server-side move (POST /boards/:id/records/move, services/record-move.js)
   static USER_KEY = "jarc-resource-user";
   static USER_FIELDS = Object.freeze(["currentWorkspaceId", "currentBoardId", "currentView", "screen", "settings", "profile", "notifications", "recentBoards", "recentRecords", "recentCommands", "feedSeenAt", "collapsedGroups"]);
   static COLUMN_FIELDS = Object.freeze(["key", "label", "type", "required", "visible", "defaultValue", "options", "width", "connection", "colors", "multiple", "description", "link", "mirror"]);
@@ -489,31 +490,59 @@ class ResourceApiAdapter {
       return send();
     }
   }
-  // Connect picker: up to 20 records of a linked board by name (contains), as { id, name }. Read straight from the server:
-  // nothing is cached here or added to any board on screen.
-  async linkable(boardId, text = "") {
-    const query = new URLSearchParams({ limit: "20", orderBy: JSON.stringify([{ key: "serial", dir: "asc" }]) });
+  // Connect picker: records of a linked board by name (contains), 20 at a time, as { items: [{ id, name }], next } (next: the
+  // cursor of the following page, or null). Archived records are never offered (archived=false; the server refuses new links to
+  // them anyway). Read straight from the server: nothing is cached here or added to any board on screen.
+  async linkable(boardId, text = "", cursor = null) {
+    const query = new URLSearchParams({ limit: "20", archived: "false", orderBy: JSON.stringify([{ key: "serial", dir: "asc" }]) });
     if (text) query.set("filter", JSON.stringify({ op: "and", rules: [{ key: "serial", cmp: "contains", values: [text] }] }));
+    if (typeof cursor === "string" && cursor) query.set("cursor", cursor);
     const page = await this.background(`/boards/${encodeURIComponent(this.resolve(boardId))}/records?${query}`);
-    return page.items.map((r) => ({ id: r.id, name: String(r.values?.serial ?? "") }));
+    return { items: (page.items || []).filter((r) => r && !r.archived).map((r) => ({ id: r.id, name: String(r.values?.serial ?? "") })), next: typeof page.nextCursor === "string" && page.nextCursor ? page.nextCursor : null };
+  }
+  // The linked-record drawer: one record by ID (GET /records/:id; the server answers 403 / 404 when this person can't see it).
+  async linkedRecord(id) {
+    if (!/^[0-9a-f]{24}$/.test(String(id || ""))) throw new StorageError(StorageError.CODES.NOT_FOUND, "Unavailable record");
+    const { record } = await this.background(`/records/${id}`);
+    return record;
+  }
+  // Backlinks (C3.1-5, GET /records/:id/backlinks, Connect on only): the records on boards this person can open that link to this
+  // record, { items: [{ boardId, boardName, columnKey, columnLabel, recordId, name, archived }], partial? }. Hidden boards are left out
+  // by the server with no count. null when the server has no such route (Connect off, or an older release) or isn't ready.
+  async backlinks(id) {
+    if (!/^[0-9a-f]{24}$/.test(String(id || ""))) return null;
+    try { const out = await this.background(`/records/${id}/backlinks`); return out && out.status !== "unavailable" && Array.isArray(out.items) ? out : null; }
+    catch (error) { if (error?.code === StorageError.CODES.NOT_FOUND) return null; throw error; }
   }
   // Connect / Mirror (GET /boards/:id/related): ids are server record IDs of this board (at most 200).
   async related(boardId, ids) {
     const board = this.boards.get(this.resolve(boardId));
     if (!board) throw new StorageError(StorageError.CODES.NOT_FOUND, "This board no longer exists. Reload to see the latest data.");
     const out = await this.background(`/boards/${board.id}/related?ids=${ids.slice(0, 200).map(encodeURIComponent).join(",")}`);
-    if (out && out.status !== "unavailable") this.noteRestricted(board.id, { restrictedColumns: out.restricted });
+    // A broken column (C3.0-a) is left out of the cells like a restricted one (records pages list it in both), so it is kept
+    // among the restricted keys here too: saved-view conditions on it are refused the same way.
+    const broken = Array.isArray(out?.broken) ? out.broken : [];
+    if (out && out.status !== "unavailable") this.noteRestricted(board.id, { restrictedColumns: [...(out.restricted || []), ...broken], brokenColumns: broken });
     return out;
   }
   // S0-B: what the server last said about the board's restricted Connect / Mirror columns (records pages carry
   // restrictedColumns only when there are some; /related lists them as restricted). null until the server has answered once.
+  // C3.0-a: brokenColumns (Connect on only) — the Connect columns whose linked board was deleted.
   noteRestricted(boardId, page) {
     if (!page || typeof page !== "object") return;
-    (this.restrictedSeen ||= new Map()).set(String(boardId), new Set(Array.isArray(page.restrictedColumns) ? page.restrictedColumns.filter((k) => typeof k === "string") : []));
+    const keys = (list) => new Set(Array.isArray(list) ? list.filter((k) => typeof k === "string") : []);
+    (this.restrictedSeen ||= new Map()).set(String(boardId), keys(page.restrictedColumns));
+    (this.brokenSeen ||= new Map()).set(String(boardId), keys(page.brokenColumns));
   }
   restrictedColumns(boardId) { return this.restrictedSeen?.get(String(this.resolve(boardId))) || null; }
+  brokenColumns(boardId) { return this.brokenSeen?.get(String(this.resolve(boardId))) || new Set(); }
   async searchStatus() { return this.background("/search/status"); }
-  async features() { const out = await this.background("/features"); this.columnSettings = out?.features?.columnSettings === true; return out; }
+  // serverMove: Connect is on and its storage is ready, so record moves between boards go through POST /boards/:id/records/move
+  // (one server transaction that keeps links intact). Off: the browser's move (create there + delete here) as before.
+  // connectWrites: false once the server has said Connect is switched off. Then an EMPTY Connect cell that adds nothing (a new
+  // record, or a stored cell that is empty or missing) is not sent: the switched-off server refuses every write that names a Connect
+  // key, even [], and such a cell changes no link. undefined (not asked yet) or true: cells are sent as before.
+  async features() { const out = await this.background("/features"); this.columnSettings = out?.features?.columnSettings === true; this.serverMove = out?.features?.connectBoards === true && out?.features?.connectStatus !== "unavailable"; this.connectWrites = out?.features?.connectBoards === true; return out; }
   // Board search beyond what's loaded (a large board): the server finds matches among all the board's records, and those
   // not loaded here are fetched so they appear like any other row. { records: model rows newly loaded, more }.
   async searchBoard(boardId, q) {
@@ -797,7 +826,8 @@ class ResourceApiAdapter {
 
   async sync(change, data, reconcile) {
     this.syncCreated = change.op === "moveRecord" ? [] : null;
-    try { return await this.syncChange(change, data, reconcile); } finally { this.syncCreated = null; }
+    this.serverMoved = change.op === "moveRecord" && this.serverMove === true ? new Set() : null;
+    try { return await this.syncChange(change, data, reconcile); } finally { this.syncCreated = null; this.serverMoved = null; }
   }
   async undoCreated(created, reconcile) {
     const byBoard = new Map();
@@ -828,7 +858,8 @@ class ResourceApiAdapter {
     for (const w of target) for (const b of w.boards || []) if (!created.has(b.id)) await this.syncBoard(b, change, reconcile, deletions);
     await this.syncOrder(target);
     const byBoard = new Map();
-    for (const d of deletions) (byBoard.get(d.boardId) || byBoard.set(d.boardId, []).get(d.boardId)).push(d);
+    // Records the server moved (Connect on) are already gone from their old board: nothing to delete there.
+    for (const d of deletions) if (!this.serverMoved?.has(String(d.id))) (byBoard.get(d.boardId) || byBoard.set(d.boardId, []).get(d.boardId)).push(d);
     try { for (const [boardId, list] of byBoard) await this.deleteRecords(boardId, list); }
     catch (error) {
       // A move copies records to the target board first, then removes the originals. If removing the originals is
@@ -1125,6 +1156,8 @@ class ResourceApiAdapter {
     for (const column of columns) {
       if (row[column.key] === undefined || column.type === "mirror") continue; // mirror cells are read-only: worked out by the server
       const value = ResourceApiAdapter.coerce(column, row[column.key]);
+      // Connect switched off: an empty Connect cell over an empty / missing stored one is left out (see features()).
+      if (column.type === "connect" && this.connectWrites === false && Array.isArray(value) && !value.length && !(Array.isArray(current?.values?.[column.key]) && current.values[column.key].length)) continue;
       values[column.key] = value;
       if (!current || !resourceSame(value, current.values[column.key] ?? (Array.isArray(value) ? undefined : current.values[column.key]))) changed[column.key] = value;
     }
@@ -1157,6 +1190,24 @@ class ResourceApiAdapter {
       if (positions.has(key)) diff.position = positions.get(key);
       if (Object.keys(diff).length) updates.push({ id: key, expectedVersion: current.version, ...diff });
     }
+    // Connect on: rows that arrive here from the move's source board are moved by the server (one transaction that keeps their
+    // links), not copied + deleted. Their group / position here follow as a normal update of the new records.
+    if (this.serverMoved && change.op === "moveRecord" && String(this.resolve(change.targetBoardId)) === String(b.id)) {
+      const sourceId = String(this.resolve(change.boardId));
+      const moving = creates.filter((c) => String(this.records.get(String(c.row.id))?.boardId) === sourceId);
+      if (moving.length) {
+        await this.moveRecords(sourceId, b.id, moving.map((c) => ({ id: String(c.row.id), expectedVersion: this.records.get(String(c.row.id)).version, groupId: c.groupId })), reconcile);
+        for (const c of moving) {
+          const current = this.records.get(String(this.resolve(c.row.id)));
+          creates.splice(creates.indexOf(c), 1);
+          if (!current) continue;
+          const { diff } = this.recordFields(c.row, current, prep), place = {};
+          if (diff.groupId !== undefined) place.groupId = diff.groupId;
+          if (positions.has(String(c.row.id)) && positions.get(String(c.row.id)) !== current.position) place.position = positions.get(String(c.row.id));
+          if (Object.keys(place).length) updates.push({ id: current.id, expectedVersion: current.version, ...place });
+        }
+      }
+    }
     if (creates.length) await this.createRecords(b.id, creates, reconcile);
     if (updates.length) await this.updateRecords(b.id, updates);
     deletions.push(...gone.map((r) => ({ boardId: b.id, id: r.id, expectedVersion: r.version })));
@@ -1168,6 +1219,42 @@ class ResourceApiAdapter {
     if (!dropped || typeof dropped !== "object") return;
     const total = Object.values(dropped).reduce((n, v) => n + (Number.isInteger(v) && v > 0 ? v : 0), 0);
     if (total > 0) { try { this.onDroppedLinks?.(total); } catch { /* a notice never fails a save */ } }
+  }
+  // A move response's movedTogetherLinks ({ connectKey: n }, review 32 M-1): links between records moved together, in a column that
+  // links the source board, can't be kept (the records left that board). Reported through onMovedTogetherLinks(total).
+  noteMovedTogether(response) {
+    const together = response && typeof response === "object" ? response.movedTogetherLinks : null;
+    if (!together || typeof together !== "object") return;
+    const total = Object.values(together).reduce((n, v) => n + (Number.isInteger(v) && v > 0 ? v : 0), 0);
+    if (total > 0) { try { this.onMovedTogetherLinks?.(total); } catch { /* a notice never fails a save */ } }
+  }
+  // A delete / move response's linksRemoved (Connect on): links from other records to the removed IDs that the server took out,
+  // counted only on boards this person can view (a count, never names or IDs). Reported through onLinksRemoved(n).
+  noteLinksRemoved(response) {
+    const n = response && typeof response === "object" ? response.linksRemoved : 0;
+    if (Number.isInteger(n) && n > 0) { try { this.onLinksRemoved?.(n); } catch { /* a notice never fails a save */ } }
+  }
+  // Server-side move (Connect on): the records go to the target board in one server transaction (links carried, inbound links
+  // to the old IDs cleaned up, new IDs). The model's rows keep their place; their IDs become the new ones (alias).
+  async moveRecords(sourceId, targetId, moving, reconcile) {
+    const source = this.boards.get(sourceId), target = this.boards.get(targetId);
+    const groups = [...new Set(moving.map((m) => m.groupId ?? null))], groupId = groups.length === 1 && groups[0] ? groups[0] : undefined;
+    for (let i = 0; i < moving.length; i += ResourceApiAdapter.MOVE_LIMIT) {
+      const chunk = moving.slice(i, i + ResourceApiAdapter.MOVE_LIMIT);
+      const response = await this.request("POST", `/boards/${sourceId}/records/move`, { targetBoardId: targetId, records: chunk.map((m) => ({ id: m.id, expectedVersion: m.expectedVersion })), ...(groupId ? { groupId } : {}) }, { kind: "records", boardId: sourceId, move: true });
+      this.noteDropped(response);
+      this.noteMovedTogether(response);
+      this.noteLinksRemoved(response);
+      const items = new Map((response?.items || []).map((r) => [r.id, r]));
+      for (const { from, to } of response?.moved || []) {
+        const old = this.records.get(String(from)), copy = items.get(to);
+        this.records.delete(String(from));
+        if (old && !old.archived && source) source.recordCount = Math.max(0, source.recordCount - 1);
+        if (copy) { this.records.set(copy.id, this.recordFrom(copy)); if (!copy.archived && target) target.recordCount += 1; }
+        this.alias(from, to, reconcile);
+        this.serverMoved?.add(String(from));
+      }
+    }
   }
   async createRecords(boardId, items, reconcile) {
     const board = this.boards.get(boardId);
@@ -1203,11 +1290,11 @@ class ResourceApiAdapter {
     const board = this.boards.get(boardId);
     if (list.length === 1) {
       const [{ id, expectedVersion }] = list;
-      try { await this.request("DELETE", `/records/${id}?expectedVersion=${expectedVersion}`, undefined, { kind: "record", id, boardId }); }
+      try { this.noteLinksRemoved(await this.request("DELETE", `/records/${id}?expectedVersion=${expectedVersion}`, undefined, { kind: "record", id, boardId })); }
       catch (error) { if (error.code !== StorageError.CODES.NOT_FOUND) throw error; } // already gone
     } else {
       for (let i = 0; i < list.length; i += ResourceApiAdapter.BATCH_LIMIT) {
-        await this.request("POST", `/boards/${boardId}/records/delete`, { records: list.slice(i, i + ResourceApiAdapter.BATCH_LIMIT).map(({ id, expectedVersion }) => ({ id, expectedVersion })) }, { kind: "records", boardId });
+        this.noteLinksRemoved(await this.request("POST", `/boards/${boardId}/records/delete`, { records: list.slice(i, i + ResourceApiAdapter.BATCH_LIMIT).map(({ id, expectedVersion }) => ({ id, expectedVersion })) }, { kind: "records", boardId }));
       }
     }
     for (const { id } of list) { const r = this.records.get(id); if (r && !r.archived && board) board.recordCount = Math.max(0, board.recordCount - 1); this.records.delete(id); }
