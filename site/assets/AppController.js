@@ -1654,20 +1654,22 @@ class AppController {
   // Exports are async-shaped so a future server-generated export can replace them without changing callers.
   csvHeader(){return this.model.board.columns.map((field)=>this.csvCell(field.label)).join(",");}
   // Connect / Mirror: the names / mirrored values already loaded, "[partial]" when the server stopped at one of its bounds, and
-  // "[restricted]" for a column whose linked board this person can't open (never IDs or a count). Connect on (owner decision
-  // 2026-12-01): "[unavailable]" for it (deleted or not: the server reports both as restricted to someone not authorized for the
-  // board), "[linked board deleted]" for a broken column / its Mirrors (only someone authorized for the deleted board sees those).
+  // "[restricted]" for a column whose linked board this person can't open (never IDs or a count). Owner decision 2026-12-04
+  // (supersedes the Connect-on "[unavailable]" of 2026-12-01): permission denied is ALWAYS "[restricted]", Connect on or off, and it
+  // is decided FIRST — the server reports a deleted, missing or existing-but-inaccessible linked board alike as restricted to a reader
+  // not authorized for it, and sends no cells, names, counts or values for it, so the cell is the same whatever the source's state.
+  // "[linked board deleted]" for a broken column / its Mirrors only for someone authorized for the deleted board's former context.
   csvLine(row){const m=this.model;return m.board.columns.map((field)=>{
     if(field.type==="connect"||field.type==="mirror"){
       const access=m.relatedAccess?.(field.key);
-      if(access==="restricted")return this.csvCell(m.connectOn?"[unavailable]":"[restricted]");
+      if(access==="restricted")return this.csvCell("[restricted]");
       if(access==="broken"||access==="connect-broken")return this.csvCell("[linked board deleted]");
       // A Mirror that can't be shown (switched off, not available for this board, or unavailable for another reason): marked, never
       // an empty cell that would look like "no value".
       if(field.type==="mirror"&&(access==="unavailable"||access==="mirror-off"||access==="mirror-out-of-scope"))return this.csvCell("[unavailable]");
       // Mirror export precedence (no-leak order; Column plan doc 43 §8.3). Each step is decided only if the ones before it didn't:
-      //   1. restricted (column-level; the server decides it before anything else) → "[restricted]" ("[unavailable]" with Connect on,
-      //      owner decision 2026-12-01), whatever this row's load state;
+      //   1. restricted (column-level; the server decides it before anything else) → "[restricted]", Connect on or off (owner
+      //      decision 2026-12-04), whatever this row's load state and whatever the source's state (exists, deleted, missing, valued);
       //   2. broken / connect-broken (Connect on) → "[linked board deleted]";
       //   3. unavailable for any server reason (its Connect or source column missing, a source type it can't show, relations
       //      unavailable, JARC_MIRROR_COLUMNS off / out of scope) → "[unavailable]";

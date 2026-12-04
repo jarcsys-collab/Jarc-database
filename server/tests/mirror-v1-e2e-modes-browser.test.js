@@ -189,7 +189,7 @@ describe("Mirror D-35-2 end to end: real server per JARC_MIRROR_COLUMNS value, h
     await waitCell(mia, "Alpha", "total", (x) => x.locked);
     const csvMia = await exportCsv(mia);
     const miaCells = { total: csvCell(csvMia, "Alpha", "Total value"), outside: csvCell(csvMia, "Alpha", "Other value"), client: csvCell(csvMia, "Alpha", "Clients") };
-    for (const k of ["total", "outside", "client"]) assert.ok(["[unavailable]", "[restricted]"].includes(miaCells[k]), `${k}: ${miaCells[k]}`);
+    for (const k of ["total", "outside", "client"]) assert.equal(miaCells[k], "[restricted]", `${k}: ${miaCells[k]} (owner decision 2026-12-04: always [restricted])`);
     assert.doesNotMatch(csvMia, /3,?150|777|1100|2050|Acme|Globex|Initech|[0-9a-f]{24}/, "no value, name or ID anywhere in her file");
     await openBoard(eve, "Projects");
     await waitCell(eve, "Alpha", "total", (x) => VALUE.total.test(x.text));

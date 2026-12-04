@@ -1,6 +1,6 @@
 // Mirror CSV export markers (Column plan doc 43 §8.3), browser side in Node (no server, no browser): the site's BoardModel and
 // AppController.csvLine in a vm context with synthetic /related answers. Four distinct states plus the value:
-//   [restricted]  the reader may not see it (Connect on: "[unavailable]", owner decision 2026-12-01) — decided first, whatever the
+//   [restricted]  the reader may not see it, Connect on or off (owner decision 2026-12-04) — decided first, whatever the
 //                 row's load state;
 //   [unavailable] the server can't provide it (Connect / source column missing, source type, relations unavailable, off, out of scope);
 //   [not loaded]  no value in this browser for this row (never drawn, pending, or its request failed);
@@ -109,13 +109,13 @@ describe("Mirror CSV export markers: restricted / unavailable / not loaded / bla
     });
   }
 
-  test("restricted: [restricted] with Connect off, [unavailable] with Connect on (unchanged), loaded or not", async () => {
+  test("restricted: [restricted] with Connect off AND on (owner decision 2026-12-04), loaded or not", async () => {
     const off = await model(answer({ values: { [hex(1)]: {} }, restricted: ["client", "total", "names"] }));
     assert.equal(line(off, 0), `"Alpha","[restricted]","[restricted]","[restricted]"`);
     assert.equal(line(off, 1), `"Beta","[restricted]","[restricted]","[restricted]"`);
     const on = await model(answer({ values: { [hex(1)]: {} }, restricted: ["client", "total", "names"] }), { connectOn: true });
-    assert.equal(line(on, 0), `"Alpha","[unavailable]","[unavailable]","[unavailable]"`);
-    assert.equal(line(on, 1), `"Beta","[unavailable]","[unavailable]","[unavailable]"`);
+    assert.equal(line(on, 0), `"Alpha","[restricted]","[restricted]","[restricted]"`);
+    assert.equal(line(on, 1), `"Beta","[restricted]","[restricted]","[restricted]"`);
   });
 
   test("unavailable without a request: a board with a Mirror but no Connect column (connect-missing) → [unavailable], not [not loaded]", async () => {
@@ -166,7 +166,8 @@ describe("Mirror CSV export markers: restricted / unavailable / not loaded / bla
       assert.equal(distinct.size, 1, `Connect ${connectOn ? "on" : "off"}: ${JSON.stringify(Object.fromEntries(outputs))}`);
       const [only] = [...outputs.values()];
       for (const l of only) { assert.doesNotMatch(l, /999|Secret|not loaded|partial|Acme|deleted/); }
-      assert.equal(only[0], connectOn ? `"X","[unavailable]","[unavailable]","[unavailable]"` : `"X","[restricted]","[restricted]","[restricted]"`);
+      assert.equal(only[0], `"X","[restricted]","[restricted]","[restricted]"`, "always [restricted], Connect on or off");
+      assert.doesNotMatch(only.join(" | "), /unavailable/);
     }
   });
 });

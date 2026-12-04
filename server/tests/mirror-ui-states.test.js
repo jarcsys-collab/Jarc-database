@@ -111,7 +111,7 @@ describe("Mirror UI states (D-35-2)", () => {
     const generic = await model(answer({ total: "source-type" }, { values: { n: 1 } }));
     assert.equal(csv(generic), `"Alpha","Acme","[unavailable]","1"`);
     const locked = await model(answer({}, { restricted: ["client", "total", "n"] }));
-    assert.equal(csv(locked), `"Alpha","[unavailable]","[unavailable]","[unavailable]"`);
+    assert.equal(csv(locked), `"Alpha","[restricted]","[restricted]","[restricted]"`, "owner decision 2026-12-04: always [restricted]");
     const broken = await model(answer({ client: "broken", total: "connect-broken", n: "connect-broken" }));
     assert.equal(csv(broken), `"Alpha","[linked board deleted]","[linked board deleted]","[linked board deleted]"`);
     const fine = await model(answer({}, { values: { total: 30, n: 1 } }));
