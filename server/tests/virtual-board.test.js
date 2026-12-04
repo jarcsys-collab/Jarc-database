@@ -53,7 +53,7 @@ describe("long boards: rows near the viewport only (real app, headless browser)"
     let ok = false;
     for (let i = 0; i < 5 && !ok; i += 1) {
       await b.evaluate(`[...document.querySelectorAll('#sidebar .tree-item')].find((el) => el.textContent.includes(${JSON.stringify(name)}))?.click()`);
-      ok = await b.waitFor(`document.querySelectorAll('.editable-table tbody tr[data-record-context]').length >= 20 && document.querySelector('.board-title-input')?.value === ${JSON.stringify(name)}`, 4000);
+      ok = await b.waitFor(`document.querySelectorAll('.editable-table tbody tr[data-record-context]').length >= 20 && document.querySelector('.board-head h1')?.textContent === ${JSON.stringify(name)}`, 4000);
     }
     assert.ok(ok, `${name} opened`);
     await sleep(250);

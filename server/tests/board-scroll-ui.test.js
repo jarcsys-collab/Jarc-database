@@ -31,10 +31,14 @@ describe("Board scrolling (real app, headless browser)", { timeout: 300000, skip
   const measure = () => b.evaluate(`(() => {
     const wrap = document.querySelector('.board-view-region .table-wrap'), r = (el) => el ? el.getBoundingClientRect() : null;
     const head = document.querySelector('.board-view-region thead th[data-column-key="c5"]') || document.querySelector('.board-view-region thead th');
-    const tools = r(document.querySelector('.board-tools')), title = r(document.querySelector('.board-title-input')), tabs = r(document.querySelector('.view-tabs'));
+    const tools = r(document.querySelector('.board-tools')), tabs = r(document.querySelector('.view-tabs'));
+    // The board's identity: its name in the top bar (no title row since the compact header) and the board's own head (in the
+    // page's flow: it moves if the page scrolls). Whole rects, so a resize or reflow of either fails too.
+    const box = (el) => { const x = r(el); return x ? [x.top, x.left, x.width, x.height].map(Math.round).join(",") : null; };
+    const identity = { name: box(document.querySelector('.topbar .top-board-name')), nameText: document.querySelector('.topbar .top-board-name')?.textContent ?? null, boardHead: box(document.querySelector('.board-head')), tabs: box(document.querySelector('.view-tabs')), tools: box(document.querySelector('.board-tools')) };
     return { inner: innerHeight, width: innerWidth, docScroll: document.documentElement.scrollHeight - innerHeight, docOver: document.documentElement.scrollHeight - document.documentElement.clientHeight, announcer: !!document.querySelector("body > .xt-announce"), sideways: document.documentElement.scrollWidth > innerWidth, scrollY,
       wrap: { top: r(wrap).top, bottom: r(wrap).bottom, scrollTop: wrap.scrollTop, scrollLeft: wrap.scrollLeft, scrolls: wrap.scrollHeight > wrap.clientHeight + 1, hbar: wrap.offsetHeight - wrap.clientHeight },
-      headTop: r(head).top, toolsTop: tools.top, toolsBottom: tools.bottom, titleTop: title?.top ?? null, tabsTop: tabs?.top ?? null,
+      headTop: r(head).top, toolsTop: tools.top, toolsBottom: tools.bottom, tabsTop: tabs?.top ?? null, identity,
       rows: document.querySelectorAll('tr[data-record-context]').length, loaded: document.querySelector('.fvp')?.fvp?.model?.rows?.length ?? null };
   })()`);
   const wheel = async (dy, dx = 0) => { const m = await measure(); await b.send("Input.dispatchMouseEvent", { type: "mouseWheel", x: 640, y: Math.round((m.wrap.top + Math.min(m.wrap.bottom, m.inner)) / 2), deltaX: dx, deltaY: dy }); await sleep(250); };
@@ -95,7 +99,9 @@ describe("Board scrolling (real app, headless browser)", { timeout: 300000, skip
       assert.ok(m.wrap.scrollTop > 300, `the wheel moved the rows (${m.wrap.scrollTop})`);
       assert.equal(m.scrollY, 0, "the page didn't move");
       assert.ok(m.docOver <= 0, `scrolled: still no page scroll (${m.docOver})`);
-      for (const k of ["toolsTop", "titleTop", "tabsTop"]) assert.ok(Math.abs(m[k] - a[k]) <= 1, `${k} stayed (${a[k]} → ${m[k]})`);
+      for (const k of ["toolsTop", "tabsTop"]) assert.ok(Math.abs(m[k] - a[k]) <= 1, `${k} stayed (${a[k]} → ${m[k]})`);
+      assert.ok(a.identity.name && a.identity.nameText === "Scroll board" && a.identity.boardHead, `prerequisite: the board's name and head are measured (${JSON.stringify(a.identity)})`);
+      assert.deepEqual(m.identity, a.identity, "scrolled down: the board's name, head, view tabs and toolbar keep their exact rects");
       // Sticky: the headings sit at the list's top edge (they start a few pixels lower, under the list's own top padding).
       assert.ok(Math.abs(m.headTop - m.wrap.top) <= 2 && Math.abs(m.headTop - a.headTop) <= 6, `headings stay on top (${a.headTop} → ${m.headTop}, list top ${m.wrap.top})`);
       assert.ok(await b.evaluate(`(() => { const th = document.querySelector('.board-view-region thead th[data-column-key="state"]'), x = th.getBoundingClientRect(); const el = document.elementFromPoint(x.left + x.width / 2, x.top + x.height / 2); return !!el && th.contains(el); })()`), "the heading is on top of the rows passing beneath it");
@@ -103,6 +109,11 @@ describe("Board scrolling (real app, headless browser)", { timeout: 300000, skip
       await b.evaluate("document.querySelector('.board-view-region .table-wrap').scrollLeft = 400"); await sleep(200);
       const align = await b.evaluate("(() => { const th = document.querySelector('.board-view-region thead th[data-column-key=\"c5\"]'), td = [...document.querySelectorAll('tr[data-record-context] td[data-key=\"c5\"], tr[data-record-context] td[data-column-key=\"c5\"]')].find((x) => x.getBoundingClientRect().height > 0); return th && td ? Math.abs(th.getBoundingClientRect().left - td.getBoundingClientRect().left) : -1; })()");
       assert.ok(align >= 0 && align <= 1, `heading over its cells when scrolled sideways (off by ${align})`);
+      const side = await measure();
+      assert.ok(side.wrap.scrollLeft > 0 && side.wrap.scrollTop > 300, `prerequisite: the list is scrolled down and sideways (${side.wrap.scrollTop}, ${side.wrap.scrollLeft})`);
+      assert.deepEqual(side.identity, a.identity, "scrolled sideways too: the board's name, head, view tabs and toolbar keep their exact rects");
+      assert.equal(side.scrollY, 0, "sideways: only the list scrolled, not the page");
+      assert.ok(side.docOver <= 0 && !side.sideways, "sideways: no page scroll either way");
       // Keyboard: End / Home on the focused list move it.
       await b.evaluate("document.querySelector('.board-view-region .table-wrap').scrollLeft = 0; document.querySelector('.board-view-region .table-wrap').focus()");
       const press = async (key, code) => { for (const type of ["rawKeyDown", "keyUp"]) await b.send("Input.dispatchKeyEvent", { type, key, code: key, windowsVirtualKeyCode: code, nativeVirtualKeyCode: code }); await sleep(400); };

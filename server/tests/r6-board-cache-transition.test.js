@@ -107,7 +107,7 @@ describe(`R6 BoardCache SCHEMA 1 → 2 across a real deployment and rollback (${
   };
   const rows = () => b.evaluate(`JSON.stringify([...document.querySelectorAll("tr[data-record-context] td[data-column-key='serial'] [aria-label^='Name: ']")].map((e) => e.getAttribute("aria-label").slice(6)))`).then(JSON.parse);
   const cell = (serial, key) => `tr:has([aria-label="Name: ${serial}"]) td[data-column-key="${key}"]`;
-  const loaded = (name) => b.waitFor(`document.querySelector(".board-title-input")?.value === ${JSON.stringify(name)} && !!document.querySelector("tr[data-record-context]") && !document.querySelector('.skeleton-region[aria-busy="true"]')`, 20000);
+  const loaded = (name) => b.waitFor(`(document.querySelector(".board-title-input")?.value ?? document.querySelector(".board-head h1")?.textContent) === ${JSON.stringify(name)} && !!document.querySelector("tr[data-record-context]") && !document.querySelector('.skeleton-region[aria-busy="true"]')`, 20000);
   const current = () => b.waitFor(`document.querySelector(".board-surface")?.dataset.boardFreshness === "current"`, 15000);
   const openBoard = async (board) => { await b.open(`${base}/boards/${board.id}`, { width: 1440, height: 900 }); assert.ok(await loaded(board.name), `${board.name} shown`); assert.ok(await current(), `${board.name}: the server's copy`); };
   const openView = async (name, count) => {

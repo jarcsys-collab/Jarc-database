@@ -120,7 +120,7 @@ describe(`Application versioning in the real app (${OLD_REF} -> this release -> 
   };
   const cell = (serial, key) => `tr:has([aria-label="Name: ${serial}"]) td[data-column-key="${key}"]`;
   // Real data finished loading: the board's own rows in its group tables, no skeleton/loading table, the server's copy.
-  const loaded = () => b.waitFor(`document.querySelector(".board-title-input")?.value === "Plain" && document.querySelectorAll("tr[data-record-context]").length > 0 && !document.querySelector('.skeleton-region[aria-busy="true"]') && (document.querySelector(".board-surface")?.dataset.boardFreshness ?? "current") === "current"`, 25000);
+  const loaded = () => b.waitFor(`(document.querySelector(".board-title-input")?.value ?? document.querySelector(".board-head h1")?.textContent) === "Plain" && document.querySelectorAll("tr[data-record-context]").length > 0 && !document.querySelector('.skeleton-region[aria-busy="true"]') && (document.querySelector(".board-surface")?.dataset.boardFreshness ?? "current") === "current"`, 25000);
   const openBoard = async (width = 1440, height = 900) => { await b.open(`${base}/boards/${plain.id}`, { width, height }); assert.ok(await loaded(), "board data loaded"); };
   const notices = () => b.evaluate(`document.querySelectorAll(${JSON.stringify(NOTICE)}).length`);
   const state = () => b.evaluate("window.JarcBuildCheck ? JSON.stringify(JarcBuildCheck.state()) : 'null'").then(JSON.parse);

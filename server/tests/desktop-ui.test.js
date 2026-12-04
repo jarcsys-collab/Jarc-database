@@ -81,18 +81,30 @@ describe("Desktop workspace (real app, headless browser, role_based)", { skip: B
   test("compact desktop layout: records start high on the page, full width, no page-level sideways scrolling, one global search centred in the top bar", async () => {
     await openApp(mia); await openBoard(mia, "Service jobs");
     const m = await mia.evaluate(`(() => { const r = (s) => document.querySelector(s)?.getBoundingClientRect(); const top = r('.topbar'), search = r('.global-search-button'), wrap = r('.table-wrap'), main = r('main.workspace');
+      const ctx = r('.top-context'), actions = r('.topbar .board-actions');
       return { tableTop: Math.round(wrap.top), wrapWidth: Math.round(wrap.width), mainWidth: Math.round(main.width), searchCentre: Math.round(search.left + search.width / 2), barCentre: Math.round(top.left + top.width / 2), pageOverflow: document.documentElement.scrollWidth - innerWidth,
+        searchClear: Math.round(ctx.right) <= Math.round(search.left) && Math.round(search.right) <= Math.round(actions.left), searchWidth: Math.round(search.width), searchInside: search.left >= 0 && search.right <= innerWidth,
+        searchLabelCut: (() => { const l = document.querySelector('.global-search-button > span'); return !l || l.scrollWidth > l.clientWidth + 1 || !l.getClientRects().length; })(),
         searchBoxes: [...document.querySelectorAll('[data-action="command-palette"]')].filter((el) => el.getClientRects().length && getComputedStyle(el).visibility !== 'hidden').length, breadcrumb: !!document.querySelector('.board-breadcrumb')?.getClientRects().length,
         wrapBottom: Math.round(wrap.bottom), viewport: innerHeight }; })()`);
     assert.ok(m.tableTop <= 240, `records table starts at ${m.tableTop}px (was 389px)`);
     assert.ok(m.wrapWidth >= m.mainWidth - 48, `board uses the width (${m.wrapWidth} of ${m.mainWidth})`);
     assert.ok(m.pageOverflow <= 0, "no page-level horizontal scrolling");
-    assert.ok(Math.abs(m.searchCentre - m.barCentre) <= 24, `search centred (${m.searchCentre} vs ${m.barCentre})`);
+    // On a board the board's actions share the top bar (left of the save status), so the search moves left as far as they need:
+    // it stays between the location and the actions; on Home (no board actions) it is centred.
+    assert.ok(m.searchClear, "the search sits between the location and the board actions, overlapping neither");
+    assert.ok(m.searchInside && m.searchWidth >= 200, `the search is fully visible and keeps at least the 200px the top bar allows (${m.searchWidth}px)`);
+    assert.equal(m.searchLabelCut, false, "the search's label is shown in full");
     assert.equal(m.searchBoxes, 1, "one visible global search entry point");
     assert.equal(m.breadcrumb, false, "no repeated breadcrumb on desktop");
     assert.ok(m.wrapBottom <= m.viewport, "the table fits the window (it scrolls inside the board)");
     assert.equal(await mia.evaluate("getComputedStyle(document.querySelector('.editable-table thead th')).position"), "sticky", "sticky column headers");
-    // Import and Export sit in the board header, top right.
+    await mia.evaluate(`document.querySelector('#sidebar [data-action="nav"][data-screen="home"]').click()`);
+    assert.ok(await mia.waitFor("!document.querySelector('.board-tools') && !document.querySelector('.topbar .board-actions')", 5000), "Home: no board actions");
+    const home = await mia.evaluate(`(() => { const top = document.querySelector('.topbar').getBoundingClientRect(), search = document.querySelector('.global-search-button').getBoundingClientRect(); return { searchCentre: Math.round(search.left + search.width / 2), barCentre: Math.round(top.left + top.width / 2) }; })()`);
+    assert.ok(Math.abs(home.searchCentre - home.barCentre) <= 24, `Home: search centred (${home.searchCentre} vs ${home.barCentre})`);
+    await openBoard(mia, "Service jobs");
+    // Import and Export sit in the top bar (the board's actions), top right.
     const header = await mia.evaluate("['import','export'].map((a) => { const b = document.querySelector(`.board-actions [data-action=${a}]`); return b ? [b.title.length > 0, b.getBoundingClientRect().top < 120] : null; })");
     assert.deepEqual(header, [[true, true], [true, true]]);
   });
@@ -167,7 +179,7 @@ describe("Desktop workspace (real app, headless browser, role_based)", { skip: B
     assert.ok(await mia.waitFor("/Kestrel survey/.test(document.querySelector('.command-results').textContent) && !document.querySelector('.search-status.is-error')", 5000), "Try again recovers");
     // Opening it: the board loads, then the record opens.
     await click(mia, "section[aria-label=Records] [data-action=palette-record]");
-    assert.ok(await mia.waitFor("document.querySelector('h1 input')?.value === 'Field schedule' && !!document.querySelector('.record-drawer')", 8000), "board opened and record shown");
+    assert.ok(await mia.waitFor("document.querySelector('.board-head h1')?.textContent === 'Field schedule' && !!document.querySelector('.record-drawer')", 8000), "board opened and record shown");
     assert.equal(await mia.evaluate("[...document.querySelectorAll('.record-drawer input')].some((i) => i.value === 'Kestrel survey')"), true);
     await mia.key("Escape");
   });

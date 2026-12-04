@@ -197,20 +197,29 @@ describe("Phase 9C: JARC Default theme and personalization (real app)", { skip: 
   });
 
   test("board icon from the picker (Lucide icon, then emoji): saved on the board and shown live to a colleague", async () => {
-    await openBoard(a); await openBoard(b2);
-    await click(a, ".board-head [data-action=icon-picker][data-kind=board]");
+    // The board screen has no icon of its own any more (no title row): Change icon is in the board's ⋯ menu, and Ben watches
+    // the board's icon on Home (Your boards).
+    await openBoard(a); await openApp(b2);
+    await b2.evaluate(`document.querySelector('#sidebar [data-action="nav"][data-screen="home"]').click()`);
+    assert.ok(await b2.waitFor(`!!document.querySelector('.board-list-row[data-board-context="${board.id}"] .board-tile-icon')`, 5000), "Ben is on Home");
+    const iconPicker = async () => { await click(a, '.topbar [data-action="board-menu"][data-current]'); assert.ok(await a.waitFor("!!document.querySelector('.board-popover [data-action=icon-picker][data-kind=board]')", 3000), "Change icon in ⋯"); await click(a, ".board-popover [data-action=icon-picker][data-kind=board]"); };
+    await iconPicker();
     assert.ok(await a.waitFor("!!document.querySelector('.icon-picker [data-action=icon-search]')", 3000));
     await a.evaluate(`(() => { const i = document.querySelector('.icon-picker [data-action=icon-search]'); i.value = "rocket"; i.dispatchEvent(new Event('input', { bubbles: true })); })()`);
     assert.ok(await a.waitFor("document.querySelectorAll('.icon-picker .icon-grid:not(.is-recent) [data-action=icon-choose]').length === 1", 2000), "search narrows the icons");
     await click(a, ".icon-picker .icon-grid:not(.is-recent) [data-action=icon-choose]");
     assert.ok(await a.waitFor(`fetch("/api/v1/boards/${board.id}").then((r) => r.json()).then((x) => x.board.icon === "icon:rocket")`, 6000), "saved as an icon name");
-    // The sidebar's board list shows names only (no icons since 2026-11); the board header shows the board's icon.
-    assert.ok(await b2.waitFor(`!!document.querySelector('.board-head .board-icon-button[data-id="${board.id}"] .entity-icon.is-glyph svg path')`, 12000), "Ben sees it without reloading");
-    await click(a, ".board-head [data-action=icon-picker][data-kind=board]"); await a.waitFor("!!document.querySelector('.icon-picker')", 3000);
+    // The sidebar's board list shows names only (no icons since 2026-11); Home shows the board's icon.
+    assert.ok(await b2.waitFor(`!!document.querySelector('.board-list-row[data-board-context="${board.id}"] .board-tile-icon .entity-icon.is-glyph svg path')`, 12000), "Ben sees it without reloading");
+    // On the open board, About this board (the top bar's name) shows the new icon.
+    await click(a, ".topbar .top-board-name");
+    assert.ok(await a.waitFor(`!!document.querySelector('.board-about .board-about-icon .entity-icon.is-glyph svg path')`, 3000), "Ana's About this board shows the icon");
+    await a.key("Escape"); await sleep(200);
+    await iconPicker(); await a.waitFor("!!document.querySelector('.icon-picker')", 3000);
     await click(a, ".icon-picker [data-action=icon-tab][data-tab=emoji]"); await sleep(150);
     await click(a, '.icon-picker [data-action=icon-choose][data-value="📦"]');
-    assert.ok(await b2.waitFor(`document.querySelector('.board-head .board-icon-button[data-id="${board.id}"] .entity-icon.is-emoji')?.textContent === "📦"`, 12000), "emoji, live");
-    await click(a, ".board-head [data-action=icon-picker][data-kind=board]"); await a.waitFor("!!document.querySelector('.icon-picker')", 3000);
+    assert.ok(await b2.waitFor(`document.querySelector('.board-list-row[data-board-context="${board.id}"] .board-tile-icon .entity-icon.is-emoji')?.textContent === "📦"`, 12000), "emoji, live");
+    await iconPicker(); await a.waitFor("!!document.querySelector('.icon-picker')", 3000);
     await click(a, '.icon-picker [data-action=icon-choose][data-value=""]');
     assert.ok(await a.waitFor(`fetch("/api/v1/boards/${board.id}").then((r) => r.json()).then((x) => x.board.icon === "")`, 6000), "Reset to default");
     assert.equal(await a.evaluate("[...document.querySelectorAll('.icon-picker .icon-choice')].some((b) => /<script|onerror/i.test(b.innerHTML))"), false);
