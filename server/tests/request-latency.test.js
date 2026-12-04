@@ -192,7 +192,7 @@ describe("nothing identifying is stored", () => {
       l.track({ method, path, query: { q: "person@example.invalid" }, headers: { authorization: "Bearer jarc_secret" } }, res);
       res.emit("finish"); res.emit("close");
     }
-    assert.deepEqual(Object.keys(l).sort(), ["excluded", "now", "slots", "startedAt", "windowMinutes"]);
+    assert.deepEqual(Object.keys(l).sort(), ["excluded", "now", "recordErrors", "slots", "startedAt", "windowMinutes"]);
     const seen = [];
     const walk = (v, where) => {
       if (typeof v === "number") return;
@@ -254,29 +254,66 @@ describe("System Health exposure (JARC administrators only)", () => {
   });
 });
 
+describe("recording errors never reach the request path", () => {
+  test("record() throwing: the response is unaffected and the error is only counted", async () => {
+    const latency = new RequestLatency();
+    latency.record = () => { throw new Error("forced"); };
+    const app = express(), api = express.Router();
+    api.use(requestContext({ monitor: new Monitor(), latency }));
+    api.get("/ok", (req, res) => res.json({ ok: true }));
+    app.use("/api/v1", api);
+    const server = await new Promise((resolve) => { const s = app.listen(0, "127.0.0.1", () => resolve(s)); });
+    const uncaught = [];
+    const onUncaught = (e) => uncaught.push(e);
+    process.on("uncaughtException", onUncaught);
+    try {
+      const base = `http://127.0.0.1:${server.address().port}/api/v1`;
+      for (let i = 0; i < 2; i += 1) {
+        const res = await fetch(`${base}/ok`);
+        assert.equal(res.status, 200);
+        assert.deepEqual(await res.json(), { ok: true });
+      }
+      for (let i = 0; i < 50 && latency.recordErrors < 2; i += 1) await new Promise((r) => setTimeout(r, 10));
+      assert.equal(latency.recordErrors, 2, "one swallowed error per request (finish; close is then a no-op)");
+      assert.equal(latency.snapshot().recordErrors, 2);
+      assert.deepEqual(uncaught, []);
+    } finally {
+      process.off("uncaughtException", onUncaught);
+      server.closeAllConnections?.(); await new Promise((r) => server.close(r));
+    }
+  });
+});
+
 describe("per-request overhead (micro-benchmark)", () => {
-  test("track() + finish/close costs well under 5 µs per request", () => {
+  test("track() + finish/close costs well under 5 µs per request (median of timed batches)", () => {
     const l = new RequestLatency();
-    const N = 200000;
+    const BATCH = 20000, BATCHES = 15;
     const req = { method: "GET", path: `/boards/${SYN_ID}/records` };
-    const run = (withTrack) => {
+    const batch = (withTrack) => {
       const t0 = process.hrtime.bigint();
-      for (let i = 0; i < N; i += 1) {
+      for (let i = 0; i < BATCH; i += 1) {
         const res = new EventEmitter(); res.writableFinished = true; res.statusCode = 200;
         if (withTrack) l.track(req, res);
         res.emit("finish"); res.emit("close");
       }
-      return Number(process.hrtime.bigint() - t0) / N;
+      return Number(process.hrtime.bigint() - t0) / BATCH;
     };
-    run(true); run(false); // warm-up
-    const base = Math.min(run(false), run(false), run(false));
-    const tracked = Math.min(run(true), run(true), run(true));
-    const overheadNs = Math.max(0, tracked - base);
+    const median = (xs) => { const s = [...xs].sort((a, b) => a - b); return s[Math.floor(s.length / 2)]; };
+    for (let i = 0; i < 5; i += 1) { batch(true); batch(false); } // warm-up (JIT)
+    // Interleaved, so a burst of load on the machine hits both sides alike; the median ignores the outlier batches.
+    const base = [], tracked = [];
+    for (let i = 0; i < BATCHES; i += 1) { base.push(batch(false)); tracked.push(batch(true)); }
+    const baseNs = median(base), trackedNs = median(tracked);
+    const overheadNs = Math.max(0, trackedNs - baseNs);
     const excludedReq = { method: "GET", path: "/events" };
-    const t0 = process.hrtime.bigint();
-    for (let i = 0; i < N; i += 1) l.track(excludedReq, null);
-    const excludedNs = Number(process.hrtime.bigint() - t0) / N;
-    console.log(`[bench] per request: baseline ${base.toFixed(0)} ns, with track ${tracked.toFixed(0)} ns, overhead ${overheadNs.toFixed(0)} ns; excluded path ${excludedNs.toFixed(0)} ns; memory bound ${RequestLatency.bytesFor()} bytes`);
+    const excluded = [];
+    for (let b = 0; b < BATCHES; b += 1) {
+      const t0 = process.hrtime.bigint();
+      for (let i = 0; i < BATCH; i += 1) l.track(excludedReq, null);
+      excluded.push(Number(process.hrtime.bigint() - t0) / BATCH);
+    }
+    const excludedNs = median(excluded);
+    console.log(`[bench] per request (median of ${BATCHES}×${BATCH}): baseline ${baseNs.toFixed(0)} ns, with track ${trackedNs.toFixed(0)} ns, overhead ${overheadNs.toFixed(0)} ns; excluded path ${excludedNs.toFixed(0)} ns; memory bound ${RequestLatency.bytesFor()} bytes`);
     assert.ok(overheadNs < 5000, `overhead ${overheadNs} ns`);
     assert.ok(excludedNs < 2000, `excluded ${excludedNs} ns`);
   });

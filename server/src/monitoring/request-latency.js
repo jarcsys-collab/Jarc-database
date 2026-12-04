@@ -91,6 +91,7 @@ class RequestLatency {
     // Allocated once: windowMinutes slots × one cell per class. A slot is reused when its minute comes round again.
     this.slots = Array.from({ length: windowMinutes }, () => ({ start: -1, cells: CLASSES.map(newCell) }));
     this.excluded = Object.fromEntries(EXCLUSIONS.map((k) => [k, 0]));
+    this.recordErrors = 0; // errors swallowed while recording (never expected; see track())
     this.startedAt = now();
   }
 
@@ -120,8 +121,9 @@ class RequestLatency {
     const end = () => {
       if (done) return;
       done = true;
-      const ms = Number(process.hrtime.bigint() - started) / 1e6;
-      this.record(kind, ms, res.writableFinished ? res.statusCode : null);
+      // Runs inside the response's own events: an error here must never reach the request path, so it is only counted.
+      try { this.record(kind, Number(process.hrtime.bigint() - started) / 1e6, res.writableFinished ? res.statusCode : null); }
+      catch { this.recordErrors += 1; }
     };
     res.once("finish", end);
     res.once("close", end);
@@ -147,7 +149,8 @@ class RequestLatency {
       // The last 30 minutes (this minute included), merged the same way: the pre-window baseline when read just before a run.
       last30Minutes: Object.fromEntries(CLASSES.map((k, i) => [k, view(recent[i])])),
       minutes,
-      excludedSinceStart: { ...this.excluded }
+      excludedSinceStart: { ...this.excluded },
+      recordErrors: this.recordErrors
     };
   }
 
