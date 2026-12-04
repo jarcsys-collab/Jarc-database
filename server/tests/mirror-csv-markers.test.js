@@ -38,10 +38,11 @@ describe("Mirror CSV export markers: restricted / unavailable / not loaded / bla
     { key: "names", label: "Names", type: "mirror", mirror: { via: "client", column: "label", show: "list" } }];
   const rows = [{ id: hex(1), serial: "Alpha", client: [hex(100)] }, { id: hex(2), serial: "Beta", client: [hex(101)] }];
   // A model whose /related answer is `answer` (or throws when answer is an Error); `load` = the row IDs drawn on screen (asked for).
-  const model = async (answer, { load: ids = [hex(1)], connectOn = false } = {}) => {
+  // brokenColumns: the records page's list of broken Connect keys (Connect on); boardColumns: another board layout.
+  const model = async (answer, { load: ids = [hex(1)], connectOn = false, brokenColumns = null, boardColumns = columns, mode = "resource", calls = [] } = {}) => {
     const m = Object.create(ctx.BoardModel.prototype);
-    Object.defineProperties(m, { board: { value: { id: hex(7), columns } }, rows: { value: rows }, connectOn: { value: connectOn },
-      storage: { value: { related: async () => { if (answer instanceof Error) throw answer; return answer; } } } });
+    Object.defineProperties(m, { board: { value: { id: hex(7), columns: boardColumns } }, rows: { value: rows }, connectOn: { value: connectOn },
+      storage: { value: { adapter: { mode }, ...(brokenColumns ? { brokenColumns: () => new Set(brokenColumns) } : {}), related: async () => { calls.push(1); if (answer instanceof Error) throw answer; return answer; } } } });
     if (ids.length) { m.relatedState().wanted = new Set(ids); await m.flushRelated(); }
     return m;
   };
@@ -75,7 +76,7 @@ describe("Mirror CSV export markers: restricted / unavailable / not loaded / bla
   test("not loaded: the row's request is still pending → [not loaded]", async () => {
     let release; const gate = new Promise((r) => { release = r; });
     const m = Object.create(ctx.BoardModel.prototype);
-    Object.defineProperties(m, { board: { value: { id: hex(7), columns } }, rows: { value: rows }, connectOn: { value: false }, storage: { value: { related: async () => { await gate; return answer({ values: { [hex(1)]: { total: 1, names: [] } } }); } } } });
+    Object.defineProperties(m, { board: { value: { id: hex(7), columns } }, rows: { value: rows }, connectOn: { value: false }, storage: { value: { adapter: { mode: "resource" }, related: async () => { await gate; return answer({ values: { [hex(1)]: { total: 1, names: [] } } }); } } } });
     m.relatedState().wanted = new Set([hex(1)]);
     const flight = m.flushRelated();
     assert.deepEqual(cells(m), ['"[not loaded]"', '"[not loaded]"']);
@@ -117,6 +118,26 @@ describe("Mirror CSV export markers: restricted / unavailable / not loaded / bla
     assert.equal(line(on, 1), `"Beta","[unavailable]","[unavailable]","[unavailable]"`);
   });
 
+  test("unavailable without a request: a board with a Mirror but no Connect column (connect-missing) → [unavailable], not [not loaded]", async () => {
+    const calls = [];
+    const noConnect = [columns[0], { key: "total", label: "Total", type: "mirror", mirror: { via: "client", column: "value", show: "sum" } }, { key: "names", label: "Names", type: "mirror", mirror: { via: "client", column: "label", show: "list" } }];
+    const m = await model(answer(), { boardColumns: noConnect, calls });
+    assert.equal(calls.length, 0, "no /related request is made on a board without a Connect column");
+    const c = Object.create(ctx.AppController.prototype); c.model = m;
+    assert.equal(c.csvLine(rows[0]), `"Alpha","[unavailable]","[unavailable]"`);
+    const notConnect = [columns[0], { key: "client", label: "Clients", type: "text" }, columns[2], columns[3]];
+    const t = await model(answer(), { boardColumns: notConnect });
+    assert.equal(Object.create(ctx.AppController.prototype, { model: { value: t } }).csvLine(rows[0]).split(",").slice(2).join(","), `"[unavailable]","[unavailable]"`, "via names a column that isn't Connect");
+  });
+
+  test("unavailable: not server mode (relations aren't read in this browser) → [unavailable], not [not loaded]", async () => {
+    for (const mode of ["local", "api"]) {
+      const m = await model(answer(), { load: [], mode });
+      assert.equal(m.relationsReadable, false);
+      assert.deepEqual(cells(m), ['"[unavailable]"', '"[unavailable]"'], mode);
+    }
+  });
+
   test("linked board deleted (Connect on): unchanged", async () => {
     const m = await model(answer({ values: { [hex(1)]: {} }, reasons: { client: "broken", total: "connect-broken", names: "connect-broken" } }), { connectOn: true });
     assert.deepEqual(cells(m), ['"[linked board deleted]"', '"[linked board deleted]"']);
@@ -129,18 +150,23 @@ describe("Mirror CSV export markers: restricted / unavailable / not loaded / bla
       "source exists, empty": answer({ restricted: R, values: { [hex(1)]: { total: null, names: [] } } }),
       "source deleted (a faulty answer that also carries a reason)": answer({ restricted: R, values: { [hex(1)]: {} }, reasons: { total: "source-missing", names: "source-missing" } }),
       "row loaded with nothing": answer({ restricted: R, values: { [hex(1)]: {} } }),
-      "bound hit": answer({ restricted: R, values: {}, partial: { _rows: "rows", total: "rows", names: "rows" } })
+      "bound hit": answer({ restricted: R, values: {}, partial: { _rows: "rows", total: "rows", names: "rows" } }),
+      // restricted combined with broken / connect-broken / deleted (faulty answers): relatedAccess must keep restricted first.
+      "restricted + broken / connect-broken reasons": answer({ restricted: R, values: { [hex(1)]: {} }, reasons: { client: "broken", total: "connect-broken", names: "connect-broken" } }),
+      "restricted + broken list": answer({ restricted: R, values: { [hex(1)]: {} }, extra: { broken: ["client"] } }),
+      "restricted + deleted source": answer({ restricted: R, values: { [hex(1)]: { total: 7 } }, reasons: { total: "source-missing", names: "connect-missing" } })
     };
     for (const connectOn of [false, true]) {
       const outputs = new Map();
-      for (const [name, a] of Object.entries(scenarios)) for (const load of [[hex(1)], [hex(2)], [hex(1), hex(2)]]) {
-        const m = await model(a, { load, connectOn });
-        outputs.set(`${name} / loaded ${load.length}`, [line(m, 0).replace("Alpha", "X"), line(m, 1).replace("Beta", "X")]);
+      for (const [name, a] of Object.entries(scenarios)) for (const load of [[hex(1)], [hex(2)], [hex(1), hex(2)]]) for (const brokenColumns of [null, ["client"]]) {
+        const m = await model(a, { load, connectOn, brokenColumns });
+        outputs.set(`${name} / loaded ${load.join("+").slice(-2)} / brokenColumns ${brokenColumns ? "client" : "none"}`, [line(m, 0).replace("Alpha", "X"), line(m, 1).replace("Beta", "X")]);
       }
       const distinct = new Set([...outputs.values()].map((v) => JSON.stringify(v)));
       assert.equal(distinct.size, 1, `Connect ${connectOn ? "on" : "off"}: ${JSON.stringify(Object.fromEntries(outputs))}`);
       const [only] = [...outputs.values()];
-      for (const l of only) { assert.doesNotMatch(l, /999|Secret|not loaded|partial|Acme/); }
+      for (const l of only) { assert.doesNotMatch(l, /999|Secret|not loaded|partial|Acme|deleted/); }
+      assert.equal(only[0], connectOn ? `"X","[unavailable]","[unavailable]","[unavailable]"` : `"X","[restricted]","[restricted]","[restricted]"`);
     }
   });
 });

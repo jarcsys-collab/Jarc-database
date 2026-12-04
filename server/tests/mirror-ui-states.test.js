@@ -39,7 +39,7 @@ describe("Mirror UI states (D-35-2)", () => {
   const LEAKS = ["Secret Board", "Hidden Workspace", hex(9), hex(77), "value"];
   const model = async (answer) => {
     const m = Object.create(ctx.BoardModel.prototype);
-    Object.defineProperties(m, { board: { value: { id: hex(7), columns } }, rows: { value: rows }, connectOn: { value: true }, storage: { value: { related: async () => answer } } });
+    Object.defineProperties(m, { board: { value: { id: hex(7), columns } }, rows: { value: rows }, connectOn: { value: true }, storage: { value: { adapter: { mode: "resource" }, related: async () => answer } } });
     m.relatedState().wanted = new Set([hex(1)]);
     await m.flushRelated();
     return m;

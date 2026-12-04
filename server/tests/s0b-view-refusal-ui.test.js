@@ -106,7 +106,7 @@ describe("partial in CSV export and after a live refresh (S0-B follow-up B)", ()
   const rows = [{ id: hex(1), serial: "Big", client: many }, { id: hex(2), serial: "Small", client: [hex(1000)] }];
   const model = (answer) => {
     const m = Object.create(ctx.BoardModel.prototype);
-    Object.defineProperties(m, { board: { value: { id: hex(7), columns } }, rows: { value: rows }, storage: { value: { related: async () => answer() } } });
+    Object.defineProperties(m, { board: { value: { id: hex(7), columns } }, rows: { value: rows }, storage: { value: { adapter: { mode: "resource" }, related: async () => answer() } } });
     return m;
   };
   const csvFor = (m) => { const c = Object.create(ctx.AppController.prototype); c.model = m; return rows.map((r) => c.csvLine(r)); };

@@ -1679,7 +1679,12 @@ class AppController {
       // never says whether a source this reader can't see exists or holds a value. Before the first answer for this board, access
       // is unknown and no row is loaded: every Mirror cell is "[not loaded]" for every reader alike. These marks DISCLOSE an
       // incomplete export; they don't complete it (only rows already loaded on screen have values).
+      // 3b. also "[unavailable]" without asking the server, from this board's own settings only (no linked board is involved, so no
+      //     permission is at stake): a Mirror whose Connect column is missing on this board (the server's connect-missing; with no
+      //     Connect column at all no /related request is ever made), or a browser that doesn't read relations (not server mode).
       if(field.type==="mirror"){
+        const via=m.board.columns.find((c)=>c.key===field.mirror?.via);
+        if(!via||via.type!=="connect"||m.relationsReadable===false)return this.csvCell("[unavailable]");
         const values=m.relatedCached?.(row); // a failed request is cached as { values: {}, error: true }: no key → not loaded
         if(!values||!Object.hasOwn(values,field.key))return this.csvCell(values&&m.relatedPartial?.(row,field.key)?"[partial]":"[not loaded]");
       }
