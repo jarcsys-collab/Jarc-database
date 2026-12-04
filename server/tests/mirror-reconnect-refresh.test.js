@@ -16,6 +16,9 @@ function load() {
   const window = { location: { search: "", origin: "http://jarc.invalid" }, localStorage: memoryStorage(), sessionStorage: memoryStorage(), dispatchEvent() {}, addEventListener() {} };
   const context = vm.createContext({
     window, console, Intl, Date, URL, URLSearchParams, AbortController, encodeURIComponent, JSON, Map, Set, setTimeout, clearTimeout, structuredClone, crypto: globalThis.crypto,
+    // performance: production's live onState records connectAt = performance.now() (D5 coalescing, in b7f173b and every later
+    // base); without it the merged onState throws on "connecting" (doc 43 §6.4). Harmless on e9362ac.
+    performance: globalThis.performance,
     document: { documentElement: { dataset: {}, style: { setProperty() {} } }, querySelector: () => null, querySelectorAll: () => [], body: { classList: { add() {}, remove() {}, toggle() {}, contains: () => false } } },
     CustomEvent: class CustomEvent { constructor(type, init) { this.type = type; this.detail = init?.detail; } }
   });
