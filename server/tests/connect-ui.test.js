@@ -250,6 +250,41 @@ describe("Connect UI (stream D) in the real app: picker, chips, drawer, deletes,
     await freshBrowser("admin", true);
   });
 
+  test("record drawer, Linked from: a capped answer (partial: \"limit\") says the list is incomplete, also with no items; a complete one doesn't", async () => {
+    // The real route's answer is rewritten in the page only to add or keep the `partial` marker (a 200-row cap needs > 200
+    // inbound links); the panel itself, the adapter and the controller are the real ones. Release acceptance (review 2026-12-04).
+    const NOTICE = "Showing the first 200.";
+    const drawerOf = async (name, patch) => {
+      await openBoard("Projects");
+      await b.evaluate(`(() => { const real = window.fetch; window.fetch = async (u, o) => { const res = await real(u, o); if (!/\\/backlinks$/.test(String(u))) return res; const body = await res.json(); const next = (${patch})(body); return new Response(JSON.stringify(next), { status: res.status, headers: { "Content-Type": "application/json" } }); }; })()`);
+      await b.evaluate(`${row(name)}.querySelector('[data-action=edit]').click()`);
+      assert.ok(await b.waitFor("!!document.querySelector('.record-drawer')", 8000), `${name}: drawer`);
+    };
+    const panelText = () => b.evaluate("(document.querySelector('.record-drawer .drawer-backlinks')?.textContent || '').replace(/\\s+/g, ' ')");
+
+    // Items and partial: the chips and the notice.
+    await drawerOf("Beta", `(body) => ({ ...body, partial: "limit" })`);
+    assert.ok(await b.waitFor("!!document.querySelector('.record-drawer .drawer-backlinks [data-action=open-linked-record]')", 8000), "Linked from panel");
+    assert.ok((await panelText()).includes(NOTICE), `notice with items: ${await panelText()}`);
+    assert.doesNotMatch(await b.evaluate("document.querySelector('.drawer-backlinks').innerText"), HEX, "no IDs shown");
+    await b.key("Escape");
+
+    // No items (none visible to this reader) but partial: the panel still appears, with the notice and no count or name.
+    await drawerOf("Alpha", `(body) => ({ items: [], partial: "limit" })`);
+    assert.ok(await b.waitFor("!!document.querySelector('.record-drawer .drawer-backlinks')", 8000), "panel shown for a partial empty answer");
+    const empty = await panelText();
+    assert.ok(empty.includes(NOTICE), `notice with no items: ${empty}`);
+    assert.doesNotMatch(empty, /\d+ (link|record|board)s?/i, "no count beyond the fixed cap text");
+    assert.doesNotMatch(await b.evaluate("document.querySelector('.drawer-backlinks').innerText"), HEX, "no IDs shown");
+    await b.key("Escape");
+
+    // Complete answer (no partial): the panel without the notice.
+    await drawerOf("Beta", `(body) => { const { partial, ...rest } = body; return rest; }`);
+    assert.ok(await b.waitFor("!!document.querySelector('.record-drawer .drawer-backlinks [data-action=open-linked-record]')", 8000), "Linked from panel");
+    assert.ok(!(await panelText()).includes(NOTICE), `no notice when complete: ${await panelText()}`);
+    await b.key("Escape");
+  });
+
   test("record drawer: linked records are buttons that open the linked-record drawer (read-only, names only); Back returns", async () => {
     await openBoard("Projects");
     await b.evaluate(`${row("Beta")}.querySelector('[data-action=edit]').click()`);
