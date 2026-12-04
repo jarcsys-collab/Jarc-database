@@ -934,10 +934,11 @@ class AppView {
     const wrap=this.root?.querySelector?.(".board-view-region .table-wrap"),style=document.documentElement?.style;
     // Off a board (or a layout without the table): a board's measurements never size another screen's table.
     if(!wrap){style?.removeProperty?.("--table-top");style?.removeProperty?.("--table-below");return;}
-    const r=wrap.getBoundingClientRect(),top=Math.round(r.top+window.scrollY);
+    // Both rects are read before either variable changes (a change re-lays the board out; mixing old and new rects was off).
+    const r=wrap.getBoundingClientRect(),top=Math.ceil(r.top+window.scrollY),surface=wrap.closest(".board-surface"),bottom=surface?.getBoundingClientRect().bottom;
     if(top>0)style.setProperty("--table-top",`${top}px`);
-    const surface=wrap.closest(".board-surface");if(!surface||typeof getComputedStyle!=="function")return;
-    let below=surface.getBoundingClientRect().bottom-r.bottom;
+    if(!surface||typeof getComputedStyle!=="function")return;
+    let below=bottom-r.bottom;
     for(let el=surface;el&&el!==document.documentElement;el=el.parentElement){const s=getComputedStyle(el);below+=parseFloat(s.marginBottom)||0;if(el!==surface)below+=(parseFloat(s.paddingBottom)||0)+(parseFloat(s.borderBottomWidth)||0);}
     style.setProperty("--table-below",`${Math.max(0,Math.ceil(below))}px`);
   }
