@@ -187,15 +187,17 @@ describe("Create API key: accessibility, large workspaces and limits (real app)"
     await click('form.apikey-wizard input[data-action="apitok-wiz-confirm"]');
     await steerOptions(null); // from here on the list comes from the server, without the made-up board
     await click('form.apikey-wizard [data-role="create"]');
-    assert.ok(await wait(`/A selected board is no longer available/.test(document.querySelector("form.apikey-wizard .apitok-error")?.textContent || "")`, 5000), "explained");
-    assert.equal(await wz.step(), "review");
     assert.equal((await api("GET", "/me/api-tokens")).body.items.length, before_, "nothing created");
-    // The real list no longer offers the made-up board: going back shows it was taken out, and the real board stays chosen.
-    await b.waitFor("false", 400); // the refreshed list arrives
-    await wz.back();
+    // The real list no longer offers the made-up board: what was confirmed is no longer what would be created, so the window
+    // returns to Boards with the confirmation cleared, names the removed board, and the real board stays chosen.
+    assert.ok(await wait(`document.querySelector("form.apikey-wizard")?.dataset.step === "boards"`, 5000), "back on Boards once the list is read again");
+    assert.match(await text("form.apikey-wizard .apitok-error"), /Your selection changed: “Deleted meanwhile” was removed/);
     assert.ok(await wz.listed());
-    assert.match(await text("#apikey-workspaces"), /1 selected board is no longer available/);
+    assert.match(await text("#apikey-workspaces"), /1 selected board is no longer available and was removed from your selection: “Deleted meanwhile”/);
     assert.match(await wz.count(), /1 board · 1 workspace selected/);
+    await wz.next();
+    assert.ok(await wait("document.querySelector('form.apikey-wizard')?.dataset.step === 'review'"));
+    assert.equal(await b.evaluate(`document.querySelector('form.apikey-wizard input[data-action="apitok-wiz-confirm"]')?.checked`), false, "Review asks for a new confirmation");
     await wz.cancel();
   });
 

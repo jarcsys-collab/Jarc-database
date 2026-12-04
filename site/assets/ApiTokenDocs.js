@@ -116,6 +116,14 @@ const ApiTokenDocs = {
         [c("POST /records/:recordId/archive"), c('{ "expectedVersion": 4 }'), `${c("200")} ${c('{ "record": … }')} with ${c("archived: true")}; already archived: ${c("409 ALREADY_ARCHIVED")}`]
       ])}
       <p>Every write sends ${c("Content-Type: application/json")} and a body of at most 32 KB. Fields other than the ones shown are refused (${c("400")}). ${c("values")} is keyed by column ID, like the records you read, and only the columns you send change. Values are checked like an edit in JARC: People as ${c('["user:<JARC user ID>"]')} of existing users only; status and dropdown values as one of the column's existing labels (new labels are never created); dates as ${c("YYYY-MM-DD")}. File, Mirror, formula and automatic columns, and Connect columns while Connect is switched off, can't be written: ${c("400 UNSUPPORTED_COLUMN")}.</p>
+      ${table(["Column type", "Write through the API"], [
+        ["Text, Number, Checkbox, Date, Email, Phone, Link", `Yes. Checkbox as ${c("true")} / ${c("false")}, Date as ${c("YYYY-MM-DD")}; links ${c("http")}, ${c("https")}, ${c("mailto")} or ${c("tel")}, or text without a scheme (such as ${c("www.example.com")}), stored as sent (trimmed); any other scheme is refused`],
+        ["Status, Dropdown, Priority", "Yes, only with one of the column's existing labels (a list for a dropdown that allows several); new labels are never created"],
+        ["People", `Yes, as ${c('["user:<JARC user ID>"]')} of existing users`],
+        ["Group", `Not in ${c("values")}: set it with ${c("groupId")} when creating`],
+        ["Connect", `Only while Connect is switched on in JARC, and only to records on boards the key also covers; otherwise ${c("400 UNSUPPORTED_COLUMN")}`],
+        ["Files, Mirror", `No (${c("400 UNSUPPORTED_COLUMN")})`]
+      ])}
       ${code("create", "Create a record", createReq)}
       ${code("create-res", "Response", createRes)}
       <h4>Versions and conflicts</h4>
