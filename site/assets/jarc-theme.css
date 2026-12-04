@@ -260,6 +260,14 @@ body:not(.nav-collapsed) .sidebar .nav-tree, .sidebar.open .nav-tree { border-le
 .board-surface .board-tools { padding: 2px 4px 10px; }
 .board-surface .board-view-region, .board-surface .data-region { padding-left: 0; padding-right: 0; }
 .board-surface .readonly-banner, .board-surface .notice { border-radius: var(--radius-lg); }
+/* Desktop: the title row sits closer to the top bar and the views/toolbar spacing is tighter, so the records get the height
+   (same controls and sizes); the panel ends just under the list's horizontal scrollbar. */
+@media (min-width: 1025px) {
+  .board-head { padding-top: 4px; }
+  .view-tabs { margin-top: 6px; }
+  .board-surface { padding-top: 6px; padding-bottom: 4px; margin-bottom: 8px; }
+  .board-surface .board-tools { padding-bottom: 6px; }
+}
 
 /* Toolbar: pill controls, a teal primary. */
 .board-tools .tool-button { border-radius: var(--radius-pill); color: var(--text); }
@@ -322,7 +330,6 @@ html .editable-table .quick-add-row > td, html[data-sticky-column=on] .editable-
 .group-count { background: transparent; padding: 0 2px; }
 .board-group.is-collapsed .group-header { background: var(--surface); border: 0; border-radius: var(--radius-row); box-shadow: inset 3px 0 0 var(--group-color, var(--accent)); padding: 4px 14px 4px 6px; }
 .add-group-button { border-radius: var(--radius-pill); background: var(--surface); }
-.group-footer { padding-left: 12px; }
 :root[data-density=spacious] .editable-table .group-header-row > th { padding-top: 18px; }
 
 /* Loading: skeleton rows take the shape of real rows (rounded, separated, no grid lines); they appear only when

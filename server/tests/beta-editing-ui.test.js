@@ -71,7 +71,7 @@ describe("Beta open editing (real app, role_based + beta)", { skip: BROWSER ? fa
     assert.equal((await records(vic)).find((r) => r.values.serial === "Old A").values.notes, "edited by Vic");
     assert.equal(await vic.evaluate("document.querySelector('.save-state')?.dataset.state"), "live", "no save error");
     assert.ok(await nora.waitFor(`/edited by Vic/.test(document.querySelector('tr:has([aria-label="Item: Old A"]) td[data-column-key="notes"]')?.textContent || '')`, 10000), "live for Nora");
-    await click(vic, ".group-footer [data-action=group-new]");
+    await click(vic, ".board-end-actions [data-action=group-new]");
     assert.ok(await vic.waitFor("!!document.querySelector('form.group-form')", 3000));
     await vic.evaluate(`(() => { const f = document.querySelector('form.group-form'); f.querySelector('input[name=name]').value = "Beta group"; f.requestSubmit(); })()`);
     await saved(vic);

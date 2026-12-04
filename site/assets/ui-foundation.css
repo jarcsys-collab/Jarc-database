@@ -1364,6 +1364,10 @@ tr.row-exit > td { animation: jarc-row-exit var(--dur-base) var(--ease-in) forwa
      what the board still shows below it (--table-below, AppView.fitBoard), so the page itself doesn't scroll too. A very
      short window keeps at least 240px of list (the page then scrolls, so nothing becomes unreachable). */
   .table-wrap { max-height: max(240px, calc(100vh - var(--table-top, 240px) - var(--table-below, 14px))); }
+  /* A board's grouped list always takes that whole height (not just its rows'), so collapsed groups or a short board leave
+     its horizontal scrollbar on the window's lower edge; Add new group follows the rows inside it, nothing sits below it. */
+  .board-view-region .board-groups > .table-wrap { height: max(240px, calc(100vh - var(--table-top, 240px) - var(--table-below, 14px))); }
+  .board-surface .data-region.board-groups { padding-bottom: 0; }
   /* Columns keep exactly the widths set for them (by type, or by resizing); long headers and values truncate. Spare
      width goes to the trailing "add column" cell; wider boards scroll sideways inside the board. */
   .editable-table { table-layout: fixed; width: 100%; }
@@ -1537,7 +1541,9 @@ select option, select optgroup { background-color: var(--surface); color: var(--
 .board-group:hover .group-menu-button, .group-menu-button:focus-visible { opacity: 1; }
 .board-group.is-collapsed .group-header { border: 1px solid var(--line); border-left: 4px solid var(--group-accent); border-radius: 8px; padding: 6px 12px 6px 6px; background: var(--surface); min-width: min(420px, 100%); }
 .board-group.is-loose .group-name > span { color: var(--muted); font-style: italic; }
-.group-footer { display: flex; align-items: center; gap: 16px; }
+/* After the last group, inside the list's scroller (BoardGroups.boardGroupsView): reached at the end of the rows, held at the
+   left edge while the table is scrolled sideways, like the group headings. */
+.board-end-actions { position: sticky; left: 0; display: flex; align-items: center; gap: 16px; width: max-content; padding: 14px 0 12px 12px; }
 .add-group-button { display: inline-flex; align-items: center; gap: 6px; padding: 7px 12px; border: 1px dashed var(--line-strong); border-radius: 8px; color: var(--muted); background: transparent; }
 .add-group-button:hover { color: var(--text); background: var(--hover); }
 .archived-groups-button { font-size: 12px; color: var(--muted); }

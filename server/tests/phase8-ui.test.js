@@ -58,7 +58,7 @@ describe("Phase 8: groups, toolbar menus and record updates (real app)", { skip:
     assert.deepEqual(await groupNames(ana), ["To do", "Doing", "Done"]);
     assert.equal(await ana.evaluate(`getComputedStyle(document.querySelector('.board-group[data-group="Doing"]')).getPropertyValue('--group-color').trim()`), "#f97316");
     assert.match(await text(ana, '.board-group[data-group="To do"] .group-count'), /2 records/);
-    assert.ok(await ana.evaluate("!!document.querySelector('.group-footer [data-action=\"group-new\"]')"));
+    assert.ok(await ana.evaluate("!!document.querySelector('.board-view-region .table-wrap .board-end-actions [data-action=\"group-new\"]')"));
     assert.ok(await ana.evaluate("!!document.querySelector('.board-group[data-group=\"Done\"] [aria-haspopup=\"menu\"][aria-label^=\"Actions for group\"]')"));
   });
 
