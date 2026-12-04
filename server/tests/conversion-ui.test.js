@@ -59,11 +59,30 @@ describe("ConversionPanel", () => {
     assert.equal(setup({ features: {} }).panel.available(), false);
   });
 
+  test("plan 21 §3: on a board that isn't listed the engine's refusal sends this change to S0-A; the engine stays on for other boards", async () => {
+    const caps = { items: [], enabled: false, boardListed: false, canControl: true, typeChange: { engine: false, legacyMaxRecords: 2000, legacyTooLarge: false } };
+    for (const code of ["CONVERSION_DISABLED", "CONVERSION_FORBIDDEN"]) {
+      const t = setup({ responses: { "GET /boards/b1/conversions": [200, caps], "POST /boards/b1/columns/kind/conversions/preview": [code === "CONVERSION_DISABLED" ? 503 : 403, { error: { code, message: "x" } }] } });
+      await t.panel.open(t.model.board.columns[0], "number", false);
+      assert.deepEqual(t.seen.messages, [{ fallback: ["kind", "number", false] }], `${code}: S0-A for this change`);
+      assert.equal(t.model.features.columnConversion?.enabled, true, `${code}: not switched off for other boards`);
+      assert.equal(t.panel.engineFor("b1"), false); assert.equal(t.panel.engineFor("other"), null);
+      assert.deepEqual(t.model.conversionCaps.b1, caps.typeChange, "capabilities for Change type");
+      assert.equal(t.seen.checkFailed.length, 0, "no refusal dialog");
+    }
+    // A listed board whose person lacks the right: the refusal is shown (no S0-A fallback).
+    const t = setup({ responses: { "GET /boards/b1/conversions": [200, { ...caps, enabled: true, boardListed: true, canControl: false }], "POST /boards/b1/columns/kind/conversions/preview": [403, { error: { code: "CONVERSION_FORBIDDEN", message: "x" } }] } });
+    await t.panel.open(t.model.board.columns[0], "number", false);
+    assert.equal(t.seen.messages.length, 0); assert.equal(t.seen.checkFailed.length, 1);
+  });
+
   test("preview: full-board counts, escaped labels, time estimate; Start sends the token (O9: no board version)", async () => {
     const t = setup({ responses: { "POST /boards/b1/columns/kind/conversions/preview": [200, { preview: PREVIEW }], "GET /boards/b1/conversions": [200, { items: [], canControl: true }], "POST /boards/b1/columns/kind/conversions": [202, { conversion: job() }] } });
     t.panel.boardShown();
     await t.panel.open(t.model.board.columns[0], "dropdown", true);
-    assert.deepEqual(t.calls[0], { key: "POST /boards/b1/columns/kind/conversions/preview", body: { type: "dropdown", multiple: true } });
+    // boardShown (switch on) first reads the board's capabilities once (plan 21 §3: engine or S0-A on this board).
+    assert.deepEqual(t.calls[0], { key: "GET /boards/b1/conversions", body: undefined });
+    assert.deepEqual(t.calls[1], { key: "POST /boards/b1/columns/kind/conversions/preview", body: { type: "dropdown", multiple: true } });
     assert.match(t.overlay.innerHTML, /Checked all 1,200 records/); assert.match(t.overlay.innerHTML, /900 values will be converted/); assert.match(t.overlay.innerHTML, /300 records stay as they are/);
     assert.match(t.overlay.innerHTML, /Kind &lt;b&gt;x&lt;\/b&gt;/); assert.doesNotMatch(t.overlay.innerHTML, /<b>x<\/b>/);
     assert.match(t.overlay.innerHTML, /about 42 seconds/); assert.match(t.overlay.innerHTML, /undo the change for 7 days/);

@@ -253,12 +253,18 @@ function resourceRoutes({ services, access, features = { personalViews: true, co
     if (!result.dryRun) await purgeFiles({ boardId: board._id, columnKey: key });
     await schemaResult(res, result);
   });
-  // With the column conversion engine switched on (JARC_FEATURE_COLUMN_CONVERSION=true), every real type change goes through
-  // the engine: 202 { conversion }, the engine's rights (services/conversion-service.js) and the dry run's previewToken are
-  // required. The dry run itself stays S0-A's. Switched off: S0-A's synchronous change exactly as before.
+  // With the column conversion engine switched on (JARC_FEATURE_COLUMN_CONVERSION=true) AND the board listed in
+  // JARC_COLUMN_CONVERSION_BOARD_IDS, every real type change goes through the engine: 202 { conversion }, the engine's rights
+  // (services/conversion-service.js) and the dry run's previewToken are required. The dry run itself stays S0-A's.
+  // Switched off, or a board that isn't listed (plan 21 §3, R5-3 A): S0-A's synchronous change exactly as with the switch off
+  // (lossless only, ≤ SYNC_LIMITS, refused on a column a conversion has locked; it never creates or resumes a job).
+  // While the switch is on, everyone first needs what S0-A needs (WORKSPACE_ADMIN on the board, as with the switch off), so a
+  // person without it gets the same refusal whether or not the board is listed. (No board list at all exists only in tests;
+  // there the engine path keeps R5's VIEWER load and the engine's own refusal.)
   router.post("/boards/:boardId/columns/:key/type", async (req, res) => {
-    const engine = services.conversions?.enabled() && queryString(req.query.dryRun, "dryRun") !== "true" ? services.conversions : null;
-    const { board } = await access.board(req.actor, boardId(req), engine ? "VIEWER" : "WORKSPACE_ADMIN");
+    const switchOn = Boolean(services.conversions?.enabled()) && queryString(req.query.dryRun, "dryRun") !== "true";
+    const { board } = await access.board(req.actor, boardId(req), switchOn && !services.conversions.boardList ? "VIEWER" : "WORKSPACE_ADMIN");
+    const engine = switchOn && services.conversions.boardListed(board._id) ? services.conversions : null;
     writable(board);
     if (engine) {
       allowOnly(req.query, ["dryRun"], "the query");

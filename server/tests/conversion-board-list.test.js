@@ -1,10 +1,13 @@
 // R5-3 A: board-scoped conversion activation (JARC_COLUMN_CONVERSION_BOARD_IDS, Column plan 21 §3 "C1"). Local only: the
 // in-memory fake MongoDB through the development API, synthetic data only.
 //   - config: format, limits and errors that never echo the value; unset = an empty list (fail closed);
-//   - switch on: only a listed board may preview / start / resume (403 CONVERSION_BOARD_NOT_ENABLED before any write), on the
-//     conversion routes AND the session type-change route; an empty list refuses every board;
-//   - a running job whose board leaves the list pauses (BOARD_NOT_ENABLED); Resume refused; Cancel and Undo still work;
-//   - System Health and the board's capabilities report it as counts, never IDs; createDataLayer always restricts.
+//   - the matrix listed / unlisted × switch off / on × a lossless target on a small board / the same target on a board over
+//     S0-A's size limit (engine-only): the engine only on a listed board with the switch on; everywhere else S0-A's
+//     synchronous change exactly as with the switch off (lossless + small: done, no job; too large: refused, nothing written);
+//   - the engine's own routes (preview / start / resume) on an unlisted board: 503 CONVERSION_DISABLED (plan 21's code),
+//     after the conversion right, before any write; a running job whose board leaves the list pauses; Cancel / Undo still work;
+//   - the R4 write guard: S0-A and record writes are refused on a column a conversion has locked;
+//   - capabilities (boardListed, typeChange), System Health counts (never IDs); createDataLayer always restricts.
 const { test, describe, before, after } = require("node:test");
 const assert = require("node:assert/strict");
 const { ObjectId } = require("mongodb");
@@ -13,6 +16,7 @@ const { ensureConversionCollections, CONVERSION_COLLECTIONS: CC } = require("../
 const { loadColumnConversion, loadConfig, ConfigError, MAX_CONVERSION_BOARDS } = require("../src/config");
 const { createDataLayer } = require("../src/data-layer");
 const { viewerView } = require("../src/routes/system-health");
+const { SYNC_LIMITS } = require("../src/domain/column-conversion");
 
 const hex = (n) => n.toString(16).padStart(24, "0");
 const A = "65a0000000000000000000a1", B = "65a0000000000000000000b2";
@@ -33,14 +37,14 @@ describe("JARC_COLUMN_CONVERSION_BOARD_IDS: parsing", () => {
     assert.deepEqual(loadColumnConversion({ JARC_COLUMN_CONVERSION_BOARD_IDS: A }), { enabled: false, boardIds: [A] });
   });
   test("anything else stops startup with a ConfigError that never echoes the value", () => {
-    const secretish = "65A0000000000000000000A1";
-    for (const bad of [secretish, "100004", `${A},,${B}`, `${A},`, `${A},${A}`, `${A};${B}`, "all", "*", `${A} ${B}`, Array.from({ length: 6 }, (_, i) => hex(i + 1)).join(",")]) {
+    const upper = "65A0000000000000000000A1";
+    for (const bad of [upper, "100004", `${A},,${B}`, `${A},`, `${A},${A}`, `${A};${B}`, "all", "*", `${A} ${B}`, Array.from({ length: 6 }, (_, i) => hex(i + 1)).join(",")]) {
       assert.throws(() => load(bad), (e) => e instanceof ConfigError && /JARC_COLUMN_CONVERSION_BOARD_IDS/.test(e.message) && !e.message.includes(bad) && !e.message.includes(A), `refused: ${bad.slice(0, 30)}`);
     }
   });
 });
 
-describe("board list on the conversion routes (development API, fake MongoDB)", () => {
+describe("board list: engine on listed boards, S0-A elsewhere (development API, fake MongoDB)", () => {
   let app, ws, svc;
   const state = { on: true };
   const call = (method, path, body) => api(app.url, method, `/api/v1${path}`, body);
@@ -49,12 +53,14 @@ describe("board list on the conversion routes (development API, fake MongoDB)", 
   async function newBoard(records = 12) {
     const b = (await call("POST", `/workspaces/${ws.id}/boards`, { name: "List board", columns: COLUMNS })).body.board;
     const items = Array.from({ length: records }, (_, i) => ({ values: { serial: `Synthetic ${i}`, kind: ["a", "b", "c"][i % 3] } }));
-    assert.equal((await call("POST", `/boards/${b.id}/records/batch`, { records: items })).status, 201);
+    for (let i = 0; i < items.length; i += 100) assert.equal((await call("POST", `/boards/${b.id}/records/batch`, { records: items.slice(i, i + 100) })).status, 201);
     return board(b.id);
   }
   const jobsOf = (b) => app.db.collection(CC.jobs).find({ boardId: new ObjectId(b.id) }).toArray();
-  const preview = (b) => call("POST", `/boards/${b.id}/columns/kind/conversions/preview`, { type: "dropdown", multiple: true });
-  const start = (b, token) => call("POST", `/boards/${b.id}/columns/kind/conversions`, { type: "dropdown", multiple: true, previewToken: token });
+  const MULTI = { type: "dropdown", multiple: true }; // lossless here: every value becomes a one-entry list
+  const preview = (b) => call("POST", `/boards/${b.id}/columns/kind/conversions/preview`, MULTI);
+  const start = (b, token) => call("POST", `/boards/${b.id}/columns/kind/conversions`, { ...MULTI, previewToken: token });
+  const typeRoute = (b, extra = {}) => call("POST", `/boards/${b.id}/columns/kind/type`, { expectedVersion: b.version, ...MULTI, ...extra });
   async function startListed(b) {
     const p = await preview(b);
     assert.equal(p.status, 200, JSON.stringify(p.body));
@@ -62,16 +68,16 @@ describe("board list on the conversion routes (development API, fake MongoDB)", 
     assert.equal(s.status, 202, JSON.stringify(s.body));
     return s.body.conversion;
   }
-  // Refused before any write: no job, the board document (version, lock, column) and the records exactly as before.
-  async function assertUntouched(b, before) {
+  // Nothing written: no job, the board document (version, lock, column) and the records exactly as before.
+  async function assertUntouched(b) {
     const now = await board(b.id);
-    assert.equal(now.version, before.version, "board version unchanged");
+    assert.equal(now.version, b.version, "board version unchanged");
     assert.equal(now.columnState?.kind?.converting, undefined, "no lock");
     assert.equal(now.columns.find((c) => c.key === "kind").multiple, undefined, "column unchanged");
     assert.equal((await jobsOf(b)).length, 0, "no job");
-    for (const r of await app.db.collection("records").find({ boardId: new ObjectId(b.id) }).toArray()) assert.equal(typeof r.values.kind, "string");
+    assert.equal(await app.db.collection("records").countDocuments({ boardId: new ObjectId(b.id), "values.kind": { $type: "array" } }), 0, "no value rewritten");
   }
-  const refused = (res, what) => { assert.equal(res.status, 403, `${what}: ${JSON.stringify(res.body)}`); assert.equal(res.body.error.code, "CONVERSION_BOARD_NOT_ENABLED", what); };
+  const disabledHere = (res, what) => { assert.equal(res.status, 503, `${what}: ${JSON.stringify(res.body)}`); assert.equal(res.body.error.code, "CONVERSION_DISABLED", what); };
 
   before(async () => {
     app = await startMongoApp();
@@ -95,62 +101,81 @@ describe("board list on the conversion routes (development API, fake MongoDB)", 
     assert.equal(make(() => true).boardListed(B), true, "tests' bare switch function: no list");
   });
 
-  test("listed board: preview 200, start 202; capabilities say enabled; an unlisted board: 403 before any write, capabilities say not", async () => {
-    state.on = true;
-    const listed = await newBoard(), other = await newBoard();
-    svc.setBoardList([listed.id]);
-    const list = await call("GET", `/boards/${listed.id}/conversions`);
-    assert.equal(list.body.enabled, true); assert.equal(list.body.boardListed, true);
-    const conversion = await startListed(listed);
-    await svc.tick();
-    assert.equal((await call("GET", `/boards/${listed.id}/conversions/${conversion.id}`)).body.conversion.state, "done");
-    const otherList = await call("GET", `/boards/${other.id}/conversions`);
-    assert.equal(otherList.status, 200); assert.equal(otherList.body.enabled, false); assert.equal(otherList.body.boardListed, false);
-    refused(await preview(other), "preview");
-    refused(await start(other, "0".repeat(32)), "start");
-    await assertUntouched(other, other);
+  test("matrix: listed / unlisted × switch off / on × lossless small board / engine-only (over S0-A's size limit)", async () => {
+    const big = SYNC_LIMITS.records + 1;
+    for (const on of [false, true]) {
+      for (const listed of [false, true]) {
+        for (const size of ["small", "large"]) {
+          const label = `${on ? "on" : "off"} · ${listed ? "listed" : "unlisted"} · ${size}`;
+          state.on = on;
+          const b = await newBoard(size === "small" ? 12 : big);
+          svc.setBoardList(listed ? [b.id] : [A]);
+          const caps = (await call("GET", `/boards/${b.id}/conversions`)).body;
+          assert.equal(caps.boardListed, listed, label);
+          assert.equal(caps.enabled, on && listed, label);
+          assert.deepEqual(caps.typeChange, { engine: on && listed, legacyMaxRecords: SYNC_LIMITS.records, legacyTooLarge: on && !listed && size === "large" }, label);
+          if (on && listed) {
+            // The engine: preview, then the type route (or the conversion route) starts a job; nothing synchronous.
+            const p = await preview(b);
+            assert.equal(p.status, 200, `${label}: ${JSON.stringify(p.body)}`);
+            const r = await typeRoute(b, { previewToken: p.body.preview.previewToken });
+            assert.equal(r.status, 202, `${label}: ${JSON.stringify(r.body)}`);
+            assert.equal((await jobsOf(b)).length, 1, `${label}: one job`);
+            assert.equal((await call("POST", `/boards/${b.id}/conversions/${r.body.conversion.id}/cancel`)).status, 200);
+            await svc.tick();
+            continue;
+          }
+          // The engine's own routes: refused (switch off: "switched off"; unlisted: "not turned on for this board").
+          const p = await preview(b);
+          disabledHere(p, `${label}: preview`);
+          assert.match(p.body.error.message, on ? /aren't turned on for this board/ : /switched off on this server/, label);
+          disabledHere(await start(b, "0".repeat(32)), `${label}: start`);
+          // The type route: S0-A's synchronous change, exactly as with the switch off.
+          const dry = await call("POST", `/boards/${b.id}/columns/kind/type?dryRun=true`, { expectedVersion: b.version, ...MULTI });
+          assert.equal(dry.status, 200, label);
+          const r = await typeRoute(b, { previewToken: dry.body.previewToken });
+          if (size === "small") {
+            assert.equal(r.status, 200, `${label}: ${JSON.stringify(r.body).slice(0, 300)}`);
+            assert.equal(r.body.recordsChanged, 12, `${label}: done at once`);
+            assert.equal((await board(b.id)).columns.find((c) => c.key === "kind").multiple, true, label);
+            assert.equal((await jobsOf(b)).length, 0, `${label}: the legacy path never creates a job`);
+          } else {
+            assert.equal(r.status, 400, `${label}: ${JSON.stringify(r.body).slice(0, 300)}`);
+            assert.equal(r.body.error.details?.reason, "BOARD_TOO_LARGE", `${label}: engine-only change refused by S0-A`);
+            await assertUntouched(b);
+          }
+        }
+      }
+    }
   });
 
-  test("the session type-change route (the API path) gives the same refusal on an unlisted board; its dry run stays read-only", async () => {
+  test("engine routes on an unlisted board: the conversion right is checked first (no list information without it)", async () => {
     state.on = true;
-    const listed = await newBoard(), other = await newBoard();
+    const listed = await newBoard(3), other = await newBoard(3);
     svc.setBoardList([listed.id]);
-    const dry = await call("POST", `/boards/${other.id}/columns/kind/type?dryRun=true`, { expectedVersion: other.version, type: "dropdown", multiple: true });
-    assert.equal(dry.status, 200, "S0-A's dry run (no write) is unchanged");
-    refused(await call("POST", `/boards/${other.id}/columns/kind/type`, { expectedVersion: other.version, type: "dropdown", multiple: true, previewToken: dry.body.previewToken }), "type route");
-    refused(await call("POST", `/boards/${other.id}/columns/kind/type`, { expectedVersion: other.version, type: "dropdown", multiple: true }), "type route without a token");
-    await assertUntouched(other, other);
-    // The listed board still converts through the same route (the engine's 202).
-    const p = await preview(listed);
-    const ok = await call("POST", `/boards/${listed.id}/columns/kind/type`, { expectedVersion: listed.version, type: "dropdown", multiple: true, previewToken: p.body.preview.previewToken });
-    assert.equal(ok.status, 202, JSON.stringify(ok.body));
-    await svc.tick();
+    const stranger = Object.freeze({ kind: "entra", userId: new ObjectId(), displayName: "Synthetic Viewer" });
+    for (const b of [listed, other]) {
+      const doc = await app.dataLayer.repos.boards.findById(new ObjectId(b.id));
+      await assert.rejects(svc.preview(stranger, doc, "kind", MULTI), (e) => e.code === "CONVERSION_FORBIDDEN", "preview: the same refusal on both");
+      await assert.rejects(svc.start(stranger, doc, "kind", { ...MULTI, previewToken: "0".repeat(32) }), (e) => e.code === "CONVERSION_FORBIDDEN", "start: the same refusal on both");
+    }
+    await assertUntouched(other);
   });
 
-  test("an empty list refuses every board (fail closed), on every start path", async () => {
+  test("an empty list refuses the engine on every board (fail closed); type changes there stay S0-A's", async () => {
     state.on = true;
     const b = await newBoard();
     svc.setBoardList([]);
-    refused(await preview(b), "preview");
-    refused(await start(b, "0".repeat(32)), "start");
-    refused(await call("POST", `/boards/${b.id}/columns/kind/type`, { expectedVersion: b.version, type: "dropdown", multiple: true, previewToken: "0".repeat(32) }), "type route");
-    await assertUntouched(b, b);
+    disabledHere(await preview(b), "preview");
+    disabledHere(await start(b, "0".repeat(32)), "start");
+    assert.equal((await typeRoute(b)).status, 200, "S0-A");
+    assert.equal((await jobsOf(b)).length, 0);
     const h = await svc.healthSummary();
     assert.deepEqual(h.boards, { listed: 0, notFound: 0 });
     assert.ok(h.problems.includes("conversion on, no boards listed"));
   });
 
-  test("switch off still answers 503 CONVERSION_DISABLED first (the list is inert while off)", async () => {
-    const b = await newBoard();
-    svc.setBoardList([]);
-    state.on = false;
-    try {
-      const p = await preview(b);
-      assert.equal(p.status, 503); assert.equal(p.body.error.code, "CONVERSION_DISABLED");
-    } finally { state.on = true; }
-  });
-
-  test("a running job whose board leaves the list pauses; Resume refused while unlisted; Cancel restores", async () => {
+  test("a running job whose board leaves the list pauses; Resume refused; the R4 guard holds the lock against S0-A and record writes; Cancel restores", async () => {
     state.on = true;
     const b = await newBoard(40);
     svc.setBoardList([b.id]);
@@ -159,14 +184,21 @@ describe("board list on the conversion routes (development API, fake MongoDB)", 
     await svc.tick();
     const paused = (await call("GET", `/boards/${b.id}/conversions/${conversion.id}`)).body.conversion;
     assert.equal(paused.state, "paused"); assert.equal(paused.lastError, "BOARD_NOT_ENABLED");
-    assert.equal((await board(b.id)).columnState.kind.converting, true, "lock held while paused");
-    refused(await call("POST", `/boards/${b.id}/conversions/${conversion.id}/resume`), "resume");
+    const locked = await board(b.id);
+    assert.equal(locked.columnState.kind.converting, true, "lock held while paused");
+    disabledHere(await call("POST", `/boards/${b.id}/conversions/${conversion.id}/resume`), "resume");
+    // The legacy path on the locked column: refused by the write guard (no bypass of the lock).
+    const s0a = await call("POST", `/boards/${b.id}/columns/kind/type`, { expectedVersion: locked.version, type: "text" });
+    assert.equal(s0a.status, 409, JSON.stringify(s0a.body)); assert.equal(s0a.body.error.code, "COLUMN_CONVERTING");
+    const rec = await app.db.collection("records").findOne({ boardId: new ObjectId(b.id) });
+    const edit = await call("PATCH", `/records/${rec._id}`, { expectedVersion: rec.version, values: { kind: "b" } });
+    assert.equal(edit.status, 409); assert.equal(edit.body.error.code, "COLUMN_CONVERTING");
+    assert.equal((await jobsOf(b)).length, 1, "still the one job");
     const c = await call("POST", `/boards/${b.id}/conversions/${conversion.id}/cancel`);
     assert.equal(c.status, 200, JSON.stringify(c.body));
     await svc.tick();
     assert.equal((await call("GET", `/boards/${b.id}/conversions/${conversion.id}`)).body.conversion.state, "cancelled");
-    const after = await board(b.id);
-    assert.equal(after.columnState?.kind?.converting, undefined, "lock released");
+    assert.equal((await board(b.id)).columnState?.kind?.converting, undefined, "lock released");
     for (const r of await app.db.collection("records").find({ boardId: new ObjectId(b.id) }).toArray()) assert.equal(typeof r.values.kind, "string", "values restored");
   });
 

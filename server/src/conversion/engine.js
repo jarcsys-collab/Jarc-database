@@ -85,7 +85,7 @@ const DEFAULTS = Object.freeze({
 // cancelling keep running: recovery never depends on the switch.
 const SWITCHABLE = new Set(["grace", "checking", "applying", "verifying"]);
 const disabled = () => new ApiError(503, "CONVERSION_DISABLED", "Column conversions are switched off on this server. Nothing was changed.");
-const notListed = () => new ApiError(403, "CONVERSION_BOARD_NOT_ENABLED", "Column conversions aren't turned on for this board. Nothing was changed.");
+const notListed = () => new ApiError(503, "CONVERSION_DISABLED", "Column conversions aren't turned on for this board. Nothing was changed.");
 
 const TERMINAL = new Set(["blocked", "done", "cancelled", "undone"]);
 const RUNNABLE = Object.freeze(["grace", "checking", "applying", "verifying", "publishing", "cancelling"]);

@@ -18,18 +18,22 @@
 // Off: start / resume of a convert job → 503 CONVERSION_DISABLED; running convert jobs pause between batches (state paused,
 // SWITCHED_OFF, lock held); cancel, undo (and its job), backup resolution, lock repair and backup retention keep working.
 //
-// Board list (JARC_COLUMN_CONVERSION_BOARD_IDS, decision R5-3 A, plan 21 §3 "C1"): with the switch on, preview / start and
-// resume of a convert job are allowed only on a listed board; any other board → 403 CONVERSION_BOARD_NOT_ENABLED before any
-// write (also the session type-change route, which starts through here). Empty list = no board (fail closed). A running convert
-// job whose board is no longer listed pauses between two batches (BOARD_NOT_ENABLED, lock held). Cancel, undo, undo preview,
-// backup resolution, progress and recovery never consult the list (decision R5-1 A). boardIds null = no list (tests only;
-// createDataLayer always passes config's array).
+// Board list (JARC_COLUMN_CONVERSION_BOARD_IDS, decision R5-3 A, plan 21 §3 "C1"): the engine (preview / start, and resume of
+// a convert job) works only on a listed board while the switch is on; any other board → 503 CONVERSION_DISABLED (plan 21's
+// code), checked AFTER the conversion right so a person without it learns nothing about the list, and before any write.
+// Empty list = no board (fail closed). The session type-change route uses the engine only on a listed board; on any other
+// board it keeps S0-A's synchronous, lossless, ≤ SYNC_LIMITS change exactly as with the switch off (routes/resources.js),
+// which never creates or resumes a job and respects column locks. A running convert job whose board is no longer listed
+// pauses between two batches (BOARD_NOT_ENABLED, lock held). Cancel, undo, undo preview, backup resolution, progress and
+// recovery never consult the list (decision R5-1 A). boardIds null = no list (tests only; createDataLayer always passes
+// config's array).
 // On again: a paused job stays paused until a person presses Resume (explicit, never automatic).
 const { ObjectId } = require("mongodb");
 const { ConversionEngine, TERMINAL } = require("../conversion/engine");
 const { CONVERSION_COLLECTIONS: CC, verifyConversionCollections } = require("../conversion/collections");
 const { MAX_CLOCK_SKEW_MS } = require("../conversion/write-guard");
 const BOARDS = require("../db/bootstrap").COLLECTIONS.boards;
+const { SYNC_LIMITS } = require("../domain/column-conversion");
 const { capWorkspaceRole, accountOf, isActiveSuperAdmin } = require("../auth/accounts");
 const { ADMIN_REAUTH_MINUTES } = require("../auth/session");
 
@@ -45,7 +49,7 @@ const { isObject, fail } = require("../validation/common");
 
 const TOKEN = /^[0-9a-f]{32}$/;
 const disabled = () => new ApiError(503, "CONVERSION_DISABLED", "Column conversions are switched off on this server. Nothing was changed.");
-const notListed = () => new ApiError(403, "CONVERSION_BOARD_NOT_ENABLED", "Column conversions aren't turned on for this board. Nothing was changed.");
+const notListed = () => new ApiError(503, "CONVERSION_DISABLED", "Column conversions aren't turned on for this board. Nothing was changed.");
 const unavailable = () => new ApiError(503, "CONVERSION_UNAVAILABLE", "Column conversions aren't available on this server yet (its database isn't prepared). Nothing was changed.");
 
 function parseTarget(body, { needToken = false } = {}) {
@@ -159,9 +163,14 @@ class ConversionService {
   }
 
   // What the browser needs to offer the feature on this board: on / ready / may this person control conversions here.
-  // enabled is false on a board that isn't listed (plan 21 §3); boardListed says why.
+  // enabled is false on a board that isn't listed (plan 21 §3); boardListed says why (only about this board, which the caller
+  // can already open). typeChange: how a type change runs here — engine (listed, switch on) or S0-A's synchronous change, and
+  // whether this board is over S0-A's size limit (then every target needs the engine: unavailable here). The board is
+  // counted only while the switch is on and the board isn't listed (nothing extra otherwise).
   async capabilities(actor, board) {
-    return { enabled: this.enabledFor(board._id), boardListed: this.boardListed(board._id), ready: this.ready !== false, canControl: Boolean(await this.controlRight(actor, board)) };
+    const engine = this.enabledFor(board._id);
+    const legacyTooLarge = !engine && this.enabled() ? (await this.repos.records.countAllForBoard(board._id)) > SYNC_LIMITS.records : false;
+    return { enabled: engine, boardListed: this.boardListed(board._id), ready: this.ready !== false, canControl: Boolean(await this.controlRight(actor, board)), typeChange: { engine, legacyMaxRecords: SYNC_LIMITS.records, legacyTooLarge } };
   }
 
   async list(actor, board) {
@@ -175,8 +184,8 @@ class ConversionService {
 
   async preview(actor, board, key, body) {
     if (!this.enabled()) throw disabled();
+    await this.requireControl(actor, board); // the right first: someone without it learns nothing about the board list
     this.assertBoardListed(board);
-    await this.requireControl(actor, board);
     await this.assertReady();
     const { target } = parseTarget(body);
     return this.engine.preview({ boardId: board._id, key, target });
@@ -189,8 +198,8 @@ class ConversionService {
   // rules stay the validation layer: the engine re-checks every value after the grace period (blocked if one doesn't fit).
   async start(actor, board, key, body) {
     if (!this.enabled()) throw disabled();
-    this.assertBoardListed(board);
     await this.requireControl(actor, board);
+    this.assertBoardListed(board);
     await this.assertReady();
     const { target, previewToken, confirmApiImpact, previewTotal } = parseTarget(body, { needToken: true });
     const apiImpact = await this.engine.apiImpact(board, key);

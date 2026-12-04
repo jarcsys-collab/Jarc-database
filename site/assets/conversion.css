@@ -23,3 +23,6 @@
 .cell-pending-default { color: var(--muted); font-style: italic; font-size: var(--fs-sm, 13px); white-space: nowrap; }
 @media (prefers-reduced-motion: reduce) { .conversion-progress span { transition: none; } }
 @media (max-width: 560px) { .conversion-status { grid-template-columns: 1fr; bottom: 12px; } }
+/* Change type on a board not listed for conversions and over the synchronous size limit (plan 21 §3): shown, not offered. */
+.column-type-target.is-unavailable { opacity: .55; cursor: not-allowed; }
+.column-type-target .menu-hint { margin-left: auto; font-size: var(--fs-sm, 13px); color: var(--muted); }

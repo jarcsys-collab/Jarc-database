@@ -999,7 +999,7 @@ class AppController {
     if (action === "toggle-column-multiple") {
       const column=this.model.board.columns.find((c)=>c.key===target.dataset.key); if(!column)return;
       // With the server's conversion engine on, one ↔ several is a conversion job like any type change (ConversionPanel).
-      if(this.conversionPanel?.available()){this.conversionPanel.open(column,"dropdown",!column.multiple,target);return;}
+      if(this.conversionPanel?.available()&&this.conversionPanel.engineFor(this.model.board.id)!==false){this.conversionPanel.open(column,"dropdown",!column.multiple,target);return;}
       // With the server, several → one is checked on the whole board first (never the loaded rows).
       if(column.multiple&&typeof this.model.storage?.adapter?.previewColumnType==="function"){this.checkSingleValue(column,target);return;}
       const crowded=column.multiple?this.model.rows.filter((r)=>this.model.valueList(r[column.key]).length>1).length:0;
@@ -2595,8 +2595,8 @@ class AppController {
   // The server's dry run for a type change, then the matching dialog. Nothing changes until the person confirms.
   async checkColumnType(column,type,meta,button){
     if(this.busy||this.checkingType)return;
-    // The server's conversion engine (switch on): full-board preview, background job with progress, cancel and 7-day undo.
-    if(this.conversionPanel?.available()){this.conversionPanel.open(column,type,false,button);return;}
+    // The server's conversion engine (switch on): full-board preview, background job with progress, cancel and 7-day undo. A board not listed for conversions (plan 21 §3) keeps the S0-A path below.
+    if(this.conversionPanel?.available()&&this.conversionPanel.engineFor(this.model.board.id)!==false){this.conversionPanel.open(column,type,false,button);return;}
     const boardId=this.model.board.id, payload=`${column.key}|${type}`, n=(v)=>Number(v||0).toLocaleString();
     this.checkingType=true; this.view.clearDialogError(); this.view.setBusy(button,true);
     let impact=null,failure=null;

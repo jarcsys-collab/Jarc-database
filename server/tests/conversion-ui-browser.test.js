@@ -185,20 +185,47 @@ describe("G4 conversions (real app, headless browser)", { skip: BROWSER ? false 
     await click('.conversion-refused .button.primary');
   });
 
-  // R5-3 A (JARC_COLUMN_CONVERSION_BOARD_IDS): with the switch on, a board that isn't listed gets a clear refusal, no Start,
-  // and nothing changes; listing the board brings the normal preview back.
-  test("board list: an unlisted board shows the refusal (no Start, nothing changed); listed, the preview is offered", async () => {
+  // R5-3 A / plan 21 §3 (JARC_COLUMN_CONVERSION_BOARD_IDS), switch on. An unlisted board keeps S0-A's synchronous, lossless
+  // type change (its confirm dialog, no conversion panel, no job); on an unlisted board over S0-A's size limit every target
+  // needs the engine, so Change type shows them as unavailable with a neutral note; a listed board gets the engine's preview.
+  test("board list: unlisted → S0-A's lossless change, no job; unlisted and too large → targets unavailable; listed → the engine's preview", async () => {
     try {
-      await hook({ boards: ["0".repeat(24)] }); // a list that doesn't include this board
+      await hook({ boards: ["0".repeat(24)] }); // a list that doesn't include these boards
       await openBoard();
-      await chooseType("code", "text"); // Code is Number since the kill-switch test
-      assert.ok(await b.waitFor("/Column type changes aren't turned on for this board yet\\. Nothing was changed\\./.test(document.querySelector('#overlay-root')?.textContent || '')", 8000), "refusal shown");
-      assert.equal(await b.evaluate("!!document.querySelector('[data-action=\"conversion-start\"]')"), false, "no Start");
-      await shot("board-not-listed-1440-light");
-      assert.equal((await api("GET", `/boards/${board.id}`)).body.board.columns.find((c) => c.key === "code").type, "number", "nothing changed");
+      await sleep(800); // the board's capabilities arrive (one GET /boards/:id/conversions)
+      await chooseType("code", "text"); // Code is Number since the kill-switch test; Number → Text is lossless
+      assert.ok(await b.waitFor("!!document.querySelector('#overlay-root [data-action=\"confirm-change-type\"]')", 8000), "S0-A's confirm dialog");
+      assert.equal(await b.evaluate("!!document.querySelector('.conversion-dialog')"), false, "no conversion panel");
+      await shot("board-not-listed-s0a-1440-light");
+      await click('#overlay-root [data-action="confirm-change-type"]');
+      assert.ok(await toastHas("Code is now Text"), "changed at once");
+      assert.equal((await api("GET", `/boards/${board.id}`)).body.board.columns.find((c) => c.key === "code").type, "text");
       assert.equal((await jobs()).filter((j) => j.active).length, 0, "no job");
-      await click('#overlay-root [data-action="close-overlay"]');
+      // Put Code back to Number for the next test (S0-A again: still unlisted).
+      const cur = (await api("GET", `/boards/${board.id}`)).body.board;
+      assert.equal((await api("POST", `/boards/${board.id}/columns/code/type`, { expectedVersion: cur.version, type: "number" })).status, 200);
+      // A board over S0-A's limit (2,000 records), unlisted: every target needs the engine → shown, not offered.
+      const big = (await api("POST", `/workspaces/${ws.id}/boards`, { name: "Large inventory", columns: COLUMNS })).body.board;
+      for (let i = 0; i < 2001; i += 100) {
+        const records = Array.from({ length: Math.min(100, 2001 - i) }, (_, k) => ({ values: { serial: `Big ${i + k + 1}`, note: "", qty: String(i + k), code: String(i + k) } }));
+        assert.equal((await api("POST", `/boards/${big.id}/records/batch`, { records })).status, 201);
+      }
+      await b.open(`${base}/`, { width: 1440, height: 900 });
+      assert.ok(await b.waitFor("!!document.querySelector('#sidebar .tree-item')", 15000));
+      await b.evaluate("[...document.querySelectorAll('#sidebar .tree-item')].find((el) => el.textContent.includes('Large inventory'))?.click()");
+      assert.ok(await b.waitFor("!!document.querySelector('th [data-action=\"column-menu\"][data-key=\"code\"]') && /2,001/.test(document.body.textContent)", 15000), "large board loaded (its header; the synthetic rows have no group)");
+      await sleep(800);
+      assert.ok(await click('th [data-action="column-menu"][data-key="code"]'), "column menu");
+      assert.ok(await b.waitFor("!!document.querySelector('.column-menu-popover [data-action=\"change-column-type\"]')", 4000));
+      await click('.column-menu-popover [data-action="change-column-type"]');
+      assert.ok(await b.waitFor("!!document.querySelector('.column-type-target.is-unavailable')", 4000), "targets shown as unavailable");
+      const menu = await b.evaluate("(() => ({ offered: document.querySelectorAll('.column-menu-popover [data-action=\"choose-new-type\"]').length, unavailable: document.querySelectorAll('.column-type-target.is-unavailable[disabled]').length, note: document.querySelector('.column-type-unavailable')?.textContent || '' }))()");
+      assert.equal(menu.offered, 0, "nothing offered"); assert.ok(menu.unavailable >= 1);
+      assert.equal(menu.note, "Changing a column's type on a board with more than 2,000 records isn't available for this board yet.");
+      await shot("board-not-listed-too-large-1440-light");
+      // Listed: the engine's preview with Start (fresh page: capabilities are read again).
       await hook({ boards: [board.id] });
+      await openBoard(); await sleep(800);
       await chooseType("code", "text");
       assert.ok(await b.waitFor("!!document.querySelector('.conversion-dialog [data-action=\"conversion-start\"]')", 8000), "listed: the preview with Start");
       await click('#overlay-root [data-action="close-overlay"]');
