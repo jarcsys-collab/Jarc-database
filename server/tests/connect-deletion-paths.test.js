@@ -31,7 +31,7 @@ const ROUTE_PATHS = [
   "resources.js POST /boards/:id/records/delete → services.records.deleteMany (bulk; also the browser's group-delete-with-records and the originals of a record MOVE) → (b) cascade for every deleted ID in the same transaction",
   "resources.js DELETE /boards/:id/columns/:key → schema.deleteColumn (refused while Mirrors follow) → (b) onColumnDeleted (paced)",
   "resources.js PATCH /records/:id archived:true → archive: NO cascade (links stay; archived records can't be newly linked: link guard)",
-  "external-api.js (token API) and external-fabric.js: READ-ONLY — no write route (asserted below)"
+  "external-api.js (token API): general writes for records.write keys since 00a3352 — exactly POST /boards/:id/records (create), PATCH /records/:id (values only) and POST /records/:id/archive (archive: NO cascade, as the session archive), all through services/record-writes.js → services.records.create / update; NO DELETE and no record / board / workspace / column deletion; Connect link writes only while JARC_FEATURE_CONNECT_BOARDS is on. external-fabric.js (Fabric API): READ-ONLY, GET/HEAD only (asserted below)"
 ];
 
 function scan(dir, out = []) {
@@ -56,11 +56,33 @@ describe("Connect: every record / board / workspace / column deletion path is cl
     assert.deepEqual(found, expected, `unclassified or changed deletion paths:\n${JSON.stringify(found, null, 2)}`);
   });
 
-  test("the token API and the Fabric API have no write route (read-only: no deletion or link write through tokens)", () => {
-    for (const f of ["routes/external-api.js", "routes/external-fabric.js"]) {
-      const text = fs.readFileSync(path.join(SRC, f), "utf8");
-      assert.doesNotMatch(text, /router\.(post|put|patch|delete)\(/, f);
+  test("no deletion through tokens: the token API writes only create / update / archive via the classified write path; the Fabric API is read-only", () => {
+    const read = (f) => fs.readFileSync(path.join(SRC, f), "utf8");
+    const api = read("routes/external-api.js"), writePath = read("services/record-writes.js");
+    // The token API's routes: GETs, and exactly these three writes (API writes are on since 00a3352). No DELETE / PUT / all().
+    const routes = [...api.matchAll(/router\.(get|post|put|patch|delete|all)\(\s*"([^"]+)"/g)].map(([, m, p]) => `${m.toUpperCase()} ${p}`);
+    assert.deepEqual(routes.filter((r) => !r.startsWith("GET ")), ["POST /boards/:boardId/records", "PATCH /records/:recordId", "POST /records/:recordId/archive"], "the token API's write routes");
+    assert.doesNotMatch(api, /router\.(put|delete|all)\(|\.route\(/, "no DELETE, PUT or catch-all route");
+    // The method guard (readOnlyGuard's writeMethodOf) lets through only those three, and never DELETE: every other method is 405.
+    const guard = /const WRITE_PATHS = Object\.freeze\(\[([\s\S]*?)\]\);/.exec(api);
+    assert.ok(guard, "WRITE_PATHS found");
+    assert.deepEqual([...guard[1].matchAll(/,\s*"([A-Z]+)"\]/g)].map((m) => m[1]), ["POST", "PATCH", "POST"]);
+    // Every write goes through services/record-writes.js (create / update only); nothing on either path deletes anything.
+    const DELETING = /\b(deleteMany|deleteOne|deleteVersioned|bulkDelete|deleteByBoard|deleteByWorkspace|deleteRecords?|deleteColumn|findOneAndDelete|onBoardDeleted|onColumnDeleted)\(|services\.(records|boards|workspaces|schema)\.delete\(|services\.(boards|workspaces|schema)\./;
+    for (const [f, text] of [["routes/external-api.js", api], ["services/record-writes.js", writePath]]) {
+      assert.equal((text.match(DELETES) || []).length, 0, `${f}: no record-deleting call`);
+      assert.doesNotMatch(text, DELETING, f);
     }
+    assert.deepEqual([...new Set([...api.matchAll(/\bwrites\.(\w+)\(/g)].map((m) => m[1]))].sort(), ["create", "update"], "the token API calls only the shared write path");
+    assert.deepEqual([...new Set([...writePath.matchAll(/services\.records\.(\w+)\(/g)].map((m) => m[1]))].sort(), ["board", "create", "update"], "the write path calls only create / update (and reads the board)");
+    // The archive is an update that sets archived: true and nothing else; PATCH writes values only (never archived, never a move).
+    assert.match(api, /body: \{ expectedVersion, archived: true \}/, "archive sets archived only");
+    assert.match(api, /body: \{ expectedVersion, values: \{ \.\.\.body\.values \} \}/, "PATCH writes values only");
+    // The Fabric API: GET/HEAD only (its guard has no writeMethodOf, so every other method is 405) and its data router has no write route.
+    const fabric = read("routes/external-fabric.js");
+    assert.doesNotMatch(fabric, /router\.(post|put|patch|delete|all)\(/, "routes/external-fabric.js");
+    assert.match(fabric, /readOnlyGuard\(\{ environment \}\)/, "the Fabric API's guard allows no write method");
+    for (const file of scan(path.join(SRC, "fabric"))) assert.doesNotMatch(fs.readFileSync(file, "utf8"), /\brouter\.(post|put|patch|delete|all)\(/, path.relative(SRC, file));
   });
 
   test("route deletion paths reach only the classified services", () => {
