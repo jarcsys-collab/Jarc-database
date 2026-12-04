@@ -238,8 +238,19 @@ describe("Fabric Data on, API tokens on (development_shared + beta open editing)
     const activity = await env.as(people.boardAdmin, "GET", "/api/v1/me/api-tokens/activity");
     assert.equal(activity.status, 200);
     assert.ok(activity.body.items.length >= 1 && activity.body.items.every((e) => !e.token || !fabricIds.has(e.token.id)));
+    // A Fabric API administrator is not a JARC API administrator. Since the owner decisions of 2026-12-03 (d04fc8b) every
+    // eligible owner lists their OWN board keys (200: none here, never a Fabric token, never the board administrator's key);
+    // creating board keys, the API Explorer and another person's key stay refused.
     const fabAdminBoard = await env.as(people.fabAdmin, "GET", "/api/v1/me/api-tokens");
-    assert.deepEqual([fabAdminBoard.status, code(fabAdminBoard)], [403, "API_ADMIN_REQUIRED"]);
+    assert.equal(fabAdminBoard.status, 200, fabAdminBoard.text);
+    assert.deepEqual([fabAdminBoard.body.isKeyAdmin, fabAdminBoard.body.canCreateKeys, fabAdminBoard.body.items], [false, false, []]);
+    const fabAdminActivity = await env.as(people.fabAdmin, "GET", "/api/v1/me/api-tokens/activity");
+    assert.equal(fabAdminActivity.status, 200);
+    assert.ok(fabAdminActivity.body.items.every((e) => !e.token || (!fabricIds.has(e.token.id) && e.token.id !== board.token.token.id)));
+    assert.equal(code(await env.as(people.fabAdmin, "GET", "/api/v1/me/api-tokens/options")), "API_KEY_CREATION_NOT_PERMITTED");
+    const fabAdminExplorer = await env.as(people.fabAdmin, "GET", `/api/v1/me/api-explorer/boards/${board.board.id}`);
+    assert.deepEqual([fabAdminExplorer.status, code(fabAdminExplorer)], [403, "API_ADMIN_REQUIRED"]);
+    assert.equal((await env.as(people.fabAdmin, "POST", `/api/v1/me/api-tokens/${board.token.token.id}/revoke`)).status, 404);
     assert.ok((await env.as(people.boardAdmin, "GET", "/api/v1/me/api-tokens")).body.items.some((t) => t.id === board.token.token.id));
     const fabricList = await env.as(people.fabAdmin, "GET", "/api/v1/fabric/api-tokens");
     assert.ok(fabricList.body.tokens.length >= 1 && fabricList.body.tokens.every((t) => fabricIds.has(t.id)));

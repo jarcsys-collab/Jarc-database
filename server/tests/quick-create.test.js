@@ -143,7 +143,31 @@ describe("After creating", () => {
   });
 
   test("API administration stays with the API administrators: an employee who creates records still can't manage tokens", async () => {
-    for (const p of [people.employee, people.owner]) assert.equal(code(await as(p, "GET", "/api/v1/me/api-tokens")), "API_ADMIN_REQUIRED", p.name);
-    assert.equal((await as(people.admin, "GET", "/api/v1/me/api-tokens")).status, 200);
+    // Owner decisions 2026-12-03 (d04fc8b; services/api-token-service.js "WHO MAY DO WHAT"): every eligible owner may LIST,
+    // view and revoke their OWN keys (200, isKeyAdmin false); creating keys needs mayCreateKeys (an API administrator, or
+    // "May create API keys" from Account Management, not configured here); every owner's keys, all activity, revoking another
+    // person's key and the API Explorer stay with the API administrators (JARC_API_ADMIN_OIDS).
+    const adminList = await as(people.admin, "GET", "/api/v1/me/api-tokens");
+    assert.equal(adminList.status, 200);
+    assert.deepEqual([adminList.body.isKeyAdmin, adminList.body.canCreateKeys], [true, true]);
+    const reporting = adminList.body.items.find((t) => t.name === "Reporting");
+    assert.ok(reporting, "the administrator sees the key issued above");
+    for (const p of [people.employee, people.owner]) {
+      const list = await as(p, "GET", "/api/v1/me/api-tokens");
+      assert.equal(list.status, 200, p.name);
+      assert.deepEqual([list.body.isKeyAdmin, list.body.canCreateKeys, list.body.items], [false, false, []], `${p.name}: own keys only (none), no administration`);
+      const activity = await as(p, "GET", "/api/v1/me/api-tokens/activity");
+      assert.equal(activity.status, 200, p.name);
+      assert.deepEqual(activity.body.items, [], `${p.name}: never another owner's audit entries`);
+      assert.equal(code(await as(p, "GET", "/api/v1/me/api-tokens/options")), "API_KEY_CREATION_NOT_PERMITTED", p.name);
+      const made = await as(p, "POST", "/api/v1/me/api-tokens", { name: "Mine", workspaceId: ws.id, boardIds: [board.id], scopes: ["read"], expiresAt: new Date(Date.now() + 86400000 * 7).toISOString() });
+      assert.deepEqual([made.status, code(made)], [403, "API_KEY_CREATION_NOT_PERMITTED"], p.name);
+      const explorer = await as(p, "GET", `/api/v1/me/api-explorer/boards/${board.id}`);
+      assert.deepEqual([explorer.status, code(explorer)], [403, "API_ADMIN_REQUIRED"], p.name);
+      assert.equal((await as(p, "POST", `/api/v1/me/api-tokens/${reporting.id}/revoke`)).status, 404, `${p.name} can't revoke the administrator's key`);
+    }
+    const after = await as(people.admin, "GET", "/api/v1/me/api-tokens");
+    assert.deepEqual(after.body.items.find((t) => t.id === reporting.id), reporting, "the administrator's key is unchanged");
+    assert.equal((await as(people.admin, "GET", `/api/v1/me/api-explorer/boards/${board.id}`)).status, 200);
   });
 });
