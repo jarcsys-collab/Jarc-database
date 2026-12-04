@@ -1181,10 +1181,13 @@ class AppController {
     const h=view.rowPitch||view.rowHeight||AppView.ROW_HEIGHT, box=wrap.getBoundingClientRect(), BUFFER=15;
     view.rowRanges||=new Map();
     const rebuild=[];
+    // A search applied here that shows nothing yet (BoardGroups, searchEmpty) reserves no rows, so every group is near: one page
+    // at a time for the whole board, group by group, instead of all groups at once.
+    let paced=view.searchEmpty&&this.model.serverPageLoading;
     for(const body of wrap.querySelectorAll("tbody[data-window-key]")){
       const key=body.dataset.windowKey, info=view.virtual.get(key); if(!info)continue;
       const top=body.getBoundingClientRect().top+(body.rows[0]?.offsetHeight||0), near=top+info.count*h<box.bottom+800&&top<box.bottom+800;
-      if(near&&this.model.groupHasMore(info.name))this.model.loadServerPage(info.name,{limit:(box.top-top)/h-info.count>100?200:100}); // far behind: bigger pages
+      if(near&&this.model.groupHasMore(info.name)&&!paced){paced=Boolean(view.searchEmpty);this.model.loadServerPage(info.name,{limit:(box.top-top)/h-info.count>100?200:100});} // far behind: bigger pages
       const from=Math.max(0,Math.floor((box.top-top)/h)), to=Math.min(info.count,Math.ceil((box.bottom-top)/h));
       const visible=to>0&&from<info.count;
       if(!visible&&info.end===info.start)continue;
