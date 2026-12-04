@@ -14,6 +14,7 @@ class AppController {
     this.appearance = typeof AppearanceActions === "function" ? new AppearanceActions(this) : null;
     this.comments = typeof CommentsPanel === "function" ? new CommentsPanel(this) : null;
     this.forms = typeof FormsPanel === "function" ? new FormsPanel(this) : null;
+    this.conversionPanel = typeof ConversionPanel === "function" ? new ConversionPanel(this) : null; // column type changes through the server's engine (G4)
     this.imports = typeof ImportPanel === "function" ? new ImportPanel(this) : null;
     window.addEventListener("jarc-import-open", () => { if (this.imports?.enabled) this.imports.fillList(); });
     // An import finished: the same reload as a colleague's change arriving.
@@ -543,6 +544,7 @@ class AppController {
   update() {
     this.pendingRefresh = false;
     this.imports?.ensureTracker();
+    this.conversionPanel?.boardShown();
     this.model.syncServerQuery?.();
     this.view.commentsEnabled = Boolean(this.comments?.available);
     if (this.view.commentsEnabled && this.model.screen === "board" && this.model.board && this.countsBoardId !== this.model.board.id) { this.countsBoardId = this.model.board.id; this.model.commentCounts = {}; this.comments.loadCounts(this.model.board.id); }
@@ -825,6 +827,7 @@ class AppController {
     if (action.startsWith("xl-import-")) { if (target.tagName === "INPUT" && target.type !== "checkbox") return; if (this.imports?.enabled) this.imports.onAction(action, target); return; }
     if (action.startsWith("form-") && !["form-design-form", "form-fill-form"].includes(action)) { if (action === "form-menu") this.lastTrigger = target.closest(".view-overflow") ? (this.root.querySelector(".board-tools [data-action=view-overflow]") || target) : target; if (this.model.features?.nativeForms) { this.forms?.onAction(action, target); if (action === "form-menu") { const root = this.root.querySelector("#overlay-root"); if (root?.querySelector(".forms-menu")) root.dataset.open = "forms"; } } return; } // the menu is placed under its button (enhanceOverlay): T1 moved Forms into ⋯, so under ⋯
     if (action.startsWith("comment-") && this.comments && action !== "comment-input") { this.comments.onAction(action, target); return; }
+    if (action.startsWith("conversion-") && this.conversionPanel) { this.conversionPanel.onAction(action, target); return; }
     if (action.startsWith("cc-") && this.command) { if (target.tagName !== "SELECT" && target.tagName !== "INPUT") this.command.onAction(action, target); return; }
     if (action === "drawer-tab") { this.view.selectDrawerTab(target.dataset.tab); if (target.dataset.tab === "updates") document.querySelector('#overlay-root textarea[data-role="new"]')?.focus(); return; }
     if (action === "open-updates") { const row = this.model.rows.find((r) => String(r.id) === String(this.model.idOf(target.dataset.id))); if (row) this.view.showRecordForm(this.model, row, { tab: "updates" }); return; }
@@ -995,6 +998,8 @@ class AppController {
     if (action === "column-width") { const column=this.model.board.columns.find((c)=>c.key===target.dataset.key); if(column)this.view.overlay(`<form class="modal small-modal" data-action="column-width-form"><div class="modal-head"><div><div class="eyebrow">${this.view.escape(column.label)}</div><h2>Column width</h2></div>${this.view.closeButton()}</div><input type="hidden" name="key" value="${this.view.attr(column.key)}"><label>Width in pixels<input name="width" type="number" min="100" max="600" step="10" required value="${Math.round(this.view.colWidth(column))}"></label><p class="field-note">Between 100 and 600. You can also drag the edge of the column header.</p><div class="modal-actions"><button type="button" class="button secondary" data-action="close-overlay">Cancel</button><button class="button primary">Save width</button></div></form>`); return; }
     if (action === "toggle-column-multiple") {
       const column=this.model.board.columns.find((c)=>c.key===target.dataset.key); if(!column)return;
+      // With the server's conversion engine on, one ↔ several is a conversion job like any type change (ConversionPanel).
+      if(this.conversionPanel?.available()){this.conversionPanel.open(column,"dropdown",!column.multiple,target);return;}
       // With the server, several → one is checked on the whole board first (never the loaded rows).
       if(column.multiple&&typeof this.model.storage?.adapter?.previewColumnType==="function"){this.checkSingleValue(column,target);return;}
       const crowded=column.multiple?this.model.rows.filter((r)=>this.model.valueList(r[column.key]).length>1).length:0;
@@ -2301,6 +2306,7 @@ class AppController {
   openCell(button){
     const id=this.model.idOf(button.dataset.id), field=button.dataset.field, row=this.model.rows.find((r)=>r.id===id), column=this.model.board.columns.find((c)=>c.key===field);
     if(!row||!column)return;
+    if(this.convertingCell(column))return;
     if(column.type==="checkbox"){this.model.updateCell(id,field,!row[field]);this.patchCell(id,field,true);return;}
     if(column.type==="files"){button.scrollIntoView({block:"nearest",inline:"nearest"});this.openFiles(id,field);return;}
     if(column.type==="mirror"){this.view.toast(this.model.relatedAccess(field)==="restricted"?"You can't open the board this column mirrors":"Mirrored from a linked board: edit it there");return;}
@@ -2314,8 +2320,10 @@ class AppController {
     }
     this.openCellEditor(button.closest("td"),row,column);
   }
+  // A column the server is converting (G4 columnState) is read-only: say so instead of opening an editor the server would refuse.
+  convertingCell(column){if(!this.model.isConvertingColumn?.(column.key))return false;this.view.toast(`${column.label} is being converted to another type. It can be edited again when the conversion finishes.`);return true;}
   openCellEditor(td,row,column,seed=null){
-    if(!td)return;
+    if(!td||this.convertingCell(column))return;
     td.classList.add("is-editing"); td.innerHTML=this.view.cellInput(row,column);
     const input=td.querySelector(".cell-input"); input.focus();
     if(seed!==null)input.value=seed; else try{input.select();}catch{}
@@ -2587,6 +2595,8 @@ class AppController {
   // The server's dry run for a type change, then the matching dialog. Nothing changes until the person confirms.
   async checkColumnType(column,type,meta,button){
     if(this.busy||this.checkingType)return;
+    // The server's conversion engine (switch on): full-board preview, background job with progress, cancel and 7-day undo.
+    if(this.conversionPanel?.available()){this.conversionPanel.open(column,type,false,button);return;}
     const boardId=this.model.board.id, payload=`${column.key}|${type}`, n=(v)=>Number(v||0).toLocaleString();
     this.checkingType=true; this.view.clearDialogError(); this.view.setBusy(button,true);
     let impact=null,failure=null;

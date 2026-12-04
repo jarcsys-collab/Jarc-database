@@ -16,6 +16,9 @@
 //   JARC_TEST_MID=1 (with JARC_TEST_GDRIVE=1): the Machine Installation Database attachment import is on (monday.com refused)
 //   POST /__test/mid { run: true }  → store a synthetic prepared run with two files, to show its controls
 //   POST /__test/google-drive { connect, revoke }  → store a (mock) connection directly / make Google refuse it
+//   JARC_TEST_CONVERSION=1: the column conversion engine (collections created, switch on, a 1 s grace, no pacing, no worker
+//   timer); POST /__test/conversion { on, tick, fail, unready } → set the switch / run the worker once / make the next
+//   check fail (failed state) / report collections missing
 const express = require("express");
 const { ObjectId } = require("mongodb");
 const { MongoConnection } = require("../../src/db/connection");
@@ -48,6 +51,17 @@ const PUBLIC = new Set(["GET /health", "GET /health/ready", "GET /auth/config", 
   const midConfig = googleMock && process.env.JARC_TEST_MID === "1" ? require("../../src/config").loadMidAttachmentsConfig({ MID_ATTACHMENTS_MIGRATION: "true", GOOGLE_DRIVE_ENABLED: "true", MID_MIGRATION_MONDAY_TOKEN: "test-only" }) : null;
   const dataLayer = createDataLayer({ connection, logger: { error() {} }, fileStore: new MemoryFileStore(), monday: mondayConfig, googleDrive: googleConfig, midAttachments: midConfig, midAttachmentsOptions: { mondayFetch: async (u) => { throw new Error(`refused ${u}`); } }, recordSearch: process.env.JARC_TEST_RECORD_SEARCH || "off", ...(mock ? { fetch: mock.fetch } : google ? { fetch: google.fetch } : {}) });
   await dataLayer.searchIndex.catchUp();
+  const conversion = process.env.JARC_TEST_CONVERSION === "1" ? { on: true, failNext: false } : null;
+  if (conversion) {
+    await require("../../src/conversion/collections").ensureConversionCollections(connection.db);
+    const svc = dataLayer.services.conversions;
+    svc.switch = () => conversion.on;
+    svc.engine.options = { ...svc.engine.options, allowShortGrace: true, graceMs: 1000, pauseMs: 0, idlePauseMs: 0, opsPerSecond: 1e6, batchSize: 20, maxAttempts: 1 };
+    svc.engine.batchSize = 20;
+    svc.engine.sleep = async () => {};
+    const check = svc.engine.check.bind(svc.engine);
+    svc.engine.check = async (job) => { if (conversion.failNext) { conversion.failNext = false; throw Object.assign(new Error("test"), { code: 50, codeName: "MaxTimeMSExpired" }); } return check(job); };
+  }
   const verify = createEntraVerifier({ ...entra, keySet: issuer.keySet });
   // Optional 2nd argument "shared": ACCESS_POLICY=development_shared (as on Railway); default role_based.
   const accessPolicy = process.argv[3] === "shared" ? "development_shared" : "role_based";
@@ -121,6 +135,15 @@ const PUBLIC = new Set(["GET /health", "GET /health/ready", "GET /auth/config", 
     let ran = 0;
     if (req.body.run) { const { IntegrationWorker } = require("../../src/integrations/monday/worker"); ran = (await new IntegrationWorker({ integration: dataLayer.services.integration, repos: dataLayer.repos, logger: { error() {} } }).tick({ max: 20 })).ran; }
     res.json({ ok: true, ran, outside: mock.outside });
+  });
+  outer.post("/__test/conversion", express.json(), async (req, res) => {
+    if (!conversion) return res.status(404).json({ error: "conversions not enabled" });
+    const svc = dataLayer.services.conversions;
+    if (typeof req.body.on === "boolean") conversion.on = req.body.on;
+    if (req.body.fail) conversion.failNext = true;
+    let ran = 0;
+    if (req.body.tick) for (let i = 0; i < (req.body.tick === true ? 1 : Number(req.body.tick)); i += 1) ran += (await svc.tick()).ran;
+    res.json({ ok: true, on: conversion.on, ran });
   });
   outer.use("/api/v1", (req, res, next) => {
     if (!PUBLIC.has(`${req.method} ${req.path}`)) {

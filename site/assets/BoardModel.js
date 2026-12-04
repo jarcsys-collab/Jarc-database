@@ -900,6 +900,9 @@ class BoardModel {
   // A column the server is converting to another type (G4 columnState): read-only until the conversion ends; new records
   // leave it out (the server writes its default when the conversion ends).
   isConvertingColumn(key){return Boolean(this.board?.columnState?.[key]?.converting);}
+  // O10: a record created during the conversion of a column WITH a default has no cell yet; the server writes the default when
+  // the conversion ends. Its empty cell means "default pending", not blank (columnState.defaultPending + created since the lock).
+  isPendingDefault(row,key){const s=this.board?.columnState?.[key];return Boolean(s?.converting&&s.defaultPending&&s.since&&row?.createdAt&&String(row.createdAt)>=String(s.since)&&!this.hasValue(row[key]));}
   get quickCreateColumns(){return (this.board?.columns||[]).filter((c)=>c.key!=="serial"&&c.key!==this.groupField&&c.required&&!["checkbox","files","group"].includes(c.type)&&!this.hasValue(c.defaultValue)&&!this.isConvertingColumn(c.key));}
   get archivedGroupNames(){const meta=this.board?.groupMeta||{};return (this.board?.groups||[]).filter((g)=>meta[g]?.archived);}
   groupColor(name){const own=this.board?.groupMeta?.[name]?.color;if(BoardModel.isGroupColor(own))return own;const i=Math.max(0,(this.board?.groups||[]).indexOf(name));return BoardModel.GROUP_COLORS[i%BoardModel.GROUP_COLORS.length].value;}

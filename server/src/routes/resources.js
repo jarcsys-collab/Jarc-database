@@ -253,9 +253,30 @@ function resourceRoutes({ services, access, features = { personalViews: true, co
     if (!result.dryRun) await purgeFiles({ boardId: board._id, columnKey: key });
     await schemaResult(res, result);
   });
+  // With the column conversion engine switched on (JARC_FEATURE_COLUMN_CONVERSION=true), every real type change goes through
+  // the engine: 202 { conversion }, the engine's rights (services/conversion-service.js) and the dry run's previewToken are
+  // required. The dry run itself stays S0-A's. Switched off: S0-A's synchronous change exactly as before.
   router.post("/boards/:boardId/columns/:key/type", async (req, res) => {
-    const { board } = await access.board(req.actor, boardId(req), "WORKSPACE_ADMIN");
+    const engine = services.conversions?.enabled() && queryString(req.query.dryRun, "dryRun") !== "true" ? services.conversions : null;
+    const { board } = await access.board(req.actor, boardId(req), engine ? "VIEWER" : "WORKSPACE_ADMIN");
     writable(board);
+    if (engine) {
+      allowOnly(req.query, ["dryRun"], "the query");
+      const key = columnKey(req);
+      if (!board.columns.some((c) => c.key === key)) throw new ApiError(404, "NOT_FOUND", "This column doesn't exist on the board.");
+      try {
+        return send(res, 202, { conversion: await engine.start(req.adminFreshUntil !== undefined ? Object.freeze({ ...req.actor, adminFreshUntil: req.adminFreshUntil }) : req.actor, board, key, req.body) });
+      } catch (error) {
+        // Review 34 M3: a browser still running pre-engine code sends S0-A's dry-run token here, which the engine can never
+        // accept, so every attempt said "refresh the preview". If the token is exactly S0-A's dry-run token for this column
+        // and target, say what really helps: reload the page (the new code uses the conversion panel). Only after a stale
+        // refusal, so the extra dry run (one column scan, no write) is never on the normal path.
+        if (error?.code !== "PREVIEW_STALE" || typeof req.body?.previewToken !== "string" || typeof req.body?.type !== "string") throw error;
+        const dry = await services.schema.changeType(board._id, key, { expectedVersion: board.version, type: req.body.type, multiple: req.body.multiple === true }, { dryRun: "true" }, req.actor).catch(() => null);
+        if (dry?.previewToken !== req.body.previewToken) throw error;
+        throw new ApiError(409, "RELOAD_REQUIRED", "Column types are now changed with a progress bar that keeps working while you edit. Reload the page, then change the type again.");
+      }
+    }
     await schemaResult(res, await services.schema.changeType(board._id, columnKey(req), req.body, req.query, req.actor));
   });
   // Adding and renaming options: members. Removing an option (which clears values that use it): admins.

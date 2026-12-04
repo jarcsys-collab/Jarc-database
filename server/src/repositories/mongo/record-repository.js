@@ -1,6 +1,7 @@
 // records collection: one document per board row. Values live in `values`, keyed by stable column key.
 const { COLLECTIONS } = require("../../db/bootstrap");
 const { VersionedRepository, scopedId } = require("./base-repository");
+const { versionClause } = require("../../conversion/record-version");
 
 // The server refused the allowDiskUse option itself (not a time-out, not a memory limit): its message names the option. Atlas
 // shared tiers have answered { code: 8000, codeName: "AtlasError", errmsg: "... allowDiskUse ..." }; a server that doesn't know
@@ -12,6 +13,19 @@ const SORTABLE = new Set(["position", "createdAt", "updatedAt"]);
 
 class RecordRepository extends VersionedRepository {
   constructor(db) { super(db.collection(COLLECTIONS.records)); }
+
+  // Versioned update / delete of one record. As VersionedRepository's, except that a version moved on only by column
+  // conversion writes to keys the write doesn't name is accepted too (conversion/record-version.js); keys: the value keys
+  // the write names (an update's values; none for a delete). Returns the document before the update (its real version).
+  updateVersioned(id, expectedVersion, set, { session, deadline = null, keys = [] } = {}) {
+    const filter = { _id: id, ...versionClause(expectedVersion, keys) };
+    return this.collection.findOneAndUpdate(deadline ? { ...filter, $expr: { $lt: ["$$NOW", deadline] } } : filter, { $set: set, $inc: { version: 1 } }, { returnDocument: "before", session });
+  }
+
+  async deleteVersioned(id, expectedVersion, { session } = {}) {
+    const { deletedCount } = await this.collection.deleteOne({ _id: id, ...versionClause(expectedVersion) }, { session });
+    return deletedCount === 1;
+  }
 
   // Cursor pagination on (sort field, _id): stable while other records are added or removed, and served by the
   // board_position / board_created / board_updated indexes. Fetches one extra document to know if more exist.

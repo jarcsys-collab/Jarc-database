@@ -28,7 +28,7 @@ async function main() {
     connection = new MongoConnection({ uri: config.mongo.uri, dbName: config.mongo.dbName });
     await connection.connect();
     const { createdCollections } = await ensureDatabase(connection.db, { features: { ...config.features, apiTokens: config.apiTokens.enabled } });
-    dataLayer = createDataLayer({ connection, maxFileStorageBytes: config.maxFileStorageBytes, attachments: config.attachments, monday: config.monday, googleDrive: config.googleDrive, midAttachments: config.midAttachments, environment: config.nodeEnv, recordSearch: config.recordSearch, recordSearchEngine: config.recordSearchEngine });
+    dataLayer = createDataLayer({ connection, maxFileStorageBytes: config.maxFileStorageBytes, attachments: config.attachments, monday: config.monday, googleDrive: config.googleDrive, midAttachments: config.midAttachments, environment: config.nodeEnv, recordSearch: config.recordSearch, recordSearchEngine: config.recordSearchEngine, columnConversion: config.columnConversion, accountMode: config.accounts.mode });
     if (config.enableDevResourceApi) devActor = await ensureDevelopmentActor(dataLayer.repos.users, { environment: config.nodeEnv });
     // Record link index (prototype, Column System plan 17 §4): only while Connect / Mirror are switched on. Missing or inconsistent →
     // Connect / Mirror fail CLOSED (read-only, unresolved) and the rest of JARC serves normally; startup never stops for it.
@@ -110,9 +110,17 @@ async function main() {
   const midAttachments = dataLayer?.services.midAttachments || null;
   midAttachments?.startWorker();
 
+  // Column conversions (G4): the worker runs with the switch on OR off — off, it pauses convert jobs between batches and still
+  // finishes cancellations and undos, repairs orphan locks and schedules backup retention (recovery never depends on the switch).
+  // Off with no conversion collections on this database (never used): dormant, nothing runs and one info line is logged.
+  const conversions = dataLayer?.services.conversions || null;
+  if (conversions) {
+    conversions.startWorker().then(({ dormant }) => console.log(dormant ? "Column conversions: off." : `Column conversions ${config.columnConversion.enabled ? "on" : "off (JARC_FEATURE_COLUMN_CONVERSION is not \"true\": no new conversion starts; recovery still runs)"}.`));
+  }
+
   let stopping = false;
   const shutdown = () => {
-    clearInterval(sweep); clearTimeout(firstSweep); integrationWorker?.stop(); dataLayer?.services.importJobs.stopWorker(); midAttachments?.stopWorker();
+    clearInterval(sweep); clearTimeout(firstSweep); integrationWorker?.stop(); dataLayer?.services.importJobs.stopWorker(); midAttachments?.stopWorker(); conversions?.stopWorker();
     app.locals.realtime?.closeAll(); // open live-update streams would otherwise keep the server from closing
     if (stopping) return;
     stopping = true;

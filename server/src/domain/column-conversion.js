@@ -182,4 +182,4 @@ const MESSAGES = Object.freeze({
   PREVIEW_STALE: "The column's values changed after the preview. Check the preview again; your data has not been changed."
 });
 
-module.exports = { SYNC_LIMITS, LOSSY, MESSAGES, numberProblem, dateProblem, isRealDate, maskValue, convertCell, conversionPlanner, describeType };
+module.exports = { SYNC_LIMITS, LOSSY, MESSAGES, numberProblem, dateProblem, isRealDate, maskValue, convertCell, emptyNext, conversionPlanner, describeType };

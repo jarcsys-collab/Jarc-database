@@ -15,6 +15,7 @@ const { monitor: defaultMonitor } = require("./monitoring/monitor");
 const { systemHealthRoutes, isSystemHealthViewer } = require("./routes/system-health");
 const { stateRoutes } = require("./routes/state");
 const { resourceRoutes } = require("./routes/resources");
+const { conversionRoutes } = require("./routes/conversions");
 const { memberRoutes } = require("./routes/members");
 const { authConfigRoutes, signInRoutes, sessionRoutes, meRoutes } = require("./routes/auth");
 const { AdminPolicyObserver } = require("./auth/admin-policy");
@@ -288,6 +289,10 @@ function createApp({ securityHeadersOptions = {}, employees: employeesOption = n
     if (fabric) api.use("/fabric", identify, requireFabricDataRead({ config: fabric.config, tenantId: auth.entra.tenantId }), fabricDataRouter({ service: fabric.service, logger, invoiceViews: fabric.config.invoiceViews === true, advanced: true, values: fabric.values || null, ...(fabric.limiter ? { limiter: fabric.limiter } : {}) }), apiNotFound);
     if (accountService) api.use(identify, accountRoutes({ services: dataLayer.services, repos: dataLayer.repos }));
     api.use(identify, meRoutes({ repos: dataLayer.repos, mode: auth ? "entra" : "dev", access }), memberRoutes({ services: dataLayer.services, access, repos: dataLayer.repos }), resourceRoutes({ services: dataLayer.services, access, features: enabled, relations: enabled.connectBoards ? relations : null }));
+    // Column conversions (G4 engine; services/conversion-service.js). Always mounted, so cancel, undo and progress keep working
+    // while JARC_FEATURE_COLUMN_CONVERSION is off (new conversions are then refused with 503 CONVERSION_DISABLED).
+    const conversions = dataLayer.services?.conversions?.configure({ accountMode, environment, access }) || null;
+    if (conversions) api.use(identify, conversionRoutes({ conversions, access }));
     // Files columns (attachments in GridFS).
     if (dataLayer.services?.files) api.use(identify, fileRoutes({ services: dataLayer.services, access }));
     // Global search across the boards the caller may see.
@@ -322,7 +327,9 @@ function createApp({ securityHeadersOptions = {}, employees: employeesOption = n
     const healthFlags = (actor) => (actor?.isSystemAdmin ? { view: true, admin: true, activity: true } : isSystemHealthViewer(actor, healthViewers, auth?.entra?.tenantId) ? { view: true, admin: false, activity: false } : null);
     api.get("/features", identify, (req, res) => {
       const health = healthFlags(req.actor);
-      const fabricFlags = { ...(fabricAccessFor ? { fabricData: { ...fabricAccessFor(req.actor), apiTokens: Boolean(tokenService) } } : {}), ...(employees ? { employees: employeeFlags(req.actor) } : {}), ...(health ? { systemHealth: health } : {}) };
+      // columnConversion (only while the switch is on): ready = the start-up self-check passed (collections, indexes, clock).
+      // Whether THIS person may convert on a given board comes from GET /boards/:id/conversions (canControl).
+      const fabricFlags = { ...(fabricAccessFor ? { fabricData: { ...fabricAccessFor(req.actor), apiTokens: Boolean(tokenService) } } : {}), ...(employees ? { employees: employeeFlags(req.actor) } : {}), ...(health ? { systemHealth: health } : {}), ...(conversions?.enabled() ? { columnConversion: { enabled: true, ready: conversions.ready !== false } } : {}) };
       // columnSettings: a capability of this server version, not a switch (no variable): it accepts, validates and keeps
       // column display `settings` (G3 / D12). Browsers write them only when it is true, so an older server never sees them.
       // connectStatus (record link index check, relations/record-links.js): "unavailable" while Connect / Mirror fail closed.
