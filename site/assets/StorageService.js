@@ -353,10 +353,12 @@ class StorageService {
     // Resource mode sends only what changed (per workspace, board and record). It gets its own copy of the state,
     // and may return a reconcile (server IDs for new items, latest server data after a conflict) for the model.
     const resource = Boolean(this.adapter.commitState), snapshot = resource ? JSON.parse(JSON.stringify({ data, user })) : null;
+    // Which records the adapter held when this state was taken: records loaded while the save waits are not read as removed.
+    const mark = resource && typeof this.adapter.recordMark === "function" ? this.adapter.recordMark() : undefined;
     const run = async () => {
       if (generation !== this.generation) return { ok: false, code: StorageError.CODES.CANCELLED, message: "" };
       try {
-        const outcome = resource ? await this.adapter.commitState(this.lastChangeFor(change), snapshot) : await this.adapter.writeAppState(text);
+        const outcome = resource ? await this.adapter.commitState(this.lastChangeFor(change), snapshot, { mark }) : await this.adapter.writeAppState(text);
         this.setConnection("online");
         return { ok: true, reconcile: outcome?.reconcile || null };
       } catch (error) {

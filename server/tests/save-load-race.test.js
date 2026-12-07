@@ -1,0 +1,374 @@
+// Saves and record loads that overlap (ResourceApiAdapter.syncRecords). A save's state is taken when the change is made; it is
+// sent later (behind an earlier save still running). Records that reach the adapter in between (a "Load more" page, a server view
+// page, a record a form just created, one record merged on its own), or that the adapter holds without the board ever showing them
+// (an export's pages), were never in that state. They must not be read as records the person removed: no DELETE for them, and no
+// "would have removed shared data" refusal. The interleavings are fixed with held responses (no timing luck). The unchanged
+// browser model in resource mode against the real API on the fake MongoDB; page sizes are made small so a 120-record board pages
+// like a large one. Synthetic data only.
+const { test, describe, before, after } = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("fs"), path = require("path"), vm = require("vm");
+const { startMongoApp, api } = require("./helpers");
+const { loadBrowser } = require("./support/browser-model");
+
+const COLUMNS = [{ key: "serial", label: "Name", type: "text", required: true }, { key: "note", label: "Note", type: "text" }];
+const BIG = 120, PAGE = 20; // a board over FULL_LOAD_LIMIT (50 here) loads PAGE records at a time
+let app, fault = null, writes = [];
+const call = (method, p, body) => api(app.url, method, p, body);
+// Every write the models send ("METHOD /path" and the IDs a batch delete names); `fault(url, init)` may hold or answer a request.
+const fetchImpl = (u, init = {}) => {
+  const url = new URL(String(u)), method = init.method || "GET";
+  if (method !== "GET") writes.push({ method, path: url.pathname, ids: method === "POST" && url.pathname.endsWith("/records/delete") ? JSON.parse(init.body).records.map((r) => r.id) : null });
+  return fault?.(String(u), init) || fetch(u, init);
+};
+const isPatch = (u, init, id) => init?.method === "PATCH" && u.includes(`/records/${id ?? ""}`);
+const deferred = () => { let release; const promise = new Promise((r) => { release = r; }); return { promise, release }; };
+const until = async (check, ms = 5000) => { const end = Date.now() + ms; while (Date.now() < end) { if (await check()) return true; await new Promise((r) => setTimeout(r, 10)); } return false; };
+// The record IDs the models asked the server to delete (single DELETEs and batch deletes).
+const deleted = () => writes.flatMap((w) => (w.method === "DELETE" && /^\/api\/v1\/records\//.test(w.path) ? [w.path.split("/").pop()] : w.ids || []));
+const rollbacks = (events) => events.filter((e) => e.type === "jarc-rollback").map((e) => e.detail);
+
+async function makeBoard(ws, name, count) {
+  const board = (await call("POST", `/api/v1/workspaces/${ws}/boards`, { name, columns: COLUMNS })).body.board;
+  assert.equal((await call("POST", `/api/v1/boards/${board.id}/records/batch`, { records: Array.from({ length: count }, (_, j) => ({ values: { serial: `${name} ${String(j).padStart(4, "0")}`, note: "n" } })) })).status, 201);
+  return board;
+}
+const serverIds = async (boardId) => (await call("GET", `/api/v1/boards/${boardId}/records?limit=1000`)).body.items.map((r) => r.id);
+const serverCount = async (boardId) => (await serverIds(boardId)).length;
+const serverNote = async (id) => (await call("GET", `/api/v1/records/${id}`)).body.record?.values?.note;
+async function tab() {
+  const browser = loadBrowser();
+  Object.assign(browser.window.ResourceApiAdapter, { PAGE_SIZE: PAGE, FULL_LOAD_LIMIT: 50 });
+  const model = browser.newResourceModel({ baseUrl: `${app.url}/api/v1`, fetchImpl, timeoutMs: 10000 });
+  await model.init();
+  return { model, events: browser.events, adapter: model.storage.adapter };
+}
+const settle = async (model) => { await model.lastSave; await model.storage.queue; };
+const loaded = (model, id) => until(() => !["loading", "none"].includes(model.boardLoadState(id).state));
+async function open(model, board, ws) { model.openBoard(board.id, ws); assert.ok(await loaded(model, board.id)); await settle(model); }
+// Holds the first PATCH of `id` until released: a save "in flight" that the next saves queue behind.
+function holdPatch(id) { const gate = deferred(); fault = (u, init) => (isPatch(u, init, id) ? gate.promise.then(() => fetch(u, init)) : null); return gate; }
+// The FormsPanel method a submitted form uses (FormsPanel.adoptCreatedRecord), unchanged, on this model.
+function formsPanel(model) {
+  const FormsPanel = vm.runInNewContext(`${fs.readFileSync(path.resolve(__dirname, "..", "..", "site", "assets", "FormsPanel.js"), "utf8")}\nFormsPanel`, { window: {}, console });
+  return new FormsPanel({ model });
+}
+async function withServerView(model, board, ws, prefix) {
+  const view = (await call("PATCH", `/api/v1/boards/${board.id}`, { expectedVersion: board.version, savedViews: [{ name: `${prefix}xx`, state: { view: "table", filter: { op: "and", rules: [{ key: "serial", cmp: "startsWith", values: [prefix] }] } } }] })).body.board.savedViews[0];
+  await open(model, board, ws);
+  model.applyView(view.id); model.syncServerQuery();
+  assert.ok(await until(() => model.serverView && model.serverView.total !== null), "the server view counted");
+  return model.serverViewFlat ? null : model.groupOf(model.board.records[0]);
+}
+
+before(async () => { app = await startMongoApp(); });
+after(async () => { fault = null; await app.close(); });
+
+describe("Records that arrive while a save waits are never read as removed", () => {
+  let ws;
+  before(async () => { ws = (await call("POST", "/api/v1/workspaces", { name: "Race" })).body.workspace.id; });
+
+  test("(a) cell edit in flight, Load more queued, a second edit queued behind it → both edits save; nothing refused or deleted", async () => {
+    const big = await makeBoard(ws, "BigA", BIG);
+    const { model, events } = await tab();
+    await open(model, big, ws);
+    assert.equal(model.rows.length, PAGE);
+    const [first, second] = model.rows;
+    writes = [];
+    const gate = holdPatch(first.id);
+    try {
+      model.updateCell(first.id, "note", "A"); const saveA = model.lastSave;
+      const more = model.ensureBoardRecords(big.id, { more: true }); // "Load more": queued behind save A
+      model.updateCell(second.id, "note", "B"); const saveB = model.lastSave; // its state: the first page only
+      gate.release();
+      await more;
+      assert.deepEqual([await saveA, await saveB], [true, true], "both saves succeed");
+    } finally { fault = null; }
+    await settle(model);
+    assert.equal(model.rows.length, 2 * PAGE, "the page was added");
+    assert.deepEqual(rollbacks(events), [], "nothing was refused or rolled back");
+    assert.deepEqual(deleted(), []);
+    assert.deepEqual([await serverNote(first.id), await serverNote(second.id)], ["A", "B"]);
+    assert.equal(await serverCount(big.id), BIG);
+  });
+
+  test("(a2) one cell edit in flight while a page arrives (guard: already safe before the fix) → saves, nothing deleted", async () => {
+    const big = await makeBoard(ws, "BigA2", BIG);
+    const { model, events } = await tab();
+    await open(model, big, ws);
+    const [row] = model.rows;
+    writes = [];
+    const gate = holdPatch(row.id);
+    try {
+      model.updateCell(row.id, "note", "in flight"); const save = model.lastSave;
+      assert.ok(await until(() => writes.some((w) => w.method === "PATCH")), "the PATCH is on its way");
+      await model.storage.adapter.loadBoardRecords(big.id, { more: true }); // read directly, not behind the save
+      gate.release();
+      assert.equal(await save, true);
+    } finally { fault = null; }
+    assert.deepEqual(rollbacks(events), []);
+    assert.deepEqual(deleted(), []);
+    assert.equal(await serverCount(big.id), BIG);
+  });
+
+  test("(b) delete of X queued behind a save in flight, a Load more page arrives → exactly one DELETE (X); the page's records stay", async () => {
+    const big = await makeBoard(ws, "BigB", BIG);
+    const { model, events } = await tab();
+    await open(model, big, ws);
+    const [first, x] = model.rows;
+    writes = [];
+    const gate = holdPatch(first.id);
+    try {
+      model.updateCell(first.id, "note", "A"); const saveA = model.lastSave;
+      const more = model.ensureBoardRecords(big.id, { more: true });
+      model.remove([x.id]); const del = model.lastSave; // its state: the first page without X, not the next page
+      gate.release();
+      await more;
+      assert.deepEqual([await saveA, await del], [true, true]);
+    } finally { fault = null; }
+    await settle(model);
+    assert.deepEqual(deleted(), [x.id], "only X was deleted");
+    assert.deepEqual(rollbacks(events), []);
+    assert.equal(model.rows.length, 2 * PAGE - 1);
+    assert.equal(await serverCount(big.id), BIG - 1, "every record of the page is still on the server");
+  });
+
+  test("(b2) delete of X in flight (its DELETE held) while a page arrives (guard: already safe before the fix) → exactly one DELETE (X)", async () => {
+    const big = await makeBoard(ws, "BigB2", BIG);
+    const { model, events } = await tab();
+    await open(model, big, ws);
+    const [x] = model.rows;
+    writes = [];
+    const gate = deferred();
+    fault = (u, init) => (init?.method === "DELETE" ? gate.promise.then(() => fetch(u, init)) : null);
+    try {
+      model.remove([x.id]); const del = model.lastSave;
+      assert.ok(await until(() => writes.some((w) => w.method === "DELETE")));
+      await model.storage.adapter.loadBoardRecords(big.id, { more: true });
+      gate.release();
+      assert.equal(await del, true);
+    } finally { fault = null; }
+    assert.deepEqual(deleted(), [x.id]);
+    assert.deepEqual(rollbacks(events), []);
+    assert.equal(await serverCount(big.id), BIG - 1);
+  });
+
+  test("(c) server view page (loadFiltered → addServerPage) while a delete waits behind a save → only the deleted record goes", async () => {
+    const big = await makeBoard(ws, "BigC", BIG);
+    const { model, events } = await tab();
+    const group = await withServerView(model, big, ws, "BigC 00");
+    assert.equal(await model.loadServerPage(group, { limit: PAGE }), true, "a first page of the view");
+    await settle(model);
+    const before = model.board.records.length, [first, x] = model.rows;
+    writes = [];
+    const gate = holdPatch(first.id);
+    try {
+      model.updateCell(first.id, "note", "A"); const saveA = model.lastSave;
+      model.remove([x.id]); const del = model.lastSave;
+      assert.equal(await model.loadServerPage(group, { limit: PAGE }), true, "the next page arrived while both saves wait"); // not behind the saves
+      assert.ok(model.board.records.length > before - 1, "the page added rows");
+      gate.release();
+      assert.deepEqual([await saveA, await del], [true, true]);
+    } finally { fault = null; }
+    await settle(model);
+    assert.deepEqual(deleted(), [x.id], "only X was deleted");
+    assert.deepEqual(rollbacks(events), []);
+    assert.equal(await serverCount(big.id), BIG - 1);
+  });
+
+  test("(c2) server view page while a cell edit waits behind a save → the edit saves (no 'removed shared data' refusal)", async () => {
+    const big = await makeBoard(ws, "BigC2", BIG);
+    const { model, events } = await tab();
+    const group = await withServerView(model, big, ws, "BigC2 00");
+    assert.equal(await model.loadServerPage(group, { limit: PAGE }), true); await settle(model);
+    const [first, second] = model.rows;
+    writes = [];
+    const gate = holdPatch(first.id);
+    try {
+      model.updateCell(first.id, "note", "A"); const saveA = model.lastSave;
+      model.updateCell(second.id, "note", "B"); const saveB = model.lastSave;
+      assert.equal(await model.loadServerPage(group, { limit: PAGE }), true);
+      gate.release();
+      assert.deepEqual([await saveA, await saveB], [true, true]);
+    } finally { fault = null; }
+    assert.deepEqual(rollbacks(events), []);
+    assert.deepEqual(deleted(), []);
+    assert.equal(await serverNote(second.id), "B");
+  });
+
+  test("(d) a form's new record adopted (FormsPanel.adoptCreatedRecord) while a delete waits behind a save → the new record stays", async () => {
+    const small = await makeBoard(ws, "SmallD", 30);
+    const { model, events } = await tab();
+    await open(model, small, ws);
+    const [first, x] = model.rows, panel = formsPanel(model);
+    writes = [];
+    const gate = holdPatch(first.id);
+    let created;
+    try {
+      model.updateCell(first.id, "note", "A"); const saveA = model.lastSave;
+      model.remove([x.id]); const del = model.lastSave;
+      // A form submission created a record (server-side), and the panel shows it on the board at once.
+      created = (await call("POST", `/api/v1/boards/${small.id}/records`, { values: { serial: "From a form", note: "form" } })).body.record;
+      assert.ok(panel.adoptCreatedRecord(created), "adopted onto the board");
+      gate.release();
+      assert.deepEqual([await saveA, await del], [true, true]);
+    } finally { fault = null; }
+    await settle(model);
+    assert.deepEqual(deleted(), [x.id], "only X was deleted");
+    assert.deepEqual(rollbacks(events), []);
+    assert.equal((await call("GET", `/api/v1/records/${created.id}`)).status, 200, "the form's record is still there");
+    assert.ok(model.rows.some((r) => r.id === created.id));
+  });
+
+  test("(e) one record stored and merged in one step (search navigation) while a delete waits behind a save → no DELETE for it", async () => {
+    const big = await makeBoard(ws, "BigE", BIG);
+    const { model, events, adapter } = await tab();
+    await open(model, big, ws);
+    const [first, x] = model.rows;
+    const far = (await call("GET", `/api/v1/boards/${big.id}/records?limit=1000`)).body.items.at(-1); // beyond the loaded page
+    assert.ok(far && !model.rows.some((r) => r.id === far.id), "a record not loaded here");
+    writes = [];
+    const gate = holdPatch(first.id);
+    try {
+      model.updateCell(first.id, "note", "A"); const saveA = model.lastSave;
+      model.remove([x.id]); const del = model.lastSave;
+      adapter.records.set(far.id, adapter.recordFrom(far));
+      model.mergeLoadedRecords(big.id, { records: [adapter.modelRow(adapter.records.get(far.id), adapter.boards.get(big.id))] });
+      gate.release();
+      assert.deepEqual([await saveA, await del], [true, true]);
+    } finally { fault = null; }
+    await settle(model);
+    assert.deepEqual(deleted(), [x.id], "only X was deleted");
+    assert.deepEqual(rollbacks(events), []);
+    assert.equal((await call("GET", `/api/v1/records/${far.id}`)).status, 200, "the merged record is still there");
+  });
+
+  test("(f) another board's first load queued behind a save, a delete on this board queued behind it → the other board keeps every record", async () => {
+    const one = await makeBoard(ws, "OneF", 10), two = await makeBoard(ws, "TwoF", 25);
+    const { model, events } = await tab();
+    await open(model, one, ws);
+    const [first, x] = model.rows;
+    writes = [];
+    const gate = holdPatch(first.id);
+    try {
+      model.updateCell(first.id, "note", "A"); const saveA = model.lastSave;
+      const load = model.ensureBoardRecords(two.id); // e.g. the board was opened, its records load behind the save
+      model.remove([x.id]); const del = model.lastSave; // its state: board two with no records yet
+      gate.release();
+      await load;
+      assert.deepEqual([await saveA, await del], [true, true]);
+    } finally { fault = null; }
+    await settle(model);
+    assert.deepEqual(deleted(), [x.id], "only X was deleted");
+    assert.deepEqual(rollbacks(events), []);
+    assert.equal(await serverCount(two.id), 25, "board two keeps all its records");
+    assert.equal(await serverCount(one.id), 9);
+  });
+
+  test("(g) a delete made while another board's records have arrived but its history is still loading → that board keeps every record", async () => {
+    const one = await makeBoard(ws, "OneG", 10), two = await makeBoard(ws, "TwoG", 25);
+    const { model, events } = await tab();
+    await open(model, one, ws);
+    const [x] = model.rows;
+    writes = [];
+    const gate = deferred(); let asked = false;
+    fault = (u) => (u.includes(`/boards/${two.id}/activity`) ? ((asked = true), gate.promise.then(() => fetch(u))) : null);
+    try {
+      const load = model.ensureBoardRecords(two.id);
+      assert.ok(await until(() => asked), "board two's records are in the adapter; its history is on its way");
+      model.remove([x.id]); const del = model.lastSave; // its state: board two still without records
+      gate.release();
+      await load;
+      assert.equal(await del, true);
+    } finally { fault = null; }
+    await settle(model);
+    assert.deepEqual(deleted(), [x.id], "only X was deleted");
+    assert.deepEqual(rollbacks(events), []);
+    assert.equal(await serverCount(two.id), 25, "board two keeps all its records");
+  });
+
+  test("(h) after an export of a server view (pages read, never shown on the board), a delete and an edit touch only their own record", async () => {
+    const big = await makeBoard(ws, "BigH", BIG);
+    const { model, events } = await tab();
+    await withServerView(model, big, ws, "BigH 00");
+    await settle(model);
+    const shown = model.board.records.length;
+    assert.ok(await model.eachMatchingPage(() => {}) > shown, "the export read more records than the board shows");
+    assert.equal(model.board.records.length, shown, "the export didn't add rows to the board");
+    const [x, y] = model.rows;
+    writes = [];
+    model.remove([x.id]); assert.equal(await model.lastSave, true, "the delete saved");
+    model.updateCell(y.id, "note", "after export"); assert.equal(await model.lastSave, true, "the edit saved");
+    assert.deepEqual(deleted(), [x.id], "only X was deleted");
+    assert.deepEqual(rollbacks(events), []);
+    assert.equal(await serverCount(big.id), BIG - 1);
+  });
+
+  test("reverse guard (records leaving the adapter during a save): a new column on a large board with two pages loaded creates no copies", async () => {
+    const big = await makeBoard(ws, "BigR", BIG);
+    const { model, events } = await tab();
+    await open(model, big, ws);
+    await model.ensureBoardRecords(big.id, { more: true }); await settle(model);
+    assert.equal(model.rows.length, 2 * PAGE);
+    writes = [];
+    assert.notEqual(model.addColumn({ label: "Extra", type: "text" }), false);
+    const ok = await model.lastSave; await settle(model);
+    const creates = writes.filter((w) => w.method === "POST" && /\/records(\/batch)?$/.test(w.path));
+    assert.deepEqual({ ok, creates: creates.length, deleted: deleted().length, server: await serverCount(big.id) }, { ok: true, creates: 0, deleted: 0, server: BIG }, JSON.stringify(rollbacks(events)));
+  });
+
+  test("guard: a record created here and deleted again while its create is still saving is deleted on the server", async () => {
+    const small = await makeBoard(ws, "SmallG", 5);
+    const { model, events } = await tab();
+    await open(model, small, ws);
+    writes = [];
+    const gate = deferred();
+    fault = (u, init) => (init?.method === "POST" && u.endsWith(`/boards/${small.id}/records`) ? gate.promise.then(() => fetch(u, init)) : null);
+    try {
+      const id = model.quickAdd(); const create = model.lastSave;
+      model.remove([id]); const del = model.lastSave;
+      gate.release();
+      assert.deepEqual([await create, await del], [true, true]);
+    } finally { fault = null; }
+    await settle(model);
+    assert.equal(deleted().length, 1, "the new record was deleted again");
+    assert.deepEqual(rollbacks(events), []);
+    assert.equal(await serverCount(small.id), 5);
+  });
+
+  test("guard: a record genuinely missing from the saved state (not a load) is still refused for a non-delete change", async () => {
+    const small = await makeBoard(ws, "SmallH", 5);
+    const { model, events } = await tab();
+    await open(model, small, ws);
+    writes = [];
+    // A stale copy: the model loses a row without a delete (as a partly loaded copy would), then an edit is saved.
+    const [lost, edited] = model.rows;
+    model.board.records = model.board.records.filter((r) => r.id !== lost.id);
+    model.updateCell(edited.id, "note", "edit");
+    assert.equal(await model.lastSave, false, "refused");
+    assert.equal(model.saveError, "INTERNAL_ERROR");
+    assert.deepEqual(deleted(), []);
+    assert.equal(await serverCount(small.id), 5);
+    assert.ok(rollbacks(events).length >= 1);
+  });
+
+  test("guard: a delete queued behind a save that reads the board's records again (a new column) still deletes the record", async () => {
+    const small = await makeBoard(ws, "SmallI", 8);
+    const { model, events } = await tab();
+    await open(model, small, ws);
+    const [x] = model.rows;
+    writes = [];
+    const gate = deferred();
+    fault = (u, init) => (init?.method === "POST" && u.endsWith(`/boards/${small.id}/columns`) ? gate.promise.then(() => fetch(u, init)) : null);
+    try {
+      model.addColumn({ label: "Extra", type: "text" }); const add = model.lastSave; // refreshBoardRecords runs inside this save
+      model.remove([x.id]); const del = model.lastSave; // its state was taken before that re-read
+      gate.release();
+      assert.deepEqual([await add, await del], [true, true]);
+    } finally { fault = null; }
+    await settle(model);
+    assert.deepEqual(deleted(), [x.id]);
+    assert.deepEqual(rollbacks(events), []);
+    assert.equal(await serverCount(small.id), 7);
+  });
+});

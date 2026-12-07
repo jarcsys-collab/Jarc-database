@@ -99,9 +99,10 @@ function resourcePositions(ids, positionOf) {
 // A Map that reports which board each change belongs to (records: their boardId; boards: their id), so the saved copy of
 // a board in this browser (BoardCache) is rewritten whenever the adapter's server copy of it changes, however it changed.
 class ResourceTrackedMap extends Map {
-  constructor(boardOf, onChange) { super(); this.boardOf = boardOf; this.onChange = onChange; }
-  set(key, value) { const old = super.get(key); if (old) this.onChange(this.boardOf(old)); if (value) this.onChange(this.boardOf(value)); return super.set(key, value); }
-  delete(key) { const old = super.get(key); if (old) this.onChange(this.boardOf(old)); return super.delete(key); }
+  // onAdd / onRemove (optional): a key that wasn't here is added / a key that was here is removed.
+  constructor(boardOf, onChange, onAdd = null, onRemove = null) { super(); this.boardOf = boardOf; this.onChange = onChange; this.onAdd = onAdd; this.onRemove = onRemove; }
+  set(key, value) { const old = super.get(key); if (old) this.onChange(this.boardOf(old)); if (value) this.onChange(this.boardOf(value)); if (!super.has(key)) this.onAdd?.(key); return super.set(key, value); }
+  delete(key) { const old = super.get(key); if (old) this.onChange(this.boardOf(old)); if (super.has(key)) this.onRemove?.(key); return super.delete(key); }
 }
 
 class ResourceApiAdapter {
@@ -145,9 +146,24 @@ class ResourceApiAdapter {
   set timeoutMs(value) { this.http.timeoutMs = value; }
   reset() {
     const changed = (boardId) => this.markDirty(boardId);
-    this.workspaces = new Map(); this.boards = new ResourceTrackedMap((b) => b.id, changed); this.records = new ResourceTrackedMap((r) => r.boardId, changed); this.aliases = new Map();
+    // recordAddedAt: when each record reached the board as the model shows it (recordSeq, counting up; 0 = written by this tab's
+    // own save; Infinity = loaded here but not handed to the board yet, see storeLoaded / noteShown). A save compares its state
+    // only with the records the board had when that state was taken (recordMark, syncRecords).
+    this.recordSeq ||= 0; this.recordAddedAt = new Map();
+    this.workspaces = new Map(); this.boards = new ResourceTrackedMap((b) => b.id, changed);
+    this.records = new ResourceTrackedMap((r) => r.boardId, changed, (id) => this.recordAddedAt.set(String(id), ++this.recordSeq), (id) => this.recordAddedAt.delete(String(id)));
+    this.aliases = new Map();
     this.dirty = new Set();
   }
+  // Taken with a save's state (StorageService.commit): records added after it were never in that state.
+  recordMark() { return this.recordSeq || 0; }
+  // A record a save wrote itself (created, moved here: seq 0) or read again (refreshBoardRecords: its earlier seq) is never "new".
+  keepRecordKnown(id, seq = 0) { if (this.records.has(String(id))) this.recordAddedAt.set(String(id), seq); }
+  // A record a load brings (a page, a server view's page, a saved copy): kept here, but not yet on the board, so no save counts it
+  // until the board has it (noteShown). A record already here keeps its place.
+  storeLoaded(r) { const fresh = !this.records.has(r.id); this.records.set(r.id, this.recordFrom(r)); if (fresh) this.recordAddedAt.set(String(r.id), Infinity); }
+  // The board now shows these records (BoardModel.mergeLoadedRecords, or a reconcile sent to it): saves from now on count them.
+  noteShown(ids) { for (const id of ids || []) if (this.recordAddedAt.get(String(id)) === Infinity) this.recordAddedAt.set(String(id), ++this.recordSeq); }
 
   // ---- Saved copies of boards in this browser (BoardCache; null = none). Only the adapter's copy is ever saved: what the
   // server confirmed, never an edit still being saved or one that failed.
@@ -336,7 +352,7 @@ class ResourceApiAdapter {
       const query = `?limit=${more ? ResourceApiAdapter.PAGE_SIZE : this.pageSize(board)}${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""}`;
       const page = await this.request("GET", `/boards/${boardId}/records${query}`);
       this.noteRestricted(boardId, page);
-      for (const r of page.items) { this.records.set(r.id, this.recordFrom(r)); ids.push(r.id); }
+      for (const r of page.items) { this.storeLoaded(r); ids.push(r.id); }
       cursor = page.nextCursor;
     } while (cursor && ids.length < (board.recordCount > ResourceApiAdapter.FULL_LOAD_LIMIT ? 1 : ResourceApiAdapter.FULL_LOAD_LIMIT)); // a large board: one page now, the rest as it's asked for
     board.load.state = cursor ? "partial" : "full";
@@ -419,7 +435,7 @@ class ResourceApiAdapter {
       this.orderByMax = 4;
     }
     this.noteRestricted(board.id, page);
-    for (const r of page.items) if (!this.records.has(r.id)) this.records.set(r.id, this.recordFrom(r));
+    for (const r of page.items) if (!this.records.has(r.id)) this.storeLoaded(r); // on the board only once it's merged (export: never)
     // restarted: the server's order changed since the cursor's page (a conversion paused or restored a sort): this is page 1 again.
     return { records: page.items.map((r) => this.modelRow(this.records.get(r.id), board)), ids: page.items.map((r) => r.id), nextCursor: page.nextCursor, restarted: page.restarted === true };
   }
@@ -567,7 +583,7 @@ class ResourceApiAdapter {
     const records = [];
     if (missing.length) {
       const page = await this.background(`/boards/${board.id}/records?ids=${missing.join(",")}&limit=100`);
-      for (const r of page.items) { this.records.set(r.id, this.recordFrom(r)); records.push(this.modelRow(this.records.get(r.id), board)); }
+      for (const r of page.items) { this.storeLoaded(r); records.push(this.modelRow(this.records.get(r.id), board)); }
     }
     return { records, more: Boolean(group.more) };
   }
@@ -719,7 +735,7 @@ class ResourceApiAdapter {
           // The saved copy was current: nothing to replace. Only its state, its count and the history it lacked (the board's,
           // and the rows that have some) change — a fraction of the work of replacing every row.
           const b = this.boards.get(boardId); b.load.state = "full"; b.load.cachedAt = undefined; b.recordCount = records.items.filter((r) => !r.archived).length;
-          for (const id of Object.keys(b.load.recordActivity || {})) { const r = this.records.get(id); if (r && r.boardId === boardId) reconcile.replaceRecord(boardId, this.modelRow(r, b)); }
+          for (const id of Object.keys(b.load.recordActivity || {})) { const r = this.records.get(id); if (r && r.boardId === boardId) { reconcile.replaceRecord(boardId, this.modelRow(r, b)); this.noteShown([id]); } }
           reconcile.replaceBoard(boardId, { activity: resourceClone(b.load.activity), recordCount: b.recordCount });
           summary.refreshed.add(boardId); changed = true;
         }
@@ -744,7 +760,7 @@ class ResourceApiAdapter {
         if (cached && record.version <= cached.version) continue; // already known (often this tab's own save) or older than what's here
         const next = this.recordFrom(record);
         this.records.set(id, next);
-        reconcile.replaceRecord(boardId, this.modelRow(next, b));
+        reconcile.replaceRecord(boardId, this.modelRow(next, b)); this.noteShown([id]); // on the board from now on (added if it wasn't)
         summary.records.push({ boardId, id, isNew: !cached, fields: cached ? fields(cached, next) : [], order: Boolean(cached && (cached.position !== next.position || cached.groupId !== next.groupId || cached.archived !== next.archived || cached.pinned !== next.pinned)) });
       }
     }
@@ -780,7 +796,7 @@ class ResourceApiAdapter {
     const entry = await this.cache.read(board.id, { version: board.version });
     // The board may have changed while the copy was read (a live update, another load): then the copy isn't used.
     if (!entry || this.boards.get(board.id) !== board || board.load.state !== "none" || board.version !== entry.boardVersion) return null;
-    for (const r of entry.records) this.records.set(r.id, this.recordFrom(r));
+    for (const r of entry.records) this.storeLoaded(r);
     board.load = { ...board.load, state: "cached", cursor: null, cachedAt: entry.savedAt };
     return { records: this.boardRecords(board.id).map((r) => this.modelRow(r, board)), activity: [], state: "cached", cachedAt: entry.savedAt };
   }
@@ -793,24 +809,34 @@ class ResourceApiAdapter {
   async refreshBoardRecords(boardId) {
     const board = this.boards.get(boardId);
     const wanted = Math.max(this.boardRecords(boardId).length, 1);
+    // Records read again keep when they first arrived here (a save running now still knows them); only new ones count as new.
+    const seen = new Map(this.boardRecords(boardId).map((r) => [r.id, this.recordAddedAt.get(String(r.id)) ?? 0]));
     for (const r of this.boardRecords(boardId)) this.records.delete(r.id);
     if (board.load.state === "none") return [];
     let cursor = null, count = 0;
     do {
       const page = await this.request("GET", `/boards/${boardId}/records?limit=${this.pageSize(board)}${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""}`);
-      for (const r of page.items) { this.records.set(r.id, this.recordFrom(r)); count += 1; }
+      for (const r of page.items) { this.records.set(r.id, this.recordFrom(r)); if (seen.has(r.id)) this.keepRecordKnown(r.id, seen.get(r.id)); count += 1; }
       cursor = page.nextCursor;
     } while (cursor && count < (board.recordCount > ResourceApiAdapter.FULL_LOAD_LIMIT ? 1 : Math.max(wanted, ResourceApiAdapter.FULL_LOAD_LIMIT)));
+    // Records loaded here before that this re-read didn't reach (a large board's later pages, a server view's pages) are read
+    // again by ID: missing here, a save running now would take the board's rows for new ones and create copies of them.
+    const missing = [...seen.keys()].filter((id) => !this.records.has(id));
+    for (let i = 0; i < missing.length; i += 100) {
+      const page = await this.request("GET", `/boards/${boardId}/records?ids=${missing.slice(i, i + 100).join(",")}&limit=100`);
+      for (const r of page.items) { this.records.set(r.id, this.recordFrom(r)); this.keepRecordKnown(r.id, seen.get(r.id)); }
+    }
     board.load.state = cursor ? "partial" : "full";
     board.load.cursor = cursor || null;
     return this.boardRecords(boardId).map((r) => this.modelRow(r, board));
   }
 
   // ---- Save ----------------------------------------------------------------------------------------------------
-  async commitState(change, { data, user }) {
+  // mark: recordMark() when this state was taken (StorageService.commit); without it every record here is compared (as before).
+  async commitState(change, { data, user }, { mark } = {}) {
     const reconcile = new ResourceReconcile();
     try {
-      await this.sync(change, data, reconcile);
+      await this.sync(change, data, reconcile, mark);
       return { reconcile };
     } catch (error) {
       const failure = error instanceof StorageError ? error : new StorageError(StorageError.CODES.INTERNAL_ERROR, "Something went wrong and your change wasn't saved.", error);
@@ -837,10 +863,11 @@ class ResourceApiAdapter {
   }
   blocked() { return new StorageError(StorageError.CODES.INTERNAL_ERROR, "This change would have removed shared data unexpectedly, so it wasn't saved. Reload to see the latest data."); }
 
-  async sync(change, data, reconcile) {
+  async sync(change, data, reconcile, mark = null) {
     this.syncCreated = change.op === "moveRecord" ? [] : null;
     this.serverMoved = change.op === "moveRecord" && this.serverMove === true ? new Set() : null;
-    try { return await this.syncChange(change, data, reconcile); } finally { this.syncCreated = null; this.serverMoved = null; }
+    this.syncMark = Number.isFinite(mark) ? mark : null;
+    try { return await this.syncChange(change, data, reconcile); } finally { this.syncCreated = null; this.serverMoved = null; this.syncMark = null; }
   }
   async undoCreated(created, reconcile) {
     const byBoard = new Map();
@@ -1202,7 +1229,10 @@ class ResourceApiAdapter {
     if (!existing.size && !(b.records || []).length) return;
     const prep = this.recordPrep(s);
     const order = (b.records || []).map((r) => String(r.id)), present = new Set(order);
-    const gone = [...existing.values()].filter((r) => !present.has(r.id));
+    // Records that reached this adapter after this save's state was taken (a page loaded meanwhile, a server view's page, a form's
+    // new record) were never in that state: missing from it doesn't mean removed. Never deleted, never refused; left as they are.
+    const mark = this.syncMark, inState = (r) => mark === null || (this.recordAddedAt.get(String(r.id)) ?? 0) <= mark;
+    const gone = [...existing.values()].filter((r) => !present.has(r.id) && inState(r));
     if (gone.length && !ResourceApiAdapter.DELETE_OPS.records.includes(change.op)) throw this.blocked();
     const positions = resourcePositions(order, (id) => existing.get(id)?.position);
     const creates = [], updates = [];
@@ -1273,7 +1303,7 @@ class ResourceApiAdapter {
         const old = this.records.get(String(from)), copy = items.get(to);
         this.records.delete(String(from));
         if (old && !old.archived && source) source.recordCount = Math.max(0, source.recordCount - 1);
-        if (copy) { this.records.set(copy.id, this.recordFrom(copy)); if (!copy.archived && target) target.recordCount += 1; }
+        if (copy) { this.records.set(copy.id, this.recordFrom(copy)); this.keepRecordKnown(copy.id); if (!copy.archived && target) target.recordCount += 1; }
         this.alias(from, to, reconcile);
         this.serverMoved?.add(String(from));
       }
@@ -1289,7 +1319,7 @@ class ResourceApiAdapter {
         : await this.request("POST", `/boards/${boardId}/records/batch`, { records: body }, { kind: "boards" });
       this.noteDropped(response);
       const created = chunk.length === 1 ? [response.record] : response.items;
-      created.forEach((record, n) => { this.records.set(record.id, this.recordFrom(record)); this.alias(chunk[n].row.id, record.id, reconcile); this.syncCreated?.push({ boardId, id: record.id, expectedVersion: record.version, from: chunk[n].row.id }); });
+      created.forEach((record, n) => { this.records.set(record.id, this.recordFrom(record)); this.keepRecordKnown(record.id); this.alias(chunk[n].row.id, record.id, reconcile); this.syncCreated?.push({ boardId, id: record.id, expectedVersion: record.version, from: chunk[n].row.id }); });
       board.recordCount += created.filter((r) => !r.archived).length;
     }
   }
@@ -1351,10 +1381,10 @@ class ResourceApiAdapter {
           const { record } = await this.request("GET", `/records/${context.id}`);
           this.records.set(record.id, this.recordFrom(record));
           const board = this.boards.get(record.boardId);
-          if (board) reconcile.replaceRecord(record.boardId, this.modelRow(this.records.get(record.id), board));
+          if (board) { reconcile.replaceRecord(record.boardId, this.modelRow(this.records.get(record.id), board)); this.noteShown([record.id]); }
         } catch (error) { if (!gone(error)) throw error; this.records.delete(context.id); reconcile.removeRecord(context.boardId, context.id); }
       } else if (context.kind === "records") {
-        if (this.boards.has(context.boardId)) reconcile.replaceBoardRecords(context.boardId, await this.refreshBoardRecords(context.boardId));
+        if (this.boards.has(context.boardId)) { const rows = await this.refreshBoardRecords(context.boardId); reconcile.replaceBoardRecords(context.boardId, rows); this.noteShown(rows.map((r) => r.id)); }
       } else if (context.kind === "board") {
         try {
           const { board } = await this.request("GET", `/boards/${context.id}`);

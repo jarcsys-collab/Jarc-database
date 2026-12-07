@@ -585,6 +585,9 @@ class BoardModel {
     this.persisted = { text: fix(this.persisted.text), history: fixHistory(this.persisted.history || []) };
     if (this.failure) this.failure = { ...this.failure, text: fix(this.failure.text), history: fixHistory(this.failure.history || []) };
     this.history = fixHistory(this.history);
+    // Resource mode: the board has these rows from now on, so saves whose state is taken from now on count them (a save that
+    // started before never had them and doesn't read them as removed — ResourceApiAdapter.syncRecords).
+    if (this.workspaces.some((w) => w.boards.some((b) => b.id === boardId))) this.storage?.adapter?.noteShown?.(records.map((r) => r.id));
     // A save still running started before these rows arrived: when it succeeds they are added to what it saved (withLoadsSince).
     this.loadSeq = (this.loadSeq || 0) + 1;
     if (this.pendingSaves > 0) (this.loadLog ||= []).push({ seq: this.loadSeq, fix, fixHistory });
