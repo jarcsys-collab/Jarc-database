@@ -118,6 +118,7 @@ class SystemHealthPanel {
     const m = j.integration?.monday;
     if (m && !m.unavailable) rows.push(["monday.com jobs", `${this.num(m.running)} running · ${this.num(m.queued)} queued · ${this.num(m.retry)} waiting to retry · ${this.num(m.failed)} failed`, m.failed ? "bad" : ""]);
     if (j.imports && !j.imports.unavailable) rows.push(["Excel and CSV imports", `${this.num(j.imports.active)} in progress · ${this.num(j.imports.failed)} failed`, j.imports.failed ? "warn" : ""]);
+    rows.push(...this.conversionRows(j.conversions));
     if (Array.isArray(j.midAttachments)) for (const r of j.midAttachments) rows.push([`Attachment import ${this.esc(r.runId)}`, `${this.esc(r.status)}${r.mode ? ` (${this.esc(r.mode)})` : ""} · ${r.remaining ?? "?"} of ${r.totalFiles ?? "?"} files left${r.pausedReason ? ` · paused: ${this.esc(r.pausedReason)}` : ""}${r.lastError ? ` · last error: ${this.esc(r.lastError)}` : ""}`, r.status === "failed" ? "bad" : r.status === "paused" ? "warn" : ""]);
     // Relationship cleanup (Connect deletion cleanup jobs; administrators only, only while Connect is on): counts and words only.
     const rc = j.relationCleanup;
@@ -127,6 +128,30 @@ class SystemHealthPanel {
     if (j.recentFailures && !Array.isArray(j.recentFailures) && typeof j.recentFailures.count === "number" && j.recentFailures.count > 0) rows.push(["Recent failures", `${j.recentFailures.count}${j.recentFailures.byKind && typeof j.recentFailures.byKind === "object" ? ` · ${Object.entries(j.recentFailures.byKind).map(([k, n]) => `${this.esc(k)} ${this.num(n)}`).join(", ")}` : ""}`, "bad"]);
     for (const f of Array.isArray(j.recentFailures) ? j.recentFailures : []) rows.push([`Failed: ${this.esc(f.kind)}`, `${this.when(f.at)}${f.code ? ` · ${this.esc(f.code)}` : ""}`, "bad"]);
     return rows.length ? `<dl class="integration-facts health-facts">${rows.map(([k, v, tone]) => `<div class="${tone ? `is-${tone}` : ""}"><dt>${k}</dt><dd>${v}</dd></div>`).join("")}</dl>` : `<p class="integration-note">No background jobs on this server.</p>`;
+  }
+
+  // Column conversions (G4): administrators get the full summary (active jobs by board), viewers the counts. Never values.
+  // Switched off and never used on this database (dormant): one row, nothing else to show.
+  // The board list (JARC_COLUMN_CONVERSION_BOARD_IDS): counts only, one row when configured or when on with no board listed.
+  conversionBoardRow(c) {
+    const listed = c.boards ? c.boards.listed : c.boardsListed, notFound = c.boards ? c.boards.notFound : c.boardsNotFound;
+    if (typeof listed !== "number") return [];
+    if (!listed) return c.enabled ? [["Conversion boards", "none listed · no board can convert", "warn"]] : [];
+    return [["Conversion boards", `${this.num(listed)} listed${typeof notFound === "number" ? ` · ${this.num(notFound)} not found` : ""}`, notFound ? "warn" : ""]];
+  }
+  conversionRows(c) {
+    if (c?.dormant) return [["Column conversions", "switched off", ""], ...this.conversionBoardRow(c)];
+    if (!c || c.unavailable) return c?.unavailable ? [["Column conversions", "Unavailable right now", "warn"]] : [];
+    const counts = c.counts || { active: c.active, running: c.running, paused: c.paused, failed: c.failed, lockedColumns: c.lockedColumns };
+    const rec = c.recovery || (c.recoveryAt ? { at: c.recoveryAt, ok: c.recoveryOk } : null);
+    const b = c.backups || { documents: c.backupDocuments, heldWithoutExpiry: c.backupsHeld, storageBytes: c.backupStorageBytes };
+    const mb = (n) => (typeof n === "number" ? `${(n / 1048576).toFixed(n < 1048576 ? 2 : 1)} MB` : "?");
+    const rows = [["Column conversions", `${c.enabled ? "switched on" : "switched off"}${c.ready === false ? " · not ready" : ""} · ${this.num(counts.running)} running · ${this.num(counts.paused)} paused · ${this.num(counts.failed)} failed · ${this.num(counts.lockedColumns)} locked column${counts.lockedColumns === 1 ? "" : "s"}`, counts.failed ? "bad" : counts.paused ? "warn" : ""]];
+    rows.push(...this.conversionBoardRow(c));
+    for (const a of Array.isArray(c.active) ? c.active : []) rows.push([`Converting ${this.esc(a.boardName || a.boardId)} · ${this.esc(a.columnKey)}`, `${this.esc(a.kind === "undo" ? "undo" : `to ${a.to || "?"}`)} · ${this.esc(a.state)}${typeof a.percent === "number" ? ` ${a.percent} %` : ""} · since ${this.when(a.since)}${a.lastError ? ` · ${this.esc(a.lastError)}` : ""}${a.stale ? " · older than 7 days" : ""}`, a.state === "failed" ? "bad" : a.state === "paused" || a.stale ? "warn" : ""]);
+    rows.push(["Conversion recovery", rec ? `${rec.ok ? "ok" : `failed${rec.error ? ` (${this.esc(rec.error)})` : ""}`} · ${this.when(rec.at)}${typeof rec.repaired === "number" && rec.repaired ? ` · ${rec.repaired} lock${rec.repaired === 1 ? "" : "s"} repaired` : ""}` : "not run yet", rec && !rec.ok ? "bad" : ""]);
+    rows.push(["Conversion backups", `${this.num(b.documents)} kept · ${this.num(b.heldWithoutExpiry)} without expiry · about ${mb(b.storageBytes)} on disk`, b.heldWithoutExpiry ? "warn" : ""]);
+    return rows;
   }
 
   // ---- Integration Reliability

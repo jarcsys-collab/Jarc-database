@@ -16,6 +16,7 @@ const { ObjectId } = require("mongodb");
 const { allowOnly, queryString, fail, OBJECT_ID } = require("../validation/common");
 const { writeMetrics: defaultWriteMetrics } = require("../monitoring/write-metrics");
 const { monitor: defaultMonitor } = require("../monitoring/monitor");
+const { requestLatency: defaultRequestLatency } = require("../monitoring/request-latency");
 const { redact } = require("../db/connection");
 const { hex, iso } = require("../api/serialize");
 // Pure view builders only (no driver, no connection): safe to load whether Fabric Data is on or off.
@@ -162,6 +163,9 @@ function viewerView(full) {
     jobs: {
       integration: partView(full.jobs.integration, (j) => ({ monday: { queued: num(j.monday?.queued), running: num(j.monday?.running), retry: num(j.monday?.retry), failed: num(j.monday?.failed) } })),
       imports: partView(full.jobs.imports, (j) => ({ active: num(j.active), failed: num(j.failed) })),
+      // Column conversions: switch, readiness and counts only (no board, column or job identifiers for viewers). The board list
+      // (JARC_COLUMN_CONVERSION_BOARD_IDS) as two counts, only when one is configured.
+      conversions: partView(full.jobs.conversions, (c) => ({ ...(c.dormant === true ? { enabled: false, dormant: true } : { enabled: bool(c.enabled), ready: bool(c.ready), active: num(c.counts?.active), running: num(c.counts?.running), paused: num(c.counts?.paused), failed: num(c.counts?.failed), lockedColumns: num(c.counts?.lockedColumns), recoveryAt: isoText(c.recovery?.at), recoveryOk: bool(c.recovery?.ok), backupDocuments: num(c.backups?.documents), backupsHeld: num(c.backups?.heldWithoutExpiry), backupStorageBytes: num(c.backups?.storageBytes) }), ...(c.boards ? { boardsListed: num(c.boards.listed), boardsNotFound: num(c.boards.notFound) } : {}) })),
       searchIndex: full.jobs.searchIndex ? { mode: oneOf(full.jobs.searchIndex.mode, SEARCH_MODES), ready: Boolean(full.jobs.searchIndex.ready) } : null,
       recentFailures: { count: (full.jobs.recentFailures || []).length, byKind: countBy(full.jobs.recentFailures, (f) => (/^[a-z0-9._-]{1,60}$/i.test(f.kind || "") ? f.kind : null)) },
       // Connect relationship cleanup (doc 25 §21.3, only while Connect is on): numbers and fixed words only — never job IDs, error
@@ -184,7 +188,7 @@ function viewerView(full) {
 // recordLinks: the RecordLinkService while JARC_FEATURE_CONNECT_BOARDS is on, else null (no relationCleanup part at all, for anyone).
 // Its full summary (doc 25 §21.2: counts, words, ages, cleanup job IDs, error classes, load) is for JARC administrators; a listed viewer
 // gets the §21.3 subset (relationCleanupView: counts and fixed words only).
-function systemHealthRoutes({ dataLayer, access, environment, version, monitor = defaultMonitor, writeMetrics = defaultWriteMetrics, canManageDrive = () => false, enabled = {}, viewerObjectIds = [], tenantId = null, fabricHealth = null, canSeeFabricDetail = () => false, adminPolicy = null, adminObserver = null, superAdmin = null, membersOnlyCheck = null, recordLinks = null }) {
+function systemHealthRoutes({ dataLayer, access, environment, version, monitor = defaultMonitor, writeMetrics = defaultWriteMetrics, requestLatency = defaultRequestLatency, canManageDrive = () => false, enabled = {}, viewerObjectIds = [], tenantId = null, fabricHealth = null, canSeeFabricDetail = () => false, adminPolicy = null, adminObserver = null, superAdmin = null, membersOnlyCheck = null, recordLinks = null }) {
   const router = express.Router();
   const send = (res, body) => res.status(200).set("Cache-Control", "no-store").json(body);
   const admin = (req) => access.requireSystemAdmin(req.actor);
@@ -196,7 +200,7 @@ function systemHealthRoutes({ dataLayer, access, environment, version, monitor =
     allowOnly(req.query, [], "the query");
     const db = connection.db;
     const memory = process.memoryUsage();
-    const [pingMs, monday, drive, mid, imports, integrationJobs, fabricRaw, membersOnly, adminReadiness, relationCleanup] = await Promise.all([
+    const [pingMs, monday, drive, mid, imports, integrationJobs, fabricRaw, membersOnly, adminReadiness, relationCleanup, conversions] = await Promise.all([
       connection.pingMs(),
       part(async () => (services.integration ? summariseMonday(await services.integration.status(req.actor)) : null)),
       part(async () => (services.googleDrive ? summariseDrive(await services.googleDrive.status({ canManage: viewer ? false : canManageDrive(req.actor) })) : null)),
@@ -223,7 +227,8 @@ function systemHealthRoutes({ dataLayer, access, environment, version, monitor =
         const named = verifications.length ? await repos.users.findByIds([...new Map(verifications.map((v) => [String(v.targetUserId), v.targetUserId])).values()]) : [];
         return { ...evidence, fresh: freshAdminReadiness(adminPolicy, { verifications, users: named, superAdmin, now, accountMode: access.accountMode }) };
       }),
-      part(async () => (recordLinks ? recordLinks.healthSummary() : null))
+      part(async () => (recordLinks ? recordLinks.healthSummary() : null)),
+      part(async () => (services.conversions ? conversionHealth(services.conversions, repos) : null))
     ]);
     let fabric = null;
     if (fabricHealth) { let detail = false; try { detail = canSeeFabricDetail(req.actor) === true; } catch { detail = false; } fabric = detail ? detailedView(fabricRaw, { admin: !viewer }) : generalView(fabricRaw); }
@@ -245,11 +250,14 @@ function systemHealthRoutes({ dataLayer, access, environment, version, monitor =
         monday: { ...(monday || { enabled: false }), activity: snap.integrations.monday || null },
         googleDrive: { ...(drive || { enabled: false }), activity: snap.integrations["google-drive"] || null }
       },
-      jobs: { integration: integrationJobs, imports, midAttachments: mid, searchIndex: search ? { mode: search.mode, ready: Boolean(search.ready) } : null, recentFailures: snap.jobFailures, ...(recordLinks ? { relationCleanup } : {}) },
+      jobs: { integration: integrationJobs, imports, conversions, midAttachments: mid, searchIndex: search ? { mode: search.mode, ready: Boolean(search.ready) } : null, recentFailures: snap.jobFailures, ...(recordLinks ? { relationCleanup } : {}) },
       fabric,
       // Write-path metrics (G4 D7): transaction calls / retries / failures by route class, board-queue waits, record and batch
       // write latency, guard refusals (and, with the conversion engine, its failures by reason and recovery problems).
-      writes: writesView(writeMetrics.snapshot())
+      writes: writesView(writeMetrics.snapshot()),
+      // Ordinary-request latency by route class, per minute and over the last hour (monitoring/request-latency.js): counts and
+      // timings only. Administrators only: viewerView is an allow-list and leaves it out.
+      requestLatency: requestLatency.snapshot()
     };
     send(res, viewer ? viewerView(full) : full);
   });
@@ -271,6 +279,17 @@ function systemHealthRoutes({ dataLayer, access, environment, version, monitor =
     send(res, { items: items.map((i) => activityToAdmin(i, boards)), next: more && last ? `${iso(last.createdAt)}_${last._id.toHexString()}` : null });
   });
   return router;
+}
+
+// Column conversions (G4), as System Health shows administrators: the service's summary (no cell value, no backup content)
+// with the boards' names for the active jobs. Switched off and never used on this database: { enabled: false, dormant: true }
+// only (one row, no database call; services/conversion-service.js startWorker).
+async function conversionHealth(conversions, repos) {
+  const s = await conversions.healthSummary();
+  if (s.dormant) return s;
+  const ids = [...new Set(s.active.map((j) => j.boardId))];
+  const names = new Map((ids.length ? await repos.boards.collection.find({ _id: { $in: ids.map((id) => new ObjectId(id)) } }, { projection: { name: 1 } }).toArray() : []).map((b) => [b._id.toHexString(), b.name]));
+  return { ...s, active: s.active.map((j) => ({ ...j, boardName: names.get(j.boardId) ?? null })) };
 }
 
 // monday.com, as System Health shows it: state and counts, no account details beyond the account's name.

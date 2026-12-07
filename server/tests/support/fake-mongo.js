@@ -434,7 +434,7 @@ class FakeCollection {
   async createIndex(key, options = {}) {
     this.record("createIndex", { key, options });
     const name = options.name || Object.entries(key).map(([k, v]) => `${k}_${v}`).join("_");
-    const spec = { name, key, unique: Boolean(options.unique), partialFilterExpression: options.partialFilterExpression };
+    const spec = { name, key, unique: Boolean(options.unique), partialFilterExpression: options.partialFilterExpression, ...(options.expireAfterSeconds !== undefined ? { expireAfterSeconds: options.expireAfterSeconds } : {}) };
     const existing = this.indexes.find((i) => i.name === name);
     if (existing) {
       const same = JSON.stringify(existing.key) === JSON.stringify(key) && Boolean(existing.unique) === spec.unique && JSON.stringify(existing.partialFilterExpression) === JSON.stringify(spec.partialFilterExpression);

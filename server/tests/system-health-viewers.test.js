@@ -27,7 +27,7 @@ const VIEWER_SHAPE = {
   api: ["requests", "serverErrors", "clientErrors", "errorRate", "statuses", "samples", "avgMs", "p50Ms", "p95Ms", "p99Ms", "maxMs"],
   errors: ["recent", "byStatus", "byCode"],
   integrations: ["monday", "googleDrive"],
-  jobs: ["integration", "imports", "searchIndex", "recentFailures"]
+  jobs: ["integration", "imports", "conversions", "searchIndex", "recentFailures"]
 };
 const ENDPOINT_KEYS = ["route", "count", "serverErrors", "clientErrors", "errorRate", "samples", "avgMs", "p50Ms", "p95Ms", "p99Ms", "maxMs", "lastAt"];
 const assertShape = (body) => {
