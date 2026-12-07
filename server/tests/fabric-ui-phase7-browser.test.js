@@ -764,7 +764,7 @@ describe("Fabric Data Phase 7 in the real app (headless browser)", { skip: BROWS
     await b.evaluate("window.__chipLogStop()");
     const chipLog = await json("window.__chipLog");
     assert.ok(settledAfter, "the new page arrives and is drawn");
-    assert.ok(chipLog.samples > 1, `the chips row was observed through the reload (${chipLog.samples} samples)`);
+    assert.ok(chipLog.samples >= 3,`the chips row was observed through the reload (${chipLog.samples} samples)`);
     assert.deepEqual(chipLog.missing.slice(0, 5), [], `the required window chip never leaves the chips row during the reload (${chipLog.missing.length} of ${chipLog.samples} samples without it)`);
     assert.ok(await wait(`!document.querySelector(".fx-chip--filter:not(.is-locked)") && !document.querySelector(${JSON.stringify(CLEAR)})`), "last removed: hidden");
     assert.equal(await has(".fx-chip--filter.is-locked"), true, "the required window stays");

@@ -539,7 +539,7 @@ class FabricExplorer {
       slot.data = data;
       if (slot === this.schema) { this.info = FabricExplorer.normalize(data); this.chooseColumns(); }
       if (slot === this.records && data && Array.isArray(data.items)) this.shown = { data, cols: (this.columns || []).join(",") };
-      if (slot === this.records && data?.window && !this.query.dateFrom && !this.query.dateTo) this.defaultWindow = data.window;
+      if (slot === this.records && data?.window?.defaulted && data.window.dateFrom && data.window.dateTo) this.defaultWindow = data.window; // only a window the server says it chose (never an empty "all" window)
     } catch (error) {
       if (stale()) return;
       slot.error = this.errorInfo(error);
