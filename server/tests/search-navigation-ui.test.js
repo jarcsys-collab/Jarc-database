@@ -87,11 +87,14 @@ describe("Search navigation (real app, headless browser, role_based)", { timeout
     await add(boards.pumps, [{ values: { serial: "Twin valve", state: "Done", notes: "plant copy" } }, { values: { serial: "Pump seal", state: "Open" } }]);
     await add(boards.other, [{ values: { serial: "Other thing", state: "Open" } }]);
     await add(boards.secret, [{ values: { serial: "Sealed entry", state: "Open" } }]);
+    // Records assigned to Mia (an owner column): they appear on Home ("Assigned to me") and in My work, which keep production's path.
+    boards.assigned = (await api(admin, "POST", `/workspaces/${spaces.field.id}/boards`, { name: "Assigned list", columns: [...COLUMNS, { key: "who", label: "Owner", type: "owner" }] })).body.board;
+    await add(boards.assigned, [{ values: { serial: "Gasket swap", state: "Open", who: [`user:${miaId}`] } }, { values: { serial: "Filter change", state: "Open", who: [`user:${miaId}`] } }]);
     // The large board: 360 records over three groups; the one searched for is the 350th (Charlie), "Done".
     const rec = (i) => ({ values: { serial: i === 349 ? "Far kestrel unit" : `Unit ${String(i).padStart(3, "0")}`, state: i === 349 ? "Done" : "Open" }, groupId: boards.big.groups[i < 120 ? 0 : i < 240 ? 1 : 2].id });
     for (let s = 0; s < 360; s += 120) await add(boards.big, Array.from({ length: 120 }, (_, k) => rec(s + k)));
     const list = async (key) => (await api(admin, "GET", `/boards/${boards[key].id}/records?limit=500`)).body.items;
-    for (const key of ["jobs", "pumps", "big", "secret"]) for (const r of await list(key)) ids[`${key}:${r.values.serial}`] = r.id;
+    for (const key of ["jobs", "pumps", "big", "secret", "assigned"]) for (const r of await list(key)) ids[`${key}:${r.values.serial}`] = r.id;
     // A saved view on the large board that hides "Done" records (the target among them).
     const big = (await api(admin, "GET", `/boards/${boards.big.id}`)).body.board;
     const patched = await api(admin, "PATCH", `/boards/${boards.big.id}`, { expectedVersion: big.version, savedViews: [{ name: "Open only", state: { view: "table", filter: { op: "and", rules: [{ key: "state", cmp: "in", values: ["Open"] }] } } }] });
@@ -338,5 +341,36 @@ describe("Search navigation (real app, headless browser, role_based)", { timeout
     assert.equal(deletes.length, 1, `exactly one DELETE (${JSON.stringify(deletes)})`);
     assert.match(deletes[0], new RegExp(`/records/${big("Unit 002")}`));
     for (const s of ["Unit 200", "Unit 210", "Unit 220"]) assert.equal((await api(admin, "GET", `/records/${big(s)}`)).status, 200, `${s} untouched on the server`);
+  });
+
+  // ---- Not search: Home's "Assigned to me" and My work's cross-board table keep production's path (the side editor opens on the
+  // record's board; no locate, no highlight, no ?record=, no GET /records/:id when the record is loaded).
+  test("My work and Home's Assigned to me open the record's side editor exactly as before (production path, not the locate)", { skip: SKIP }, async () => {
+    await openApp(mia); await openBoard(mia, "Assigned list"); // the board's records are loaded, so they appear as assigned
+    const editorFor = (id, name) => mia.waitFor(`(() => { const d = document.querySelector('form.record-drawer'); return !!d && d.querySelector('.record-title')?.textContent === ${JSON.stringify(name)} &&document.querySelector('.board-head h1')?.textContent === 'Assigned list'; })()`, 10000);
+    const sameAsBefore = async (label) => {
+      assert.equal(await mia.evaluate("document.querySelectorAll('tr.is-search-target').length"), 0, `${label}: no search highlight`);
+      assert.equal(await mia.evaluate("!!document.querySelector('.reveal-notice')"), false, `${label}: no reveal notice`);
+      assert.equal(await mia.evaluate("new URLSearchParams(location.search).has('record')"), false, `${label}: no ?record= in the address`);
+      const reqs = await mia.evaluate("window.__req");
+      assert.equal(reqs.filter((r) => /\/records\/[0-9a-f]{24}(\?|$)/.test(r)).length, 0, `${label}: no record lookup (${JSON.stringify(reqs)})`);
+    };
+    // My work (the cross-board table)
+    await mia.evaluate("document.querySelector('[data-action=nav][data-screen=mywork]').click()");
+    assert.ok(await mia.waitFor("document.querySelectorAll('.data-region button.link-button[data-action=open-record-editor]').length === 2", 8000), "My work lists the two assigned records");
+    assert.equal(await mia.evaluate("document.querySelectorAll('.data-region [data-action=palette-record]').length"), 0, "My work doesn't use the search action");
+    await mia.evaluate("window.__req = []");
+    assert.ok(await mia.evaluate(`(() => { const el = document.querySelector('.data-region button[data-action=open-record-editor][data-id="${ids["assigned:Gasket swap"]}"]'); el?.click(); return !!el; })()`));
+    assert.ok(await editorFor(ids["assigned:Gasket swap"], "Gasket swap"), "My work: the side editor opens on the record's board");
+    await sameAsBefore("My work");
+    await mia.key("Escape"); assert.ok(await mia.waitFor("!document.querySelector('form.record-drawer')", 5000), "editor closed");
+    // Home: "Assigned to me"
+    await mia.evaluate("document.querySelector('[data-action=nav][data-screen=home]').click()");
+    assert.ok(await mia.waitFor("document.querySelectorAll('button.focus-record[data-action=open-record-editor]').length === 2", 8000), "Home lists the two assigned records");
+    assert.equal(await mia.evaluate("document.querySelectorAll('button.focus-record[data-action=palette-record]').length"), 0, "Home's list doesn't use the search action");
+    await mia.evaluate("window.__req = []");
+    assert.ok(await mia.evaluate(`(() => { const el = document.querySelector('button.focus-record[data-id="${ids["assigned:Filter change"]}"]'); el?.click(); return !!el; })()`));
+    assert.ok(await editorFor(ids["assigned:Filter change"], "Filter change"), "Home: the side editor opens on the record's board");
+    await sameAsBefore("Home");
   });
 });

@@ -1121,6 +1121,8 @@ class AppController {
     if (action === "palette-workspace") { this.view.closeOverlay(); if(!this.model.workspaces.some((w)=>w.id===target.dataset.id&&!w.archived)){this.view.toast("That workspace is no longer available.");return;} this.model.switchWorkspace(target.dataset.id); this.update(); }
     if (action === "palette-board") { this.view.closeOverlay(); try{this.model.openBoard(target.dataset.id,target.dataset.workspace);}catch{this.view.toast("That board is no longer available.");return;} this.update(); }
     if (action === "palette-record") { this.openSearchResult(target.dataset.board,target.dataset.workspace,target.dataset.id,target.dataset.title,{tab:target.dataset.tab||"fields",commentId:target.dataset.comment||""}); return; }
+    // Home's "Assigned to me" and My work's table: not search. They open the record's side editor, as in production (openRecordFromList).
+    if (action === "open-record-editor") { this.openRecordFromList(target.dataset.board,target.dataset.workspace,target.dataset.id,target.dataset.title,{tab:target.dataset.tab||"fields",commentId:target.dataset.comment||""}); return; }
     if (action === "reveal-clear") { this.model.clearReveal(); this.searchTarget = null; this.update(); return; }
     if (action === "search-retry") { this.command?.retry(); return; }
     if (action === "run-command") this.runCommand(target.dataset.command);
@@ -2246,6 +2248,48 @@ class AppController {
     this.locating={id,boardId:hit.board.id};
     setTimeout(()=>this.openSearchResult(hit.board.id,hit.workspace.id,id,"",{fromUrl:true}),0);
     return false;
+  }
+  // Home's "Assigned to me" and My work's cross-board table (not search): production's openSearchResult (a262257), restored
+  // UNCHANGED under this name (owner decision: only Search JARC locates records in their board). It opens the record's side
+  // editor. Note: it still has production's name fallback on a partly loaded board (model.query = title) — the owner decides
+  // that separately. It never uses locateRecord / adoptLocatedRecord.
+  // Opens a record found by search (Command Center, recents), also on a board not opened yet: waits for its records,
+  // then opens the record's drawer (tab "updates" for an Update, with that update highlighted). A result that went
+  // stale is reported plainly and never replaced by another record: a missing workspace or board stops before
+  // navigating; a deleted, archived or no-longer-accessible record is checked with the server and said so.
+  async openRecordFromList(boardId,workspaceId,recordId,title="",{tab="fields",commentId=""}={}){
+    this.view.closeOverlay();
+    const space=this.model.workspaces.find((w)=>w.id===workspaceId);
+    if(!space||space.archived){this.view.toast("That workspace is no longer available.");return;}
+    try{this.model.openBoard(boardId,workspaceId);}catch{this.view.toast("That board is no longer available.");return;}
+    this.update();
+    // The board this result opened: if the person moves to another board while we wait, stop (never poll or look up records on
+    // the wrong board). Each wait below stays bounded (10 s, then 8 s).
+    const openedId=this.model.board?.id;
+    const target=String(this.model.serverId(boardId));
+    const openedScreen=this.model.screen;
+    const stillOnTarget=()=>this.model.screen===openedScreen&&Boolean(this.model.board)&&(this.model.board.id===openedId||String(this.model.serverId(this.model.board.id))===target);
+    const find=()=>this.model.rows.find((r)=>String(r.id)===String(recordId)||String(this.model.serverId(r.id))===String(recordId));
+    for(let i=0;i<100&&!find()&&["loading","none"].includes(this.model.boardLoadState().state);i+=1){await new Promise((r)=>setTimeout(r,100));if(!stillOnTarget())return;}
+    // This browser's saved copy of the board (state "cached") may still hold a record deleted since it was saved: the server's
+    // answer (revalidateBoard, usually a few hundred ms) is awaited before the record is trusted, unless that check failed.
+    const copyKey=target;
+    for(let i=0;i<80&&this.model.boardLoadState().state==="cached"&&!this.model.refreshFailed?.has(copyKey);i+=1){await new Promise((r)=>setTimeout(r,100));if(!stillOnTarget())return;}
+    if(!stillOnTarget())return;
+    const row=find();
+    if(row){
+      this.update();this.view.showRecordForm(this.model,row,{tab});
+      if(commentId)for(let i=0;i<30;i+=1){const card=document.querySelector(`#overlay-root .update-card[data-comment="${CSS.escape(commentId)}"]`);if(card){card.classList.add("is-search-target");card.scrollIntoView({block:"center"});break;}await new Promise((r)=>setTimeout(r,100));}
+      return;
+    }
+    // Not among the records loaded here (e.g. a very large board): show the board searched for it instead.
+    if(this.model.boardLoadState().state==="partial"&&title){this.model.query=title;this.update();this.view.toast(`Showing records matching “${title}”`);return;}
+    const adapter=this.model.storage?.adapter;
+    if(typeof adapter?.searchGlobal==="function"&&/^[0-9a-f]{24}$/.test(String(recordId))){
+      try{const {record}=await adapter.request("GET",`/records/${recordId}`);if(record?.archived){this.view.toast("That record is archived. Open Archived records on this board to restore it.");return;}}
+      catch{this.view.toast("That record was deleted, or you no longer have access to it.");return;}
+    }
+    this.view.toast("That record is no longer on this board.");
   }
   // The palette shortcut: ⌘ K on macOS, Ctrl K elsewhere. Typing in a multi-line or rich-text field keeps the key.
   isPaletteShortcut(event){
