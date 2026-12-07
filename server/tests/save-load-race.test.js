@@ -832,3 +832,110 @@ describe("Second review: re-reads that fail, rewritten columns, re-stored and va
     assert.ok(!writes.some((w) => w.method === "DELETE" && w.path.includes("/columns/")), "no column DELETE sent");
   });
 });
+
+// Review of 93fdc4a (N1–N3): records only loaded here stay current; a failed save keeps a newer column edit for Retry.
+const serverRecord = async (id) => (await call("GET", `/api/v1/records/${id}`)).body.record;
+// A server view saved before the tab opens (the tab then has the board's current version: a column change isn't refused).
+const saveView = async (board, prefix) => (await call("PATCH", `/api/v1/boards/${board.id}`, { expectedVersion: board.version, savedViews: [{ name: `${prefix} all`, state: { view: "table", filter: { op: "and", rules: [{ key: "serial", cmp: "startsWith", values: [prefix] }] } } }] })).body.board.savedViews[0];
+async function applyServerView(model, board, ws, view) {
+  await open(model, board, ws);
+  model.applyView(view.id); model.syncServerQuery();
+  assert.ok(await until(() => model.serverView && model.serverView.total !== null), "the server view counted");
+  await settle(model);
+}
+// An edit of `id` saves with the server's current version (no refusal, nothing created or deleted).
+async function editSavesCurrent(model, events, id, boardId) {
+  const version = (await serverRecord(id)).version;
+  writes = [];
+  model.updateCell(id, "note", "edited later");
+  const ok = await model.lastSave; await settle(model);
+  const sent = patchesOf(id).map((w) => w.body?.expectedVersion);
+  assert.deepEqual({ ok, sent, note: await serverNote(id), creates: creates().length, deleted: deleted().length, server: await serverCount(boardId) }, { ok: true, sent: [version], note: "edited later", creates: 0, deleted: 0, server: BIG }, JSON.stringify(rollbacks(events)));
+}
+
+describe("Review of 93fdc4a: loaded-only records stay current", () => {
+  let ws;
+  before(async () => { ws = (await call("POST", "/api/v1/workspaces", { name: "Race N review" })).body.workspace.id; });
+
+  test("N1: an export read the view's pages, a column change rewrote the records, then select all → a row only the export had read saves with its current version", async () => {
+    const big = await makeBoard(ws, "BigN1", BIG);
+    const view = await saveView(big, "BigN1");
+    const { model, events } = await tab();
+    await applyServerView(model, big, ws, view);
+    const shown = new Set(model.board.records.map((r) => r.id));
+    assert.ok(await model.eachMatchingPage(() => {}) > shown.size, "the export read more than the board shows");
+    assert.notEqual(model.addColumn({ label: "Extra", type: "text" }), false); assert.equal(await model.lastSave, true);
+    assert.equal(await model.completeServerView(), true); await settle(model);
+    assert.equal(model.rows.length, BIG);
+    const x = model.rows.findLast((r) => !shown.has(r.id)), extra = model.board.columns.find((c) => c.label === "Extra").key;
+    assert.ok(x && extra in x, "the row shows the new column's value (the current copy)");
+    await editSavesCurrent(model, events, x.id, big.id);
+  });
+
+  test("N1 (D1): select all's pages around a column change's re-read → a row from the page read before the change saves with its current version", async () => {
+    const big = await makeBoard(ws, "BigN1d", BIG);
+    const view = await saveView(big, "BigN1d");
+    const { model, events, adapter } = await tab();
+    await applyServerView(model, big, ws, view);
+    const viewPage = (u, init) => (init?.method || "GET") === "GET" && u.includes(`/boards/${big.id}/records?`) && u.includes("orderBy=");
+    const gate = deferred(); let held = false, later = 0;
+    fault = (u, init) => {
+      if (!viewPage(u, init)) return null;
+      const small = u.replace(/([?&])limit=\d+/, `$1limit=${PAGE}`);
+      if (u.includes("cursor=") && (later += 1) === 2) { held = true; return gate.promise.then(() => fetch(small, init)); }
+      return fetch(small, init);
+    };
+    let all, early;
+    try {
+      all = model.completeServerView();
+      assert.ok(await until(() => held));
+      early = [...adapter.recordAddedAt].filter(([, seq]) => seq === Infinity).map(([id]) => id); // the page read before the change
+      assert.ok(early.length > 0);
+      model.addColumn({ label: "Extra", type: "text" }); assert.equal(await model.lastSave, true);
+      gate.release();
+      assert.equal(await all, true);
+    } finally { fault = null; }
+    await settle(model);
+    assert.equal(model.rows.length, BIG);
+    await editSavesCurrent(model, events, model.rows.at(-1).id, big.id);
+    await editSavesCurrent(model, events, early[early.length - 1], big.id);
+  });
+
+  test("N2: a save fails after its options change committed, a newer options edit made meanwhile → the failed state Retry saves keeps the newer edit", async () => {
+    const board = (await call("POST", `/api/v1/workspaces/${ws}/boards`, { name: "SmallN2", columns: [...COLUMNS, { key: "stage", label: "Stage", type: "status", options: ["Alpha", "Beta", "Gamma"] }] })).body.board;
+    assert.equal((await call("POST", `/api/v1/boards/${board.id}/records/batch`, { records: Array.from({ length: 6 }, (_, j) => ({ values: { serial: `SmallN2 ${j}`, note: "n", stage: "Alpha" } })) })).status, 201);
+    const { model } = await tab();
+    await open(model, board, ws);
+    const first = deferred(), second = deferred(); let n = 0;
+    fault = onReread(board.id, (u, init) => ((n = 1), first.promise.then(fail500)));
+    const next = fault;
+    fault = (u, init) => next(u, init) || ((init?.method || "GET") === "GET" && u.includes(`/boards/${board.id}/records?limit=`) ? ((n = 2), second.promise.then(() => fetch(u, init))) : null);
+    let save1, save2;
+    try {
+      assert.ok(model.editColumnOptions("stage", [{ from: "Alpha", to: "Alpha2" }, { from: "Beta", to: "Beta" }, { from: "Gamma", to: "Gamma" }])); save1 = model.lastSave;
+      assert.ok(await until(() => n === 1), "the re-read after the options change is on its way");
+      assert.ok(model.editColumnOptions("stage", [{ from: "Alpha2", to: "Alpha3" }, { from: "Beta", to: "Beta" }, { from: "Gamma", to: "Gamma" }])); save2 = model.lastSave;
+      first.release();
+      assert.equal(await save1, false, "the first save failed");
+      const pending = JSON.parse(model.failure.text).data.workspaces.flatMap((w) => w.boards).find((b) => b.id === board.id);
+      assert.deepEqual(pending.columns.find((c) => c.key === "stage").options, ["Alpha3", "Beta", "Gamma"], "Retry keeps the newer options edit");
+      assert.deepEqual([...model.board.columns.find((c) => c.key === "stage").options], ["Alpha2", "Beta", "Gamma"], "the board shows what the server has");
+    } finally { second.release(); fault = null; await save2; await settle(model); }
+  });
+
+  test("N3: a batch edit refused as a conflict → the board gets its own rows and the latest copies, not records only an export had read", async () => {
+    const big = await makeBoard(ws, "BigN3", BIG);
+    const view = await saveView(big, "BigN3");
+    const { model, events } = await tab();
+    await applyServerView(model, big, ws, view);
+    const shown = new Set(model.board.records.map((r) => r.id));
+    assert.ok(await model.eachMatchingPage(() => {}) > shown.size, "the export read more than the board shows");
+    const [a, b] = model.rows;
+    await colleague(b.id, { values: { note: "colleague" } });
+    model.bulkUpdate([a.id, b.id], "note", "bulk"); assert.equal(await model.lastSave, false, "refused as a conflict");
+    await settle(model);
+    assert.equal(rollbacks(events).at(-1)?.code, "CONFLICT");
+    assert.deepEqual([...model.board.records.map((r) => r.id).filter((id) => !shown.has(id))], [], "no export-only record put on the board");
+    assert.equal(model.board.records.find((r) => r.id === b.id)?.note, "colleague", "the latest copy is shown");
+  });
+});

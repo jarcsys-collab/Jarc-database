@@ -527,7 +527,10 @@ class BoardModel {
     if(view.total>max)return false;
     const rows=[]; let cursor=null;
     do{const page=await this.storage.loadFiltered(this.board.id,{...view.query,cursor,limit:200});if(view.token!==this.serverViewToken)return "changed";if(page.restarted&&cursor){this.startServerView(this.board.id,view.key,view.query,view.flat);return "changed";}rows.push(...page.records);page.ids.forEach((id)=>{if(!view.order.has(String(id)))view.order.set(String(id),view.order.size);});cursor=page.nextCursor;}while(cursor);
-    this.addServerPage(this.board.id,{records:rows});
+    // Rows an earlier page read that a column change's re-read left older meanwhile are read again first (resource mode).
+    const current=this.storage.adapter?.currentLoaded?await this.storage.adapter.currentLoaded(this.board.id,rows):rows;
+    if(view.token!==this.serverViewToken)return "changed";
+    this.addServerPage(this.board.id,{records:current});
     for(const name of [...Object.keys(view.groups),"\u0000flat"])view.perGroup.set(name,{cursor:null,done:true,loading:false,count:view.groups[name]||rows.length});
     return true;
   }
