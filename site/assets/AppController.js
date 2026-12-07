@@ -919,7 +919,7 @@ class AppController {
     if(action==="restore-backup"){const backup=this.pendingBackup;this.runBusy(target,()=>{this.model.restoreBackup(backup);},()=>{this.pendingBackup=null;this.update();this.view.toast("Backup restored",true);});return;}
     if(action==="move-record-board"){this.view.overlay(`<div class="modal small-modal"><div class="modal-head"><h2>Move record to…</h2>${this.view.closeButton()}</div><p>Existing field values and missing columns will be preserved.</p><div class="choice-list">${this.model.workspaces.filter(w=>!w.archived).flatMap(w=>w.boards.filter(b=>!b.archived&&b.id!==this.model.board.id).map(b=>`<button data-action="confirm-move-record" data-id="${this.view.attr(target.dataset.id)}" data-board="${this.view.attr(b.id)}">${this.view.escape(w.name)} / ${this.view.escape(b.name)}</button>`)).join("")||"<p>Create another board first.</p>"}</div></div>`);return;}
     if(action==="confirm-move-record"){const moved=this.model.moveRecordToBoard(target.dataset.id,target.dataset.board);this.update();this.view.toast(typeof moved==="string"?`Record not moved: ${moved}`:"Record moved");return;}
-    if(action==="adjacent-record"){const list=this.model.visibleRows;const index=list.findIndex(r=>r.id===this.model.idOf(target.dataset.id));const row=list[(index+Number(target.dataset.direction)+list.length)%list.length];if(row)this.view.showRecordForm(this.model,row);return;}
+    if(action==="adjacent-record"){const list=this.model.displayRows;/* the rows on screen (a revealed search result included): navigation, not a bulk action */const index=list.findIndex(r=>r.id===this.model.idOf(target.dataset.id));const row=list[(index+Number(target.dataset.direction)+list.length)%list.length];if(row)this.view.showRecordForm(this.model,row);return;}
     if(["rename-board","duplicate-board","delete-board","archive-board","move-board","favorite-board","open-board"].includes(action)&&this.boardMenuWorkspace){this.model.currentWorkspaceId=this.boardMenuWorkspace;this.boardMenuWorkspace=null;}
     if (action === "toggle-password") { const input=document.querySelector('[name="password"]'); const showing=input.type === "text"; input.type=showing?"password":"text"; target.textContent=showing?"Show":"Hide"; target.setAttribute("aria-label",showing?"Show password":"Hide password"); target.setAttribute("aria-pressed",String(!showing));input.focus(); }
     if (action === "nav") { const mod = typeof AppModules === "function" ? AppModules.forScreen(target.dataset.screen) : null; if (mod) this.enterModule(mod.id); else this.model.openScreen(target.dataset.screen); this.update(); }
@@ -2162,7 +2162,7 @@ class AppController {
     if(!already){if(fromUrl)this.replaceUrlOnce=true;try{m.openBoard(boardKey,space.id);}catch{this.replaceUrlOnce=false;done("That board is no longer available.");return;}}
     if(found?.archived){done("That record is archived. Open Archived records on this board to restore it.");return;}
     if(this.locating)this.locating.boardId=boardKey;
-    this.update();
+    this.update();this.replaceUrlOnce=false; // used by this render's syncBoardUrl only; never left for a later, unrelated navigation
     // If the person moves to another board or screen while this waits, stop (never look up records on the wrong board). Each
     // wait stays bounded (10 s, then 8 s).
     const openedScreen=m.screen, stillOnTarget=()=>live()&&m.screen===openedScreen&&m.board?.id===boardKey;
