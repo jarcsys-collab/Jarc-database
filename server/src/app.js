@@ -348,7 +348,9 @@ function createApp({ testOnly = null, securityHeadersOptions = {}, employees: em
       // columnSettings: a capability of this server version, not a switch (no variable): it accepts, validates and keeps
       // column display `settings` (G3 / D12). Browsers write them only when it is true, so an older server never sees them.
       // connectStatus (record link index check, relations/record-links.js): "unavailable" while Connect / Mirror fail closed.
-      const linkFlags = enabled.connectBoards && relations?.status?.().ok === false ? { connectStatus: "unavailable" } : {};
+      // recordMove: the server-side move route (POST /boards/:id/records/move) can run: Connect is on AND its link storage is
+      // attached (recordLinks; without it the route answers 503 RELATIONS_UNAVAILABLE). Absent: browsers keep their own move.
+      const linkFlags = { ...(enabled.connectBoards && relations?.status?.().ok === false ? { connectStatus: "unavailable" } : {}), ...(enabled.connectBoards && recordLinks ? { recordMove: true } : {}) };
       res.status(200).set("Cache-Control", "no-store").json({ features: tokenService ? { ...enabled, columnSettings: true, apiTokens: true, apiTokenAdmin: tokenService.isAdmin(req.actor), ...fabricFlags, ...linkFlags } : { ...enabled, columnSettings: true, ...fabricFlags, ...linkFlags } });
     });
     api.use(identify, preferenceRoutes({ repos: dataLayer.repos }));

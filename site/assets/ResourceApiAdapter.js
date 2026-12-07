@@ -550,11 +550,12 @@ class ResourceApiAdapter {
   brokenColumns(boardId) { return this.brokenSeen?.get(String(this.resolve(boardId))) || new Set(); }
   async searchStatus() { return this.background("/search/status"); }
   // serverMove: Connect is on and its storage is ready, so record moves between boards go through POST /boards/:id/records/move
-  // (one server transaction that keeps links intact). Off: the browser's move (create there + delete here) as before.
+  // (one server transaction that keeps links intact), only when the server says that route can run (features.recordMove: its
+  // link storage is attached). Off or not offered: the browser's move (create there + delete here) as before.
   // connectWrites: false once the server has said Connect is switched off. Then an EMPTY Connect cell that adds nothing (a new
   // record, or a stored cell that is empty or missing) is not sent: the switched-off server refuses every write that names a Connect
   // key, even [], and such a cell changes no link. undefined (not asked yet) or true: cells are sent as before.
-  async features() { const out = await this.background("/features"); this.columnSettings = out?.features?.columnSettings === true; this.serverMove = out?.features?.connectBoards === true && out?.features?.connectStatus !== "unavailable"; this.connectWrites = out?.features?.connectBoards === true; return out; }
+  async features() { const out = await this.background("/features"); this.columnSettings = out?.features?.columnSettings === true; this.serverMove = out?.features?.connectBoards === true && out?.features?.connectStatus !== "unavailable" && out?.features?.recordMove === true; this.connectWrites = out?.features?.connectBoards === true; return out; }
   // Board search beyond what's loaded (a large board): the server finds matches among all the board's records, and those
   // not loaded here are fetched so they appear like any other row. { records: model rows newly loaded, more }.
   async searchBoard(boardId, q) {
