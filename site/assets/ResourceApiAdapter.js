@@ -160,8 +160,23 @@ class ResourceApiAdapter {
   // A record a save wrote itself (created, moved here: seq 0) or read again (refreshBoardRecords: its earlier seq) is never "new".
   keepRecordKnown(id, seq = 0) { if (this.records.has(String(id))) this.recordAddedAt.set(String(id), seq); }
   // A record a load brings (a page, a server view's page, a saved copy): kept here, but not yet on the board, so no save counts it
-  // until the board has it (noteShown). A record already here keeps its place.
-  storeLoaded(r) { const fresh = !this.records.has(r.id); this.records.set(r.id, this.recordFrom(r)); if (fresh) this.recordAddedAt.set(String(r.id), Infinity); }
+  // until the board has it (noteShown). A record already here keeps its place. A record the board already shows is NOT replaced:
+  // the board keeps its copy (BoardModel.mergeLoadedRecords skips known rows), and a newer version here with the board's older
+  // values would let the next save send those older values with the newer version, silently undoing a colleague's edit. The
+  // newer copy comes with the live update, or a save of that record is refused as a conflict and shows it.
+  storeLoaded(r) {
+    const had = this.records.has(r.id);
+    if (had && this.recordAddedAt.get(String(r.id)) !== Infinity) return;
+    this.records.set(r.id, this.recordFrom(r));
+    if (!had) this.recordAddedAt.set(String(r.id), Infinity);
+  }
+  // Two copies of a record are the same apart from what this tab's own column / group change rewrote on the server
+  // (guard.keys: column keys; guard.groups: the group). Version and timestamps are not compared.
+  static sameRecordExcept(a, b, guard) {
+    const keys = new Set([...Object.keys(a.values || {}), ...Object.keys(b.values || {})]);
+    for (const k of keys) if (!guard.keys.has(k) && !resourceSame(a.values?.[k], b.values?.[k])) return false;
+    return a.archived === b.archived && a.pinned === b.pinned && a.position === b.position && (guard.groups || (a.groupId ?? null) === (b.groupId ?? null));
+  }
   // The board now shows these records (BoardModel.mergeLoadedRecords, or a reconcile sent to it): saves from now on count them.
   noteShown(ids) { for (const id of ids || []) if (this.recordAddedAt.get(String(id)) === Infinity) this.recordAddedAt.set(String(id), ++this.recordSeq); }
 
@@ -698,6 +713,7 @@ class ResourceApiAdapter {
           for (const b of boards || []) this.boards.set(b.id, this.boardFrom(b));
           const { boards: modelBoards, ...rest } = this.modelWorkspaces().find((x) => x.id === w.id);
           reconcile.addWorkspace({ ...rest, boards: modelBoards });
+          for (const mb of modelBoards) this.noteShown(mb.records.map((r) => r.id)); // the board has every record here now
           continue;
         }
         if (newer) { const { boards: _ignored, ...rest } = this.modelWorkspaces().find((x) => x.id === w.id); reconcile.replaceWorkspace(w.id, rest); }
@@ -709,7 +725,9 @@ class ResourceApiAdapter {
           if (!cached || cached.workspaceId !== w.id) {
             if (cached) reconcile.removeBoard(b.id); // moved here from another workspace
             this.boards.set(b.id, this.boardFrom(b));
-            reconcile.addBoard(w.id, this.modelBoard(this.boards.get(b.id)));
+            const added = this.modelBoard(this.boards.get(b.id));
+            reconcile.addBoard(w.id, added);
+            this.noteShown(added.records.map((r) => r.id)); // the board has every record here now (also ones only a page had read)
             summary.structure = true;
           } else if (b.version > cached.version) { this.boards.set(b.id, this.boardFrom(b)); reconcile.replaceBoard(b.id, this.modelBoardFields(this.boards.get(b.id))); summary.boards.add(b.id); summary.boardConfig.add(b.id); }
         }
@@ -806,17 +824,24 @@ class ResourceApiAdapter {
     return { state: board.load.state, total: board.recordCount, loaded: board.load.state === "partial" ? this.boardRecords(board.id).length : undefined, ...(board.load.state === "cached" ? { cachedAt: board.load.cachedAt } : {}) };
   }
   // Reloads the records already loaded for a board (after schema changes and conflicts) and returns model rows.
-  async refreshBoardRecords(boardId) {
+  // guard (inside a save, syncBoard): { keys, groups } this save's own column / group change rewrote on the server. The board isn't
+  // given these copies, so a shown record that changed in any other way (a colleague's edit) keeps the copy it had: its version
+  // goes with the board's values, and a save of it is refused as a conflict instead of undoing that edit. Without guard (recover)
+  // the board is given what's read here.
+  async refreshBoardRecords(boardId, { guard = null } = {}) {
     const board = this.boards.get(boardId);
     const wanted = Math.max(this.boardRecords(boardId).length, 1);
     // Records read again keep when they first arrived here (a save running now still knows them); only new ones count as new.
     const seen = new Map(this.boardRecords(boardId).map((r) => [r.id, this.recordAddedAt.get(String(r.id)) ?? 0]));
+    const before = new Map(this.boardRecords(boardId).map((r) => [r.id, r]));
     for (const r of this.boardRecords(boardId)) this.records.delete(r.id);
     if (board.load.state === "none") return [];
+    // A record the board doesn't have yet (a colleague's new record) is kept like a loaded page: not counted until it's shown.
+    const store = (r) => { const fresh = !this.records.has(r.id); this.records.set(r.id, this.recordFrom(r)); if (fresh && !seen.has(r.id)) this.recordAddedAt.set(String(r.id), Infinity); };
     let cursor = null, count = 0;
     do {
       const page = await this.request("GET", `/boards/${boardId}/records?limit=${this.pageSize(board)}${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""}`);
-      for (const r of page.items) { this.records.set(r.id, this.recordFrom(r)); if (seen.has(r.id)) this.keepRecordKnown(r.id, seen.get(r.id)); count += 1; }
+      for (const r of page.items) { store(r); count += 1; }
       cursor = page.nextCursor;
     } while (cursor && count < (board.recordCount > ResourceApiAdapter.FULL_LOAD_LIMIT ? 1 : Math.max(wanted, ResourceApiAdapter.FULL_LOAD_LIMIT)));
     // Records loaded here before that this re-read didn't reach (a large board's later pages, a server view's pages) are read
@@ -824,7 +849,22 @@ class ResourceApiAdapter {
     const missing = [...seen.keys()].filter((id) => !this.records.has(id));
     for (let i = 0; i < missing.length; i += 100) {
       const page = await this.request("GET", `/boards/${boardId}/records?ids=${missing.slice(i, i + 100).join(",")}&limit=100`);
-      for (const r of page.items) { this.records.set(r.id, this.recordFrom(r)); this.keepRecordKnown(r.id, seen.get(r.id)); }
+      for (const r of page.items) store(r);
+    }
+    // Every record that was here keeps when it reached the board (also one a page stored again while this ran: it is still shown).
+    for (const [id, seq] of seen) if (this.records.has(id)) this.keepRecordKnown(id, seq);
+    for (const [id, old] of before) {
+      const now = this.records.get(id);
+      // Gone from the board on the server (deleted or moved by someone else): a save running now must not create it again.
+      if (!now) { this.syncVanished?.add(String(id)); continue; }
+      if (guard && seen.get(id) !== Infinity && !ResourceApiAdapter.sameRecordExcept(old, now, guard)) {
+        // Changed by someone else too: keep the version (and values) the board's copy is based on, with only this save's own
+        // rewrite (guard keys / group) taken over, so this save sends nothing for it and a later save of it is a conflict.
+        const kept = { ...old, values: { ...old.values } };
+        for (const k of guard.keys) { if (now.values && k in now.values) kept.values[k] = resourceClone(now.values[k]); else delete kept.values[k]; }
+        if (guard.groups) kept.groupId = now.groupId ?? null;
+        this.records.set(id, kept);
+      }
     }
     board.load.state = cursor ? "partial" : "full";
     board.load.cursor = cursor || null;
@@ -867,7 +907,8 @@ class ResourceApiAdapter {
     this.syncCreated = change.op === "moveRecord" ? [] : null;
     this.serverMoved = change.op === "moveRecord" && this.serverMove === true ? new Set() : null;
     this.syncMark = Number.isFinite(mark) ? mark : null;
-    try { return await this.syncChange(change, data, reconcile); } finally { this.syncCreated = null; this.serverMoved = null; this.syncMark = null; }
+    this.syncVanished = new Set(); // shown records a re-read in this save no longer found on their board (refreshBoardRecords)
+    try { return await this.syncChange(change, data, reconcile); } finally { this.syncCreated = null; this.serverMoved = null; this.syncMark = null; this.syncVanished = null; }
   }
   async undoCreated(created, reconcile) {
     const byBoard = new Map();
@@ -1073,6 +1114,7 @@ class ResourceApiAdapter {
     const targetColumns = this.columnsPayload(b.columns);
     const targetKeys = new Set(targetColumns.map((c) => c.key));
     let rewrote = false;
+    const rewritten = new Set(); // column keys whose values the server rewrites for this save (refreshBoardRecords guard)
     // 1. Columns removed → DELETE column (server removes their values).
     for (const column of [...s.columns]) {
       if (targetKeys.has(column.key)) continue;
@@ -1087,7 +1129,7 @@ class ResourceApiAdapter {
       if (current && (current.type !== column.type || modeChange)) {
         const previewToken = this.takePreviewToken(id, column.key, column.type, Boolean(column.multiple));
         await this.schemaCall("POST", id, `/columns/${encodeURIComponent(column.key)}/type`, { type: column.type, multiple: Boolean(column.multiple), ...(previewToken ? { previewToken } : {}) });
-        rewrote = true;
+        rewrote = true; rewritten.add(column.key);
       }
     }
     // 3. Options renamed or removed → server rewrites the values that used them.
@@ -1100,7 +1142,7 @@ class ResourceApiAdapter {
         ? change.optionItems
         : after.map((o) => ({ from: before.includes(o) ? o : null, to: o }));
       await this.schemaCall("PUT", id, `/columns/${encodeURIComponent(column.key)}/options`, { items });
-      rewrote = true;
+      rewrote = true; rewritten.add(column.key);
     }
     // 4. New columns → server fills existing records (default value, or a copy when duplicating).
     for (const [index, column] of targetColumns.entries()) {
@@ -1109,9 +1151,9 @@ class ResourceApiAdapter {
       const body = { column, index: Math.max(1, Math.min(index, current.columns.length)) };
       if (hinted && change.columnKey === column.key && change.copyFrom && current.columns.some((c) => c.key === change.copyFrom)) body.copyFrom = change.copyFrom;
       await this.schemaCall("POST", id, "/columns", body);
-      rewrote = true;
+      rewrote = true; rewritten.add(column.key);
     }
-    if (rewrote) await this.refreshBoardRecords(id);
+    if (rewrote) await this.refreshBoardRecords(id, { guard: { keys: rewritten, groups: false } });
     s = this.boards.get(id);
 
     // 5. Groups. A deleted group moves its records server-side; renames keep the group ID.
@@ -1123,7 +1165,8 @@ class ResourceApiAdapter {
         await this.schemaCall("DELETE", id, `/groups/${doomed.id}?moveTo=${moveTo ? moveTo.id : "none"}`);
         // The server moved the group's records (new versions): refresh them so a following change or deletion of those
         // records (e.g. deleting a group together with its records) sends current versions.
-        await this.refreshBoardRecords(id);
+        const groupKey = ResourceApiAdapter.groupKey(s.columns);
+        await this.refreshBoardRecords(id, { guard: { keys: new Set(groupKey ? [groupKey] : []), groups: true } });
         s = this.boards.get(id);
       }
     }
@@ -1239,6 +1282,9 @@ class ResourceApiAdapter {
     for (const row of b.records || []) {
       const key = String(row.id), current = existing.get(key);
       const { full, diff } = this.recordFields(row, current, prep);
+      // A record the board showed that someone else deleted or moved meanwhile (found by this save's re-read): not created again;
+      // the board lets go of it, as a live update would.
+      if (!current && this.syncVanished?.has(key)) { reconcile.removeRecord(b.id, key); continue; }
       if (!current) { creates.push({ row, ...full, position: positions.get(key) ?? 0 }); continue; }
       if (positions.has(key)) diff.position = positions.get(key);
       if (Object.keys(diff).length) updates.push({ id: key, expectedVersion: current.version, ...diff });

@@ -18,7 +18,7 @@ const call = (method, p, body) => api(app.url, method, p, body);
 // Every write the models send ("METHOD /path" and the IDs a batch delete names); `fault(url, init)` may hold or answer a request.
 const fetchImpl = (u, init = {}) => {
   const url = new URL(String(u)), method = init.method || "GET";
-  if (method !== "GET") writes.push({ method, path: url.pathname, ids: method === "POST" && url.pathname.endsWith("/records/delete") ? JSON.parse(init.body).records.map((r) => r.id) : null });
+  if (method !== "GET") writes.push({ method, path: url.pathname, body: method === "PATCH" && init.body ? JSON.parse(init.body) : null, ids: method === "POST" && url.pathname.endsWith("/records/delete") ? JSON.parse(init.body).records.map((r) => r.id) : null });
   return fault?.(String(u), init) || fetch(u, init);
 };
 const isPatch = (u, init, id) => init?.method === "PATCH" && u.includes(`/records/${id ?? ""}`);
@@ -370,5 +370,219 @@ describe("Records that arrive while a save waits are never read as removed", () 
     assert.deepEqual(deleted(), [x.id]);
     assert.deepEqual(rollbacks(events), []);
     assert.equal(await serverCount(small.id), 7);
+  });
+});
+
+// Review follow-ups of 785b5fc (F1–F4) and two more interleavings (a move, an undo).
+const colleague = async (id, set) => { const r = (await call("GET", `/api/v1/records/${id}`)).body.record; const res = await call("PATCH", `/api/v1/records/${id}`, { expectedVersion: r.version, ...set }); assert.equal(res.status, 200, JSON.stringify(res.body)); return res.body.record; };
+const patchesOf = (id) => writes.filter((w) => w.method === "PATCH" && w.path.endsWith(`/records/${id}`));
+const sentNote = (id) => writes.some((w) => w.method === "PATCH" && (w.path.endsWith(`/records/${id}`) ? w.body?.values && "note" in w.body.values : (w.body?.items || []).some((i) => i.id === id && i.values && "note" in i.values)));
+// The position that puts a record first on the second page (between the 20th and 21st records by position).
+const secondPagePosition = async (boardId) => { const items = (await call("GET", `/api/v1/boards/${boardId}/records?limit=1000`)).body.items; return (items[PAGE].position + items[PAGE - 1].position) / 2; };
+
+describe("Follow-ups: re-reads, live structure changes and newer copies never lose or undo anything", () => {
+  let ws;
+  before(async () => { ws = (await call("POST", "/api/v1/workspaces", { name: "Race follow-ups" })).body.workspace.id; });
+
+  test("F1: a page stores a shown record again while a column change re-reads the board → deleting it later still deletes it", async () => {
+    const big = await makeBoard(ws, "BigF1", BIG);
+    const { model, events } = await tab();
+    await open(model, big, ws);
+    await model.ensureBoardRecords(big.id, { more: true }); await settle(model);
+    const x = model.rows[PAGE + 1]; // on the second page: the re-read reaches it only by ID
+    writes = [];
+    const gate = deferred(); let held = false;
+    // The re-read after the new column waits; meanwhile a server-filtered page (loadFiltered, as a view page or an export reads)
+    // stores the board's records again, X among them.
+    fault = (u, init) => ((init?.method || "GET") === "GET" && u.includes(`/boards/${big.id}/records?limit=`) && !held ? ((held = true), gate.promise.then(() => fetch(u, init))) : null);
+    try {
+      assert.notEqual(model.addColumn({ label: "Extra", type: "text" }), false); const add = model.lastSave;
+      assert.ok(await until(() => held), "the re-read is on its way");
+      const page = await model.storage.loadFiltered(big.id, { filter: { op: "and", rules: [{ key: "serial", cmp: "startsWith", values: [x.serial] }] }, limit: 20 });
+      assert.ok(page.ids.includes(x.id), "the page stored X again while the re-read waited");
+      gate.release();
+      assert.equal(await add, true);
+    } finally { fault = null; }
+    await settle(model);
+    model.remove([x.id]); assert.equal(await model.lastSave, true);
+    assert.deepEqual(deleted(), [x.id], "X was deleted on the server");
+    assert.deepEqual(rollbacks(events), []);
+    assert.equal((await call("GET", `/api/v1/records/${x.id}`)).status, 404);
+  });
+
+  test("F2: a board moved to another workspace by a colleague (live update) → its records that only an export had read can be deleted", async () => {
+    const ws2 = (await call("POST", "/api/v1/workspaces", { name: "Race F2 target" })).body.workspace.id;
+    const big = await makeBoard(ws, "BigF2", BIG);
+    const { model, events, adapter } = await tab();
+    await withServerView(model, big, ws, "BigF2 00");
+    await settle(model);
+    const shown = new Set(model.board.records.map((r) => r.id));
+    assert.ok(await model.eachMatchingPage(() => {}) > shown.size);
+    const current = (await call("GET", `/api/v1/boards/${big.id}`)).body.board;
+    assert.equal((await call("POST", `/api/v1/boards/${big.id}/move`, { expectedVersion: current.version, workspaceId: ws2 })).status, 200);
+    // A structure refresh of the workspace the board arrived in (no board ID: the board's records aren't read again, so it is
+    // taken over with every record held here — the path of commitRemote's addBoard).
+    const plan = await adapter.fetchRemote([{ action: "workspace.updated", workspaceId: ws2 }]);
+    model.applyRemote(adapter.commitRemote(plan).reconcile);
+    model.openBoard(big.id, ws2); await settle(model);
+    const e = model.board.records.find((r) => !shown.has(r.id));
+    assert.ok(e, "the moved board now shows a record only the export had read");
+    writes = [];
+    model.remove([e.id]); assert.equal(await model.lastSave, true);
+    assert.deepEqual(deleted(), [e.id], "it was deleted on the server");
+    assert.deepEqual(rollbacks(events), []);
+    assert.equal((await call("GET", `/api/v1/records/${e.id}`)).status, 404);
+  });
+
+  test("F3: a colleague's new record found by a column change's re-read is neither deleted nor refused by later saves", async () => {
+    const small = await makeBoard(ws, "SmallF3", 8);
+    const { model, events } = await tab();
+    await open(model, small, ws);
+    const created = (await call("POST", `/api/v1/boards/${small.id}/records`, { values: { serial: "A colleague's record", note: "c" } })).body.record;
+    assert.notEqual(model.addColumn({ label: "Extra", type: "text" }), false); assert.equal(await model.lastSave, true);
+    const [x, y] = model.rows;
+    writes = [];
+    model.updateCell(y.id, "note", "edited"); assert.equal(await model.lastSave, true, "an edit is not refused");
+    model.remove([x.id]); assert.equal(await model.lastSave, true);
+    assert.deepEqual(deleted(), [x.id], "only X was deleted");
+    assert.deepEqual(rollbacks(events), []);
+    assert.equal((await call("GET", `/api/v1/records/${created.id}`)).status, 200, "the colleague's record is still there");
+  });
+
+  test("F3b: a record a colleague deleted, found missing by a column change's re-read, is not created again", async () => {
+    const small = await makeBoard(ws, "SmallF3b", 8);
+    const { model, events } = await tab();
+    await open(model, small, ws);
+    const r = model.rows[3], rec = (await call("GET", `/api/v1/records/${r.id}`)).body.record;
+    assert.equal((await call("DELETE", `/api/v1/records/${r.id}?expectedVersion=${rec.version}`)).status, 200);
+    writes = [];
+    assert.notEqual(model.addColumn({ label: "Extra", type: "text" }), false); assert.equal(await model.lastSave, true);
+    await settle(model);
+    const creates = writes.filter((w) => w.method === "POST" && /\/records(\/batch)?$/.test(w.path));
+    assert.equal(creates.length, 0, "nothing created");
+    assert.equal(await serverCount(small.id), 7, "the deleted record stays deleted");
+    assert.ok(!model.rows.some((row) => row.id === r.id), "the board let go of it");
+    assert.deepEqual(rollbacks(events), []);
+  });
+
+  test("F4 (i): an edit queued behind Load more whose page carries a colleague's newer copy of the record → the colleague's value is kept", async () => {
+    const big = await makeBoard(ws, "BigF4a", BIG);
+    const { model } = await tab();
+    await open(model, big, ws);
+    const [first, r] = model.rows;
+    await colleague(r.id, { values: { note: "colleague" }, position: await secondPagePosition(big.id) }); // moved onto page 2, edited
+    writes = [];
+    const gate = holdPatch(first.id);
+    try {
+      model.updateCell(first.id, "note", "A"); const saveA = model.lastSave;
+      const more = model.ensureBoardRecords(big.id, { more: true });
+      model.updateCell(r.id, "serial", "Renamed here"); const edit = model.lastSave;
+      gate.release(); await more; await saveA; await edit;
+    } finally { fault = null; }
+    await settle(model);
+    assert.equal(sentNote(r.id), false, "no PATCH sent R's stale note");
+    assert.equal(await serverNote(r.id), "colleague", "the colleague's edit was not undone");
+  });
+
+  test("F4 (ii): a column change re-reads a record a colleague changed, then an edit of it → refused as a conflict, the colleague's value kept", async () => {
+    const small = await makeBoard(ws, "SmallF4b", 8);
+    const { model, events } = await tab();
+    await open(model, small, ws);
+    const r = model.rows[2];
+    writes = [];
+    const gate = deferred();
+    fault = (u, init) => (init?.method === "POST" && u.endsWith(`/boards/${small.id}/columns`) ? gate.promise.then(() => fetch(u, init)) : null);
+    try {
+      model.addColumn({ label: "Extra", type: "text" }); const add = model.lastSave;
+      model.updateCell(r.id, "serial", "Renamed here"); const edit = model.lastSave;
+      await colleague(r.id, { values: { note: "colleague" } });
+      gate.release();
+      assert.equal(await add, true);
+      assert.equal(await edit, false, "the edit is refused, not saved over the colleague's change");
+    } finally { fault = null; }
+    await settle(model);
+    assert.equal(sentNote(r.id), false, "no PATCH sent R's stale note");
+    assert.equal(await serverNote(r.id), "colleague");
+    assert.equal(rollbacks(events).at(-1)?.code, "CONFLICT");
+  });
+
+  test("F4 (ii, ?ids= re-read): the same for a record on a large board's second page", async () => {
+    const big = await makeBoard(ws, "BigF4c", BIG);
+    const { model, events } = await tab();
+    await open(model, big, ws);
+    await model.ensureBoardRecords(big.id, { more: true }); await settle(model);
+    const r = model.rows[PAGE + 2];
+    writes = [];
+    const gate = deferred();
+    fault = (u, init) => (init?.method === "POST" && u.endsWith(`/boards/${big.id}/columns`) ? gate.promise.then(() => fetch(u, init)) : null);
+    try {
+      model.addColumn({ label: "Extra", type: "text" }); const add = model.lastSave;
+      model.updateCell(r.id, "serial", "Renamed here"); const edit = model.lastSave;
+      await colleague(r.id, { values: { note: "colleague" } });
+      gate.release();
+      assert.equal(await add, true);
+      assert.equal(await edit, false, "the edit is refused, not saved over the colleague's change");
+    } finally { fault = null; }
+    await settle(model);
+    assert.equal(sentNote(r.id), false, "no PATCH sent R's stale note");
+    assert.equal(await serverNote(r.id), "colleague");
+    assert.equal(rollbacks(events).at(-1)?.code, "CONFLICT");
+  });
+
+  test("F4 (iii): after Load more brought a colleague's newer copy of R, an unrelated edit on the board sends nothing for R", async () => {
+    const big = await makeBoard(ws, "BigF4d", BIG);
+    const { model, events } = await tab();
+    await open(model, big, ws);
+    const [s, r] = model.rows;
+    await colleague(r.id, { values: { note: "colleague" }, position: await secondPagePosition(big.id) });
+    await model.ensureBoardRecords(big.id, { more: true }); await settle(model);
+    writes = [];
+    model.updateCell(s.id, "note", "unrelated"); assert.equal(await model.lastSave, true);
+    assert.deepEqual(patchesOf(r.id), [], "no PATCH for R");
+    assert.equal(sentNote(r.id), false);
+    assert.equal(await serverNote(r.id), "colleague");
+    assert.deepEqual(rollbacks(events), []);
+  });
+
+  test("move to another board queued behind a save, a Load more page arriving → only the moved record leaves the board", async () => {
+    const big = await makeBoard(ws, "BigMv", BIG), target = await makeBoard(ws, "TargetMv", 3);
+    const { model, events } = await tab();
+    await open(model, big, ws);
+    const [first, m] = model.rows;
+    writes = [];
+    const gate = holdPatch(first.id);
+    try {
+      model.updateCell(first.id, "note", "A"); const saveA = model.lastSave;
+      const more = model.ensureBoardRecords(big.id, { more: true });
+      assert.equal(model.moveRecordToBoard(m.id, target.id), true); const move = model.lastSave;
+      gate.release(); await more;
+      assert.deepEqual([await saveA, await move], [true, true]);
+    } finally { fault = null; }
+    await settle(model);
+    assert.deepEqual(deleted(), [m.id], "only the moved record was removed from its board");
+    assert.deepEqual(rollbacks(events), []);
+    assert.equal(await serverCount(big.id), BIG - 1);
+    assert.equal(await serverCount(target.id), 4);
+  });
+
+  test("undo (replaceAll) queued behind a save, a Load more page arriving → nothing deleted, the edit undone", async () => {
+    const big = await makeBoard(ws, "BigUndo", BIG);
+    const { model, events } = await tab();
+    await open(model, big, ws);
+    const [first] = model.rows;
+    writes = [];
+    const gate = holdPatch(first.id);
+    try {
+      model.updateCell(first.id, "note", "A"); const saveA = model.lastSave;
+      const more = model.ensureBoardRecords(big.id, { more: true });
+      model.undo(); const undo = model.lastSave;
+      gate.release(); await more;
+      assert.deepEqual([await saveA, await undo], [true, true]);
+    } finally { fault = null; }
+    await settle(model);
+    assert.deepEqual(deleted(), []);
+    assert.deepEqual(rollbacks(events), []);
+    assert.equal(await serverNote(first.id), "n");
+    assert.equal(await serverCount(big.id), BIG);
   });
 });
