@@ -1122,7 +1122,7 @@ class AppController {
     if (action === "palette-board") { this.view.closeOverlay(); try{this.model.openBoard(target.dataset.id,target.dataset.workspace);}catch{this.view.toast("That board is no longer available.");return;} this.update(); }
     if (action === "palette-record") { this.openSearchResult(target.dataset.board,target.dataset.workspace,target.dataset.id,target.dataset.title,{tab:target.dataset.tab||"fields",commentId:target.dataset.comment||""}); return; }
     // Home's "Assigned to me" and My work's table: not search. They open the record's side editor, as in production (openRecordFromList).
-    if (action === "open-record-editor") { this.openRecordFromList(target.dataset.board,target.dataset.workspace,target.dataset.id,target.dataset.title,{tab:target.dataset.tab||"fields",commentId:target.dataset.comment||""}); return; }
+    if (action === "open-record-editor") { this.locateToken=(this.locateToken||0)+1;this.locateAbort?.abort?.();this.locating=null;this.searchTarget=null; /* cancel a Search JARC locate still waiting */ this.openRecordFromList(target.dataset.board,target.dataset.workspace,target.dataset.id,target.dataset.title,{tab:target.dataset.tab||"fields",commentId:target.dataset.comment||""}); return; }
     if (action === "reveal-clear") { this.model.clearReveal(); this.searchTarget = null; this.update(); return; }
     if (action === "search-retry") { this.command?.retry(); return; }
     if (action === "run-command") this.runCommand(target.dataset.command);
@@ -2131,7 +2131,7 @@ class AppController {
     if(picker){this.view.showColumnPicker(this.model,query);const back=focusAll?document.querySelector('#overlay-root [data-action="column-toggle-all"]'):focusKey?document.querySelector(`#overlay-root [data-action="column-toggle"][data-key="${CSS.escape(focusKey)}"]`):null;back?.focus();}
     this.view.fitBoard();
   }
-  // Goes to a record found by search (Command Center, recents, My work) on the board it is on NOW, by its record ID only (never
+  // Goes to a record found by search (Command Center results and recents only) on the board it is on NOW, by its record ID only (never
   // by its name). Resource mode asks GET /records/:id first (it checks the person may read it; the result's board may be stale,
   // and an archived, deleted or no-longer-accessible record is said so: 403 and 404 read the same, so nothing leaks). Then the
   // board opens (unless it is already open: the view and its unsaved changes stay), the record is added to the loaded rows when
@@ -2253,7 +2253,7 @@ class AppController {
   // UNCHANGED under this name (owner decision: only Search JARC locates records in their board). It opens the record's side
   // editor. Note: it still has production's name fallback on a partly loaded board (model.query = title) — the owner decides
   // that separately. It never uses locateRecord / adoptLocatedRecord.
-  // Opens a record found by search (Command Center, recents), also on a board not opened yet: waits for its records,
+  // (Production wording kept below; here it serves Home's "Assigned to me" and My work only.) Opens a record found by search (Command Center, recents), also on a board not opened yet: waits for its records,
   // then opens the record's drawer (tab "updates" for an Update, with that update highlighted). A result that went
   // stale is reported plainly and never replaced by another record: a missing workspace or board stops before
   // navigating; a deleted, archived or no-longer-accessible record is checked with the server and said so.

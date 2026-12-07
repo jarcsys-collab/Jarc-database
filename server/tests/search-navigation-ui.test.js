@@ -221,6 +221,7 @@ describe("Search navigation (real app, headless browser, role_based)", { timeout
     await mia.evaluate("document.querySelector('input[data-action=select-all]').click()");
     assert.ok(await mia.waitFor("document.querySelector('.bulk-bar .bulk-count')?.textContent === '359'", 15000), `select all = the view's 359 (${await mia.evaluate("document.querySelector('.bulk-bar .bulk-count')?.textContent")})`);
     assert.equal(await mia.evaluate(`document.querySelector('tr[data-record-context="${target}"] input[data-action=select]')?.checked`), false, "the revealed record isn't selected");
+    assert.ok(await mia.waitFor("document.querySelector('input[data-action=select-all]')?.checked === true", 5000), "the header box shows the whole view selected (the revealed record is outside the view)");
     await mia.evaluate("document.querySelector('.bulk-bar [data-action=clear-selection]')?.click()");
     assert.ok(await mia.waitFor("!document.querySelector('.bulk-bar')", 4000));
     // Back to view: the filter applies again, the address loses ?record= without a new history entry.

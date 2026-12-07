@@ -719,8 +719,9 @@ class BoardModel {
       .sort(this.rowComparator(place, server, serverOrder, orderBy));
   }
   // What the board DRAWS: the view's rows (visibleRows) plus a record revealed from search that they leave out. Drawing only
-  // (AppView.boardRecordsView, the long-board window): select all, exports, counts, range selection, reordering and the next /
-  // previous record keep to visibleRows, so the revealed record is never acted on as part of the view.
+  // (AppView.boardRecordsView, the long-board window): select all, exports, counts, range selection and reordering
+  // keep to visibleRows, so the revealed record is never acted on as part of the view (the drawer's next / previous walks
+  // displayRows: navigation only).
   get displayRows() {
     const rows = this.visibleRows, revealed = this.revealedRow;
     if (!revealed || rows.includes(revealed) || this.viewAccess()) return rows;
