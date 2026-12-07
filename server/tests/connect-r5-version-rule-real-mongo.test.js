@@ -90,6 +90,20 @@ describe("F2: Connect paths follow R5's record-version rule (local test MongoDB)
     await assert.rejects(() => w.links.deleteRecords(w.S._id, [w.s1._id], { versions: new Map(), pinned: new Map() }), TypeError);
   });
 
+  test("END TO END: a write landing between the move's read and its transaction (a conversion's or a person's) refuses the move; no stale copy, nothing lost", async () => {
+    for (const late of [async (w) => w.convert(w.s1, "note", "LATE-CONVERTED"), async (w) => w.edit(w.s1, "note", "late person")]) {
+      const w = await setup();
+      const through = w.links.onDeletion.bind(w.links);
+      // moveRecords has read the originals and built the copies; the write lands just before its transaction starts.
+      w.links.onDeletion = async (...args) => { await late(w); return through(...args); };
+      await assert.rejects(w.move([{ id: w.s1._id, expectedVersion: 1 }]), refused409);
+      const original = await w.recs.findOne({ _id: w.s1._id });
+      assert.ok(original, "the original (holding the late value) is kept");
+      assert.match(String(original.values.note), /^late person$|^LATE-CONVERTED$/);
+      assert.equal(await w.recs.countDocuments({ boardId: w.D._id }), 0, "no copy on the destination");
+    }
+  });
+
   test("move permission refusals are unchanged by the rule (restricted Connect values → 403 even when versions are acceptable)", async () => {
     const w = await setup();
     await w.convert(w.s1, "note", "CONVERTED");

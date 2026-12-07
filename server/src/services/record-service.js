@@ -457,7 +457,7 @@ RecordService.prototype.deleteManyNow = async function deleteManyNow(boardId, ra
   const write = () => this.connection.withTransaction(async (session) => {
     const found = await checkVersions(this.repos, boardId, items, { session, skipMissing: true });
     const present = items.filter((i) => found.has(i.id.toHexString()));
-    // Connect on: recordLinks.deleteRecords compares versions exactly (stricter than R5's rule: it can only refuse more).
+    // Both paths apply R5's record-version rule (Connect on: recordLinks.deleteRecords({ versions }); off: bulkDelete + versionClause).
     let deleted;
     if (links) {
       const r = await this.recordLinks.deleteRecords(boardId, present.map((i) => i.id), { session, actor, versions: new Map(present.map((i) => [i.id.toHexString(), i.expectedVersion])) });
