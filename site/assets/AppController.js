@@ -354,11 +354,18 @@ class AppController {
     if (m.pendingSaves > 0 || this.busy) out.push({ text: "Changes are still being saved", kind: "saving" });
     if (m.failure || m.saveState === "error") out.push({ text: "A change couldn't be saved yet", kind: "failed" });
     const form = document.querySelector('form.record-drawer[data-action="record-form"]');
-    if (form?.dataset.initial) { try { if (JSON.stringify(this.view.formValues(form)) !== JSON.stringify(JSON.parse(form.dataset.initial))) out.push("The open record has unsaved edits"); } catch { /* can't tell */ } }
+    if (this.hasUnsavedRecordEdits()) out.push("The open record has unsaved edits");
     try { if (m.viewChanged) out.push(`The view “${m.activeView?.name || "this view"}” has unsaved changes`); } catch { /* can't tell */ }
     const typing = document.activeElement;
     if (!form?.contains(typing) && typing?.matches?.("#app input:not([type=search]):not([type=checkbox]):not([type=radio]), #app textarea") && typing.value !== typing.defaultValue) out.push("Text you're typing hasn't been saved");
     return out;
+  }
+  // The open record form (the side editor) holds edits not saved yet. Asked by unsavedWork and by the Command Center, which
+  // would replace the form (CommandCenter.open).
+  hasUnsavedRecordEdits() {
+    const form = document.querySelector('form.record-drawer[data-action="record-form"]');
+    if (!form?.dataset.initial) return false;
+    try { return JSON.stringify(this.view.formValues(form)) !== JSON.stringify(JSON.parse(form.dataset.initial)); } catch { return false; } // can't tell
   }
   // Applies queued changes when nothing of this tab's own is being saved: fetch first (network only), then — if a save
   // started meanwhile — fetch again later; otherwise update the cached server copy and the model in one step.
@@ -551,6 +558,7 @@ class AppController {
     this.pendingRefresh = false;
     this.imports?.ensureTracker();
     this.conversionPanel?.boardShown();
+    this.model.syncReveal?.(); // a record revealed from search: ended once its view or filters changed (BoardModel.syncReveal)
     this.model.syncServerQuery?.();
     this.view.commentsEnabled = Boolean(this.comments?.available);
     if (this.view.commentsEnabled && this.model.screen === "board" && this.model.board && this.countsBoardId !== this.model.board.id) { this.countsBoardId = this.model.board.id; this.model.commentCounts = {}; this.comments.loadCounts(this.model.board.id); }
@@ -660,7 +668,7 @@ class AppController {
   // keeps its address, so the person can see what was asked for.
   syncBoardUrl() {
     if (!this.ready || !this.boardLinksEnabled || !this.signedIn || this.model.boardLinkProblem) return;
-    const model = this.model, start = this.boardUrlStart; this.boardUrlStart = false;
+    const model = this.model, start = this.boardUrlStart, replaceOnce = this.replaceUrlOnce; this.boardUrlStart = false; this.replaceUrlOnce = false; // replaceOnce: openSearchResult (fromUrl)
     let wanted = "/", fabricSearch = null;
     const mod = typeof AppModules === "function" ? AppModules.active(this) : (model.screen === "fabric" && this.fabric?.visible ? { urlFor: (c) => c.fabric.urlFor() } : null);
     const people = model.screen === "employees" && this.employees && typeof EmployeesPanel === "function";
@@ -684,7 +692,7 @@ class AppController {
     // the canonical link in place, without a new history entry. Another view of the same board adds a history entry.
     const token = AppController.boardIdInPath(here), same = here !== wanted && model.screen === "board" && token && model.findBoardByLink(token)?.board === model.board;
     const was = new URLSearchParams(window.location.search), dropped = here === wanted && !record && was.has("record") && (was.delete("record"), was.toString() === params.toString());
-    window.history[start || same || fabricHere || dropped ? "replaceState" : "pushState"](state, "", `${wanted}${search}`);
+    window.history[start || same || fabricHere || dropped || replaceOnce ? "replaceState" : "pushState"](state, "", `${wanted}${search}`);
   }
   // Microsoft sign-in screens: "signed-out" | "expired" | "denied" | "error". Shown instead of the app.
   // Someone may use the app now: signed in, and no sign-in gate (an expired, denied or signed-out session) is shown.
@@ -1223,7 +1231,7 @@ class AppController {
       rebuild.push({body,name:info.name,range:view.rowRanges.get(key)});
     }
     if(!rebuild.length)return;
-    const all=this.model.visibleRows;
+    const all=this.model.displayRows; // what is drawn: the view's rows plus a record revealed from search
     for(const {body,name,range} of rebuild){const rows=all.filter((r)=>this.model.groupOf(r)===name);if(!view.moveGroupWindow(body,this.model,name,rows,range))this.rebuildGroup(body,name,rows);}
   }
   // Redraws one group's rows. A cell or button that had keyboard focus in it gets it back (without scrolling), so moving
@@ -1255,9 +1263,9 @@ class AppController {
     const find=()=>this.root.querySelector(`${selector}[data-id="${CSS.escape(String(id))}"]`);
     let el=find();
     if(!el&&this.view.virtual){
-      const row=this.model.visibleRows.find((r)=>r.id===id), name=row&&this.model.groupOf(row), info=name!==undefined&&this.view.virtual.get(`group:${name}`);
+      const drawn=this.model.displayRows, row=drawn.find((r)=>r.id===id), name=row&&this.model.groupOf(row), info=name!==undefined&&this.view.virtual.get(`group:${name}`);
       const body=info&&[...this.root.querySelectorAll("tbody[data-window-key]")].find((b)=>b.dataset.group===name);
-      if(body){const rows=this.model.visibleRows.filter((r)=>this.model.groupOf(r)===name),i=rows.findIndex((r)=>r.id===id);if(i>=0){(this.view.rowRanges||=new Map()).set(`group:${name}`,[Math.max(0,i-15),Math.min(rows.length,i+16)]);this.rebuildGroup(body,name,rows);el=find();}}
+      if(body){const rows=drawn.filter((r)=>this.model.groupOf(r)===name),i=rows.findIndex((r)=>r.id===id);if(i>=0){(this.view.rowRanges||=new Map()).set(`group:${name}`,[Math.max(0,i-15),Math.min(rows.length,i+16)]);this.rebuildGroup(body,name,rows);el=find();}}
     }
     if(!el)return false;
     el.focus({preventScroll:true}); el.scrollIntoView({block:"nearest",inline:"nearest"}); this.scheduleVirtual();
@@ -1271,10 +1279,10 @@ class AppController {
     if(document.querySelector(".view-filter-form")||document.querySelector("#overlay-root")?.children.length)return false;
     const bodies=names.map((name)=>[...wrap.querySelectorAll("tbody[data-window-key]")].find((b)=>b.dataset.group===name));
     if(bodies.some((b)=>!b||(b.contains(document.activeElement)&&document.activeElement.matches("input,textarea,select"))))return false;
-    const all=this.model.visibleRows;
+    const all=this.model.displayRows;
     names.forEach((name,i)=>{const key=`group:${name}`,info=view.virtual.get(key);if(!info)return;(view.rowRanges||=new Map());if(!view.rowRanges.has(key))view.rowRanges.set(key,[info.start,info.end]);this.rebuildGroup(bodies[i],name,all.filter((r)=>this.model.groupOf(r)===name));});
     const selectAll=wrap.querySelector("input[data-action=select-all]");
-    if(selectAll)selectAll.checked=all.length>0&&all.every((r)=>this.model.selected.has(r.id));
+    if(selectAll){const rows=this.model.visibleRows;selectAll.checked=rows.length>0&&rows.every((r)=>this.model.selected.has(r.id));} // select-all covers the view's rows only
     this.scheduleVirtual();
     return true;
   }
@@ -2144,14 +2152,14 @@ class AppController {
       catch(error){if(!live()||error?.name==="AbortError")return;const gone=[StorageError.CODES.NOT_FOUND,StorageError.CODES.FORBIDDEN,StorageError.CODES.VALIDATION_ERROR].includes(error?.code);done(gone?"That record was deleted, or you no longer have access to it.":"That record couldn't be checked right now. Try again in a moment.");return;}
       if(!live())return;
       if(place()!==startPlace){this.locating=null;this.locateToken+=1;return;} // the person went to another board or screen meanwhile
-
       for(const w of m.workspaces){const b=w.boards.find((x)=>String(m.serverId(x.id))===String(found.boardId));if(b){space=w;board=b;break;}}
-      if(!board||!found.row){done("That board is no longer available.");return;}
+      if(!board||!found.known){done("That board is no longer available.");return;}
     } else { space=m.workspaces.find((w)=>w.id===m.idOf(workspaceId))||null; board=space?.boards.find((b)=>b.id===m.idOf(boardId))||null; }
     if(!space||space.archived){done("That workspace is no longer available.");return;}
     if(!board||board.archived){done("That board is no longer available.");return;}
     const boardKey=board.id, already=m.screen==="board"&&m.board?.id===boardKey&&m.workspace?.id===space.id;
-    if(!already){try{m.openBoard(boardKey,space.id);}catch{done("That board is no longer available.");return;}}
+    // From the address, a record now on another board: that board's address replaces the entry (no Back loop to the old one).
+    if(!already){if(fromUrl)this.replaceUrlOnce=true;try{m.openBoard(boardKey,space.id);}catch{this.replaceUrlOnce=false;done("That board is no longer available.");return;}}
     if(found?.archived){done("That record is archived. Open Archived records on this board to restore it.");return;}
     if(this.locating)this.locating.boardId=boardKey;
     this.update();
@@ -2167,17 +2175,28 @@ class AppController {
     if(!await wait(()=>m.boardLoadState().state==="cached"&&!m.refreshFailed?.has(copyKey),80))return abandon();
     const match=(r)=>String(r.id)===String(recordId)||String(m.serverId(r.id)).toLowerCase()===serverRecordId;
     let row=m.rows.find(match);
-    // Not among the rows loaded here (a large board loaded in pages): that one record, as the server just returned it.
-    if(!row&&found?.row&&m.boardLoadState().state!=="error"){m.mergeLoadedRecords(boardKey,{records:[found.row],activity:null});row=m.rows.find(match);}
+    // Not among the rows loaded here (a large board loaded in pages): that one record, as the server just returned it, joins the
+    // adapter's copy and the model's board in one synchronous step (never one without the other: a save would read the
+    // difference as a removed record).
+    if(!row&&found&&m.boardLoadState().state!=="error"&&typeof adapter?.adoptLocatedRecord==="function"){const adopted=adapter.adoptLocatedRecord(found.record);if(adopted){m.mergeLoadedRecords(boardKey,{records:[adopted],activity:null});row=m.rows.find(match);}}
     if(!row){done("That record is no longer on this board.");return;}
     if(updates){
       this.update();this.view.showRecordForm(m,row,{tab});
       if(commentId)for(let i=0;i<30&&live();i+=1){const card=document.querySelector(`#overlay-root .update-card[data-comment="${CSS.escape(commentId)}"]`);if(card){card.classList.add("is-search-target");card.scrollIntoView({block:"center"});break;}await new Promise((r)=>setTimeout(r,100));}
       return;
     }
+    // A large board filters on the server: whether the view leaves this record out is the server's answer (one count limited to
+    // this record's ID), so the notice is right even when this browser's copy of a filter differs. Not asked when the view's
+    // pages already hold it.
+    let excluded=false;
+    if(m.boardLoadState().state==="partial"&&m.storage?.canFilterOnServer&&typeof m.storage.countFiltered==="function"&&BoardModel.isRecordId(serverRecordId)&&!m.serverView?.order?.has(String(row.id))&&!m.viewAccess?.()){
+      const q=m.serverQuery(), also={op:"and",rules:[...(q.also?.rules||[]),{key:BoardModel.RECORD_ID,cmp:"in",values:[serverRecordId]}]};
+      try{excluded=(await m.storage.countFiltered(boardKey,{filter:q.filter,also,q:q.q,archived:q.archived})).total===0;}catch{excluded=false;}
+      if(!stillOnTarget())return abandon();
+    }
     const group=m.groupOf(row);
-    if(m.currentView==="table"&&!m.groupByColumn&&!m.showArchived&&m.board.groups?.includes(group)&&m.isGroupCollapsed(group))m.toggleGroupCollapsed(group,false);
-    m.reveal(row.id); this.locating=null;
+    if(m.currentView==="table"&&!m.groupByColumn&&!m.showArchived&&m.board.groups?.includes(group)&&m.isGroupCollapsed(group))m.toggleGroupCollapsed(group,false); // saved as this person's preference, as a manual expand
+    m.reveal(row.id,{excluded}); this.locating=null;
     this.searchTarget={id:String(row.id),until:Date.now()+2000};
     this.update();
     this.showSearchTarget(row.id);
@@ -2189,7 +2208,7 @@ class AppController {
     const m=this.model, sid=String(id), key=m.visibleColumns[0]?.key||"serial", cell=`button.cell-display[data-field="${CSS.escape(key)}"]`;
     let ok=m.currentView==="table"&&this.focusRecordControl(id,cell);
     if(!ok&&m.currentView==="table"){
-      const rows=m.visibleRows, i=rows.findIndex((r)=>String(r.id)===sid);
+      const rows=m.displayRows, i=rows.findIndex((r)=>String(r.id)===sid);
       if(i>=0&&rows.length>AppView.LARGE_BOARD_ROWS){(this.view.rowLimits||=new Map()).set(`${m.board.id}|all:`,Math.ceil((i+1)/AppView.ROW_WINDOW)*AppView.ROW_WINDOW);this.update();ok=this.focusRecordControl(id,cell);}
     }
     if(!ok){const card=this.root.querySelector(`[data-action="edit"][data-id="${CSS.escape(sid)}"]`);if(card){card.focus({preventScroll:true});card.scrollIntoView({block:"center",inline:"nearest"});ok=true;}}
@@ -2292,7 +2311,7 @@ class AppController {
   moveBeyondDrawn(cell,step){
     const tbody=cell.closest("tbody.board-group[data-group]"), field=cell.dataset.field, m=this.model;
     if(!tbody||!field)return false;
-    const rowsOf=(name)=>m.visibleRows.filter((r)=>m.groupOf(r)===name);
+    const drawn=m.displayRows, rowsOf=(name)=>drawn.filter((r)=>m.groupOf(r)===name);
     const name=tbody.dataset.group, list=rowsOf(name), i=list.findIndex((r)=>String(r.id)===String(m.idOf(cell.dataset.id)));
     let target=i>=0?list[i+step]:null;
     if(!target){

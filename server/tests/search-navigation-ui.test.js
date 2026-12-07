@@ -213,6 +213,13 @@ describe("Search navigation (real app, headless browser, role_based)", { timeout
     assert.ok(reqs.length <= 8, `bounded: ${reqs.length} requests (${JSON.stringify(reqs)})`);
     assert.ok(await mia.evaluate("document.querySelectorAll('tr[data-record-context]').length") < 360, "the board isn't drawn or loaded in full");
     assert.deepEqual((await api(admin, "GET", `/boards/${boards.big.id}`)).body.board.savedViews, viewBefore, "the saved view is unchanged");
+    assert.match(await mia.evaluate("document.querySelector('.records-indicator')?.textContent || ''"), /359\s*records/, "the view's count leaves the revealed record out");
+    // Select all acts on the view's records only: the revealed record (left out by the view) is never selected.
+    await mia.evaluate("document.querySelector('input[data-action=select-all]').click()");
+    assert.ok(await mia.waitFor("document.querySelector('.bulk-bar .bulk-count')?.textContent === '359'", 15000), `select all = the view's 359 (${await mia.evaluate("document.querySelector('.bulk-bar .bulk-count')?.textContent")})`);
+    assert.equal(await mia.evaluate(`document.querySelector('tr[data-record-context="${target}"] input[data-action=select]')?.checked`), false, "the revealed record isn't selected");
+    await mia.evaluate("document.querySelector('.bulk-bar [data-action=clear-selection]')?.click()");
+    assert.ok(await mia.waitFor("!document.querySelector('.bulk-bar')", 4000));
     // Back to view: the filter applies again, the address loses ?record= without a new history entry.
     const depth = await mia.evaluate("history.length");
     await mia.evaluate("document.querySelector('[data-action=reveal-clear]').click()");
@@ -286,5 +293,50 @@ describe("Search navigation (real app, headless browser, role_based)", { timeout
     assert.equal(await mia.evaluate("!!document.querySelector('.command-modal')"), false, "no palette over unsaved edits");
     assert.equal(await mia.evaluate("[...document.querySelectorAll('form.record-drawer input')].some((x) => x.value === 'Boiler check (edited)')"), true, "the edits are still there");
     assert.match(await toast(mia), /Save or close the open record first/);
+  });
+
+  // Review blocker (04e5791): a locate that stops before merging must leave nothing behind in the adapter's copy of the board.
+  test("cancelled and refused locates on a partly loaded board (rapid A→B, archived record, moved on before the answer), then an edit saves and a delete sends exactly one DELETE", { skip: SKIP }, async () => {
+    const big = (s) => ids[`big:${s}`];
+    await openApp(mia); await openBoard(mia, "Big register");
+    if (await mia.evaluate("[...document.querySelectorAll('.view-tabs [role=tab][aria-selected=true]')].some((t) => /Open only/.test(t.textContent))")) { await mia.evaluate("document.querySelector('[data-action=main-table]')?.click()"); await sleep(500); }
+    assert.equal(await mia.evaluate(`!!document.querySelector('tr[data-record-context="${big("Unit 200")}"]')`), false, "Unit 200 not loaded");
+    const inject = (list) => mia.evaluate(`(() => { const d = document.createElement('div'); d.hidden = true; d.innerHTML = ${JSON.stringify(list.map((id) => `<button data-action="palette-record" data-id="${id}" data-board="${boards.big.id}" data-workspace="${spaces.field.id}">x</button>`).join(""))}; document.querySelector('#app').append(d); for (const b of d.querySelectorAll('button')) b.click(); d.remove(); })()`);
+    // Rapid A (not loaded) then B (loaded): A's answer is ignored.
+    await inject([big("Unit 200"), big("Unit 005")]);
+    assert.ok(await located(mia, big("Unit 005"), "Big register"), "B located");
+    await sleep(800);
+    // An archived record that isn't loaded: refused with the archived message.
+    const r210 = (await api(admin, "GET", `/records/${big("Unit 210")}`)).body.record;
+    assert.equal((await api(admin, "PATCH", `/records/${big("Unit 210")}`, { expectedVersion: r210.version, archived: true })).status, 200);
+    await clearToasts(mia); await inject([big("Unit 210")]);
+    assert.ok(await mia.waitFor("/That record is archived/.test(document.querySelector('#toast-region').textContent)", 8000), "archived");
+    // Moved on before the answer: the lookup is held 1.5 s while the person opens another board, then comes back.
+    await mia.evaluate(`(() => { const f = window.fetch; window.fetch = async (u, i) => { if (String(u).includes('/records/${big("Unit 220")}')) await new Promise((r) => setTimeout(r, 1500)); return f(u, i); }; })()`);
+    await inject([big("Unit 220")]);
+    await sleep(100); await openBoard(mia, "Other jobs"); await sleep(2000);
+    assert.equal(await mia.evaluate("document.querySelector('.board-head h1')?.textContent"), "Other jobs", "the late answer didn't take the person back");
+    await openBoard(mia, "Big register");
+    // An unrelated edit on the same board saves.
+    await mia.evaluate("window.__req = []");
+    await mia.evaluate(`document.querySelector('tr[data-record-context="${big("Unit 001")}"] td[data-column-key="notes"] .cell-display').click()`);
+    assert.ok(await mia.waitFor("!!document.querySelector('.cell-input')", 3000));
+    await mia.evaluate(`(() => { const i = document.querySelector('.cell-input'); i.value = "edited after locates"; i.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })); })()`);
+    assert.ok(await mia.waitFor(`(async () => (await (await fetch("/api/v1/records/${big("Unit 001")}")).json()).record.values.notes === "edited after locates")()`, 8000), "the edit saved");
+    assert.notEqual(await mia.evaluate("document.querySelector('.save-state')?.dataset.state"), "error", "no save error");
+    assert.doesNotMatch(await toast(mia), /removed shared data/);
+    // A delete of another record sends exactly one DELETE, for that record.
+    await mia.evaluate(`document.querySelector('tr[data-record-context="${big("Unit 002")}"] input[data-action=select]').click()`);
+    assert.ok(await mia.waitFor("document.querySelector('.bulk-bar .bulk-count')?.textContent === '1'", 3000));
+    await mia.evaluate("window.__req = []");
+    await mia.evaluate("document.querySelector('.bulk-bar [data-action=delete-selected]').click()");
+    assert.ok(await mia.waitFor("!!document.querySelector('[data-action=confirm-delete-records]')", 3000), "confirm");
+    await mia.evaluate("document.querySelector('[data-action=confirm-delete-records]').click()");
+    assert.ok(await mia.waitFor(`(async () => (await fetch("/api/v1/records/${big("Unit 002")}")).status === 404)()`, 8000), "deleted");
+    await sleep(500);
+    const deletes = (await mia.evaluate("window.__req")).filter((r) => r.startsWith("DELETE "));
+    assert.equal(deletes.length, 1, `exactly one DELETE (${JSON.stringify(deletes)})`);
+    assert.match(deletes[0], new RegExp(`/records/${big("Unit 002")}`));
+    for (const s of ["Unit 200", "Unit 210", "Unit 220"]) assert.equal((await api(admin, "GET", `/records/${big(s)}`)).status, 200, `${s} untouched on the server`);
   });
 });

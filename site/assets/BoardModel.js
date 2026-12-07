@@ -714,20 +714,33 @@ class BoardModel {
     if (this.viewAccess()) return []; // S0-B: a refused (or not yet checked) condition shows no records under the view's name
     const query = this.query.trim().toLowerCase();
     const place = new Map(this.rows.map((row, i) => [row, i])), server = this.serverView, serverOrder = server ? server.order : null, orderBy = this.liveOrderBy;
-    const rows = this.rowsBeforeText().filter((row) => !query || this.board.columns.some((column) => this.valueText(column, row[column.key]).toLowerCase().includes(query)) || (BoardModel.isRecordId(query) && this.recordIdOf(row) === query));
-    // A record located from search stays shown in its group while it is revealed, whatever hides it (AppController.openSearchResult).
-    const revealed = this.revealedRow; if (revealed && !rows.includes(revealed)) rows.push(revealed);
-    return rows.sort(this.rowComparator(place, server, serverOrder, orderBy));
+    return this.rowsBeforeText()
+      .filter((row) => !query || this.board.columns.some((column) => this.valueText(column, row[column.key]).toLowerCase().includes(query)) || (BoardModel.isRecordId(query) && this.recordIdOf(row) === query))
+      .sort(this.rowComparator(place, server, serverOrder, orderBy));
   }
-  // ---- A record located from search (AppController.openSearchResult): shown in its group despite the view's filters, search
+  // What the board DRAWS: the view's rows (visibleRows) plus a record revealed from search that they leave out. Drawing only
+  // (AppView.boardRecordsView, the long-board window): select all, exports, counts, range selection, reordering and the next /
+  // previous record keep to visibleRows, so the revealed record is never acted on as part of the view.
+  get displayRows() {
+    const rows = this.visibleRows, revealed = this.revealedRow;
+    if (!revealed || rows.includes(revealed) || this.viewAccess()) return rows;
+    const place = new Map(this.rows.map((row, i) => [row, i])), server = this.serverView;
+    return [...rows, revealed].sort(this.rowComparator(place, server, server ? server.order : null, this.liveOrderBy));
+  }
+  // ---- A record located from search (AppController.openSearchResult): drawn in its group despite the view's filters, search
   // text, quick filters or the archived toggle, and despite not being among a large board's loaded pages, until the person goes
-  // Back to view, opens another board or view, or changes any filter (revealKey). Nothing saved changes: views and filters stay.
+  // Back to view, opens another board or view, or changes any filter (revealKey; AppController.update calls syncReveal before
+  // drawing). Nothing saved changes: views and filters stay. excluded: the server said the view leaves it out (a large board).
   revealKey(){return JSON.stringify([this.board?.id??null,this.activeSavedViewId??null,this.currentView,this.viewFilter??null,this.status,this.personFilter,this.quickFilter,this.columnFilter??null,this.query,Boolean(this.showArchived),this.groupBy||""]);}
-  reveal(id){this.revealRecordId=id===null||id===undefined?null:String(id);this.revealSig=this.revealRecordId?this.revealKey():null;}
-  clearReveal(){this.revealRecordId=null;this.revealSig=null;}
-  get revealedRow(){const id=this.revealRecordId;if(!id||!this.board)return null;if(this.revealSig!==this.revealKey()){this.clearReveal();return null;}return this.rows.find((r)=>String(r.id)===id)||null;}
-  // The revealed record is one this view's filters (or search text, quick filter, archived toggle) leave out: the notice says so.
-  get revealHidden(){const row=this.revealedRow;return Boolean(row)&&!this.matchesShownFilters(row);}
+  reveal(id,{excluded=false}={}){this.revealRecordId=id===null||id===undefined?null:String(id);this.revealSig=this.revealRecordId?this.revealKey():null;this.revealExcluded=Boolean(this.revealRecordId&&excluded);}
+  clearReveal(){this.revealRecordId=null;this.revealSig=null;this.revealExcluded=false;}
+  // Ends a reveal whose view or filters have changed since. → whether it ended.
+  syncReveal(){if(this.revealRecordId&&this.revealSig!==this.revealKey()){this.clearReveal();return true;}return false;}
+  // Read only: the revealed row, or null (none, or its view or filters changed since: syncReveal ends it).
+  get revealedRow(){const id=this.revealRecordId;if(!id||!this.board||this.revealSig!==this.revealKey())return null;return this.rows.find((r)=>String(r.id)===id)||null;}
+  // The revealed record is one this view leaves out: by the server's answer on a large board (excluded), or by its filters, search
+  // text, quick filter or archived toggle here. The notice says so.
+  get revealHidden(){const row=this.revealedRow;return Boolean(row)&&(this.revealExcluded||!this.matchesShownFilters(row));}
   matchesShownFilters(row){const q=this.query.trim().toLowerCase();return this.viewFilterMatcher()(row)&&(this.showArchived?Boolean(row.archived):!row.archived)&&(this.status==="All"||!this.statusColumn||row[this.statusColumn.key]===this.status)&&this.matchesQuickFilter(row)&&(!this.personFilter||!this.ownerColumn||this.valueList(row[this.ownerColumn.key]).includes(this.personFilter))&&this.matchesColumnFilter(row)&&(!q||this.board.columns.some((c)=>this.valueText(c,row[c.key]).toLowerCase().includes(q))||(BoardModel.isRecordId(q)&&this.recordIdOf(row)===q));}
   // The loaded rows the view shows before its search text is applied: what the text is checked against.
   rowsBeforeText() {
