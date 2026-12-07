@@ -634,7 +634,7 @@ class BoardModel {
   async applyAfterSave(perform) {
     const capture = () => ({ text: JSON.stringify(this.toStorageState()), history: this.history.slice() });
     const restore = (snapshot) => { this.adoptState(snapshot.text); this.history = snapshot.history.slice(); };
-    const before = capture(), changes = [];
+    const before = capture(), changes = [], clearsBefore = this.undoClears || 0;
     let result;
     this.collecting = changes;
     try { result = perform(); }
@@ -655,7 +655,11 @@ class BoardModel {
       // Another change made while this one was saving was built on the old state; re-apply on top so it isn't lost
       // and the next save stores both. Otherwise adopt exactly what was saved.
       if (capture().text !== before.text) { result = perform(); }
-      else { restore(proposed); this.persisted = proposed; }
+      else {
+        restore(proposed); this.persisted = proposed;
+        // Undo was cleared while this saved (someone else's change came in): the history taken before it isn't brought back.
+        if ((this.undoClears || 0) !== clearsBefore) { this.history = []; this.future = []; this.persisted = { ...proposed, history: [] }; }
+      }
     }
     this.applyReconcile(outcome.reconcile);
     if (!this.pendingSaves && !this.failure) { this.saveState = "saved"; this.saveError = ""; window.dispatchEvent(new CustomEvent("jarc-save", {detail:"saved"})); }

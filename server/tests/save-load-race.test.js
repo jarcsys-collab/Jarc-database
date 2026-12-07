@@ -42,7 +42,7 @@ async function tab() {
   Object.assign(browser.window.ResourceApiAdapter, { PAGE_SIZE: PAGE, FULL_LOAD_LIMIT: 50 });
   const model = browser.newResourceModel({ baseUrl: `${app.url}/api/v1`, fetchImpl, timeoutMs: 10000 });
   await model.init();
-  return { model, events: browser.events, adapter: model.storage.adapter };
+  return { model, events: browser.events, adapter: model.storage.adapter, browser };
 }
 const settle = async (model) => { await model.lastSave; await model.storage.queue; };
 const loaded = (model, id) => until(() => !["loading", "none"].includes(model.boardLoadState(id).state));
@@ -1105,5 +1105,58 @@ describe("Follow-up: cleared undo stays cleared; type changes kept", () => {
     assert.equal(creates().length, 0, "R not created again");
     assert.equal(await serverCount(small.id), 5);
     assert.ok(!model.rows.some((row) => row.id === r.id));
+  });
+});
+
+// Final review of 37143b6 (F1, F2).
+describe("Final review: structural saves keep cleared undo cleared; equal versions clear the stale mark", () => {
+  let ws;
+  before(async () => { ws = (await call("POST", "/api/v1/workspaces", { name: "Race final review" })).body.workspace.id; });
+
+  test("F1: a structural change (applyAfterSave) saving while a live update clears undo → its success doesn't bring the old history back", async () => {
+    const small = await makeBoard(ws, "SmallFin1", 6);
+    const { model, browser } = await tab();
+    await open(model, small, ws);
+    model.updateCell(model.rows[0].id, "note", "first"); assert.equal(await model.lastSave, true); // an undo step
+    const gate = deferred(); let held = false;
+    fault = (u, init) => (init?.method === "POST" && u.endsWith(`/boards/${small.id}/columns`) ? ((held = true), gate.promise.then(() => fetch(u, init))) : null);
+    let structural;
+    try {
+      structural = model.applyAfterSave(() => model.addColumn({ label: "Extra", type: "text" }));
+      assert.ok(await until(() => held), "the structural save is on its way");
+      const nothing = new browser.window.ResourceReconcile(); nothing.replaceBoard(small.id, {}); // a live update that changed nothing here
+      assert.equal(model.applyRemote(nothing), true);
+      assert.equal(model.history.length, 0, "undo cleared");
+      gate.release();
+      assert.equal((await structural).ok, true);
+    } finally { fault = null; }
+    await settle(model);
+    assert.equal(model.history.length, 0, "undo stays cleared");
+    assert.equal(model.persisted.history.length, 0, "also in the saved state's history");
+    writes = [];
+    model.undo(); await model.lastSave; await settle(model);
+    assert.deepEqual(writes.map((w) => `${w.method} ${w.path}`), [], "Undo sends nothing");
+  });
+
+  test("F2: records a re-read left marked stale but unchanged are read again once, not on every select all", async () => {
+    const board = (await call("POST", `/api/v1/workspaces/${ws}/boards`, { name: "BigFin2", columns: [...COLUMNS, { key: "stage", label: "Stage", type: "status", options: ["Alpha", "Beta", "Gamma"] }] })).body.board;
+    assert.equal((await call("POST", `/api/v1/boards/${board.id}/records/batch`, { records: Array.from({ length: BIG }, (_, j) => ({ values: { serial: `BigFin2 ${String(j).padStart(4, "0")}`, note: "n", stage: "Alpha" } })) })).status, 201);
+    const fresh = (await call("GET", `/api/v1/boards/${board.id}`)).body.board;
+    const view = await saveView(fresh, "BigFin2");
+    const { model, adapter } = await tab();
+    await applyServerView(model, fresh, ws, view);
+    const shown = new Set(model.board.records.map((r) => r.id));
+    assert.ok(await model.eachMatchingPage(() => {}) > shown.size, "the export read more than the board shows");
+    // An option no record uses is renamed: the re-read changes no record, but leaves those only loaded here marked stale.
+    assert.ok(model.editColumnOptions("stage", [{ from: "Alpha", to: "Alpha" }, { from: "Beta", to: "Beta" }, { from: "Gamma", to: "Gamma2" }])); assert.equal(await model.lastSave, true);
+    const loadedOnly = [...adapter.records.values()].filter((r) => r.boardId === board.id && !shown.has(r.id)).map((r) => adapter.modelRow(r, adapter.boards.get(board.id)));
+    assert.ok(loadedOnly.length > 0 && loadedOnly.some((r) => adapter.staleLoaded.has(String(r.id))), "marked stale");
+    reads = [];
+    await adapter.currentLoaded(board.id, loadedOnly);
+    const first = reads.filter((p) => p.includes("ids=")).length;
+    reads = [];
+    await adapter.currentLoaded(board.id, loadedOnly);
+    assert.ok(first > 0, "read again once");
+    assert.equal(reads.filter((p) => p.includes("ids=")).length, 0, "not read again a second time");
   });
 });
