@@ -58,6 +58,36 @@ class ResourceReconcile {
   removeRecord(boardId, id) { this.ops.push((ws) => { const b = ResourceReconcile.board(ws, boardId); if (b) b.records = b.records.filter((r) => String(r.id) !== String(id)); }); }
   replaceBoardRecords(boardId, rows) { this.ops.push((ws) => { const b = ResourceReconcile.board(ws, boardId); if (b) b.records = resourceClone(rows); }); }
   replaceBoard(boardId, fields) { this.ops.push((ws) => { const b = ResourceReconcile.board(ws, boardId); if (b) Object.assign(b, resourceClone(fields)); }); }
+  // Column / group changes a failed save already made on the server (steps from schemaCall; `columns`: the server's columns
+  // now). Only those are applied: a deleted column goes, a new one is added if missing, a converted / re-optioned column takes
+  // the server's type and options (its label and other settings stay as they are), a deleted group goes and its rows show the
+  // group they were moved to. Nothing else of the board (name, views, other columns, rows, cell edits) is touched.
+  keepSchema(boardId, steps, columns, columnState) {
+    this.ops.push((ws) => {
+      const b = ResourceReconcile.board(ws, boardId); if (!b) return;
+      const server = new Map(columns.map((c) => [c.key, c])), order = columns.map((c) => c.key);
+      b.columns ||= [];
+      for (const step of steps) {
+        if (step.del) b.columns = b.columns.filter((c) => c.key !== step.del);
+        else if (step.col && server.has(step.col)) {
+          const c = b.columns.find((x) => x.key === step.col), from = server.get(step.col);
+          if (c) for (const f of ["type", "multiple", "options", "colors"]) { if (from[f] === undefined) delete c[f]; else c[f] = resourceClone(from[f]); }
+        } else if (step.add && server.has(step.add) && !b.columns.some((c) => c.key === step.add)) {
+          let at = b.columns.length;
+          for (let j = order.indexOf(step.add) - 1; j >= 0; j--) { const k = b.columns.findIndex((c) => c.key === order[j]); if (k >= 0) { at = k + 1; break; } }
+          b.columns.splice(at, 0, resourceClone(server.get(step.add)));
+        } else if (step.group) {
+          b.groups = (b.groups || []).filter((g) => g !== step.group);
+          const groupKey = ResourceApiAdapter.groupKey(b.columns);
+          for (const r of b.records || []) {
+            if (r["@group"] === step.group) r["@group"] = step.moveTo;
+            if (groupKey && r[groupKey] === step.group) r[groupKey] = step.moveTo;
+          }
+        }
+      }
+      if (columnState !== undefined) b.columnState = resourceClone(columnState);
+    });
+  }
   removeBoard(boardId) { this.ops.push((ws) => { for (const w of ws) w.boards = (w.boards || []).filter((b) => String(b.id) !== String(boardId)); }); }
   replaceWorkspace(id, fields) { this.ops.push((ws) => { const w = ws.find((x) => String(x.id) === String(id)); if (w) Object.assign(w, resourceClone(fields)); }); }
   removeWorkspace(id) { this.ops.push((ws) => { const i = ws.findIndex((x) => String(x.id) === String(id)); if (i >= 0) ws.splice(i, 1); }); }
@@ -152,6 +182,7 @@ class ResourceApiAdapter {
     this.recordSeq ||= 0; this.recordAddedAt = new Map();
     // vanishedIds: records the board showed that a re-read found gone (deleted / moved by someone else): never created again.
     this.vanishedIds = new Map();
+    this.owedReads = new Map(); // board → re-read guard still owed after a failed one (rereadOwed)
     this.workspaces = new Map(); this.boards = new ResourceTrackedMap((b) => b.id, changed);
     this.records = new ResourceTrackedMap((r) => r.boardId, changed, (id) => this.recordAddedAt.set(String(id), ++this.recordSeq), (id) => this.recordAddedAt.delete(String(id)));
     this.aliases = new Map();
@@ -865,12 +896,20 @@ class ResourceApiAdapter {
         this.records.delete(old.id);
         this.vanishedIds.set(String(old.id), boardId);
         this.syncVanished?.set(String(old.id), boardId);
-      } else if (!shown) this.records.delete(old.id); // only loaded here, not read again: let go of
+      }
+      // Records only loaded here (not shown, not read again) stay exactly as they are: no save counts them, and a page about to
+      // show them (select all, BoardModel.completeServerView) still finds them here.
     }
     for (const r of read.values()) {
       const old = this.records.get(r.id), now = this.recordFrom(r);
       // A record the board doesn't have yet (a colleague's new record) is kept like a loaded page: not counted until it's shown.
       if (!old) { this.records.set(r.id, now); this.recordAddedAt.set(String(r.id), Infinity); continue; }
+      // The cells this save's column change rewrote on the server (from → to): if the save fails later, the board takes them
+      // where it still shows the old value (sync), so the next save doesn't write the old values back.
+      if (guard && !guard.groups && this.syncMerges && this.recordAddedAt.get(String(r.id)) !== Infinity) {
+        const cells = [...guard.keys].filter((k) => !resourceSame(old.values?.[k], now.values?.[k])).map((key) => ({ key, from: resourceClone(old.values?.[key]), to: resourceClone(now.values?.[key]) }));
+        if (cells.length) this.syncMerges.push({ boardId, id: r.id, cells });
+      }
       if (guard && this.recordAddedAt.get(String(r.id)) !== Infinity && !ResourceApiAdapter.sameRecordExcept(old, now, guard)) {
         // Changed by someone else too: keep the version (and values) the board's copy is based on, with only this save's own
         // rewrite (guard keys / group) taken over; this save sends nothing for those (syncKept), a later save of it is a conflict.
@@ -926,23 +965,23 @@ class ResourceApiAdapter {
     this.syncMark = Number.isFinite(mark) ? mark : null;
     this.syncVanished = new Map(); // id → board: shown records a re-read in this save found gone (refreshBoardRecords)
     this.syncKept = new Map();     // id → guard: records a re-read kept at the board's version (refreshBoardRecords)
-    this.syncSchema = new Set();   // boards whose columns / groups this save already changed on the server (schemaCall)
+    this.syncSchema = new Map();   // board → column / group changes this save already made on the server (schemaCall)
+    this.syncMerges = [];          // cells those changes rewrote on the server (refreshBoardRecords)
     try { return await this.syncChange(change, data, reconcile); }
     catch (error) {
-      // The save failed after changing a board's columns or groups on the server: the board is given the server's columns and
-      // the records held here (what the server has), so the next save compares with that and never undoes the change it made
-      // (deleting a new column again, converting a type back, putting old options back).
-      for (const id of this.syncSchema) {
-        const s = this.boards.get(id); if (!s) continue;
-        const rows = this.boardRecords(id).map((r) => this.modelRow(r, s));
-        reconcile.replaceBoard(id, this.modelBoardFields(s));
-        if (s.load.state !== "none") { reconcile.replaceBoardRecords(id, rows); this.noteShown(rows.map((r) => r.id)); }
+      // The save failed after changing a board's columns or groups on the server: only those changes (and the cells they
+      // rewrote, where the board still shows the old value) are taken into the board, so the next save never undoes them
+      // (deleting a new column again, converting a type back, putting old options back, creating a deleted group again).
+      // Everything else stays as it is, also the person's unsaved edits that Retry saves.
+      for (const [id, steps] of this.syncSchema) {
+        const s = this.boards.get(id); if (s) reconcile.keepSchema(id, steps, s.columns, s.columnState ?? null);
       }
+      for (const { boardId, id, cells } of this.syncMerges) reconcile.mergeCells(boardId, id, cells);
       throw error;
     } finally {
       // Records someone else deleted or moved meanwhile leave the board, whether or not this save went through.
       for (const [id, boardId] of this.syncVanished) reconcile.removeRecord(boardId, id);
-      this.syncCreated = null; this.serverMoved = null; this.syncMark = null; this.syncVanished = null; this.syncKept = null; this.syncSchema = null;
+      this.syncCreated = null; this.serverMoved = null; this.syncMark = null; this.syncVanished = null; this.syncKept = null; this.syncSchema = null; this.syncMerges = null;
     }
   }
   async undoCreated(created, reconcile) {
@@ -1123,7 +1162,14 @@ class ResourceApiAdapter {
     const sep = path.includes("?") ? "&" : "?";
     const url = method === "DELETE" ? `/boards/${boardId}${path}${sep}expectedVersion=${s.version}` : `/boards/${boardId}${path}`;
     const result = await this.columnsRequest(method, url, method === "DELETE" ? undefined : { expectedVersion: s.version, ...body }, { kind: "board", id: boardId });
-    this.syncSchema?.add(boardId); // done on the server: if this save fails later, the board is still given it (sync)
+    // Done on the server: if this save fails later, the board is still given this change (sync, ResourceReconcile.keepSchema).
+    if (this.syncSchema) {
+      const key = decodeURIComponent(path.split("?")[0].split("/")[2] || ""), nameOf = (gid) => s.groups.find((g) => String(g.id) === String(gid))?.name;
+      const step = path.startsWith("/groups/") ? { group: nameOf(key), moveTo: nameOf(new URLSearchParams(path.split("?")[1] || "").get("moveTo")) ?? "" }
+        : method === "POST" && path === "/columns" ? { add: body?.column?.key }
+        : method === "DELETE" ? { del: key } : { col: key };
+      (this.syncSchema.get(boardId) || this.syncSchema.set(boardId, []).get(boardId)).push(step);
+    }
     // A type change the server's conversion engine took over (202 { conversion }): the column is now locked and converts in
     // the background, so the board is read again and the app follows the conversion (ConversionPanel).
     if (!result?.board && result?.conversion) {
@@ -1133,6 +1179,15 @@ class ResourceApiAdapter {
     }
     this.boards.set(boardId, this.boardFrom(result.board));
     return result;
+  }
+  // The re-read after the server rewrote a board's records (column / group change). Until it succeeds the board owes it (a
+  // failed one is done again by the board's next save, syncBoard), so no save compares with or sends the old versions.
+  async rereadOwed(boardId, guard) {
+    const before = this.owedReads.get(boardId);
+    const owed = { keys: new Set([...(before?.keys || []), ...guard.keys]), groups: Boolean(before?.groups || guard.groups) };
+    this.owedReads.set(boardId, owed);
+    await this.refreshBoardRecords(boardId, { guard: owed });
+    this.owedReads.delete(boardId);
   }
   forgetBoard(boardId) { for (const r of this.boardRecords(boardId)) this.records.delete(r.id); this.boards.delete(boardId); }
   async deleteBoard(id) {
@@ -1149,8 +1204,11 @@ class ResourceApiAdapter {
     let s = this.boards.get(id);
     const targetColumns = this.columnsPayload(b.columns);
     const targetKeys = new Set(targetColumns.map((c) => c.key));
-    let rewrote = false;
-    const rewritten = new Set(); // column keys whose values the server rewrites for this save (refreshBoardRecords guard)
+    // A re-read an earlier save owed this board (it failed after the server rewrote records): done first, so the copies here
+    // have the server's versions and values again before anything is compared or sent.
+    const owed = this.owedReads.get(id);
+    let rewrote = Boolean(owed);
+    const rewritten = new Set(owed?.keys || []); // column keys whose values the server rewrote (refreshBoardRecords guard)
     // 1. Columns removed → DELETE column (server removes their values).
     for (const column of [...s.columns]) {
       if (targetKeys.has(column.key)) continue;
@@ -1189,7 +1247,7 @@ class ResourceApiAdapter {
       await this.schemaCall("POST", id, "/columns", body);
       rewrote = true; rewritten.add(column.key);
     }
-    if (rewrote) await this.refreshBoardRecords(id, { guard: { keys: rewritten, groups: false } });
+    if (rewrote) await this.rereadOwed(id, { keys: rewritten, groups: Boolean(owed?.groups) });
     s = this.boards.get(id);
 
     // 5. Groups. A deleted group moves its records server-side; renames keep the group ID.
@@ -1202,7 +1260,7 @@ class ResourceApiAdapter {
         // The server moved the group's records (new versions): refresh them so a following change or deletion of those
         // records (e.g. deleting a group together with its records) sends current versions.
         const groupKey = ResourceApiAdapter.groupKey(s.columns);
-        await this.refreshBoardRecords(id, { guard: { keys: new Set(groupKey ? [groupKey] : []), groups: true } });
+        await this.rereadOwed(id, { keys: new Set(groupKey ? [groupKey] : []), groups: true });
         s = this.boards.get(id);
       }
     }
@@ -1330,6 +1388,7 @@ class ResourceApiAdapter {
         for (const k of kept.keys) { if (diff.values) delete diff.values[k]; if (full.values[k] !== undefined) current.values[k] = resourceClone(full.values[k]); }
         if (diff.values && !Object.keys(diff.values).length) delete diff.values;
         if (kept.groups) { delete diff.groupId; if (full.groupId !== undefined) current.groupId = full.groupId; }
+        this.records.set(key, current); // changed here: the board's saved copy (BoardCache) is written again
       }
       if (positions.has(key)) diff.position = positions.get(key);
       if (Object.keys(diff).length) updates.push({ id: key, expectedVersion: current.version, ...diff });

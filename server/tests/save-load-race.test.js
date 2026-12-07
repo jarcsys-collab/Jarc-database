@@ -735,4 +735,100 @@ describe("Second review: re-reads that fail, rewritten columns, re-stored and va
     assert.deepEqual(asked.filter((id) => exportOnly.includes(id)), [], "no export-only record asked for");
     assert.ok(asked.every((id) => shown.has(id)));
   });
+
+  test("D1: select all reads a server view's pages while a column change's re-read runs → no copies, no deletes; a later edit saves", async () => {
+    const big = await makeBoard(ws, "BigD1", BIG);
+    // The view is saved before the tab opens (the tab then has the board's current version: the column change isn't refused).
+    const view = (await call("PATCH", `/api/v1/boards/${big.id}`, { expectedVersion: big.version, savedViews: [{ name: "BigD1 all", state: { view: "table", filter: { op: "and", rules: [{ key: "serial", cmp: "startsWith", values: ["BigD1"] }] } } }] })).body.board.savedViews[0];
+    const { model, events } = await tab();
+    await open(model, big, ws);
+    model.applyView(view.id); model.syncServerQuery();
+    assert.ok(await until(() => model.serverView && model.serverView.total !== null), "the server view counted");
+    const viewPage = (u, init) => (init?.method || "GET") === "GET" && u.includes(`/boards/${big.id}/records?`) && u.includes("orderBy="); // a view page (a re-read has no order)
+    // Select all's 200-record pages become PAGE-record pages here. Its first page holds the rows already shown; the second
+    // stores records not shown yet; the third waits while the column change runs.
+    const gate = deferred(); let held = false, later = 0;
+    fault = (u, init) => {
+      if (!viewPage(u, init)) return null;
+      const small = u.replace(/([?&])limit=\d+/, `$1limit=${PAGE}`);
+      if (u.includes("cursor=") && (later += 1) === 2) { held = true; return gate.promise.then(() => fetch(small, init)); }
+      return fetch(small, init);
+    };
+    let all;
+    try {
+      all = model.completeServerView();
+      assert.ok(await until(() => held), "select all read a first page and waits for the next");
+      model.addColumn({ label: "Extra", type: "text" }); assert.equal(await model.lastSave, true);
+      gate.release();
+      assert.equal(await all, true);
+    } finally { fault = null; }
+    await settle(model);
+    assert.equal(model.rows.length, BIG, "every record of the view is shown");
+    writes = [];
+    model.updateCell(model.rows[0].id, "note", "after"); assert.equal(await model.lastSave, true);
+    await settle(model);
+    assert.equal(creates().length, 0, "no copies created");
+    assert.deepEqual(deleted(), [], "nothing deleted");
+    assert.equal(await serverCount(big.id), BIG);
+    assert.equal(await serverNote(model.rows[0].id), "after");
+    assert.deepEqual(rollbacks(events), []);
+  });
+
+  // A column change committed, then its re-read fails (500) while the person keeps working: Retry saves all of it.
+  async function failAfterColumnChange(small, model, whileHeld) {
+    const gate = deferred(); let held = false;
+    fault = onReread(small.id, (u, init) => ((held = true), gate.promise.then(fail500)));
+    let key, add;
+    try {
+      key = model.addColumn({ label: "Extra", type: "text" }).key; add = model.lastSave;
+      assert.ok(await until(() => held));
+      await whileHeld();
+      gate.release();
+      assert.equal(await add, false, "the save failed");
+      await settle(model);
+    } finally { fault = null; }
+    assert.equal(model.saveState, "error");
+    return key;
+  }
+
+  test("F1(i): a save fails after its new column committed, with a cell edit and a new row waiting → Retry saves both; the column stays", async () => {
+    const small = await makeBoard(ws, "SmallF1", 8);
+    const { model } = await tab();
+    await open(model, small, ws);
+    writes = [];
+    const edited = model.rows[1].id; let added;
+    const key = await failAfterColumnChange(small, model, async () => {
+      model.updateCell(edited, "note", "queued");
+      added = model.quickAdd(); model.updateCell(added.id ?? added, "serial", "SmallF1 new");
+    });
+    assert.ok(model.board.columns.some((c) => c.key === key), "the new column is shown");
+    const pending = JSON.parse(model.failure.text).data.workspaces.flatMap((w) => w.boards).find((b) => b.id === small.id);
+    assert.equal(pending.records.find((r) => r.id === edited)?.note, "queued", "Retry still has the edit");
+    assert.ok(pending.records.some((r) => r.serial === "SmallF1 new"), "Retry still has the new row");
+    assert.equal(await model.retryFailedSave(), true, "Retry saves");
+    await settle(model);
+    assert.equal(model.rows.find((r) => r.id === edited)?.note, "queued");
+    assert.ok(model.rows.some((r) => r.serial === "SmallF1 new"));
+    assert.ok(!writes.some((w) => w.method === "DELETE" && w.path.includes("/columns/")), "no column DELETE sent");
+    assert.ok((await serverColumns(small.id)).includes(key), "the column is still on the server");
+    assert.equal(await serverNote(edited), "queued");
+    assert.equal(await serverCount(small.id), 9, "the new row once, no copies");
+    assert.equal(creates().length, 1);
+  });
+
+  test("F1(ii): a save fails after its new column committed, with an unsaved view change → Retry keeps the view", async () => {
+    const small = await makeBoard(ws, "SmallF1v", 8);
+    const { model } = await tab();
+    await open(model, small, ws);
+    writes = [];
+    const key = await failAfterColumnChange(small, model, async () => { model.createView("F1 view"); });
+    const pending = JSON.parse(model.failure.text).data.workspaces.flatMap((w) => w.boards).find((b) => b.id === small.id);
+    assert.ok(pending.savedViews.some((v) => v.name === "F1 view"), "Retry still has the view");
+    assert.equal(await model.retryFailedSave(), true, "Retry saves");
+    await settle(model);
+    const board = (await call("GET", `/api/v1/boards/${small.id}`)).body.board;
+    assert.ok(board.savedViews.some((v) => v.name === "F1 view"), "the view is saved");
+    assert.ok(board.columns.some((c) => c.key === key), "the column is still on the server");
+    assert.ok(!writes.some((w) => w.method === "DELETE" && w.path.includes("/columns/")), "no column DELETE sent");
+  });
 });
