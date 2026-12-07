@@ -116,6 +116,18 @@ describe("Connect deleted-board disclosure (owner decision 2026-12-01)", () => {
     assert.equal(r.calls.tombstones, 0);
   });
 
+  test("members-only list under shared access: a non-member gets the generic answer for a deleted LISTED board; a member and unlisted boards keep 'deleted'", async () => {
+    const w = world();
+    const shared = (r, listed) => new Access(r, { policy: "development_shared", membersOnly: listed }).context(actor());
+    const withWs = (r) => ({ ...r, workspaces: { collection: null, async list() { return [{ _id: W_HOST }, { _id: W_TARGET }]; } } });
+    const nonMember = withWs(repos(w, { deleted: true, roles: { [hex(W_HOST)]: "MEMBER" } }));
+    assert.deepEqual([...await shared(nonMember, [hex(W_TARGET)]).formerBoardsViewable([hex(w.target._id)])], [], "listed former workspace, no membership → not disclosed");
+    const member = withWs(repos(w, { deleted: true, roles: { [hex(W_HOST)]: "MEMBER", [hex(W_TARGET)]: "VIEWER" } }));
+    assert.deepEqual([...await shared(member, [hex(W_TARGET)]).formerBoardsViewable([hex(w.target._id)])], [hex(w.target._id)], "member of the listed workspace → disclosed");
+    const unlisted = withWs(repos(w, { deleted: true, roles: { [hex(W_HOST)]: "MEMBER" } }));
+    assert.deepEqual([...await shared(unlisted, [hex(W_HOST)]).formerBoardsViewable([hex(w.target._id)])], [hex(w.target._id)], "former workspace not listed → shared access discloses as before");
+  });
+
   test("fails closed: no tombstone, a failed tombstone read, or a membership removed since → generic", async () => {
     const w = world();
     const member = { [hex(W_HOST)]: "MEMBER", [hex(W_TARGET)]: "VIEWER" };
