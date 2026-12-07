@@ -63,6 +63,12 @@ function convertingMessage(board, keys, tail = "try again when it finishes.") {
   return `${labelOf(board, key)} is being converted to ${typeName(lockOf(board, key)?.to)}; ${tail}`;
 }
 const converting = (board, keys, tail) => { writeMetrics.count("guard.refusals", "COLUMN_CONVERTING"); return new ApiError(409, "COLUMN_CONVERTING", convertingMessage(board, keys, tail), { columns: keys }); };
+// A record write refused because a column definition moved under it (lock, publish or a job finishing) rather than the record:
+// still 409 CONFLICT with the same message and details for the session API (unchanged). `reason` is a server-side marker only
+// (sendError serializes status, code, message and details, never it): the external API answers it as 409 COLUMN_CHANGED
+// instead of VERSION_CONFLICT (routes/external-api.js writeError), because the record itself did not change.
+const COLUMN_CHANGED = "COLUMN_CHANGED";
+const columnChanged = (message, details) => Object.assign(new ApiError(409, "CONFLICT", message, details), { reason: COLUMN_CHANGED });
 
 function assertColumnsWritable(board, keys) {
   const locked = [...new Set(keys)].filter((k) => lockOf(board, k));
@@ -295,8 +301,8 @@ async function countColumnWrites(db, boardId, keys, { session, validatedOn = nul
     assertColumnsWritable(fresh, unique);
     writeMetrics.count("guard.refusals", "CONFLICT");
     const changed = validatedOn ? unique.find((k) => revOf(fresh, k) !== revOf(validatedOn, k)) : null;
-    if (changed) throw new ApiError(409, "CONFLICT", `${labelOf(fresh, changed)} changed type while saving. Reload and try again.`, { columns: [changed] });
-    throw new ApiError(409, "CONFLICT", "The board changed while saving. Reload and try again.");
+    if (changed) throw columnChanged(`${labelOf(fresh, changed)} changed type while saving. Reload and try again.`, { columns: [changed] });
+    throw columnChanged("The board changed while saving. Reload and try again.");
   }
 }
 
@@ -311,7 +317,7 @@ async function notePendingDefaults(db, deferred, recordIds, { session } = {}) {
     const res = await jobs.updateOne(
       { _id, active: true, state: { $in: ["grace", "checking", "applying", "verifying", "paused", "failed"] }, [`pendingDefaults.${MAX_PENDING_DEFAULTS - recordIds.length}`]: { $exists: false } },
       { $push: { pendingDefaults: { $each: recordIds } } }, { session });
-    if (!res.matchedCount) throw new ApiError(409, "CONFLICT", "A column of this board is finishing its conversion. Reload and try again.");
+    if (!res.matchedCount) throw columnChanged("A column of this board is finishing its conversion. Reload and try again.");
   }
 }
 
@@ -393,5 +399,5 @@ module.exports = {
   FENCE_MS, MAX_CLOCK_SKEW_MS, COMMIT_SLACK_MS, MIN_GRACE_MS, FROZEN_FIELDS, CONVERSION_JOBS, MAX_PENDING_DEFAULTS,
   onBoardQueue, onBoards, boardGate, GateScopeError, GateNestingError, noteBoardSession, heldBoardIds, QUEUE_MAX_WAIT_MS, QUEUE_CONCURRENCY, lockOf, lockedKeys, columnWrites, keysOf, createdKeys, countedKeys, changedKeys, sameCell, NEVER_CONVERTED_TYPES, defaultFor, typeName, convertingMessage, frozenDefinition,
   assertColumnsWritable, assertValuesWritable, prepareNewRecords, countColumnWrites, notePendingDefaults, assertBoardUnlocked, assertSchemaWritable, connectOnlyUpdate,
-  fenceDeadline, fenced, beforeDeadline, GuardedRecordWriter
+  fenceDeadline, fenced, beforeDeadline, GuardedRecordWriter, COLUMN_CHANGED
 };

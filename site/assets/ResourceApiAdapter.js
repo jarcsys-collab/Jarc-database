@@ -17,8 +17,8 @@
 
 // What the server reported back, applied by the model to its visible state, last saved state and undo history.
 class ResourceReconcile {
-  constructor() { this.ids = new Map(); this.ops = []; }
-  get empty() { return !this.ids.size && !this.ops.length; }
+  constructor() { this.ids = new Map(); this.ops = []; this.merges = []; }
+  get empty() { return !this.ids.size && !this.ops.length && !this.merges.length; }
   mapId(from, to) { if (String(from) !== String(to)) this.ids.set(String(from), to); }
   id(value) { return value === null || value === undefined ? value : this.ids.has(String(value)) ? this.ids.get(String(value)) : value; }
   // state: { data: { workspaces }, user } in the model's storage shape, changed in place.
@@ -40,9 +40,21 @@ class ResourceReconcile {
       for (const item of user.recentRecords || []) { item.id = this.id(item.id); item.boardId = this.id(item.boardId); item.workspaceId = this.id(item.workspaceId); }
     }
     if (!idsOnly) for (const op of this.ops) op(workspaces);
+    for (const op of this.merges) op(workspaces); // also into the undo history (see mergeCells)
   }
   static board(workspaces, id) { return workspaces.flatMap((w) => w.boards || []).find((b) => String(b.id) === String(id)); }
   replaceRecord(boardId, row) { this.ops.push((ws) => { const b = ResourceReconcile.board(ws, boardId); const i = b ? b.records.findIndex((r) => String(r.id) === String(row.id)) : -1; if (i >= 0) b.records[i] = resourceClone(row); else if (b) b.records.unshift(resourceClone(row)); }); }
+  // Cells the server changed on a record this save updated, without being asked to (a column conversion rewrote them; the
+  // server accepted the save because nothing else changed — conversion/record-version.js): [{ key, from, to }], from = the
+  // server copy this browser had. A cell is replaced only where the state still holds `from` (never an edit made here
+  // meanwhile), in every copy including the undo history, so a later save or undo doesn't send the old value back.
+  mergeCells(boardId, id, cells) {
+    this.merges.push((ws) => {
+      const row = ResourceReconcile.board(ws, boardId)?.records?.find((r) => String(r.id) === String(id));
+      if (!row) return;
+      for (const { key, from, to } of cells) if (resourceSame(row[key], from)) { if (to === undefined) delete row[key]; else row[key] = resourceClone(to); }
+    });
+  }
   removeRecord(boardId, id) { this.ops.push((ws) => { const b = ResourceReconcile.board(ws, boardId); if (b) b.records = b.records.filter((r) => String(r.id) !== String(id)); }); }
   replaceBoardRecords(boardId, rows) { this.ops.push((ws) => { const b = ResourceReconcile.board(ws, boardId); if (b) b.records = resourceClone(rows); }); }
   replaceBoard(boardId, fields) { this.ops.push((ws) => { const b = ResourceReconcile.board(ws, boardId); if (b) Object.assign(b, resourceClone(fields)); }); }
@@ -538,11 +550,12 @@ class ResourceApiAdapter {
   brokenColumns(boardId) { return this.brokenSeen?.get(String(this.resolve(boardId))) || new Set(); }
   async searchStatus() { return this.background("/search/status"); }
   // serverMove: Connect is on and its storage is ready, so record moves between boards go through POST /boards/:id/records/move
-  // (one server transaction that keeps links intact). Off: the browser's move (create there + delete here) as before.
+  // (one server transaction that keeps links intact), only when the server says that route can run (features.recordMove: its
+  // link storage is attached). Off or not offered: the browser's move (create there + delete here) as before.
   // connectWrites: false once the server has said Connect is switched off. Then an EMPTY Connect cell that adds nothing (a new
   // record, or a stored cell that is empty or missing) is not sent: the switched-off server refuses every write that names a Connect
   // key, even [], and such a cell changes no link. undefined (not asked yet) or true: cells are sent as before.
-  async features() { const out = await this.background("/features"); this.columnSettings = out?.features?.columnSettings === true; this.serverMove = out?.features?.connectBoards === true && out?.features?.connectStatus !== "unavailable"; this.connectWrites = out?.features?.connectBoards === true; return out; }
+  async features() { const out = await this.background("/features"); this.columnSettings = out?.features?.columnSettings === true; this.serverMove = out?.features?.connectBoards === true && out?.features?.connectStatus !== "unavailable" && out?.features?.recordMove === true; this.connectWrites = out?.features?.connectBoards === true; return out; }
   // Board search beyond what's loaded (a large board): the server finds matches among all the board's records, and those
   // not loaded here are fetched so they appear like any other row. { records: model rows newly loaded, more }.
   async searchBoard(boardId, q) {
@@ -1007,6 +1020,13 @@ class ResourceApiAdapter {
     const sep = path.includes("?") ? "&" : "?";
     const url = method === "DELETE" ? `/boards/${boardId}${path}${sep}expectedVersion=${s.version}` : `/boards/${boardId}${path}`;
     const result = await this.columnsRequest(method, url, method === "DELETE" ? undefined : { expectedVersion: s.version, ...body }, { kind: "board", id: boardId });
+    // A type change the server's conversion engine took over (202 { conversion }): the column is now locked and converts in
+    // the background, so the board is read again and the app follows the conversion (ConversionPanel).
+    if (!result?.board && result?.conversion) {
+      this.boards.set(boardId, this.boardFrom((await this.request("GET", `/boards/${boardId}`, undefined, { kind: "board", id: boardId })).board));
+      window.dispatchEvent?.(new CustomEvent("jarc-column-converting", { detail: { boardId } }));
+      return result;
+    }
     this.boards.set(boardId, this.boardFrom(result.board));
     return result;
   }
@@ -1159,6 +1179,9 @@ class ResourceApiAdapter {
       // Connect switched off: an empty Connect cell over an empty / missing stored one is left out (see features()).
       if (column.type === "connect" && this.connectWrites === false && Array.isArray(value) && !value.length && !(Array.isArray(current?.values?.[column.key]) && current.values[column.key].length)) continue;
       values[column.key] = value;
+      // A cell holding exactly the server's value is unchanged, even if this browser's column definition would write it in
+      // another form (a value merged from a column conversion, mergeServerCells, while the old type is still shown here).
+      if (current && resourceSame(row[column.key], current.values[column.key])) continue;
       if (!current || !resourceSame(value, current.values[column.key] ?? (Array.isArray(value) ? undefined : current.values[column.key]))) changed[column.key] = value;
     }
     const full = { values, archived: Boolean(row.archived), pinned: Boolean(row.pinned) };
@@ -1209,7 +1232,7 @@ class ResourceApiAdapter {
       }
     }
     if (creates.length) await this.createRecords(b.id, creates, reconcile);
-    if (updates.length) await this.updateRecords(b.id, updates);
+    if (updates.length) await this.updateRecords(b.id, updates, reconcile);
     deletions.push(...gone.map((r) => ({ boardId: b.id, id: r.id, expectedVersion: r.version })));
   }
   // A write response's droppedLinks ({ connectKey: n }): stored links to records that no longer exist (deleted or moved) were
@@ -1270,21 +1293,30 @@ class ResourceApiAdapter {
       board.recordCount += created.filter((r) => !r.archived).length;
     }
   }
-  async updateRecords(boardId, updates) {
+  async updateRecords(boardId, updates, reconcile = null) {
+    const sent = new Map(updates.map((u) => [String(u.id), u]));
+    const adopt = (record) => { this.mergeServerCells(boardId, this.records.get(record.id), record, sent.get(String(record.id)), reconcile); this.records.set(record.id, this.recordFrom(record)); };
     if (updates.length === 1) {
       const { id, ...body } = updates[0];
       const response = await this.request("PATCH", `/records/${id}`, body, { kind: "record", id, boardId });
       this.noteDropped(response);
-      const { record } = response;
-      this.records.set(record.id, this.recordFrom(record));
+      adopt(response.record);
       return;
     }
     for (let i = 0; i < updates.length; i += ResourceApiAdapter.BATCH_LIMIT) {
       const response = await this.request("PATCH", `/boards/${boardId}/records`, { items: updates.slice(i, i + ResourceApiAdapter.BATCH_LIMIT) }, { kind: "records", boardId });
       this.noteDropped(response);
-      const { items } = response;
-      for (const record of items) this.records.set(record.id, this.recordFrom(record));
+      for (const record of response.items) adopt(record);
     }
+  }
+  // A saved record whose server copy also changed cells this save didn't send (only a column conversion can: any other
+  // change since our copy is a 409): those cells go into the model too, where it still shows our old copy's value.
+  mergeServerCells(boardId, before, record, update, reconcile) {
+    if (!reconcile || !before || !update) return;
+    const sentKeys = new Set(Object.keys(update.values || {}));
+    const keys = new Set([...Object.keys(before.values || {}), ...Object.keys(record.values || {})]);
+    const cells = [...keys].filter((k) => !sentKeys.has(k) && !resourceSame(before.values?.[k], record.values?.[k])).map((key) => ({ key, from: resourceClone(before.values?.[key]), to: resourceClone(record.values?.[key]) }));
+    if (cells.length) reconcile.mergeCells(boardId, record.id, cells);
   }
   async deleteRecords(boardId, list) {
     const board = this.boards.get(boardId);

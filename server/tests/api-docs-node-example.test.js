@@ -308,6 +308,29 @@ describe("Documentation: Node.js write example", () => {
     assert.deepEqual(timers.waits, [], "a conflict is not waited out blindly");
   });
 
+  test("update: 409 COLUMN_CHANGED (a column changed type while saving) is handled like VERSION_CONFLICT: read again, re-apply", async () => {
+    const timers = fakeTimers(), seen = [];
+    const answers = [
+      response(200, { record: record({ version: 3 }) }),
+      response(409, { error: { code: "COLUMN_CHANGED", message: "x", details: { columns: ["status"] } } }),
+      response(200, { record: record({ version: 3, values: { status: "Stuck" } }) }),
+      response(200, { record: record({ version: 4, values: { status: "Done" } }) })
+    ];
+    const fetch = async (url, init) => { seen.push({ method: init.method, body: init.body ? JSON.parse(init.body) : undefined }); return answers.shift(); };
+    const { updateRecord } = load("js-write", names, { fetch, setTimeout: timers.setTimeout });
+    const done = await updateRecord(RECORD, () => ({ status: "Done" }));
+    assert.equal(done.version, 4);
+    assert.deepEqual(seen.map((s) => s.method), ["GET", "PATCH", "GET", "PATCH"], "the columns may have changed: the change is decided again on a fresh read");
+    assert.deepEqual(timers.waits, []);
+  });
+
+  test("create: 409 COLUMN_CHANGED is not retried automatically (the caller retries the SAME stored attempt and body)", async () => {
+    const timers = fakeTimers(); let calls = 0;
+    const { createRecord, newCreateAttempt } = load("js-write", names, { fetch: async () => { calls += 1; return response(409, { error: { code: "COLUMN_CHANGED", message: "x", details: { columns: ["status"] } } }); }, setTimeout: timers.setTimeout });
+    await assert.rejects(createRecord(BOARD, { status: "Done" }, newCreateAttempt()), (e) => e.code === "COLUMN_CHANGED" && e.status === 409);
+    assert.equal(calls, 1);
+  });
+
   test("archive: with the version read; already archived counts as done", async () => {
     const timers = fakeTimers(), seen = [];
     const answers = [response(200, { record: record() }), response(409, { error: { code: "ALREADY_ARCHIVED", message: "x" } })];

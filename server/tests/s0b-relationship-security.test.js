@@ -320,6 +320,14 @@ describe("S0-B under development_shared (parity: everything stays visible)", () 
     const change = (await w.as(P.reader, "GET", `/api/v1/boards/${w.projects.id}/activity`)).body.items.flatMap((e) => e.changes).find((c) => c.field === "values.client");
     assert.deepEqual(change.from, [w.link.Acme, w.link.Globex]);
   });
+  test("Connect on WITHOUT link storage attached (no startup check ran): /features doesn't offer the server move, whose route answers 503", async () => {
+    const P = w.people;
+    const f = (await w.as(P.owner, "GET", "/api/v1/features")).body.features;
+    assert.equal(f.connectBoards, true);
+    assert.equal(f.recordMove, undefined, "browsers keep their own move (create there + delete here)");
+    const r = await w.as(P.owner, "POST", `/api/v1/boards/${w.projects.id}/records/move`, { targetBoardId: w.clients.id, records: [{ id: w.alpha.id, expectedVersion: (await w.alphaNow()).version }] });
+    assert.equal(r.status, 503); assert.equal(r.body.error.code, "RELATIONS_UNAVAILABLE");
+  });
 });
 
 describe("Connect / Mirror fail CLOSED when the record link index isn't ready", () => {
@@ -337,6 +345,7 @@ describe("Connect / Mirror fail CLOSED when the record link index isn't ready", 
     const rel = (await w.as(P.owner, "GET", `/api/v1/boards/${w.projects.id}/related?ids=${w.alpha.id}`)).body;
     assert.equal(rel.status, "unavailable"); assert.equal(rel.unavailableReasons.client, "relations-unavailable"); assert.deepEqual(rel.values[w.alpha.id] ?? {}, {});
     assert.equal((await w.as(P.owner, "GET", "/api/v1/features")).body.features.connectStatus, "unavailable");
+    assert.equal((await w.as(P.owner, "GET", "/api/v1/features")).body.features.recordMove, true, "storage attached; the browser still keeps its own move while connectStatus is unavailable");
     // Unrelated functions keep working: text edits, new records, new columns, lists, deletes.
     assert.equal((await w.as(P.owner, "PATCH", `/api/v1/records/${w.alpha.id}`, { expectedVersion: cur.version, values: { note: "still works" } })).status, 200);
     assert.equal((await w.as(P.owner, "POST", `/api/v1/boards/${w.projects.id}/records`, { values: { serial: "Plain" } })).status, 201);

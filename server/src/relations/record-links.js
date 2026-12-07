@@ -19,6 +19,9 @@ const LC = require("./link-cleanup");
 const { LoadMonitor, WORKER } = require("./link-load");
 // G-1 (R4 integration): rule 4 for board-document writes inside the gate, and R4's door for Connect-only record writes.
 const { noteBoardSession, connectOnlyUpdate } = require("../conversion/write-guard");
+// R5 record-version rule (F2): a write based on a person's expectedVersion is accepted at that version, or when only conversion
+// writes to OTHER columns happened since (conversionRun). Every write below is then pinned to the version read in its transaction.
+const { versionAccepts, versionClause, RUN: CONVERSION_RUN } = require("../conversion/record-version");
 
 const COLLECTION = "recordLinks";
 const SAFE_KEY_PATTERN = "^[A-Za-z0-9_-]{1,100}$";
@@ -484,15 +487,17 @@ class RecordLinkService {
     if (ids.length > (column.multiple ? MAX_PER_CELL : 1)) throw failure(400, "VALIDATION_ERROR", column.multiple ? "Too many linked records." : "This column links only one record.");
     if (ids.includes(hexOf(oid(recordId)))) throw failure(400, "VALIDATION_ERROR", "A record can't link to itself.");
     return this.onBoard(board._id, () => this.write(async (session) => {
-      const current = await this.records.findOne({ _id: oid(recordId), boardId: oid(board._id) }, { session, projection: { _id: 1, version: 1, workspaceId: 1, [`values.${columnKey}`]: 1 } });
+      const current = await this.records.findOne({ _id: oid(recordId), boardId: oid(board._id) }, { session, projection: { _id: 1, version: 1, workspaceId: 1, [CONVERSION_RUN]: 1, [`values.${columnKey}`]: 1 } });
       if (!current) throw failure(404, "NOT_FOUND", "The record no longer exists.");
-      if (current.version !== expectedVersion) throw failure(409, "CONFLICT", "The record was changed by someone else.");
+      // R5 rule, naming this column: a person's change since expectedVersion (or a conversion of this column) → 409.
+      if (!versionAccepts(current, expectedVersion, [columnKey])) throw failure(409, "CONFLICT", "The record was changed by someone else.");
       const values = { [columnKey]: [...ids] };
       await this.stageCells({ ...board, columns: [column] }, [{ recordId, values, current: current.values || {} }], { session });
       const value = values[columnKey];
       await this.step("before-write");
       const now = this.now();
-      const after = await this.records.findOneAndUpdate({ _id: oid(recordId), boardId: oid(board._id), version: expectedVersion }, { $set: { [`values.${columnKey}`]: value, updatedAt: now }, $inc: { version: 1 } }, { session, returnDocument: "after" });
+      // Pinned to the version read above (the staged cell is based on it): any write since → 409 below.
+      const after = await this.records.findOneAndUpdate({ _id: oid(recordId), boardId: oid(board._id), version: current.version }, { $set: { [`values.${columnKey}`]: value, updatedAt: now }, $inc: { version: 1 } }, { session, returnDocument: "after" });
       const doc = after && after.value !== undefined && !after._id ? after.value : after; // driver 5/6 shapes
       if (!doc) throw failure(409, "CONFLICT", "The record was changed by someone else.");
       await this.syncRecord(board, doc, { session });
@@ -917,7 +922,8 @@ class RecordLinkService {
   // transaction (the caller adds its own record.deleted entry there). → { own, pulled, more } (+ job when one was queued)
   async deleteRecord(boardId, recordId, { expectedVersion, actor = null, session = null } = {}) {
     const run = async (s) => {
-      const res = await this.records.deleteOne({ _id: oid(recordId), boardId: oid(boardId), ...(expectedVersion === undefined ? {} : { version: expectedVersion }) }, { session: s });
+      // R5 rule for a delete (it names no column: conversion-only changes since expectedVersion are accepted), as deleteVersioned.
+      const res = await this.records.deleteOne({ _id: oid(recordId), boardId: oid(boardId), ...(expectedVersion === undefined ? {} : versionClause(expectedVersion)) }, { session: s });
       if (res.deletedCount !== 1) throw failure(404, "NOT_FOUND", "The record no longer exists or was changed.");
       const r = await this.cleanupDeleted(boardId, [recordId], s, { actor });
       const out = { own: r.own, pulled: r.pulled, more: r.more, ...(r.job ? { job: r.job } : {}) };
@@ -930,18 +936,23 @@ class RecordLinkService {
   // Many records of ONE board deleted with their cleanup in one transaction (bulk delete, group delete with records, the originals
   // of a move, import removal, D8). IDs not on the board (already deleted) are skipped. guard: extra filter fields every deleted
   // record must match (import / monday: { version: 1, ... }); versions: Map(id hex → expectedVersion) (bulk delete: a record
-  // changed meanwhile is not deleted; the caller compares `deleted`). session: inside the caller's transaction.
+  // changed meanwhile is not deleted; the caller compares `deleted`) under R5's rule (conversion-only changes since are accepted);
+  // pinned: Map(id hex → exact version) for a caller whose data was read at that version (the originals of a move: their copies
+  // were built from that read, so ANY write since, a conversion's included, must refuse). session: inside the caller's transaction.
   // → { deleted, deletedIds, pulled, job, pulledByBoard }
-  async deleteRecords(boardId, ids, { actor = null, session = null, guard = null, versions = null, summary = undefined } = {}) {
+  async deleteRecords(boardId, ids, { actor = null, session = null, guard = null, versions = null, pinned = null, summary = undefined } = {}) {
+    if (versions && pinned) throw new TypeError("deleteRecords takes versions or pinned, not both.");
     const run = async (s) => {
       const want = [...new Set((ids || []).map((x) => hexOf(oid(x))))].map(oid);
       const empty = { deleted: 0, deletedIds: [], pulled: 0, job: null, pulledByBoard: new Map() };
       if (!want.length) return empty;
       const scope = { boardId: oid(boardId), ...(guard || {}) };
-      const found = await this.records.find({ _id: { $in: want }, ...scope }, { session: s, projection: { _id: 1, version: 1 } }).toArray();
-      const doomed = versions ? found.filter((d) => versions.get(hexOf(d._id)) === d.version) : found;
+      const found = await this.records.find({ _id: { $in: want }, ...scope }, { session: s, projection: { _id: 1, version: 1, [CONVERSION_RUN]: 1 } }).toArray();
+      const doomed = versions ? found.filter((d) => versions.has(hexOf(d._id)) && versionAccepts(d, versions.get(hexOf(d._id)), []))
+        : pinned ? found.filter((d) => pinned.get(hexOf(d._id)) === d.version) : found;
       if (!doomed.length) return empty;
-      const res = versions
+      // Each delete matched on the version just read in this transaction.
+      const res = versions || pinned
         ? await this.records.bulkWrite(doomed.map((d) => ({ deleteOne: { filter: { _id: d._id, ...scope, version: d.version } } })), { session: s, ordered: false })
         : await this.records.deleteMany({ _id: { $in: doomed.map((d) => d._id) }, ...scope }, { session: s });
       const deletedIds = doomed.map((d) => d._id);

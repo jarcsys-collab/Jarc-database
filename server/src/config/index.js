@@ -84,6 +84,8 @@ function loadConfig(env = process.env) {
     features: loadFeatureSwitches(env, nodeEnv),
     // Mirror column scope (doc 35 §9.3, D-35-2): { mode: read | off | workspaces | on, workspaceIds }. Unset: read (today).
     mirrorColumns: parseMirrorColumns(env.JARC_MIRROR_COLUMNS),
+    // Column conversion engine kill switch: { enabled }. Off unless JARC_FEATURE_COLUMN_CONVERSION=true (see loadColumnConversion).
+    columnConversion: loadColumnConversion(env),
     // API tokens for other systems: { enabled, perMinute } and a key kept out of logs and inspection.
     apiTokens: loadApiTokenConfig(env, authMode),
     // Fabric Data (read-only sales data from a separate MongoDB, src/fabric/): off everywhere unless JARC_FEATURE_FABRIC_DATA=true.
@@ -166,6 +168,37 @@ function normalizeMirrorColumns(option) {
   if (option.mode !== "workspaces") { if (option.workspaceIds !== undefined && !(Array.isArray(option.workspaceIds) && !option.workspaceIds.length)) throw new ConfigError("mirrorColumns: workspaceIds only with mode workspaces."); return parseMirrorColumns(option.mode); }
   if (!Array.isArray(option.workspaceIds) || option.workspaceIds.some((id) => typeof id !== "string")) throw new ConfigError("mirrorColumns: workspaceIds must be a list of workspace IDs.");
   return parseMirrorColumns(`workspaces:${option.workspaceIds.join(",")}`);
+}
+// JARC_FEATURE_COLUMN_CONVERSION (column conversion engine, services/conversion-service.js): the operational kill switch.
+//   "true"            on: new conversions can start (and S0-A's synchronous type change is routed through the engine).
+//   unset, "" or "false"  OFF in EVERY environment: no new conversion starts (503 CONVERSION_DISABLED), the UI hides Start,
+//                     running convert jobs pause between two batches (state "paused", lock held); when it is on again
+//                     they stay paused until a person presses Resume (never automatic). Cancel, undo of finished conversions, lock repair and backup retention keep working while off —
+//                     recovery never depends on the switch. The legacy synchronous type change (≤ 2,000 records) stays.
+//   anything else     stops startup.
+// Unset = off on purpose: the feature stays invisible until the variable is added (an explicit, auditable approval point).
+//
+// JARC_COLUMN_CONVERSION_BOARD_IDS (decision R5-3 A, Column plan 21 §3 "C1"): the boards on which a conversion may START or
+// RESUME while the switch is on. Board _ids (24 lower-case hex characters, not the numeric 100xxx id) separated by commas,
+// optional spaces around each, at most MAX_CONVERSION_BOARDS. Fail closed: switch on with the list unset or empty = NO board
+// converts (start-up warning, System Health problem); there is no value meaning "all boards". An empty item, a duplicate, upper
+// case, a numeric id or any other text stops startup (ConfigError, the value is never echoed). A well-formed id with no board
+// is NOT fatal (System Health counts it). Inert while the switch is off. Cancel, undo, progress and recovery never consult it.
+const MAX_CONVERSION_BOARDS = 5;
+function loadColumnConversion(env) {
+  const value = env.JARC_FEATURE_COLUMN_CONVERSION;
+  if (value !== undefined && value !== "" && value !== "true" && value !== "false") throw new ConfigError("JARC_FEATURE_COLUMN_CONVERSION must be true or false.");
+  return Object.freeze({ enabled: value === "true", boardIds: loadConversionBoardIds(env) });
+}
+function loadConversionBoardIds(env) {
+  const raw = env.JARC_COLUMN_CONVERSION_BOARD_IDS;
+  if (raw === undefined || raw === "") return Object.freeze([]);
+  if (typeof raw !== "string") throw new ConfigError("JARC_COLUMN_CONVERSION_BOARD_IDS must list board IDs separated by commas.");
+  const items = raw.split(",").map((item) => item.trim());
+  if (items.some((id) => !/^[0-9a-f]{24}$/.test(id))) throw new ConfigError("JARC_COLUMN_CONVERSION_BOARD_IDS must list board IDs (24 lower-case hexadecimal characters, not the numeric board number) separated by commas, with no empty items.");
+  if (new Set(items).size !== items.length) throw new ConfigError("JARC_COLUMN_CONVERSION_BOARD_IDS lists the same board more than once.");
+  if (items.length > MAX_CONVERSION_BOARDS) throw new ConfigError(`JARC_COLUMN_CONVERSION_BOARD_IDS can list at most ${MAX_CONVERSION_BOARDS} boards.`);
+  return Object.freeze(items);
 }
 
 // API tokens (auth/api-token.js, routes/external-api.js). Off in every environment unless JARC_FEATURE_API_TOKENS=true, because they
@@ -727,4 +760,4 @@ function assertMongoUri(uri) {
   if (pathDb && pathDb !== JARC_DB_NAME) throw new ConfigError(`MONGODB_URI names a different database in its path. Remove it (or use "${JARC_DB_NAME}"); the database always comes from MONGODB_DB_NAME.`);
 }
 
-module.exports = { MAX_MEMBERS_ONLY, FEATURE_SWITCHES, MIRROR_MODES, parseMirrorColumns, normalizeMirrorColumns, loadConfig, loadAccountConfig, loadApiWriteConfig, describeApiWrite, MAX_API_WRITE_BOARDS, loadMondayConfig, loadGoogleDriveConfig, loadMidAttachmentsConfig, loadAttachmentConfig, loadApiAdminObjectIds, loadFabricDataConfig, loadEmployeeConfig, assertJarcDatabaseName, ConfigError, JARC_DB_NAME, ACCESS_POLICIES };
+module.exports = { MAX_MEMBERS_ONLY, MAX_CONVERSION_BOARDS, FEATURE_SWITCHES, MIRROR_MODES, parseMirrorColumns, normalizeMirrorColumns, loadConfig, loadColumnConversion, loadAccountConfig, loadApiWriteConfig, describeApiWrite, MAX_API_WRITE_BOARDS, loadMondayConfig, loadGoogleDriveConfig, loadMidAttachmentsConfig, loadAttachmentConfig, loadApiAdminObjectIds, loadFabricDataConfig, loadEmployeeConfig, assertJarcDatabaseName, ConfigError, JARC_DB_NAME, ACCESS_POLICIES };

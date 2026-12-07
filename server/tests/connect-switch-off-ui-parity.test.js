@@ -10,9 +10,9 @@ const { execFileSync } = require("child_process");
 
 const ASSETS = path.resolve(__dirname, "..", "..", "site", "assets");
 const BASE = "3da5a98";
-// API documentation baseline: production 00a3352 (the API UI fix, merged here). R4 never changed ApiTokenDocs.js (identical on
-// 629315f, 3da5a98 and 99bfea0), so "as before Connect" now means "as in production"; 3da5a98 lacks the fix's G1/G3 text.
-const DOCS_BASE = "00a3352";
+// API documentation baseline: production 6b9fc20 (R5, merged here; it added the COLUMN_CHANGED / COLUMN_CONVERTING text on top of
+// 00a3352's API UI fix). "As before Connect" means "as in production"; 3da5a98 lacks the fix's G1/G3 text.
+const DOCS_BASE = "6b9fc20";
 const lf = (s) => s.split(String.fromCharCode(13, 10)).join(String.fromCharCode(10));
 const atBase = (file, at = BASE) => { try { return lf(execFileSync("git", ["show", `${at}:site/assets/${file}`], { cwd: ASSETS, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] })); } catch { return null; } };
 // Checkouts may use CRLF (core.autocrlf) while git show gives LF: compared with LF line ends (template text spans lines).

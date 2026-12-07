@@ -37,6 +37,7 @@ const { PersonalViewRepository } = require("./repositories/mongo/personal-view-r
 const { FabricSavedFilterRepository } = require("./repositories/mongo/fabric-saved-filter-repository");
 const { EmployeeSavedFilterRepository } = require("./repositories/mongo/employee-saved-filter-repository");
 const { ApiTokenService } = require("./services/api-token-service");
+const { ConversionService } = require("./services/conversion-service");
 
 // fileStore: where attachment bytes go (default GridFS in the same database; tests pass a MemoryFileStore).
 // maxFileStorageBytes: the cap on all attachments together (see services/file-service.js).
@@ -47,7 +48,11 @@ const { ApiTokenService } = require("./services/api-token-service");
 // googleDrive: config.googleDrive. Absent or not enabled: no Google Drive code runs, no store exists and its routes don't.
 // midAttachments: config.midAttachments (the Machine Installation Database attachment import). Only with Google Drive on;
 // midAttachmentsOptions: test-only settings (faults, now, sleep, mondayFetch). environment: refuses test faults in production.
-function createDataLayer({ connection, logger = console, fileStore = new GridFsFileStore(connection.db), maxFileStorageBytes, attachments = null, s3Store = null, monday = null, googleDrive = null, googleDriveOptions = {}, midAttachments = null, midAttachmentsOptions = {}, environment = "development", recordSearch = "off", recordSearchEngine = null, fetch = globalThis.fetch } = {}) {
+// columnConversion: config.columnConversion ({ enabled }, the JARC_FEATURE_COLUMN_CONVERSION kill switch; a function is also
+// accepted); conversionOptions: test-only engine settings (engineOptions, now, sleep, instanceId, clockSkewLimitMs).
+// Board list (JARC_COLUMN_CONVERSION_BOARD_IDS, R5-3 A): an object from config ALWAYS restricts conversions to its boardIds
+// (missing or empty = no board: fail closed). Only a bare function (tests) or no setting has no list.
+function createDataLayer({ connection, logger = console, fileStore = new GridFsFileStore(connection.db), maxFileStorageBytes, attachments = null, s3Store = null, monday = null, googleDrive = null, googleDriveOptions = {}, midAttachments = null, midAttachmentsOptions = {}, environment = "development", recordSearch = "off", recordSearchEngine = null, fetch = globalThis.fetch, columnConversion = null, accountMode = "off", conversionOptions = {} } = {}) {
   const db = connection.db;
   const s3 = s3Store || (attachments?.s3 ? createS3FileStore(attachments.s3) : null);
   const repos = {
@@ -109,6 +114,8 @@ function createDataLayer({ connection, logger = console, fileStore = new GridFsF
       ...(drive ? { googleDrive: drive } : {}),
       ...(midRun ? { midAttachments: midRun } : {}),
       files,
+      // Column conversion engine (G4). Always constructed (its worker does recovery even while the switch is off).
+      conversions: new ConversionService({ repos, connection, logger, searchIndex, environment, accountMode, enabled: typeof columnConversion === "function" ? columnConversion : columnConversion?.enabled === true, boardIds: columnConversion && typeof columnConversion === "object" ? (Array.isArray(columnConversion.boardIds) ? columnConversion.boardIds : []) : null, ...conversionOptions }),
       // Read-only views used by the notification feed and People columns.
       activity: { recent: (options) => repos.activities.listRecent(options) },
       people: {

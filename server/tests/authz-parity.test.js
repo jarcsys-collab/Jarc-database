@@ -328,9 +328,14 @@ describe("route-minimum inventory (a new access.board/record call needs a row he
     // the same minimums as the create-there + delete-here pair it replaces (record.create on the destination, record.delete here).
     // record VIEWER 2: + 1 for GET /records/:id/backlinks (C3.1-5, Connect on only): record.view on the record; every source board
     // is then decided through the request's context (ctx.boards + ctx.can BOARD_VIEW / RECORD_VIEW), not access.board.
-    "routes/resources.js": { "workspace VIEWER": 3, "workspace WORKSPACE_ADMIN": 2, "workspace MEMBER": 1, "board VIEWER": 6, "board VIEWER|MEMBER": 1, "board MEMBER": 8, "board WORKSPACE_ADMIN": 4, "record VIEWER": 2, "record MEMBER": 1 },
+    // R5 (merged): one board WORKSPACE_ADMIN route became VIEWER|WORKSPACE_ADMIN (4 → 3 + 1).
+    "routes/resources.js": { "workspace VIEWER": 3, "workspace WORKSPACE_ADMIN": 2, "workspace MEMBER": 1, "board VIEWER": 6, "board VIEWER|MEMBER": 1, "board MEMBER": 8, "board WORKSPACE_ADMIN": 3, "board VIEWER|WORKSPACE_ADMIN": 1, "record VIEWER": 2, "record MEMBER": 1 },
     "services/record-writes.js": { "board MEMBER": 1, "record MEMBER": 1 },
     // routes/external-api.js has none: the owner's MEMBER access before an idempotent replay is authorizeWrite's (below).
+    // G4: the legacy type route needs VIEWER when the conversion engine takes it over (its own control right then decides:
+    // column.convertType = fresh JARC.Admin or a real WORKSPACE_ADMIN row, services/conversion-service.js), else WORKSPACE_ADMIN.
+    // routes/conversions.js loads the board with VIEWER (progress for viewers); controlling needs the conversion right.
+    "routes/conversions.js": { "board VIEWER": 1 },
     "routes/comments.js": { "record <var>": 1, "record VIEWER": 2, "record MEMBER": 2, "forComment MEMBER": 1, "forComment VIEWER": 1, "board VIEWER": 1 },
     "routes/files.js": { "board VIEWER": 1, "record VIEWER": 2, "record MEMBER": 2 },
     "routes/forms.js": { "board <var>": 1, "board VIEWER": 1, "board WORKSPACE_ADMIN": 1, "formFor VIEWER": 1, "formFor WORKSPACE_ADMIN": 2, "formFor MEMBER": 2 },

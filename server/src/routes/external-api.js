@@ -499,9 +499,14 @@ function externalApiRoutes({ tokens, repos, environment = "development", rate = 
   };
   // Connect checks for a key: the owner's view of the linked board AND the board in this key (a token authorization context).
   const tokenCtx = (req, actor) => access.context(actor, { mode: "token", boardIds: req.apiToken.boardIds, workspaceIds: req.apiToken.workspaceIds });
-  // The session path's refusals in this API's terms: a stale version, and no write access.
+  // The session path's refusals in this API's terms: a stale version, a column that changed under the write, and no write access.
+  // COLUMN_CHANGED (proposed public contract, owner decision): the write guard's CONFLICT when a column definition moved between
+  // validation and commit (a type change published, a conversion lock or a job finishing; conversion/write-guard.js). The record
+  // itself did not change, so VERSION_CONFLICT ("read the record again") would be wrong, and wrong on a create. Nothing was
+  // written; details.columns names the column when known. A create can be retried with the SAME Idempotency-Key.
   const writeError = (error, what) => {
     if (!(error instanceof ApiError)) return error;
+    if (error.status === 409 && error.code === "CONFLICT" && error.reason === "COLUMN_CHANGED") return new ApiError(409, "COLUMN_CHANGED", "A column of this board changed (its type, or a conversion started or finished) while saving. Nothing was written. Read the board's columns again, check your values, then retry (for a create, with the same Idempotency-Key and the same body).", error.details);
     if (error.status === 409 && error.code === "CONFLICT") return new ApiError(409, "VERSION_CONFLICT", "This record has changed since that version. Read it again and retry with its current version.", error.details);
     if (error.status === 403 && (error.code === "FORBIDDEN" || error.code === "READ_ONLY_BOARD")) return new ApiError(403, "WRITE_NOT_PERMITTED", error.message);
     if (error.status === 404 && error.code === "NOT_FOUND") return missing(what);

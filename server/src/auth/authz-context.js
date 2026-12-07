@@ -219,7 +219,9 @@ class AuthzContext {
     const v = this.#vis;
     const wanted = [...new Set([...ids].map(hex).filter((id) => id && HEX.test(id)))].slice(0, MAX_BOARD_IDS);
     if (!wanted.length || this.#mode === "token") return new Set();
-    if (v.global) return new Set(wanted);
+    // Shared access WITH a members-only list (v.roles set) is NOT global for listed workspaces: fall through to the tombstone
+    // check, whose workspaceRole respects the list (a non-member gets the generic answer for a deleted members-only board).
+    if (v.systemAdmin || (v.global && !v.roles)) return new Set(wanted);
     const repo = this.#repos.activities;
     if (!repo || typeof repo.deletedBoards !== "function") return new Set();
     let rows;

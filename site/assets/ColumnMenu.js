@@ -104,8 +104,17 @@ class ColumnMenu {
   typePage(model, key) {
     const v = this.view, c = model.board.columns.find((item) => item.key === key); if (!c) return "";
     const targets = this.conversionTargets(model, c);
-    const option = (d) => `<button role="menuitem" class="column-type-target" data-action="choose-new-type" data-key="${v.attr(c.key)}" data-type="${v.attr(d.id)}">${typeof d.icon === "string" && d.icon.trim().startsWith("<svg") ? `<span class="column-picker-icon" aria-hidden="true">${d.icon}</span>` : v.columnTypeIcon(d.id)} <span class="menu-label">${v.escape(d.label || model.columnType(d.id)?.label || d.id)}</span></button>`;
-    return `<div class="popover-title column-menu-page-title"><button type="button" role="menuitem" class="icon-button column-menu-back" data-action="column-menu-page" data-key="${v.attr(c.key)}" data-page="main" aria-label="Back to the column menu">${v.iconHtml("left")}</button><strong>Change type</strong><small>${v.escape(model.columnType(c.type)?.label || c.type)} → …</small></div>${`<div class="menu-section-label column-scope is-board" role="presentation"><span>${ColumnMenu.BOARD_SCOPE}</span></div>`}${targets.map(option).join("") || '<p class="menu-note">This column can\'t be converted.</p>'}<p class="menu-note">Only types these values can move to are listed. JARC checks every record first; nothing changes until you confirm, and a change that would lose values is refused.</p>`;
+    // Plan 21 §3 board list (ConversionPanel caches the board's capabilities while conversions are switched on): on a board
+    // that isn't listed, type changes are S0-A's synchronous, lossless ones; on a board over S0-A's size limit every target
+    // would need the background converter, so it is shown as unavailable. The server decides either way.
+    const tc = model.conversionCaps?.[model.board.id] || null;
+    const engineOnly = () => Boolean(tc && tc.engine === false && tc.legacyTooLarge === true);
+    const icon = (d) => (typeof d.icon === "string" && d.icon.trim().startsWith("<svg") ? `<span class="column-picker-icon" aria-hidden="true">${d.icon}</span>` : v.columnTypeIcon(d.id));
+    const option = (d) => engineOnly(d)
+      ? `<button role="menuitem" class="column-type-target is-unavailable" disabled aria-disabled="true" data-key="${v.attr(c.key)}" data-type="${v.attr(d.id)}">${icon(d)} <span class="menu-label">${v.escape(d.label || model.columnType(d.id)?.label || d.id)}</span><span class="menu-hint">Not available</span></button>`
+      : `<button role="menuitem" class="column-type-target" data-action="choose-new-type" data-key="${v.attr(c.key)}" data-type="${v.attr(d.id)}">${icon(d)} <span class="menu-label">${v.escape(d.label || model.columnType(d.id)?.label || d.id)}</span></button>`;
+    const unavailableNote = targets.some(engineOnly) ? `<p class="menu-note column-type-unavailable">Changing a column's type on a board with more than ${Number(tc.legacyMaxRecords || 0).toLocaleString()} records isn't available for this board yet.</p>` : "";
+    return `<div class="popover-title column-menu-page-title"><button type="button" role="menuitem" class="icon-button column-menu-back" data-action="column-menu-page" data-key="${v.attr(c.key)}" data-page="main" aria-label="Back to the column menu">${v.iconHtml("left")}</button><strong>Change type</strong><small>${v.escape(model.columnType(c.type)?.label || c.type)} → …</small></div>${`<div class="menu-section-label column-scope is-board" role="presentation"><span>${ColumnMenu.BOARD_SCOPE}</span></div>`}${targets.map(option).join("") || '<p class="menu-note">This column can\'t be converted.</p>'}${unavailableNote}<p class="menu-note">Only types these values can move to are listed. JARC checks every record first; nothing changes until you confirm, and a change that would lose values is refused.</p>`;
   }
 }
 window.ColumnMenu = ColumnMenu;

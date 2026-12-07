@@ -216,9 +216,12 @@ describe("Records", () => {
     assert.deepEqual(res.body.record.values, { serial: "P-1", status: "Done", custom_cost: "5", custom_done: false, dueDate: "" });
     assert.equal(res.body.record.version, 2);
     const update = calls.filter((c) => c.op === "findOneAndUpdate").at(-1);
-    // Exactly as 197f2d9: no time fence on employee writes (review 34 I1); the O9 counter condition guards conversions.
-    assert.deepEqual(Object.keys(update.filter).sort(), ["_id", "version"]);
-    assert.equal(update.filter.version, 1);
+    // Exactly as 197f2d9 apart from the G4 version rule: no time fence on employee writes (review 34 I1; the O9 counter
+    // condition guards conversions). G4 record versions (conversion/record-version.js): the exact version, or a version moved
+    // on only by conversion writes to columns this write doesn't name.
+    assert.deepEqual(Object.keys(update.filter).sort(), ["$or", "_id"]);
+    assert.deepEqual(update.filter.$or[0], { version: 1 });
+    assert.deepEqual(update.filter.$or[1]["conversionRun.keys"], { $nin: ["status"] });
     assert.deepEqual(update.update.$inc, { version: 1 });
     assert.deepEqual(Object.keys(update.update.$set).sort(), ["pinned", "updatedAt", "updatedBy", "values.status"]);
     const activity = await app.db.collection("activities").findOne({ action: "record.updated", entityId: update.filter._id });
@@ -404,14 +407,45 @@ describe("Deletes and cascades", () => {
 
   test("a failure inside the cascade rolls everything back", async () => {
     const ws = await workspace("Rollback");
-    const b = await board(ws.id);
-    await record(b.id, { serial: "Survivor" });
+    const b = await board(ws.id, { columns: flexibleColumns });
+    const b2 = await board(ws.id, { name: "Second" });
+    const kept = await record(b.id, { serial: "Survivor", status: "Done", custom_cost: "5" });
+    const edited = await call("PATCH", `/api/v1/records/${kept.id}`, { expectedVersion: kept.version, values: { status: "New" } });
+    assert.equal(edited.status, 200, "a record at version 2, with activity");
+    await record(b.id, { serial: "Survivor 2" });
+    await record(b2.id, { serial: "Other board" });
+    // Every collection, whole documents (workspace, boards with their columns and groups, records and their values, memberships,
+    // activity, links, versions and counts), right before the failed delete and right after it.
+    const everything = async () => {
+      const out = {};
+      for (const { name } of await app.db.listCollections().toArray()) out[name] = await app.db.collection(name).find({}).toArray();
+      return out;
+    };
+    const before = await everything();
+    assert.ok(before.records.length >= 3 && before.boards.length >= 2 && before.activities.length > 0, "the snapshot holds the data");
+    const transactionsBefore = app.fake.transactionsRun;
+    const recordCallsBefore = app.db.collection("records").calls.length;
     app.fake.failNext({ collection: "workspaces", op: "deleteOne", error: new MongoNetworkError("connection reset (fake)") });
     const res = await call("DELETE", `/api/v1/workspaces/${ws.id}?expectedVersion=1`);
+    // live-auth D3 (df26a92, in production since e47798d): workspace deletion runs in accessTransaction (auth/access-change.js), so
+    // a transaction that aborted for a reason the code didn't raise answers 503 ACCESS_CHANGE_NOT_SAVED ("nothing was saved";
+    // formerly SERVICE_UNAVAILABLE). The browser shows its own 503 message ("your change wasn't saved"). No driver text leaks.
     assert.equal(res.status, 503);
-    assert.equal(res.body.error.code, "SERVICE_UNAVAILABLE");
-    assert.equal((await call("GET", `/api/v1/boards/${b.id}/records`)).body.items.length, 1, "records restored");
-    assert.equal((await call("GET", `/api/v1/boards/${b.id}`)).status, 200, "board restored");
+    assert.equal(res.body.error.code, "ACCESS_CHANGE_NOT_SAVED");
+    assert.match(res.body.error.message, /nothing was saved/);
+    assert.doesNotMatch(JSON.stringify(res.body), /connection reset|fake/);
+    assert.ok(app.logger.errors.some((line) => /\[access\] workspace deletion: ACCESS_CHANGE_NOT_SAVED/.test(line)), "logged by code only");
+    assert.ok(app.fake.transactionsRun > transactionsBefore, "the cascade ran in a transaction");
+    assert.ok(app.db.collection("records").calls.slice(recordCallsBefore).some((c) => c.op === "deleteMany" && c.options?.session), "records were deleted in the transaction before the failure");
+    // Nothing changed anywhere: the deletes inside the transaction were rolled back and no sweep ran.
+    assert.deepEqual(await everything(), before, "every collection exactly as before");
+    assert.equal((await call("GET", `/api/v1/workspaces/${ws.id}`)).body.workspace.version, 1, "workspace restored, same version");
+    assert.equal((await call("GET", `/api/v1/boards/${b.id}/records`)).body.items.length, 2, "records restored");
+    assert.equal((await call("GET", `/api/v1/boards/${b2.id}/records`)).body.items.length, 1, "the other board's records restored");
+    const restored = (await call("GET", `/api/v1/boards/${b.id}`)).body.board;
+    assert.deepEqual([restored.version, restored.columns.map((c) => c.key), restored.groups.length], [b.version, b.columns.map((c) => c.key), b.groups.length], "board restored with its columns and groups");
+    const again = (await call("GET", `/api/v1/records/${kept.id}`)).body.record;
+    assert.deepEqual([again.version, again.values.status], [2, "New"], "record restored at its version");
   });
 });
 

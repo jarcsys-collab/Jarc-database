@@ -8,6 +8,7 @@
 const crypto = require("crypto");
 const { AsyncLocalStorage } = require("async_hooks");
 const { monitor: defaultMonitor } = require("./monitor");
+const { requestLatency: defaultLatency } = require("./request-latency");
 
 const storage = new AsyncLocalStorage();
 const REQUEST_ID = /^[A-Za-z0-9._-]{8,64}$/;
@@ -25,8 +26,9 @@ const runWithVia = (via, fn) => storage.run({ ...(storage.getStore() || {}), via
 // The route pattern Express matched ("/boards/:boardId/records"), never the URL as sent.
 const routeOf = (req) => (req.route?.path !== undefined ? `${req.baseUrl || ""}${typeof req.route.path === "string" ? req.route.path : "(pattern)"}` : "(unmatched)");
 
-// Mounted first on /api/v1. The live-update stream stays open by design, so it isn't timed.
-function requestContext({ monitor = defaultMonitor } = {}) {
+// Mounted first on /api/v1. The live-update stream stays open by design, so it isn't timed. latency: ordinary-request latency
+// by route class (request-latency.js; it applies its own exclusions).
+function requestContext({ monitor = defaultMonitor, latency = defaultLatency } = {}) {
   return (req, res, next) => {
     const sent = req.get("x-request-id");
     const requestId = typeof sent === "string" && REQUEST_ID.test(sent) ? sent : newRequestId();
@@ -39,6 +41,7 @@ function requestContext({ monitor = defaultMonitor } = {}) {
         monitor.recordRequest({ method: req.method, route: routeOf(req), status: res.statusCode, ms, requestId, code: res.locals.errorCode || null });
       });
     }
+    latency.track(req, res);
     storage.run({ requestId }, next);
   };
 }
