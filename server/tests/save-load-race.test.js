@@ -939,3 +939,61 @@ describe("Review of 93fdc4a: loaded-only records stay current", () => {
     assert.equal(model.board.records.find((r) => r.id === b.id)?.note, "colleague", "the latest copy is shown");
   });
 });
+
+// F5: a save refused because someone else changed or deleted the data shows the latest copy; undo steps from before it would
+// silently undo that change, so they are cleared (as a live update does).
+describe("A conflict / not-found refresh clears undo", () => {
+  let ws;
+  before(async () => { ws = (await call("POST", "/api/v1/workspaces", { name: "Race undo refresh" })).body.workspace.id; });
+
+  test("F5 (A): a colleague changed R's note, your edit of R's name is refused (409) → Undo doesn't send the old note back", async () => {
+    const small = await makeBoard(ws, "SmallF5a", 6);
+    const { model, events } = await tab();
+    await open(model, small, ws);
+    const r = model.rows[0];
+    model.updateCell(r.id, "serial", "SmallF5a first"); assert.equal(await model.lastSave, true); // an undo step holding R's note "n"
+    await colleague(r.id, { values: { note: "colleague" } });
+    model.updateCell(r.id, "serial", "SmallF5a second"); assert.equal(await model.lastSave, false);
+    assert.equal(rollbacks(events).at(-1)?.code, "CONFLICT");
+    writes = [];
+    model.undo(); await model.lastSave; await settle(model);
+    assert.equal(sentNote(r.id), false, "no PATCH sent the old note");
+    assert.equal(await serverNote(r.id), "colleague");
+    assert.equal(model.undoClearedByRemote, true, "undo was cleared");
+  });
+
+  test("F5 (B): a batch edit refused (409) brings a colleague's new record N → Undo doesn't delete N", async () => {
+    const small = await makeBoard(ws, "SmallF5b", 6);
+    const { model, events } = await tab();
+    await open(model, small, ws);
+    const [a, b] = model.rows;
+    model.updateCell(a.id, "serial", "SmallF5b first"); assert.equal(await model.lastSave, true); // an undo step without N
+    const n = (await call("POST", `/api/v1/boards/${small.id}/records`, { values: { serial: "SmallF5b colleague", note: "c" } })).body.record;
+    await colleague(b.id, { values: { note: "colleague" } });
+    model.bulkUpdate([a.id, b.id], "note", "bulk"); assert.equal(await model.lastSave, false);
+    assert.equal(rollbacks(events).at(-1)?.code, "CONFLICT");
+    assert.ok(model.rows.some((r) => r.id === n.id), "the refresh shows N");
+    writes = [];
+    model.undo(); await model.lastSave; await settle(model);
+    assert.ok(!deleted().includes(n.id), "no DELETE for N");
+    assert.equal((await call("GET", `/api/v1/records/${n.id}`)).status, 200);
+    assert.equal(await serverCount(small.id), 7);
+  });
+
+  test("F5 (C): a colleague deleted R, your edit of R is refused (404) → Undo doesn't create R again", async () => {
+    const small = await makeBoard(ws, "SmallF5c", 6);
+    const { model, events } = await tab();
+    await open(model, small, ws);
+    const r = model.rows[0];
+    model.updateCell(r.id, "serial", "SmallF5c first"); assert.equal(await model.lastSave, true); // an undo step holding R
+    const rec = await serverRecord(r.id);
+    assert.equal((await call("DELETE", `/api/v1/records/${r.id}?expectedVersion=${rec.version}`)).status, 200);
+    model.updateCell(r.id, "note", "edit"); assert.equal(await model.lastSave, false);
+    assert.equal(rollbacks(events).at(-1)?.code, "NOT_FOUND");
+    assert.ok(!model.rows.some((row) => row.id === r.id), "the board let go of R");
+    writes = [];
+    model.undo(); await model.lastSave; await settle(model);
+    assert.equal(creates().length, 0, "R not created again");
+    assert.equal(await serverCount(small.id), 5);
+  });
+});

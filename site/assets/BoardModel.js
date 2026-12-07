@@ -195,9 +195,10 @@ class BoardModel {
     if (!reconcile || reconcile.empty) return false;
     this.applyReconcile(reconcile);
     this.invalidateRelated(); // a live change (here or on a linked board): mirror values are asked for again on the next draw
-    if (this.history.length || this.future?.length) { this.history = []; this.future = []; this.undoClearedByRemote = true; }
+    this.clearUndoForRemote();
     return true;
   }
+  clearUndoForRemote() { if (this.history.length || this.future?.length) { this.history = []; this.future = []; this.undoClearedByRemote = true; } }
   rollback(change, result) {
     this.failure = { text: JSON.stringify(this.toStorageState()), history: this.history.slice(), change, code: result.code };
     this.adoptState(this.persisted.text); this.history = this.persisted.history.slice(); this.future = [];
@@ -205,7 +206,9 @@ class BoardModel {
     // Someone else changed (or deleted) it: the latest server version is now shown. Nothing is pending and Retry
     // must not re-send the stale change, so the failed attempt is dropped instead of kept for Retry.
     const stale = [StorageError.CODES.CONFLICT, StorageError.CODES.NOT_FOUND].includes(result.code) && result.reconcile;
-    if (stale) { this.failure = null; this.saveState = this.pendingSaves ? "saving" : "saved"; this.saveError = ""; }
+    // The latest server copy came in as a live update would: older undo steps would quietly undo the colleague's change (or
+    // delete their new record, or create a deleted one again), so the undo history is cleared the same way (applyRemote).
+    if (stale) { this.failure = null; this.saveState = this.pendingSaves ? "saving" : "saved"; this.saveError = ""; this.clearUndoForRemote(); }
     else { this.saveState = "error"; this.saveError = result.code; }
     // Which record cells went back (AppController.onRollback marks them); null for changes that aren't one record's cells.
     this.refusedChange = change.recordId != null && Array.isArray(change.fields) ? { boardId: change.boardId ?? null, recordId: change.recordId, fields: change.fields.slice() } : null;

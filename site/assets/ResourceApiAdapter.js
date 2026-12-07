@@ -1569,7 +1569,11 @@ class ResourceApiAdapter {
           this.records.set(record.id, this.recordFrom(record));
           const board = this.boards.get(record.boardId);
           if (board) { reconcile.replaceRecord(record.boardId, this.modelRow(this.records.get(record.id), board)); this.noteShown([record.id]); }
-        } catch (error) { if (!gone(error)) throw error; this.records.delete(context.id); reconcile.removeRecord(context.boardId, context.id); }
+        } catch (error) {
+          if (!gone(error)) throw error;
+          // Deleted or moved by someone else: no later save (an undo step, Retry) creates it again (syncRecords).
+          this.records.delete(context.id); this.vanishedIds.set(String(context.id), context.boardId); reconcile.removeRecord(context.boardId, context.id);
+        }
       } else if (context.kind === "records") {
         if (this.boards.has(context.boardId)) {
           // The board gets the records it shows and those just read (a colleague's new one); records only loaded here and not read
