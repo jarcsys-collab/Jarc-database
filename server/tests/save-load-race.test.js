@@ -997,3 +997,113 @@ describe("A conflict / not-found refresh clears undo", () => {
     assert.equal(await serverCount(small.id), 5);
   });
 });
+
+// Follow-up review of 548194d (G1–G4).
+const failPatch = (id) => (u, init) => (isPatch(u, init, id) ? fail500() : null);
+describe("Follow-up: cleared undo stays cleared; type changes kept", () => {
+  let ws;
+  before(async () => { ws = (await call("POST", "/api/v1/workspaces", { name: "Race G review" })).body.workspace.id; });
+
+  test("G1: undo cleared by a conflict refresh, then an unrelated save fails (500) → Undo neither sends the old note nor deletes the colleague's record", async () => {
+    const small = await makeBoard(ws, "SmallG1", 6);
+    const { model, events } = await tab();
+    await open(model, small, ws);
+    const [a, b, c] = model.rows;
+    model.updateCell(a.id, "serial", "SmallG1 first"); assert.equal(await model.lastSave, true); // an undo step without N, b's note "n"
+    const n = (await call("POST", `/api/v1/boards/${small.id}/records`, { values: { serial: "SmallG1 colleague", note: "c" } })).body.record;
+    await colleague(b.id, { values: { note: "colleague" } });
+    model.bulkUpdate([a.id, b.id], "note", "bulk"); assert.equal(await model.lastSave, false);
+    assert.equal(rollbacks(events).at(-1)?.code, "CONFLICT");
+    fault = failPatch(c.id);
+    try { model.updateCell(c.id, "note", "fails"); assert.equal(await model.lastSave, false, "the unrelated save failed"); } finally { fault = null; }
+    model.discardFailedSave();
+    writes = [];
+    model.undo(); await model.lastSave; await settle(model);
+    assert.equal(sentNote(b.id), false, "no PATCH sent b's old note");
+    assert.ok(!deleted().includes(n.id), "no DELETE for N");
+    assert.equal(await serverNote(b.id), "colleague");
+    assert.equal((await call("GET", `/api/v1/records/${n.id}`)).status, 200);
+  });
+
+  test("G1 (in flight): a save running when a live update clears undo stores no history → a later failed save's rollback brings none back", async () => {
+    const small = await makeBoard(ws, "SmallG1f", 6);
+    const { model, adapter } = await tab();
+    await open(model, small, ws);
+    const [a, b, c] = model.rows;
+    model.updateCell(a.id, "serial", "SmallG1f first"); assert.equal(await model.lastSave, true);
+    writes = [];
+    const gate = holdPatch(c.id);
+    let held;
+    try {
+      model.updateCell(c.id, "serial", "SmallG1f held"); held = model.lastSave;
+      assert.ok(await until(() => writes.some((w) => w.method === "PATCH" && w.path.endsWith(`/records/${c.id}`))));
+      await colleague(b.id, { values: { note: "colleague" } });
+      const plan = await adapter.fetchRemote([{ action: "record.updated", boardId: small.id, recordId: b.id, workspaceId: ws }]);
+      assert.ok(model.applyRemote(adapter.commitRemote(plan).reconcile), "the live update came in");
+      assert.equal(model.history.length, 0, "undo cleared");
+      gate.release();
+      assert.equal(await held, true);
+    } finally { fault = null; }
+    fault = failPatch(a.id);
+    try { model.updateCell(a.id, "note", "fails"); assert.equal(await model.lastSave, false); } finally { fault = null; }
+    model.discardFailedSave();
+    writes = [];
+    model.undo(); await model.lastSave; await settle(model);
+    assert.equal(sentNote(b.id), false, "no PATCH sent b's old note");
+    assert.equal(await serverNote(b.id), "colleague");
+  });
+
+  for (const type of ["dropdown", "status"]) {
+    test(`G2 (${type}): a type change commits, its re-read fails, the failed save is discarded → the next save doesn't convert the column back`, async () => {
+      const small = await makeBoard(ws, `SmallG2${type}`, 6);
+      const { model, events } = await tab();
+      await open(model, small, ws);
+      writes = [];
+      fault = onReread(small.id, fail500);
+      try { assert.ok(model.changeColumnType("note", type)); assert.equal(await model.lastSave, false); } finally { fault = null; }
+      const serverType = async () => (await call("GET", `/api/v1/boards/${small.id}`)).body.board.columns.find((c) => c.key === "note").type;
+      assert.equal(await serverType(), type, "converted on the server");
+      model.discardFailedSave();
+      assert.equal(model.board.columns.find((c) => c.key === "note").type, type, "the board shows the new type");
+      writes = [];
+      const id = model.rows[0].id;
+      model.updateCell(id, "serial", "after");
+      if (!(await model.lastSave)) { assert.equal(rollbacks(events).at(-1)?.code, "CONFLICT"); model.updateCell(id, "serial", "after"); assert.equal(await model.lastSave, true); }
+      await settle(model);
+      assert.ok(!writes.some((w) => w.path.includes("/columns/")), "no column change sent");
+      assert.equal(await serverType(), type);
+    });
+  }
+
+  test("G3: a page answered with an older copy than one already here (not shown) keeps the newer copy", async () => {
+    const big = await makeBoard(ws, "BigG3", BIG);
+    const { model, adapter } = await tab();
+    await open(model, big, ws);
+    const far = (await call("GET", `/api/v1/boards/${big.id}/records?limit=1000`)).body.items.at(-1);
+    assert.ok(!model.rows.some((r) => r.id === far.id));
+    const newer = await colleague(far.id, { values: { note: "colleague" } });
+    adapter.storeLoaded(newer);
+    adapter.storeLoaded(far); // a page that answered before the colleague's change
+    assert.equal(adapter.records.get(far.id).version, newer.version);
+    assert.equal(adapter.records.get(far.id).values.note, "colleague");
+  });
+
+  // Queued saves behind the refused one are cancelled and every model copy loses R, so no ordinary path still holds R once undo is
+  // cleared: a state that still has it (as an older snapshot would) is put back here to check the adapter itself refuses it.
+  test("G4: R deleted by a colleague, a save of R refused (404) → a later save of a state that still has R doesn't create it again", async () => {
+    const small = await makeBoard(ws, "SmallG4", 6);
+    const { model } = await tab();
+    await open(model, small, ws);
+    const [r] = model.rows;
+    const withR = model.captureState("a state that still has R");
+    const rec = await serverRecord(r.id);
+    assert.equal((await call("DELETE", `/api/v1/records/${r.id}?expectedVersion=${rec.version}`)).status, 200);
+    model.updateCell(r.id, "note", "edit"); assert.equal(await model.lastSave, false, "refused: R is gone");
+    assert.ok(!model.rows.some((row) => row.id === r.id));
+    writes = [];
+    model.history.push(withR); model.undo(); await model.lastSave;
+    assert.equal(creates().length, 0, "R not created again");
+    assert.equal(await serverCount(small.id), 5);
+    assert.ok(!model.rows.some((row) => row.id === r.id));
+  });
+});

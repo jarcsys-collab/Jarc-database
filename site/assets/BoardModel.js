@@ -152,7 +152,7 @@ class BoardModel {
     // The latest per-person values are kept so loadJarc can put them back over the state it reads (a theme picked meanwhile).
     if (this.shellOnly) { this.shellDirty = true; this.shellKeep = JSON.parse(JSON.stringify({ settings: this.settings, profile: this.profile, notifications: this.notifications, feedSeenAt: this.feedSeenAt })); return Promise.resolve(true); }
     if (change.op !== "updateUserState") this.scheduleViewCount();
-    const state = this.toStorageState(), text = JSON.stringify(state), history = this.history.slice(), loadsBefore = this.loadSeq || 0;
+    const state = this.toStorageState(), text = JSON.stringify(state), history = this.history.slice(), loadsBefore = this.loadSeq || 0, clearsBefore = this.undoClears || 0;
     this.pendingSaves += 1; this.saveState = "saving"; this.countDataSave(change);
     window.dispatchEvent(new CustomEvent("jarc-save", {detail:"saving"}));
     const done = this.storage.commit(change, state).then((result) => {
@@ -161,7 +161,8 @@ class BoardModel {
         // Records loaded while this save ran (a board's records, a page of a large board) were added to the last saved
         // state then, but not to the state this save started from: add them again, or a later refused save would roll
         // the board back to its rows before loading — every loaded row vanished until a reload.
-        this.persisted = this.withLoadsSince(loadsBefore, { text, history });
+        // Undo cleared after this save started (a colleague's change came in): the history it took then isn't kept.
+        this.persisted = this.withLoadsSince(loadsBefore, { text, history: (this.undoClears || 0) === clearsBefore ? history : [] });
         if (!this.pendingSaves) this.loadLog = [];
         this.applyReconcile(result.reconcile);
         // A newer successful save supersedes an earlier failure: the failed change stays rolled back (the user saw it
@@ -198,7 +199,15 @@ class BoardModel {
     this.clearUndoForRemote();
     return true;
   }
-  clearUndoForRemote() { if (this.history.length || this.future?.length) { this.history = []; this.future = []; this.undoClearedByRemote = true; } }
+  // Every copy of the undo history goes: the live one, the one kept with the last saved state (a later failed save's rollback
+  // restores it) and a failed save's (Retry restores it). A save already running stores no history when it succeeds (save()).
+  clearUndoForRemote() {
+    const had = this.history.length || this.future?.length || this.persisted?.history?.length || this.failure?.history?.length;
+    this.history = []; this.future = []; this.undoClears = (this.undoClears || 0) + 1;
+    if (this.persisted) this.persisted = { ...this.persisted, history: [] };
+    if (this.failure) this.failure = { ...this.failure, history: [] };
+    if (had) this.undoClearedByRemote = true;
+  }
   rollback(change, result) {
     this.failure = { text: JSON.stringify(this.toStorageState()), history: this.history.slice(), change, code: result.code };
     this.adoptState(this.persisted.text); this.history = this.persisted.history.slice(); this.future = [];

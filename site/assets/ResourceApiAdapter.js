@@ -210,6 +210,8 @@ class ResourceApiAdapter {
   storeLoaded(r) {
     const had = this.records.has(r.id);
     if (had && this.recordAddedAt.get(String(r.id)) !== Infinity) return;
+    // A copy here at the same or a newer version than this one (a page answered before a later read) is kept as it is.
+    if (had && Number(this.records.get(r.id).version) >= Number(r.version)) return;
     this.records.set(r.id, this.recordFrom(r));
     this.staleLoaded.delete(String(r.id));
     if (!had) this.recordAddedAt.set(String(r.id), Infinity);
