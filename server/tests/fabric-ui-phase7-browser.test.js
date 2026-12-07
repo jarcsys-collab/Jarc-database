@@ -750,7 +750,22 @@ describe("Fabric Data Phase 7 in the real app (headless browser)", { skip: BROWS
     assert.ok(await wait(`!!document.querySelector(${JSON.stringify(CLEAR)})`));
     await click('.fx-chip--filter:not(.is-locked) [data-action="fabric-x-chip"]');
     assert.ok(await wait(`document.querySelectorAll(".fx-chip--filter:not(.is-locked)").length === 1 && !!document.querySelector(${JSON.stringify(CLEAR)})`), "one left: still shown");
+    // The required window chip stays on screen through the whole reload (never an empty chips row while the list loads): every
+    // DOM change and every frame from before the click until the new page is drawn is checked, not only the end state.
+    assert.ok(await wait(`!document.querySelector('[aria-busy="true"]') && document.querySelectorAll(${JSON.stringify(LIST)}).length > 0 && !!document.querySelector(".fx-chip--filter.is-locked")`), "the first removal's page is drawn, with the window chip");
+    const before = (await records("sales")).length;
+    await b.evaluate(`(() => { const log = window.__chipLog = { samples: 0, missing: [] }, LOCKED = ".fx-chip--filter.is-locked";
+      const snap = (why) => { log.samples += 1; if (!document.querySelector(LOCKED)) log.missing.push({ why, busy: document.querySelectorAll('[aria-busy="true"]').length, rows: document.querySelectorAll(${JSON.stringify(LIST)}).length, chips: document.querySelectorAll(".fx-chip--filter").length }); };
+      const mo = new MutationObserver(() => snap("mutation")); mo.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ["class", "aria-busy"] });
+      let on = true; const tick = () => { if (!on) return; snap("frame"); requestAnimationFrame(tick); }; requestAnimationFrame(tick);
+      window.__chipLogStop = () => { on = false; mo.disconnect(); snap("stop"); }; return true; })()`);
     await click('.fx-chip--filter:not(.is-locked) [data-action="fabric-x-chip"]');
+    const settledAfter = await wait(`(window.__calls || []).filter((c) => c.url.startsWith("/api/v1/fabric/sales/records?")).length > ${before} && !document.querySelector('[aria-busy="true"]') && document.querySelectorAll(${JSON.stringify(LIST)}).length > 0`);
+    await b.evaluate("window.__chipLogStop()");
+    const chipLog = await json("window.__chipLog");
+    assert.ok(settledAfter, "the new page arrives and is drawn");
+    assert.ok(chipLog.samples > 1, `the chips row was observed through the reload (${chipLog.samples} samples)`);
+    assert.deepEqual(chipLog.missing.slice(0, 5), [], `the required window chip never leaves the chips row during the reload (${chipLog.missing.length} of ${chipLog.samples} samples without it)`);
     assert.ok(await wait(`!document.querySelector(".fx-chip--filter:not(.is-locked)") && !document.querySelector(${JSON.stringify(CLEAR)})`), "last removed: hidden");
     assert.equal(await has(".fx-chip--filter.is-locked"), true, "the required window stays");
     // Clear filters: the same reset as before; the window protection stays, focus goes to Filters.
