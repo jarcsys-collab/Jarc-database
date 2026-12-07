@@ -37,6 +37,7 @@ const { archivedAmong } = require("../relations/record-links");
 // refused (409 COLUMN_CONVERTING), its default is deferred to the conversion job (O10), and the convertible columns the copies
 // fill are counted on the destination board in the move's transaction (O9). The board turns come from the gate (onDeletion).
 const { prepareNewRecords, notePendingDefaults, countColumnWrites, countedKeys, createdKeys, noteBoardSession } = require("../conversion/write-guard");
+const { versionAccepts } = require("../conversion/record-version");
 
 const MOVE_MAX = 500;
 const bad = (message, reason, details = {}) => new ApiError(400, "VALIDATION_ERROR", message, { reason, ...details });
@@ -73,7 +74,8 @@ async function moveRecords({ records: recordService, links, related, ctx, source
   const docs = await repos.records.findManyInBoard(source._id, ids);
   if (docs.length !== items.length) throw new ApiError(404, "NOT_FOUND", `${items.length - docs.length} record(s) no longer exist.`);
   const byId = new Map(docs.map((d) => [d._id.toHexString(), d]));
-  const stale = items.filter((i) => byId.get(i.id.toHexString()).version !== i.expectedVersion);
+  // R5 rule (F2): a move names no column, so conversion-only changes since the mover's read are accepted; a person's change is not.
+  const stale = items.filter((i) => !versionAccepts(byId.get(i.id.toHexString()), i.expectedVersion, []));
   if (stale.length) throw new ApiError(409, "CONFLICT", "Some records were changed by someone else. Reload them and try again.", { conflicts: stale.map((i) => ({ id: i.id.toHexString(), currentVersion: byId.get(i.id.toHexString()).version })) });
   const ordered = items.map((i) => byId.get(i.id.toHexString()));
   // Unauthorized / broken Connect columns of the source, for this mover (one context; boards memoised).
@@ -108,7 +110,9 @@ async function moveRecords({ records: recordService, links, related, ctx, source
     position: next += 1000, archived: input.archived, pinned: input.pinned,
     createdBy: ordered[i].createdBy ?? actor.userId, updatedBy: actor.userId, createdAt: ordered[i].createdAt ?? now, updatedAt: now, version: 1
   }));
-  const versions = new Map(items.map((i) => [i.id.toHexString(), i.expectedVersion]));
+  // The copies above were built from `docs`: the originals are deleted only at exactly that version (pinned), so a write in
+  // between (a person's or a conversion's) refuses the move instead of copying values older than the record it deletes.
+  const pinned = new Map(ordered.map((d) => [d._id.toHexString(), d.version]));
   let result = null;
   await links.onDeletion(source._id, ids, () => links.write(async (session) => {
     // The destination board: a conditional write a concurrent delete / archive / workspace move of it conflicts with. Inside the
@@ -122,7 +126,7 @@ async function moveRecords({ records: recordService, links, related, ctx, source
     if (repos.comments && await repos.comments.collection.countDocuments({ recordId: { $in: ids }, deletedAt: null }, { session, limit: 1 })) throw bad("Records with updates can't move between boards yet.", "move-comments");
     if (repos.workspaces?.collection && await repos.workspaces.collection.countDocuments({ _id: ws, archived: true }, { session, limit: 1 })) throw archivedWorkspace("workspace");
     for (const c of copies) c.workspaceId = ws;
-    const del = await links.deleteRecords(source._id, ids, { session, actor, versions, summary: "Linked record moved" });
+    const del = await links.deleteRecords(source._id, ids, { session, actor, pinned, summary: "Linked record moved" });
     if (del.deleted !== ids.length) throw new ApiError(409, "CONFLICT", "Some records were changed by someone else. Reload them and try again.");
     const fresh = copies.map((c) => ({ ...c, values: { ...c.values } })); // a transaction retry starts again from the plan
     const staged = await links.stageCells(target, fresh.map((c) => ({ recordId: c._id, values: c.values, current: null, carry: true })), { session });
