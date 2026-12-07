@@ -279,6 +279,20 @@ describe("routes: Mirror scope per mode", () => {
     assert.equal("mirrorColumns" in (await f(apps.read)), false);
     assert.equal("mirrorColumns" in (await f(apps.on)), false, "no variable given");
     assert.deepEqual(await f(apps.readLiteral), await f(apps.read), "read given literally = unset");
+    // Without record link storage attached (no relations): Connect's server move isn't offered, whatever the Mirror mode.
+    assert.equal("recordMove" in (await f(apps.off)), false);
+  });
+
+  test("/features carries Connect's recordMove AND Mirror's mode together (Connect on, link storage attached, Mirror off)", async () => {
+    const { RecordLinkStatus } = require("../src/relations/record-links");
+    const both = await start({ relations: new RecordLinkStatus({ ok: true }), mirrorColumns: { mode: "off" } });
+    try {
+      const f = (await as(both, P.editor, "GET", "/api/v1/features")).body.features;
+      assert.equal(f.connectBoards, true);
+      assert.equal(f.recordMove, true, "storage attached: the server move is offered");
+      assert.equal(f.mirrorColumns, "off");
+      assert.equal("connectStatus" in f, false, "storage ready: no unavailable status");
+    } finally { await both.close?.(); }
   });
 
   test("routes with an explicit on scope (no testOnly.mirrorChecks): Mirror v1 checks run — Files source and Mirror of a Mirror refused", async () => {

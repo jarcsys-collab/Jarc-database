@@ -452,13 +452,15 @@ class RelatedService {
       // The Connect column itself is unaffected. read / on (and unset): nothing changes.
       const scopeReason = this.scope.mode === "off" ? "mirror-off" : this.scope.mode === "workspaces" && !(this.inScope(board.workspaceId) && this.inScope(target.workspaceId)) ? "mirror-out-of-scope" : null;
       for (const m of via) {
+        const src = (target.columns || []).find((x) => x.key === m.mirror.column);
+        // Precedence restricted → broken → Mirror states → unavailable: a source column this reader can't see is "restricted"
+        // before any scope state or source-type reason (which would otherwise describe a column hidden from them).
+        if (src && !columnVisible(target, src) && (scopeReason || computed.has(m.key))) { out.restricted.push(m.key); if (scopeReason) delete out.partial[m.key]; continue; }
         if (scopeReason) { unavailable(m.key, scopeReason); delete out.partial[m.key]; continue; }
         if (!computed.has(m.key)) continue;
-        const src = (target.columns || []).find((x) => x.key === m.mirror.column);
         const show = m.mirror.show;
         if (!src) unavailable(m.key, "source-missing");
         else if (!sourceFits(show, src.type)) unavailable(m.key, "source-type");
-        else if (!columnVisible(target, src)) out.restricted.push(m.key);
         else sources.set(m.key, src);
       }
       const entry = plan.get(t) || { board: target, columns: [] };
