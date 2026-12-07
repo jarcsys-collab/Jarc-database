@@ -570,7 +570,7 @@ class AppController {
     this.scheduleVirtual(); this.refocus(focus); if (place === this.lastPlace) this.restoreScroll(scroll); else if (this.lastPlace !== undefined) window.scrollTo(0, 0);
     this.lastPlace = place;
     if (this.ready && this.model.workspace && this.model.workspace.id !== this.peopleKey) this.loadPeople();
-    this.ensureAttachments(); this.trackRows(); this.reapplyFlashes(); this.syncBoardUrl(); this.notePerf();
+    this.ensureAttachments(); this.trackRows(); this.reapplyFlashes(); this.reapplySearchTarget(); this.syncBoardUrl(); this.notePerf();
   }
   // ---- Direct board links (resource mode): the address bar shows /boards/{boardId} while a board is open, such a link opens
   // that board after sign-in, and Back/Forward move between the boards opened. Access is unchanged: a link only finds boards
@@ -627,7 +627,8 @@ class AppController {
     if (!hit) { const problem = id ? "missing" : "invalid"; if (model.boardLinkProblem === problem) return false; model.boardLinkProblem = problem; return true; }
     const same = model.screen === "board" && model.board === hit.board && model.workspace === hit.workspace && !model.boardLinkProblem;
     if (!same) model.openBoard(hit.board.id, hit.workspace.id);
-    return this.applyViewParam({ history: screen !== null }) || !same;
+    const changed = this.applyViewParam({ history: screen !== null }) || !same;
+    return this.applyRecordParam(hit) || changed; // ?record= (a record located from search): located again, or its reveal ends
   }
   // ?view=view_… on a board link opens that saved view. A view that no longer exists, or someone else's personal view,
   // opens Main Table with a note (the board itself still opens). On Back/Forward, no ?view= means Main Table.
@@ -669,6 +670,10 @@ class AppController {
     // ?view= follows the open saved view (a view not saved yet has no server ID: the address names the board only).
     const params = new URLSearchParams(this.fabric && FabricDataPanel.parsePath(window.location.pathname) !== undefined ? "" : window.location.search), viewId = model.screen === "board" && model.activeView ? model.serverId(model.activeView.id) : "";
     if (/^view_[A-Za-z0-9]{6,40}$/.test(viewId)) params.set("view", viewId); else params.delete("view");
+    // ?record= follows the record located from search (recordParamFor). Gaining it is a navigation (a history entry, so Back
+    // returns to where the person was); losing it on the same page (Back to view, a filter change) replaces the entry.
+    const record = model.screen === "board" && model.board ? this.recordParamFor(model) : null;
+    if (record) params.set("record", record); else params.delete("record");
     const search = fabricSearch ?? (params.toString() ? `?${params}` : "");
     // Fabric Data: the same page spelled differently (percent-encoding, the old /fabric/sales-lines) is rewritten in place, and a
     // filter change replaces the entry: neither adds to the history.
@@ -678,7 +683,8 @@ class AppController {
     // The address already names this board another way (an older link by server ID, upper case, a trailing slash): it becomes
     // the canonical link in place, without a new history entry. Another view of the same board adds a history entry.
     const token = AppController.boardIdInPath(here), same = here !== wanted && model.screen === "board" && token && model.findBoardByLink(token)?.board === model.board;
-    window.history[start || same || fabricHere ? "replaceState" : "pushState"](state, "", `${wanted}${search}`);
+    const was = new URLSearchParams(window.location.search), dropped = here === wanted && !record && was.has("record") && (was.delete("record"), was.toString() === params.toString());
+    window.history[start || same || fabricHere || dropped ? "replaceState" : "pushState"](state, "", `${wanted}${search}`);
   }
   // Microsoft sign-in screens: "signed-out" | "expired" | "denied" | "error". Shown instead of the app.
   // Someone may use the app now: signed in, and no sign-in gate (an expired, denied or signed-out session) is shown.
@@ -1107,6 +1113,7 @@ class AppController {
     if (action === "palette-workspace") { this.view.closeOverlay(); if(!this.model.workspaces.some((w)=>w.id===target.dataset.id&&!w.archived)){this.view.toast("That workspace is no longer available.");return;} this.model.switchWorkspace(target.dataset.id); this.update(); }
     if (action === "palette-board") { this.view.closeOverlay(); try{this.model.openBoard(target.dataset.id,target.dataset.workspace);}catch{this.view.toast("That board is no longer available.");return;} this.update(); }
     if (action === "palette-record") { this.openSearchResult(target.dataset.board,target.dataset.workspace,target.dataset.id,target.dataset.title,{tab:target.dataset.tab||"fields",commentId:target.dataset.comment||""}); return; }
+    if (action === "reveal-clear") { this.model.clearReveal(); this.searchTarget = null; this.update(); return; }
     if (action === "search-retry") { this.command?.retry(); return; }
     if (action === "run-command") this.runCommand(target.dataset.command);
     if (action === "global-search") this.view.showGlobalSearch();
@@ -1224,6 +1231,7 @@ class AppController {
   rebuildGroup(body,name,rows){
     const active=document.activeElement, keep=body.contains(active)&&active.dataset?.id?{id:active.dataset.id,field:active.dataset.field||"",action:active.dataset.action||""}:null;
     body.outerHTML=this.view.groupSection(this.model,name,rows,{editable:!this.model.board.source?.readOnly,loose:!this.model.board.groups.includes(name),large:true});
+    if(this.searchTarget)this.reapplySearchTarget();
     if(!keep)return;
     const group=[...this.root.querySelectorAll("tbody.board-group")].find((b)=>b.dataset.group===name);
     [...(group?.querySelectorAll(`[data-id="${CSS.escape(keep.id)}"]`)||[])].find((el)=>(el.dataset.field||"")===keep.field&&(el.dataset.action||"")===keep.action)?.focus({preventScroll:true});
@@ -2113,43 +2121,112 @@ class AppController {
     if(picker){this.view.showColumnPicker(this.model,query);const back=focusAll?document.querySelector('#overlay-root [data-action="column-toggle-all"]'):focusKey?document.querySelector(`#overlay-root [data-action="column-toggle"][data-key="${CSS.escape(focusKey)}"]`):null;back?.focus();}
     this.view.fitBoard();
   }
-  // Opens a record found by search (Command Center, recents), also on a board not opened yet: waits for its records,
-  // then opens the record's drawer (tab "updates" for an Update, with that update highlighted). A result that went
-  // stale is reported plainly and never replaced by another record: a missing workspace or board stops before
-  // navigating; a deleted, archived or no-longer-accessible record is checked with the server and said so.
-  async openSearchResult(boardId,workspaceId,recordId,title="",{tab="fields",commentId=""}={}){
+  // Goes to a record found by search (Command Center, recents, My work) on the board it is on NOW, by its record ID only (never
+  // by its name). Resource mode asks GET /records/:id first (it checks the person may read it; the result's board may be stale,
+  // and an archived, deleted or no-longer-accessible record is said so: 403 and 404 read the same, so nothing leaks). Then the
+  // board opens (unless it is already open: the view and its unsaved changes stay), the record is added to the loaded rows when
+  // it isn't among them (that one record: no further pages), its group is expanded, it is revealed past filters that hide it
+  // (BoardModel.reveal), scrolled to, highlighted for 2 s and given keyboard focus, and the address gains ?record=. No editor
+  // opens. An Update result (tab "updates") opens the record's Updates tab with that update highlighted: its target is the update.
+  // A newer selection, Back/Forward or another board cancels this one (locateToken; the lookup is aborted).
+  // fromUrl: started by the address (?record= at start-up or on Back/Forward): it is already in the history.
+  async openSearchResult(boardId,workspaceId,recordId,title="",{tab="fields",commentId="",fromUrl=false}={}){
+    const m=this.model, token=(this.locateToken=(this.locateToken||0)+1), live=()=>token===this.locateToken;
+    this.locateAbort?.abort?.(); const abort=this.locateAbort=typeof AbortController==="function"?new AbortController():null;
+    const updates=tab==="updates", adapter=m.storage?.adapter, serverRecordId=String(m.serverId(recordId)??"").toLowerCase();
+    const done=(text)=>{if(!live())return;this.locating=null;if(text)this.view.toast(text);this.update();};
     this.view.closeOverlay();
-    const space=this.model.workspaces.find((w)=>w.id===workspaceId);
-    if(!space||space.archived){this.view.toast("That workspace is no longer available.");return;}
-    try{this.model.openBoard(boardId,workspaceId);}catch{this.view.toast("That board is no longer available.");return;}
+    this.locating=updates?null:{id:serverRecordId,boardId:fromUrl?m.board?.id??null:null};
+    let found=null, space=null, board=null;
+    const place=()=>`${m.screen}:${m.board?.id??""}`, startPlace=place();
+    if(typeof adapter?.locateRecord==="function"&&BoardModel.isRecordId(serverRecordId)){
+      try{found=await adapter.locateRecord(serverRecordId,{signal:abort?.signal});}
+      catch(error){if(!live()||error?.name==="AbortError")return;const gone=[StorageError.CODES.NOT_FOUND,StorageError.CODES.FORBIDDEN,StorageError.CODES.VALIDATION_ERROR].includes(error?.code);done(gone?"That record was deleted, or you no longer have access to it.":"That record couldn't be checked right now. Try again in a moment.");return;}
+      if(!live())return;
+      if(place()!==startPlace){this.locating=null;this.locateToken+=1;return;} // the person went to another board or screen meanwhile
+
+      for(const w of m.workspaces){const b=w.boards.find((x)=>String(m.serverId(x.id))===String(found.boardId));if(b){space=w;board=b;break;}}
+      if(!board||!found.row){done("That board is no longer available.");return;}
+    } else { space=m.workspaces.find((w)=>w.id===m.idOf(workspaceId))||null; board=space?.boards.find((b)=>b.id===m.idOf(boardId))||null; }
+    if(!space||space.archived){done("That workspace is no longer available.");return;}
+    if(!board||board.archived){done("That board is no longer available.");return;}
+    const boardKey=board.id, already=m.screen==="board"&&m.board?.id===boardKey&&m.workspace?.id===space.id;
+    if(!already){try{m.openBoard(boardKey,space.id);}catch{done("That board is no longer available.");return;}}
+    if(found?.archived){done("That record is archived. Open Archived records on this board to restore it.");return;}
+    if(this.locating)this.locating.boardId=boardKey;
     this.update();
-    // The board this result opened: if the person moves to another board while we wait, stop (never poll or look up records on
-    // the wrong board). Each wait below stays bounded (10 s, then 8 s).
-    const openedId=this.model.board?.id;
-    const target=String(this.model.serverId(boardId));
-    const openedScreen=this.model.screen;
-    const stillOnTarget=()=>this.model.screen===openedScreen&&Boolean(this.model.board)&&(this.model.board.id===openedId||String(this.model.serverId(this.model.board.id))===target);
-    const find=()=>this.model.rows.find((r)=>String(r.id)===String(recordId)||String(this.model.serverId(r.id))===String(recordId));
-    for(let i=0;i<100&&!find()&&["loading","none"].includes(this.model.boardLoadState().state);i+=1){await new Promise((r)=>setTimeout(r,100));if(!stillOnTarget())return;}
+    // If the person moves to another board or screen while this waits, stop (never look up records on the wrong board). Each
+    // wait stays bounded (10 s, then 8 s).
+    const openedScreen=m.screen, stillOnTarget=()=>live()&&m.screen===openedScreen&&m.board?.id===boardKey;
+    const abandon=()=>{if(live()){this.locating=null;this.locateToken+=1;}};
+    const wait=async(cond,n)=>{for(let i=0;i<n&&cond();i+=1){await new Promise((r)=>setTimeout(r,100));if(!stillOnTarget())return false;}return stillOnTarget();};
+    if(!await wait(()=>["loading","none"].includes(m.boardLoadState().state),100))return abandon();
     // This browser's saved copy of the board (state "cached") may still hold a record deleted since it was saved: the server's
     // answer (revalidateBoard, usually a few hundred ms) is awaited before the record is trusted, unless that check failed.
-    const copyKey=target;
-    for(let i=0;i<80&&this.model.boardLoadState().state==="cached"&&!this.model.refreshFailed?.has(copyKey);i+=1){await new Promise((r)=>setTimeout(r,100));if(!stillOnTarget())return;}
-    if(!stillOnTarget())return;
-    const row=find();
-    if(row){
-      this.update();this.view.showRecordForm(this.model,row,{tab});
-      if(commentId)for(let i=0;i<30;i+=1){const card=document.querySelector(`#overlay-root .update-card[data-comment="${CSS.escape(commentId)}"]`);if(card){card.classList.add("is-search-target");card.scrollIntoView({block:"center"});break;}await new Promise((r)=>setTimeout(r,100));}
+    const copyKey=String(m.serverId(boardKey));
+    if(!await wait(()=>m.boardLoadState().state==="cached"&&!m.refreshFailed?.has(copyKey),80))return abandon();
+    const match=(r)=>String(r.id)===String(recordId)||String(m.serverId(r.id)).toLowerCase()===serverRecordId;
+    let row=m.rows.find(match);
+    // Not among the rows loaded here (a large board loaded in pages): that one record, as the server just returned it.
+    if(!row&&found?.row&&m.boardLoadState().state!=="error"){m.mergeLoadedRecords(boardKey,{records:[found.row],activity:null});row=m.rows.find(match);}
+    if(!row){done("That record is no longer on this board.");return;}
+    if(updates){
+      this.update();this.view.showRecordForm(m,row,{tab});
+      if(commentId)for(let i=0;i<30&&live();i+=1){const card=document.querySelector(`#overlay-root .update-card[data-comment="${CSS.escape(commentId)}"]`);if(card){card.classList.add("is-search-target");card.scrollIntoView({block:"center"});break;}await new Promise((r)=>setTimeout(r,100));}
       return;
     }
-    // Not among the records loaded here (e.g. a very large board): show the board searched for it instead.
-    if(this.model.boardLoadState().state==="partial"&&title){this.model.query=title;this.update();this.view.toast(`Showing records matching “${title}”`);return;}
-    const adapter=this.model.storage?.adapter;
-    if(typeof adapter?.searchGlobal==="function"&&/^[0-9a-f]{24}$/.test(String(recordId))){
-      try{const {record}=await adapter.request("GET",`/records/${recordId}`);if(record?.archived){this.view.toast("That record is archived. Open Archived records on this board to restore it.");return;}}
-      catch{this.view.toast("That record was deleted, or you no longer have access to it.");return;}
+    const group=m.groupOf(row);
+    if(m.currentView==="table"&&!m.groupByColumn&&!m.showArchived&&m.board.groups?.includes(group)&&m.isGroupCollapsed(group))m.toggleGroupCollapsed(group,false);
+    m.reveal(row.id); this.locating=null;
+    this.searchTarget={id:String(row.id),until:Date.now()+2000};
+    this.update();
+    this.showSearchTarget(row.id);
+  }
+  // The located row on screen: its group's window moved to it on a long board (focusRecordControl), or a flat list's "Show more"
+  // extended to it; scrolled to the middle, highlighted, and keyboard focus on its first cell (read mode: nothing is edited or
+  // opened). Other layouts (list, cards, calendar): its card. → whether it was found on screen.
+  showSearchTarget(id){
+    const m=this.model, sid=String(id), key=m.visibleColumns[0]?.key||"serial", cell=`button.cell-display[data-field="${CSS.escape(key)}"]`;
+    let ok=m.currentView==="table"&&this.focusRecordControl(id,cell);
+    if(!ok&&m.currentView==="table"){
+      const rows=m.visibleRows, i=rows.findIndex((r)=>String(r.id)===sid);
+      if(i>=0&&rows.length>AppView.LARGE_BOARD_ROWS){(this.view.rowLimits||=new Map()).set(`${m.board.id}|all:`,Math.ceil((i+1)/AppView.ROW_WINDOW)*AppView.ROW_WINDOW);this.update();ok=this.focusRecordControl(id,cell);}
     }
-    this.view.toast("That record is no longer on this board.");
+    if(!ok){const card=this.root.querySelector(`[data-action="edit"][data-id="${CSS.escape(sid)}"]`);if(card){card.focus({preventScroll:true});card.scrollIntoView({block:"center",inline:"nearest"});ok=true;}}
+    this.root.querySelector(`tr[data-record-context="${CSS.escape(sid)}"]`)?.scrollIntoView({block:"center",inline:"nearest"});
+    this.scheduleVirtual(); this.reapplySearchTarget();
+    clearTimeout(this.searchTargetTimer); this.searchTargetTimer=setTimeout(()=>this.reapplySearchTarget(),2100);
+    return ok;
+  }
+  // The located row keeps its highlight through redraws for its 2 s, while it is still the revealed record.
+  reapplySearchTarget(){
+    const t=this.searchTarget; if(!t&&!this.root?.querySelector(".is-search-target:not(.update-card)"))return;
+    const on=Boolean(t)&&Date.now()<t.until&&String(this.model.revealRecordId)===t.id;
+    for(const el of this.root.querySelectorAll(".is-search-target:not(.update-card)"))if(!on||(el.dataset.recordContext??el.dataset.id)!==t.id)el.classList.remove("is-search-target");
+    if(!on){this.searchTarget=null;return;}
+    (this.root.querySelector(`tr[data-record-context="${CSS.escape(t.id)}"]`)||this.root.querySelector(`[data-action="edit"][data-id="${CSS.escape(t.id)}"]`))?.classList.add("is-search-target");
+  }
+  // ?record= on a board link: the record located from search (syncBoardUrl writes it, applyBoardUrl reads it). While a locate
+  // is under way on this board, its ID; then the revealed record's server ID. null: none (a record not saved yet has no ID).
+  recordParamFor(model){
+    const l=this.locating; if(l?.boardId&&l.boardId===model.board?.id&&BoardModel.isRecordId(l.id))return l.id;
+    const id=model.revealRecordId?String(model.serverId(model.revealRecordId)):""; return BoardModel.isRecordId(id)?id.toLowerCase():null;
+  }
+  // The address names a record (start-up, Back/Forward): locate it again; no ?record= any more: the reveal ends (and any locate
+  // still running stops). → whether the screen changed at once.
+  applyRecordParam(hit){
+    let id=null; try{id=new URLSearchParams(window.location.search).get("record");}catch{id=null;}
+    const m=this.model;
+    if(!id||!BoardModel.isRecordId(id)){
+      if(this.locating){this.locateToken=(this.locateToken||0)+1;this.locateAbort?.abort?.();this.locating=null;}
+      if(m.revealRecordId){m.clearReveal();this.searchTarget=null;return true;}
+      return false;
+    }
+    id=id.toLowerCase();
+    if(this.locating?.id===id||(m.revealRecordId&&String(m.serverId(m.revealRecordId)).toLowerCase()===id&&m.revealedRow))return false;
+    this.locating={id,boardId:hit.board.id};
+    setTimeout(()=>this.openSearchResult(hit.board.id,hit.workspace.id,id,"",{fromUrl:true}),0);
+    return false;
   }
   // The palette shortcut: ⌘ K on macOS, Ctrl K elsewhere. Typing in a multi-line or rich-text field keeps the key.
   isPaletteShortcut(event){

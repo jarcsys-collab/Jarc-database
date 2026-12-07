@@ -674,6 +674,16 @@ class ResourceApiAdapter {
     return { records, more: Boolean(group.more) };
   }
   async searchGlobal(params) { return this.request("GET", `/search/global?${params.toString()}`); }
+  // A search result's record, by its ID only (one GET /records/:id, which checks the person may read it): where it is now
+  // (its board may have changed since the result was listed), whether it is archived, and the record as a model row of that
+  // board, so it can be shown without loading the rest of the board. The adapter's copy of a record it already holds is kept.
+  // → { boardId, archived, row } (row null when its board isn't among this person's boards here). signal: a newer search replaces it.
+  async locateRecord(recordId, { signal = null } = {}) {
+    const { record: r } = await this.background(`/records/${encodeURIComponent(recordId)}`, { signal });
+    const board = this.boards.get(this.resolve(r.boardId));
+    if (board && !this.records.has(r.id)) this.records.set(r.id, this.recordFrom(r));
+    return { boardId: r.boardId, archived: Boolean(r.archived), row: board ? this.modelRow(this.records.get(r.id), board) : null };
+  }
   async loadPeople(workspaceId) {
     const id = this.resolve(workspaceId);
     if (!this.workspaces.has(String(id))) return [];

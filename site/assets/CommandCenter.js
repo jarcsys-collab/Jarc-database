@@ -63,6 +63,9 @@ class CommandCenter {
   // ---- Opening and closing ----------------------------------------------------------------------------------
   open(query = "") {
     if (this.c.signedIn === false) return; // never over a sign-in screen or an expired-session gate
+    // The palette replaces the open record's drawer: its unsaved edits would be lost without a word, so it stays (as Reload asks
+    // first, BuildCheck.js). Saved or closed, the palette opens as usual.
+    if (!this.isOpen && (typeof this.c.unsavedWork === "function" ? this.c.unsavedWork() : []).includes("The open record has unsaved edits")) { this.view.toast("Save or close the open record first"); return; }
     if (!this.isOpen) {
       const active = document.activeElement;
       this.returnFocus = active && active !== document.body && !active.closest?.("#overlay-root") ? active : null;

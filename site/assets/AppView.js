@@ -299,7 +299,11 @@ class AppView {
     if(load.state==="error")return `<section class="empty-state" role="alert"><span class="empty-symbol">${icon("records")}</span><h2>Records couldn't load</h2><p>${this.escape(this.loadErrorText(model.boardLoadErrorCode))}</p><button class="button secondary" data-action="retry-board-load">Try again</button></section>`;
     const partial=load.state==="partial"?`<div class="notice partial-notice" role="status"><span>Showing the first ${Number(load.loaded||0).toLocaleString()} of ${Number(load.total||0).toLocaleString()} records. Search, filters and sorting apply to the loaded records.</span> <button class="button secondary" data-action="load-more-records">Load more</button></div>`:"";
     const access=model.viewAccess?.();if(access)return this.viewRefusal(model,access);
-    return (model.liveViewFilter?this.viewFilterNote(model):"")+(model.serverView?this.serverViewNotice(model):model.storage?.canFilterOnServer?"":partial)+this.boardRecordsView(model);
+    return (model.liveViewFilter?this.viewFilterNote(model):"")+(model.serverView?this.serverViewNotice(model):model.storage?.canFilterOnServer?"":partial)+(model.revealHidden?this.revealNotice():"")+this.boardRecordsView(model);
+  }
+  // A record located from search that this view's filters hide is shown anyway (BoardModel.reveal): said so, with the way back.
+  revealNotice(){
+    return `<div class="notice reveal-notice" role="status"><span>${icon("search")} Showing a record from search that this view's filters hide.</span> <button type="button" class="button secondary small" data-action="reveal-clear">Back to view</button></div>`;
   }
   // S0-B (X2): the view's conditions name a Connect / Mirror column this person can't open. Nothing is shown under the view's
   // name (no records, no count) and nothing about the linked board beyond the column's label, which the board already shows.

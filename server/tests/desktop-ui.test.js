@@ -140,12 +140,12 @@ describe("Desktop workspace (real app, headless browser, role_based)", { skip: B
     assert.equal(await mia.evaluate("document.querySelector('.command-results .search-empty')?.textContent || ''").then((t) => /No matches/.test(t)), true, "empty state");
     assert.equal(await mia.evaluate("window.__requests.filter((u) => /\\/api\\/v1\\/(boards|records|workspaces)/.test(u)).length"), 0, "typing never downloads boards or records");
     assert.ok(await mia.evaluate("window.__requests.some((u) => u.includes('/api/v1/search/global?q='))"), "it asks the Command Center search endpoint instead");
-    // Keyboard: ↓ moves to the first result, Enter opens it.
+    // Keyboard: ↓ moves to the first result, Enter goes to it: its row on the board, highlighted and focused, no side editor.
     await type("JOB-2");
     await mia.key("ArrowDown"); await mia.key("Enter");
-    assert.ok(await mia.waitFor("!!document.querySelector('.record-drawer')", 3000), "Enter opens the record");
-    assert.equal(await mia.evaluate("[...document.querySelectorAll('.record-drawer input')].some((i) => i.value === 'JOB-2')"), true, "JOB-2's details");
-    await mia.key("Escape");
+    assert.ok(await mia.waitFor("(() => { const tr = document.querySelector('tr.is-search-target'); return !!tr && tr.contains(document.activeElement); })()", 5000), "Enter locates the record");
+    assert.match(await mia.evaluate("document.querySelector('tr.is-search-target')?.textContent || ''"), /JOB-2/, "JOB-2's row");
+    assert.equal(await mia.evaluate("!!document.querySelector('.record-drawer')"), false, "no side editor");
   });
 
   test("server search: finds records on boards never opened, shows loading, no duplicates, errors with Try again, opens the record", async () => {
@@ -177,10 +177,11 @@ describe("Desktop workspace (real app, headless browser, role_based)", { skip: B
     await mia.evaluate("window.__searchMode = 'normal'");
     await click(mia, ".search-status [data-action=search-retry]");
     assert.ok(await mia.waitFor("/Kestrel survey/.test(document.querySelector('.command-results').textContent) && !document.querySelector('.search-status.is-error')", 5000), "Try again recovers");
-    // Opening it: the board loads, then the record opens.
+    // Choosing it: the board loads, then the record's row is located (highlighted, focused); no side editor opens.
     await click(mia, "section[aria-label=Records] [data-action=palette-record]");
-    assert.ok(await mia.waitFor("document.querySelector('.board-head h1')?.textContent === 'Field schedule' && !!document.querySelector('.record-drawer')", 8000), "board opened and record shown");
-    assert.equal(await mia.evaluate("[...document.querySelectorAll('.record-drawer input')].some((i) => i.value === 'Kestrel survey')"), true);
+    assert.ok(await mia.waitFor("document.querySelector('.board-head h1')?.textContent === 'Field schedule' && !!document.querySelector('tr.is-search-target')", 8000), "board opened and record located");
+    assert.match(await mia.evaluate("document.querySelector('tr.is-search-target')?.textContent || ''"), /Kestrel survey/);
+    assert.equal(await mia.evaluate("!!document.querySelector('.record-drawer')"), false, "no side editor");
     await mia.key("Escape");
   });
 
