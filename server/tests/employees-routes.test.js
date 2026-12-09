@@ -52,6 +52,10 @@ before(async () => {
 after(async () => { await app.close(); });
 
 describe("who may use it", () => {
+  test("the P4-1 S0 inventory is off by default (JARC_FEATURE_EMPLOYEE_ROLE_INVENTORY unset): 404 even for an admin", async () => {
+    const res = await app.as(persons.owner, "GET", `${BASE}/role-based-inventory`);
+    assert.deepEqual([res.status, code(res)], [404, "NOT_FOUND"]);
+  });
   test("signed out → 401; a bearer token → 401 even with a session", async () => {
     const res = await fetch(`${app.url}${BASE}/status`);
     assert.equal(res.status, 401);

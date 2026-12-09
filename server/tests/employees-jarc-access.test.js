@@ -451,7 +451,7 @@ describe("HTTP: who may use the P2 parts", () => {
   const code = (res) => res.body?.error?.code;
   before(async () => {
     issuer = await createTokenIssuer();
-    P = { owner: issuer.person("Synthetic Owner"), viewer: issuer.person("Synthetic Viewer"), outsider: issuer.person("Synthetic Outsider", { admin: true }) };
+    P = { owner: issuer.person("Synthetic Owner"), viewer: issuer.person("Synthetic Viewer"), outsider: issuer.person("Synthetic Outsider", { admin: true }), admin2: issuer.person("Synthetic Second Admin") };
     people = syntheticPeople(6, { seed: "http" });
     people.forEach((d) => { d.account_enabled = true; d.user_type = "Member"; });
     // The owner, the viewer and the outsider have directory accounts too (registered once they sign in).
@@ -466,11 +466,12 @@ describe("HTTP: who may use the P2 parts", () => {
     const dataLayer = createDataLayer({ connection, logger, fileStore: new MemoryFileStore(), environment: "test" });
     const { createEntraVerifier } = require("../src/auth/entra-token");
     const verify = createEntraVerifier({ ...issuer.config, keySet: issuer.keySet });
-    const config = Object.defineProperty({ enabled: true, collection: COLLECTION, dbName: DB_NAME, tenantId: issuer.config.tenantId, viewerObjectIds: [P.viewer.oid], adminObjectIds: [P.owner.oid] }, "uri", { value: "mongodb://directory.invalid", enumerable: false });
+    const config = Object.defineProperty({ enabled: true, collection: COLLECTION, dbName: DB_NAME, tenantId: issuer.config.tenantId, viewerObjectIds: [P.viewer.oid], adminObjectIds: [P.owner.oid, P.admin2.oid], roleInventory: true }, "uri", { value: "mongodb://directory.invalid", enumerable: false });
     const employees = createEmployees({ config, createClient: () => new EmployeeFakeClient({ docs: people }), idKey: TEST_ID_KEY, logger: silent });
-    app = await startApp({ dataLayer, auth: { mode: "entra", entra: issuer.config, verify }, logger, employees, accessPolicy: "development_shared", betaOpenEditing: true });
+    // The owner is also the configured Super Admin identity (owner-only S0 inventory names); admin2 is a second EM admin.
+    app = await startApp({ dataLayer, auth: { mode: "entra", entra: issuer.config, verify }, logger, employees, accessPolicy: "development_shared", betaOpenEditing: true, accounts: { mode: "off", superAdmin: { tenantId: issuer.config.tenantId, objectId: P.owner.oid } } });
     clients = {};
-    for (const [k, p] of Object.entries(P)) { clients[k] = new SessionClient(app.url, issuer.config.appOrigin); assert.equal((await clients[k].signIn(p)).status, 201); }
+    for (const [k, p] of Object.entries(P)) { if (k === "admin2") continue; clients[k] = new SessionClient(app.url, issuer.config.appOrigin); assert.equal((await clients[k].signIn(p)).status, 201); }
     // JARC data: one workspace with a board; the outsider is a member of it.
     const W = new ObjectId(), outsider = await db.collection("users").findOne({ entraObjectId: P.outsider.oid });
     await db.collection("workspaces").insertOne({ _id: W, name: "Synthetic WS", position: 1000, archived: false, version: 1 });
@@ -543,6 +544,18 @@ describe("HTTP: who may use the P2 parts", () => {
     assert.deepEqual([outsiderRow.jarcAdmin, outsiderRow.code], ["yes", "SAME"], "a JARC administrator keeps access");
     const ownerRow = owner.body.people.items.find((r) => r.id === idOf(0));
     assert.deepEqual([ownerRow.code, ownerRow.losesWorkspaceCreateDelete], ["LOST_ALL", true]);
+    assert.deepEqual(owner.body.global.owner, { found: true, jarcAdmin: "no", keepsAdminEverywhere: false, workspacesWithoutAdmin: 1 });
+    // A second Employee Management administrator (not the owner): counts only, no names or profile IDs. Signed in only here,
+    // so the earlier tests' counts don't include their JARC account.
+    clients.admin2 = new SessionClient(app.url, issuer.config.appOrigin);
+    assert.equal((await clients.admin2.signIn(P.admin2)).status, 201);
+    const other = await as("admin2", "GET", p);
+    assert.equal(other.status, 200, other.text.slice(0, 200));
+    noRawIds(other, "admin2 inventory");
+    assert.equal(other.body.people.countsOnly, true);
+    assert.ok(!("items" in other.body.people));
+    for (let i = 0; i < 3; i += 1) assert.ok(!other.text.includes(idOf(i)) && !other.text.includes(people[i].display_name), `p${i + 1}`);
+    assert.equal(other.body.totals.lostAll, owner.body.totals.lostAll);
     assert.equal((await as("owner", "GET", `${p}?x=1`)).status, 400);
     assert.equal((await as("owner", "POST", p, {})).status, 405);
   });

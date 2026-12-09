@@ -20,7 +20,10 @@
 //
 // Privacy: the same audience and the same workspace-metadata filter as P2 (EMPLOYEE_ADMIN_OIDS with jarcAccess; a listed
 // workspace this viewer can't see is left out of every row, count and total). No object ID, JARC user ID or database _id is
-// output; workspaces are named, people carry their directory profile ID and display name only (owner's view, A4 §2).
+// output. A4 §2 "names only in the owner's view": person rows (directory profile ID, display name, cells) only when
+// `names` is true, which the router sets for the owner alone (owner.js); every other administrator gets counts only.
+// Cells: only CHANGED cells are listed per person (SAME cells are counted in totals.cellCodes.SAME, never listed), so a
+// row is at most one cell per visible workspace that changes.
 const { RANK } = require("../auth/access");
 
 const PEOPLE_MAX = 1000;
@@ -43,13 +46,15 @@ const byText = (a, b) => collator.compare(a || "", b || "") || ((a || "") < (b |
 
 // index: the JarcAccessIndex (visibleEntry, access). snap: the directory snapshot (records, non-enumerable oidById). state: the
 // index's current state. hidden: listed workspaces this viewer can't see (Set of keys), or null.
-function roleBasedInventory(index, snap, state, hidden = null) {
+// names: true for the owner only (person rows); false = counts only. ownerOid: the configured owner's object ID (lower case)
+// or null, for D "owner keeps admin everywhere".
+function roleBasedInventory(index, snap, state, hidden = null, { names = false, ownerOid = null } = {}) {
   const hide = hidden?.size ? hidden : null;
   // Workspaces in a stable order (name), the ones this viewer may see only; the key never leaves this function.
   const workspaces = [...state.workspaceById.values()].filter((w) => !hide || !hide.has(w.key)).sort((a, b) => byText(a.name, b.name));
   const position = new Map(workspaces.map((w, i) => [w.key, i]));
   const membersOnly = (key) => Boolean(index.access.membersOnlyWorkspace?.(key));
-  const safety = workspaces.map((w) => ({ name: w.name, archived: w.archived, ...(membersOnly(w.key) ? { membersOnly: true } : {}), accessToday: 0, accessAfter: 0, losingAccess: 0, adminMembershipsAfter: 0, systemAdminsAfter: 0 }));
+  const safety = workspaces.map((w) => ({ name: w.name, archived: w.archived, ...(membersOnly(w.key) ? { membersOnly: true } : {}), accessToday: 0, accessAfter: 0, losingAccess: 0, adminsToday: 0, adminMembershipsToday: 0, adminMembershipsAfter: 0, systemAdminsAfter: 0 }));
 
   // Directory record for each matched object ID (profile ID + display name), built once.
   const recordOf = new Map();
@@ -58,7 +63,7 @@ function roleBasedInventory(index, snap, state, hidden = null) {
   const people = [];
   const totals = { people: 0, usable: 0, lostAll: 0, losesSome: 0, same: 0, cellsChanged: 0, adminRoleUnknownWithLoss: 0, withoutDirectoryRecord: 0 };
   const cellCodes = Object.fromEntries(CODES.map((c) => [c, 0]));
-  const global = { loseCreateWorkspaces: 0, loseDeleteWorkspaces: 0, jarcAdmin: { yes: 0, no: 0, unknown: 0 } };
+  const global = { loseCreateWorkspaces: 0, loseDeleteWorkspaces: 0, jarcAdmin: { yes: 0, no: 0, unknown: 0 }, owner: null };
 
   for (const [oid, raw] of state.byOid) {
     const e = index.visibleEntry(raw, hide);
@@ -78,14 +83,23 @@ function roleBasedInventory(index, snap, state, hidden = null) {
       const code = changeCode(roleToday, roleAfter);
       cellCodes[code] += 1;
       if (roleToday) { today += 1; safety[at].accessToday += 1; }
+      if (roleToday === "WORKSPACE_ADMIN" || roleToday === "SYSTEM_ADMIN") safety[at].adminsToday += 1;
+      // Memberships don't change at the switch: the active Workspace admin rows today are the ones after (usable people).
+      if (w.memberActive && w.explicit === "WORKSPACE_ADMIN") safety[at].adminMembershipsToday += 1;
       if (roleAfter) { after += 1; safety[at].accessAfter += 1; }
       if (roleToday && !roleAfter) safety[at].losingAccess += 1;
       if (roleAfter === "SYSTEM_ADMIN") safety[at].systemAdminsAfter += 1;
       else if (roleAfter === "WORKSPACE_ADMIN" && w.memberActive) safety[at].adminMembershipsAfter += 1;
-      if (code !== "SAME") changed += 1;
+      if (code === "SAME") continue;
+      changed += 1;
       cells.push({ workspace: at, today: roleToday, after: roleAfter, code, ...(w.membership ? { membership: { role: w.membership.role, status: w.membership.status } } : {}) });
     }
-    const personCode = today > 0 && after === 0 ? "LOST_ALL" : changed > 0 && cells.some((c) => rank(c.after) < rank(c.today)) ? "LOSES_SOME" : "SAME";
+    const personCode = today > 0 && after === 0 ? "LOST_ALL" : cells.some((c) => rank(c.after) < rank(c.today)) ? "LOSES_SOME" : "SAME";
+    // D: does the configured owner keep administration in every workspace this viewer can see?
+    if (ownerOid && oid === ownerOid) {
+      const adminIn = new Set(e.workspaces.filter((w) => position.has(w.key) && (sysAfter || w.explicit === "WORKSPACE_ADMIN")).map((w) => w.key));
+      global.owner = { found: true, jarcAdmin: e.jarcAdmin, keepsAdminEverywhere: workspaces.every((w) => adminIn.has(w.key)), workspacesWithoutAdmin: workspaces.filter((w) => !adminIn.has(w.key)).length };
+    }
     totals.cellsChanged += changed;
     if (personCode === "LOST_ALL") totals.lostAll += 1; else if (personCode === "LOSES_SOME") totals.losesSome += 1; else totals.same += 1;
     // Creating / deleting workspaces: shared access grants them today; after the switch only a JARC administrator.
@@ -106,11 +120,13 @@ function roleBasedInventory(index, snap, state, hidden = null) {
   people.sort((a, b) => severity(a.code) - severity(b.code) || byText(a.name, b.name) || byText(a.id, b.id));
   const shown = people.slice(0, PEOPLE_MAX);
   const policy = state.policy;
+  if (!global.owner) global.owner = ownerOid ? { found: false } : null;
   const notes = [];
   if (!policy.shared) notes.push("Shared access is already off on this server, so switching to role_based changes nothing shown here.");
   if (totals.adminRoleUnknownWithLoss) notes.push("Some people's JARC administrator role is unknown (no live JARC session). They are shown as not administrators; if they hold JARC.Admin, they keep access.");
   notes.push("Projection only: nothing is changed. Memberships stay as they are; the S1 seed plan (an owner decision) decides which rows to add before any switch.");
   notes.push("Not included yet: usage evidence, API key impact and the comparison with a seed plan.");
+  if (!names) notes.push("Counts only: the list of people is shown to the JARC owner only.");
   if (state.truncated) notes.push("JARC holds more records than this view reads at once, so this inventory may be incomplete.");
   return {
     generatedAt: state.generatedAt, truncated: state.truncated, policy: { ...policy }, projectedPolicy: { accessPolicy: "role_based", betaOpenEditing: false },
@@ -118,7 +134,7 @@ function roleBasedInventory(index, snap, state, hidden = null) {
     totals: { ...totals, cellCodes, ambiguousMatches: state.ambiguous },
     workspaces: safety.map((s) => ({ ...s, noAdminAfter: s.adminMembershipsAfter === 0 })),
     global,
-    people: { total: people.length, shown: shown.length, truncated: people.length > shown.length, items: shown },
+    people: names ? { total: people.length, shown: shown.length, truncated: people.length > shown.length, items: shown } : { total: people.length, countsOnly: true },
     notes
   };
 }
