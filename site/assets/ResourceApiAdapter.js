@@ -1018,7 +1018,8 @@ class ResourceApiAdapter {
     this.syncKept = new Map();     // id → guard: records a re-read kept at the board's version (refreshBoardRecords)
     this.syncSchema = new Map();   // board → column / group changes this save already made on the server (schemaCall)
     this.syncMerges = [];          // cells those changes rewrote on the server (refreshBoardRecords)
-    try { return await this.syncChange(change, data, reconcile); }
+    this.syncDeleted = new Set();  // records this save deleted (deleteRecords): counted as deletedHere only if the save succeeds
+    try { const out = await this.syncChange(change, data, reconcile); for (const id of this.syncDeleted) this.deletedHere.add(id); return out; }
     catch (error) {
       // The save failed after changing a board's columns or groups on the server: only those changes (and the cells they
       // rewrote, where the board still shows the old value) are taken into the board, so the next save never undoes them
@@ -1032,7 +1033,7 @@ class ResourceApiAdapter {
     } finally {
       // Records someone else deleted or moved meanwhile leave the board, whether or not this save went through.
       for (const [id, boardId] of this.syncVanished) reconcile.removeRecord(boardId, id);
-      this.syncCreated = null; this.serverMoved = null; this.syncMark = null; this.syncVanished = null; this.syncKept = null; this.syncSchema = null; this.syncMerges = null;
+      this.syncCreated = null; this.serverMoved = null; this.syncMark = null; this.syncVanished = null; this.syncKept = null; this.syncSchema = null; this.syncMerges = null; this.syncDeleted = null;
     }
   }
   async undoCreated(created, reconcile) {
@@ -1551,18 +1552,26 @@ class ResourceApiAdapter {
   }
   async deleteRecords(boardId, list) {
     const board = this.boards.get(boardId);
-    let goneAlready = null;
+    // ours: records this request deleted itself. One someone else had already deleted (a 404; in a batch, the server skips it and
+    // only counts it, alreadyDeleted) is not this tab's delete: their live update still clears undo. A batch that skipped any marks
+    // none of its records, as the server doesn't say which.
+    const ours = [];
     if (list.length === 1) {
       const [{ id, expectedVersion }] = list;
-      try { this.noteLinksRemoved(await this.request("DELETE", `/records/${id}?expectedVersion=${expectedVersion}`, undefined, { kind: "record", id, boardId })); }
-      catch (error) { if (error.code !== StorageError.CODES.NOT_FOUND) throw error; goneAlready = String(id); } // already gone (someone else deleted it)
+      try { this.noteLinksRemoved(await this.request("DELETE", `/records/${id}?expectedVersion=${expectedVersion}`, undefined, { kind: "record", id, boardId })); ours.push(String(id)); }
+      catch (error) { if (error.code !== StorageError.CODES.NOT_FOUND) throw error; } // already gone (someone else deleted it)
     } else {
       for (let i = 0; i < list.length; i += ResourceApiAdapter.BATCH_LIMIT) {
-        this.noteLinksRemoved(await this.request("POST", `/boards/${boardId}/records/delete`, { records: list.slice(i, i + ResourceApiAdapter.BATCH_LIMIT).map(({ id, expectedVersion }) => ({ id, expectedVersion })) }, { kind: "records", boardId }));
+        const chunk = list.slice(i, i + ResourceApiAdapter.BATCH_LIMIT);
+        const response = await this.request("POST", `/boards/${boardId}/records/delete`, { records: chunk.map(({ id, expectedVersion }) => ({ id, expectedVersion })) }, { kind: "records", boardId });
+        this.noteLinksRemoved(response);
+        if (!(Number(response?.alreadyDeleted) > 0)) ours.push(...chunk.map(({ id }) => String(id)));
       }
     }
-    // A record someone else had already deleted (404) is not this tab's delete: their live update still clears undo.
-    for (const { id } of list) { const r = this.records.get(id); if (r && !r.archived && board) board.recordCount = Math.max(0, board.recordCount - 1); this.records.delete(id); if (String(id) !== goneAlready) this.deletedHere.add(String(id)); }
+    for (const { id } of list) { const r = this.records.get(id); if (r && !r.archived && board) board.recordCount = Math.max(0, board.recordCount - 1); this.records.delete(id); }
+    // Counted as deleted here only once the whole save succeeded (sync): a save that fails later is rolled back and shows these
+    // rows again, and their live update must then take them off the board.
+    for (const id of ours) (this.syncDeleted ?? this.deletedHere).add(id);
   }
 
   // ---- Order of workspaces and boards (positions), sent only for items whose place changed.

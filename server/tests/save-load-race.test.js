@@ -1167,6 +1167,19 @@ describe("Undo after this tab's own delete: its live update coming back doesn't 
   // The live update the server sends every tab (this one too) after a record change, applied as AppController.processRemote does.
   const live = async (model, adapter, events) => model.applyRemote(adapter.commitRemote(await adapter.fetchRemote(events)).reconcile);
   const deletedEvent = (boardId, recordId) => ({ action: "record.deleted", boardId, recordId, workspaceId: ws });
+  // The real AppController.processRemote (its class loaded without the bootstrap line) on a stand-in controller for `model`: it
+  // waits while a save runs (pendingSaves > 0, retried every 300 ms), then fetches, commits and applies. Drawing is stubbed.
+  const controllerFor = (model) => {
+    const source = fs.readFileSync(path.resolve(__dirname, "..", "..", "site", "assets", "AppController.js"), "utf8"), bootstrap = 'try { new AppController(document.querySelector("#app")); }';
+    assert.ok(source.includes(bootstrap));
+    const context = vm.createContext({ window: { location: { search: "" }, addEventListener() {}, dispatchEvent() {} }, console, URL, URLSearchParams, setTimeout, clearTimeout, performance, structuredClone, document: { querySelector: () => null, querySelectorAll: () => [] } });
+    vm.runInContext(`${source.slice(0, source.indexOf(bootstrap))}\nglobalThis.AppController = AppController;`, context, { filename: "AppController.js" });
+    const ctrl = Object.create(context.AppController.prototype);
+    Object.assign(ctrl, { model, busy: false, remoteQueue: [], rendered: 0, failed: 0 });
+    ctrl.renderRemote = () => { ctrl.rendered += 1; }; ctrl.afterRevalidate = () => {}; ctrl.revalidateFailed = () => { ctrl.failed += 1; };
+    ctrl.drained = () => until(() => !ctrl.remoteQueue.length && !ctrl.remoteBusy, 8000);
+    return ctrl;
+  };
 
   test("U1: own delete of R, then its own record.deleted event → Undo still brings R back (as a new record)", async () => {
     const small = await makeBoard(ws, "SmallU1", 6);
@@ -1214,6 +1227,87 @@ describe("Undo after this tab's own delete: its live update coming back doesn't 
     model.undo(); await model.lastSave; await settle(model);
     assert.equal(creates().length, 0, "R not created again");
     assert.equal(await serverCount(small.id), 5);
+  });
+
+  test("U2c: a colleague deleted R just before this tab's batch delete of R and S (the server skips R: alreadyDeleted) → their live update still clears undo; R isn't created again", async () => {
+    const small = await makeBoard(ws, "SmallU2c", 6);
+    const { model, adapter } = await tab();
+    await open(model, small, ws);
+    const [r, s] = model.rows;
+    const rec = await serverRecord(r.id);
+    assert.equal((await call("DELETE", `/api/v1/records/${r.id}?expectedVersion=${rec.version}`)).status, 200);
+    model.remove([r.id, s.id]); assert.equal(await model.lastSave, true, "the batch delete succeeds (R skipped)");
+    assert.equal(await serverCount(small.id), 4);
+    assert.equal(await live(model, adapter, [deletedEvent(small.id, r.id), deletedEvent(small.id, s.id)]), true, "the colleague's delete is applied");
+    assert.equal(model.history.length, 0, "undo cleared");
+    writes = [];
+    model.undo(); await model.lastSave; await settle(model);
+    assert.equal(creates().length, 0, "R not created again");
+    assert.equal(await serverCount(small.id), 4);
+  });
+
+  test("U4: a save deletes RA on board A, then fails (board B's delete refused, 500) and is rolled back, showing RA again → RA's live update takes the ghost row off; no later save creates it", async () => {
+    const boardA = await makeBoard(ws, "SmallU4a", 4), boardB = await makeBoard(ws, "SmallU4b", 4);
+    const { model } = await tab();
+    await open(model, boardB, ws); await open(model, boardA, ws);
+    const boards = model.workspaces.flatMap((w) => w.boards), a = boards.find((b) => b.id === boardA.id), b = boards.find((x) => x.id === boardB.id);
+    const [ra] = a.records.splice(0, 1), [rb] = b.records.splice(0, 1); // one save's state with a record gone from each board
+    fault = (u, init) => (init?.method === "DELETE" && u.includes(`/records/${rb.id}`) ? fail500() : null);
+    try { assert.equal(await model.save({ op: "deleteRecords", boardId: boardA.id, recordIds: [ra.id] }), false, "the save fails after A's delete"); }
+    finally { fault = null; }
+    assert.equal((await call("GET", `/api/v1/records/${ra.id}`)).status, 404, "RA was deleted on the server");
+    assert.ok(model.rows.some((row) => row.id === ra.id), "the rollback shows RA again (a ghost row)");
+    model.discardFailedSave();
+    const ctrl = controllerFor(model);
+    ctrl.remoteQueue.push(deletedEvent(boardA.id, ra.id)); await ctrl.processRemote(); assert.ok(await ctrl.drained());
+    assert.ok(!model.rows.some((row) => row.id === ra.id), "RA's live update took the ghost row off");
+    writes = [];
+    model.updateCell(model.rows[0].id, "note", "U4 later"); assert.equal(await model.lastSave, true); await settle(model);
+    assert.equal(creates().length, 0, "RA not created again");
+    assert.equal(await serverCount(boardA.id), 3);
+  });
+
+  test("U5 (a): own delete's echo arrives while its save is still running (DELETE done on the server, answer held) → processRemote waits; after the save, Undo works and no ghost row", async () => {
+    const small = await makeBoard(ws, "SmallU5", 6);
+    const { model } = await tab();
+    await open(model, small, ws);
+    const r = model.rows[0], serial = r.serial;
+    const gate = deferred();
+    fault = (u, init) => (init?.method === "DELETE" && u.includes(`/records/${r.id}`) ? fetch(u, init).then(async (res) => { await gate.promise; return res; }) : null);
+    const ctrl = controllerFor(model);
+    let saved;
+    try {
+      model.remove([r.id]); saved = model.lastSave;
+      assert.ok(await until(async () => (await call("GET", `/api/v1/records/${r.id}`)).status === 404), "deleted on the server");
+      assert.ok(model.pendingSaves > 0, "the save is still running");
+      ctrl.remoteQueue.push(deletedEvent(small.id, r.id)); await ctrl.processRemote();
+      assert.equal(ctrl.remoteQueue.length, 1, "the echo waits for the save");
+      assert.equal(model.history.length, 1);
+    } finally { gate.release(); fault = null; }
+    assert.equal(await saved, true); await settle(model);
+    assert.ok(await ctrl.drained(), "the echo was processed after the save");
+    assert.equal(ctrl.failed, 0);
+    assert.equal(model.history.length, 1, "undo kept");
+    assert.ok(!model.rows.some((row) => row.id === r.id), "no ghost row");
+    writes = [];
+    assert.equal(model.undo(), "Record deletion undone"); assert.equal(await model.lastSave, true); await settle(model);
+    assert.equal(creates().length, 1); assert.equal(await serverCount(small.id), 6);
+    assert.ok(model.rows.some((row) => row.serial === serial));
+  });
+
+  test("U6 (b): own delete's echo arrives after its save completed, through processRemote → Undo works", async () => {
+    const small = await makeBoard(ws, "SmallU6", 6);
+    const { model } = await tab();
+    await open(model, small, ws);
+    const r = model.rows[0];
+    model.remove([r.id]); assert.equal(await model.lastSave, true); await settle(model);
+    const ctrl = controllerFor(model);
+    ctrl.remoteQueue.push(deletedEvent(small.id, r.id)); await ctrl.processRemote(); assert.ok(await ctrl.drained());
+    assert.equal(ctrl.rendered, 0, "nothing of someone else's to show");
+    assert.equal(model.history.length, 1, "undo kept");
+    writes = [];
+    assert.equal(model.undo(), "Record deletion undone"); assert.equal(await model.lastSave, true); await settle(model);
+    assert.equal(creates().length, 1); assert.equal(await serverCount(small.id), 6);
   });
 
   test("U2b: a colleague deleted R just before this tab's delete of R (its DELETE answers 404) → their live update still clears undo; R isn't created again", async () => {
