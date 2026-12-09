@@ -293,6 +293,63 @@ describe("Records that arrive while a save waits are never read as removed", () 
     assert.equal(await serverNote(far.id), "colleague", "the colleague's edit was kept");
     assert.deepEqual(deleted(), []);
   });
+  test("(e4) X deleted (its delete waiting behind a save), then located from search → not added back; X deleted once, never created again", async () => {
+    const big = await makeBoard(ws, "BigE4", BIG);
+    const { model, events, adapter } = await tab();
+    await open(model, big, ws);
+    const [first, x] = model.rows;
+    const serial = x.serial;
+    writes = [];
+    const gate = holdPatch(first.id);
+    let row;
+    try {
+      model.updateCell(first.id, "note", "A"); const saveA = model.lastSave;
+      model.remove([x.id]); const del = model.lastSave;
+      assert.ok(!model.rows.some((r) => r.id === x.id), "X is gone from the board here");
+      const found = await adapter.locateRecord(x.id); // the DELETE hasn't been sent: the server still has X
+      row = adapter.adoptLocatedRecord(found.record);
+      if (row) model.mergeLoadedRecords(big.id, { records: [row], activity: null }); // as openSearchResult does when adopt answers
+      gate.release();
+      assert.deepEqual([await saveA, await del], [true, true]);
+    } finally { fault = null; }
+    await settle(model);
+    model.updateCell(first.id, "note", "B"); // the next save
+    assert.equal(await model.lastSave, true);
+    await settle(model);
+    assert.deepEqual(deleted(), [x.id], "X deleted once");
+    const left = (await call("GET", `/api/v1/boards/${big.id}/records?limit=1000`)).body.items.filter((r) => r.values.serial === serial);
+    assert.deepEqual(left, [], "X not created again");
+    assert.deepEqual(rollbacks(events), []);
+    assert.equal(row, null, "adopt refused X (\"That record is no longer on this board.\")");
+  });
+  test("(e5) a record a re-read found gone (vanishedIds) is not adopted; nothing stored", async () => {
+    const big = await makeBoard(ws, "BigE5", BIG);
+    const { model, adapter } = await tab();
+    await open(model, big, ws);
+    const far = (await call("GET", `/api/v1/boards/${big.id}/records?limit=1000`)).body.items.at(-1);
+    const found = await adapter.locateRecord(far.id);
+    adapter.vanishedIds.set(String(far.id), big.id);
+    assert.equal(adapter.adoptLocatedRecord(found.record), null);
+    assert.equal(adapter.records.has(far.id), false, "nothing stored");
+    assert.ok(!model.rows.some((r) => r.id === far.id));
+  });
+  test("(e6) a located copy OLDER than the loaded-only copy held here → the newer copy is kept, shown and saved", async () => {
+    const big = await makeBoard(ws, "BigE6", BIG);
+    const { model, adapter } = await tab();
+    await open(model, big, ws);
+    const far = (await call("GET", `/api/v1/boards/${big.id}/records?limit=1000`)).body.items.at(-1);
+    const found = await adapter.locateRecord(far.id); // the lookup answers with the older copy
+    const newer = await colleague(far.id, { values: { note: "colleague" } });
+    adapter.storeLoaded(newer); // a page read the newer copy meanwhile (loaded, not shown)
+    const row = adapter.adoptLocatedRecord(found.record);
+    assert.equal(row.note, "colleague", "the newer copy held here is kept");
+    assert.equal(adapter.records.get(far.id).version, newer.version);
+    model.mergeLoadedRecords(big.id, { records: [row], activity: null });
+    model.updateCell(far.id, "serial", "Renamed after older locate");
+    assert.equal(await model.lastSave, true, "saved with the current version (no conflict)");
+    await settle(model);
+    assert.equal(await serverNote(far.id), "colleague");
+  });
 
   test("(f) another board's first load queued behind a save, a delete on this board queued behind it → the other board keeps every record", async () => {
     const one = await makeBoard(ws, "OneF", 10), two = await makeBoard(ws, "TwoF", 25);

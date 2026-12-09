@@ -689,11 +689,16 @@ class ResourceApiAdapter {
   // replaces everything anyway) and the record is still on that board. Stored as any loaded record is (storeLoaded): no save
   // counts it until the board has it (mergeLoadedRecords → noteShown, in the same step); a copy the board already shows is kept;
   // a copy only loaded here is replaced only by a newer version (and is then no longer stale). → row or null.
+  // Called only for a record the model's board doesn't have (AppController.openSearchResult). So a copy held here AS SHOWN means
+  // the person removed it and that delete is still waiting to save: adding it back would undo the delete (withLoadsSince) and
+  // the next save would create it again. A record a re-read found gone (vanishedIds) is not brought back either. Both → null.
   adoptLocatedRecord(record) {
     const board = record?.id ? this.boards.get(this.resolve(record.boardId)) : null;
     if (!board || !board.load || board.load.state === "none" || record.archived) return null;
-    const cached = this.records.get(record.id);
+    const id = String(record.id), cached = this.records.get(record.id);
     if (cached && cached.boardId !== board.id) return null;
+    if (cached && this.recordAddedAt.get(id) !== Infinity) return null;
+    if (this.vanishedIds.has(id)) return null;
     this.storeLoaded(record);
     return this.modelRow(this.records.get(record.id), board);
   }
