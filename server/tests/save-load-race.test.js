@@ -350,6 +350,22 @@ describe("Records that arrive while a save waits are never read as removed", () 
     await settle(model);
     assert.equal(await serverNote(far.id), "colleague");
   });
+  test("(e7) X located, then its delete (made here) completes before the locate goes on → X is not shown again", async () => {
+    const big = await makeBoard(ws, "BigE7", BIG);
+    const { model, adapter } = await tab();
+    await open(model, big, ws);
+    const [, x] = model.rows;
+    const found = await adapter.locateRecord(x.id); // read while X still exists
+    model.remove([x.id]);
+    assert.equal(await model.lastSave, true, "the delete completed");
+    await settle(model);
+    assert.equal((await call("GET", `/api/v1/records/${x.id}`)).status, 404);
+    const row = adapter.adoptLocatedRecord(found.record);
+    if (row) model.mergeLoadedRecords(big.id, { records: [row], activity: null }); // as openSearchResult does when adopt answers
+    assert.ok(!model.rows.some((r) => r.id === x.id), "the deleted record does not reappear");
+    assert.equal(adapter.records.has(x.id), false, "nothing stored");
+    assert.equal(row, null);
+  });
 
   test("(f) another board's first load queued behind a save, a delete on this board queued behind it → the other board keeps every record", async () => {
     const one = await makeBoard(ws, "OneF", 10), two = await makeBoard(ws, "TwoF", 25);

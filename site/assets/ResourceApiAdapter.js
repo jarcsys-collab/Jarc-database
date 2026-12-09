@@ -189,6 +189,9 @@ class ResourceApiAdapter {
     this.recordSeq ||= 0; this.recordAddedAt = new Map();
     // vanishedIds: records the board showed that a re-read found gone (deleted / moved by someone else): never created again.
     this.vanishedIds = new Map();
+    // deletedHere: records this tab's own saves deleted (completed). Kept apart from vanishedIds on purpose: an undo of a delete
+    // must still bring the record back, but a search result read before the delete is never shown again (adoptLocatedRecord).
+    this.deletedHere = new Set();
     this.owedReads = new Map(); // board → re-read guard still owed after a failed one (rereadOwed)
     // staleLoaded: records only loaded here (not shown) that a re-read didn't read again: possibly older than the server's copy
     // (its column change rewrote them). Read again before a page shows them (currentLoaded) or replaced by a newer page.
@@ -698,7 +701,7 @@ class ResourceApiAdapter {
     const id = String(record.id), cached = this.records.get(record.id);
     if (cached && cached.boardId !== board.id) return null;
     if (cached && this.recordAddedAt.get(id) !== Infinity) return null;
-    if (this.vanishedIds.has(id)) return null;
+    if (this.vanishedIds.has(id) || this.deletedHere.has(id)) return null; // gone, or deleted here after the lookup read it
     this.storeLoaded(record);
     return this.modelRow(this.records.get(record.id), board);
   }
@@ -1579,7 +1582,7 @@ class ResourceApiAdapter {
         this.noteLinksRemoved(await this.request("POST", `/boards/${boardId}/records/delete`, { records: list.slice(i, i + ResourceApiAdapter.BATCH_LIMIT).map(({ id, expectedVersion }) => ({ id, expectedVersion })) }, { kind: "records", boardId }));
       }
     }
-    for (const { id } of list) { const r = this.records.get(id); if (r && !r.archived && board) board.recordCount = Math.max(0, board.recordCount - 1); this.records.delete(id); }
+    for (const { id } of list) { const r = this.records.get(id); if (r && !r.archived && board) board.recordCount = Math.max(0, board.recordCount - 1); this.records.delete(id); this.deletedHere.add(String(id)); }
   }
 
   // ---- Order of workspaces and boards (positions), sent only for items whose place changed.
