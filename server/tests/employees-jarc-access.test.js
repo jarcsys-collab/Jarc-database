@@ -528,6 +528,25 @@ describe("HTTP: who may use the P2 parts", () => {
     assert.equal((await as("owner", "GET", `${BASE}/all/records/${idOf(0)}/jarc-access?x=1`)).status, 400);
   });
 
+  test("P4-1 S0 inventory: admin only, read-only, no raw IDs", async () => {
+    const p = `${BASE}/role-based-inventory`;
+    assert.equal((await fetch(`${app.url}${p}`)).status, 401, "signed out");
+    assert.equal((await as("owner", "GET", p, undefined, { headers: { Authorization: `Bearer jarc_${"A".repeat(40)}` } })).status, 401, "bearer");
+    for (const who of ["viewer", "outsider"]) { const r = await as(who, "GET", p); assert.deepEqual([r.status, code(r)], [403, "EMPLOYEES_FORBIDDEN"], who); }
+    const owner = await as("owner", "GET", p);
+    assert.equal(owner.status, 200, owner.text.slice(0, 200));
+    assert.equal(owner.headers.get("cache-control"), "no-store");
+    noRawIds(owner, "owner inventory");
+    assert.deepEqual(owner.body.policy, { shared: true, accessPolicy: "development_shared", betaOpenEditing: true, accountManagement: "off" });
+    assert.deepEqual(owner.body.workspaces.map((w) => [w.name, w.adminMembershipsAfter, w.noAdminAfter]), [["Synthetic WS", 0, true]]);
+    const outsiderRow = owner.body.people.items.find((r) => r.id === idOf(2));
+    assert.deepEqual([outsiderRow.jarcAdmin, outsiderRow.code], ["yes", "SAME"], "a JARC administrator keeps access");
+    const ownerRow = owner.body.people.items.find((r) => r.id === idOf(0));
+    assert.deepEqual([ownerRow.code, ownerRow.losesWorkspaceCreateDelete], ["LOST_ALL", true]);
+    assert.equal((await as("owner", "GET", `${p}?x=1`)).status, 400);
+    assert.equal((await as("owner", "POST", p, {})).status, 405);
+  });
+
   test("saved filters validate against the caller's descriptor", async () => {
     const state = { filter: and({ field: "jarcAccount", op: "eq", value: "Registered" }), orderBy: [["jarcMemberships", "desc"]], columns: ["displayName", "jarcAccount"] };
     const v = await as("viewer", "POST", `${BASE}/saved-filters/active`, { name: "Registered", state });

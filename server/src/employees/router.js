@@ -4,6 +4,7 @@
 //   GET /status
 //   GET /:ds/schema | /:ds/records | /:ds/records/:id | /:ds/values         ds ∈ active | all | disabled | guests
 //   GET /:ds/records/:id/jarc-access                                        P2: EMPLOYEE_ADMIN_OIDS only (jarcAccess)
+//   GET /role-based-inventory                                               P4-1 S0 inventory: EMPLOYEE_ADMIN_OIDS only (jarcAccess)
 //   GET|POST /saved-filters/:ds, PUT|DELETE /saved-filters/:ds/:id          (routes/employee-saved-filters.js)
 //   P3 (Access Administration, access-admin.js; JARC_FEATURE_EMPLOYEE_ACCESS_ADMIN=true and EMPLOYEE_ADMIN_OIDS only):
 //   GET /:ds/records/:id/manage-access | /:ds/records/:id/access-history
@@ -123,6 +124,8 @@ function employeeRoutes({ employees, savedFilterRepo = null, jarcAccess = null, 
     return hidden?.size ? jarcAccess.forViewer(hidden) : jarcAccess;
   };
   router.get("/status", async (req, res) => send(res, await service.status(req.query, req.employeeAccess, await jarcOf(req))));
+  // P4-1 S0 inventory: EMPLOYEE_ADMIN_OIDS with jarcAccess only (the service answers 403 to anyone else).
+  router.get("/role-based-inventory", async (req, res) => send(res, await service.roleBasedInventory(req.query, req.employeeAccess, await jarcOf(req))));
   router.get("/:ds/schema", (req, res) => send(res, service.schema(req.params.ds, req.query, req.employeeAccess)));
   router.get("/:ds/records", async (req, res) => send(res, await service.listRecords(req.params.ds, req.query, req.employeeAccess, await jarcOf(req))));
   router.get("/:ds/records/:id", async (req, res) => send(res, await service.getRecord(req.params.ds, req.params.id, req.query, req.employeeAccess, await jarcOf(req))));

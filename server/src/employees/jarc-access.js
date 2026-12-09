@@ -55,6 +55,7 @@ const { adminFlags } = require("../auth/admin-policy");
 const { employeeAccessFor } = require("./access");
 const { GUID } = require("./fields");
 const { employeeError, describe } = require("./errors");
+const { roleBasedInventory } = require("./role-based-inventory");
 
 const TTL_MS = 60 * 1000;
 const READ_CAP = 5000; // the repositories' limits (users, memberships, boards, sessions)
@@ -278,8 +279,11 @@ class JarcAccessIndex {
   // detail), with the hidden workspaces left out. Only built when something is hidden from this viewer.
   forViewer(hidden) {
     if (!hidden?.size) return this;
-    return Object.freeze({ current: () => this.current(), meta: (state) => this.meta(state), joined: (snap, state) => this.joined(snap, state, hidden), detail: (snap, state, record) => this.detail(snap, state, record, hidden) });
+    return Object.freeze({ current: () => this.current(), meta: (state) => this.meta(state), joined: (snap, state) => this.joined(snap, state, hidden), detail: (snap, state, record) => this.detail(snap, state, record, hidden), inventory: (snap, state) => this.inventory(snap, state, hidden) });
   }
+
+  // P4-1 S0 inventory (role-based-inventory.js): "what if role_based", read-only, from this index (no extra read).
+  inventory(snap, state, hidden = null) { return { ...roleBasedInventory(this, snap, state, hidden), stale: Boolean(this.failure) }; }
 
   // ---- Directory join (memoised per snapshot and index, and per hidden set)
   // → { rows (directory records with the JARC access values added), byId, summary }.

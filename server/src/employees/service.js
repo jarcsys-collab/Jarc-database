@@ -262,6 +262,17 @@ class EmployeeService {
     const state = await jarc.current();
     return { dataset: ds.name, id: r.id, ...jarc.detail(snap, state, r) };
   }
+
+  // GET /role-based-inventory (P4-1 S0 inventory, EM plan 24-P4-A4 §2): what switching ACCESS_POLICY to role_based would change.
+  // jarcAccess callers only (EMPLOYEE_ADMIN_OIDS, the P2 audience; 403 EMPLOYEES_FORBIDDEN otherwise). No query parameters.
+  // Read-only: the P2 index re-read with shared access removed in memory (role-based-inventory.js).
+  async roleBasedInventory(rawQuery, access, jarc = null) {
+    if (access?.jarcAccess !== true || !jarc || typeof jarc.inventory !== "function") throw employeeError("EMPLOYEES_FORBIDDEN");
+    params(rawQuery, []);
+    const snap = await this.snapshot.current();
+    const state = await jarc.current();
+    return { snapshot: this.snapshot.meta(), ...jarc.inventory(snap, state) };
+  }
 }
 
 module.exports = { EmployeeService, LIMITS: Object.freeze(LIMITS), DATASET_NAMES };
