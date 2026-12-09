@@ -8,6 +8,7 @@ const { Access } = require("../src/auth/access");
 const { createEmployees, JarcAccessIndex, profileId } = require("../src/employees");
 const { changeCode } = require("../src/employees/role-based-inventory");
 const { EmployeeFakeClient, syntheticPeople, COLLECTION, DB_NAME, TEST_ID_KEY } = require("./support/employee-fake");
+const { FakeMongoClient } = require("./support/fake-mongo");
 
 const TENANT = "00000000-0000-4000-8000-00000000a001";
 const HOUR = 3600 * 1000;
@@ -18,28 +19,34 @@ const ADMIN_P1 = { view: true, admin: true, datasets: ["active", "all", "disable
 // p1 A: Alpha admin + Beta member, live session. p2 B: JARC.Admin in a live session. p3 C: no memberships, live session.
 // p4 D: Gamma viewer, no live session (administrator role unknown). p5 E: disabled in JARC (with an Alpha membership).
 // Orphan: a JARC account with no directory record, usable, no session, no membership.
-async function world({ policy = "development_shared", betaOpenEditing = false, accountMode = "off", listNames = [], ownerIndex = null } = {}) {
+async function world({ policy = "development_shared", betaOpenEditing = false, accountMode = "off", listNames = [], ownerIndex = null, evidence = null } = {}) {
   const t = Date.UTC(2026, 11, 9, 9, 0, 0);
   const people = syntheticPeople(6, { seed: "s0" });
   people.forEach((d) => { d.account_enabled = true; d.user_type = "Member"; });
   const oid = (i) => people[i].user_id.toLowerCase();
-  const W1 = new ObjectId(), W2 = new ObjectId(), W3 = new ObjectId();
+  const W1 = new ObjectId(), W2 = new ObjectId(), W3 = new ObjectId(), B1 = new ObjectId(), B2 = new ObjectId();
   const u = Object.fromEntries(["A", "B", "C", "D", "E", "Orphan"].map((k) => [k, new ObjectId()]));
   const user = (id, entraObjectId, extra = {}) => ({ _id: id, source: "entra", tenantId: TENANT, entraObjectId, status: "active", createdAt: new Date(t - 30 * 24 * HOUR), lastLoginAt: new Date(t - 2 * HOUR), ...extra });
   const data = {
     users: [user(u.A, oid(0)), user(u.B, oid(1)), user(u.C, oid(2)), user(u.D, oid(3)), user(u.E, oid(4), { status: "disabled" }), user(u.Orphan, "11111111-2222-4333-8444-555555555555")],
     memberships: [["A", W1, "WORKSPACE_ADMIN"], ["A", W2, "MEMBER"], ["D", W3, "VIEWER"], ["E", W1, "WORKSPACE_ADMIN"]].map(([who, w, role]) => ({ workspaceId: w, userId: u[who], role, status: "active", createdAt: new Date(t - 10 * 24 * HOUR) })),
     workspaces: [{ _id: W1, name: "Alpha WS" }, { _id: W2, name: "Beta WS" }, { _id: W3, name: "Gamma WS", archived: true }],
-    boards: [{ _id: new ObjectId(), workspaceId: W1, name: "Alpha board", publicId: 100001, archived: false }],
+    boards: [{ _id: B1, workspaceId: W1, name: "Alpha board", publicId: 100001, archived: false }, { _id: B2, workspaceId: W2, name: "Beta board", publicId: 100002, archived: false }],
     sessions: [["A", false], ["B", true], ["C", false]].map(([who, isSystemAdmin]) => ({ userId: u[who], tenantId: TENANT, objectId: oid(["A", "B", "C"].indexOf(who)), isSystemAdmin, expiresAt: new Date(t + 4 * HOUR), idleExpiresAt: new Date(t + HOUR), lastSeenAt: new Date(t - 60 * 1000) }))
   };
   const calls = { other: 0 };
   const deny = new Proxy({}, { get: () => () => { calls.other += 1; throw new Error("unexpected repository call"); } });
-  const repo = (method, fn) => new Proxy({ [method]: async (...a) => fn(...a) }, { get: (o, p) => (p in o ? o[p] : deny[p]) });
+  const repo = (method, fn, extra = {}) => new Proxy({ [method]: async (...a) => fn(...a), ...extra }, { get: (o, p) => (p in o ? o[p] : deny[p]) });
+  // evidence(ctx) → { activities, boards, workspaces, tokens } documents for the S0 evidence reads (fake-mongo collections).
+  const ev = evidence ? evidence({ W1, W2, W3, B1, B2, u, t }) : null;
+  const fakeDb = ev ? new FakeMongoClient().db("synthetic_evidence") : null;
+  const coll = async (name, docs) => { const c = fakeDb.collection(name); if (docs.length) await c.insertMany(docs); return c; };
+  const evColl = ev ? { activities: await coll("activities", ev.activities || []), boards: await coll("boards", ev.boards || []), workspaces: await coll("workspaces", ev.workspaces || []), tokens: await coll("apiTokens", ev.tokens || []) } : null;
   const repos = {
     users: repo("listEntraForAccessIndex", () => data.users), memberships: repo("listForAccessIndex", () => data.memberships),
-    workspaces: repo("listForAccessIndex", () => data.workspaces), boards: repo("listForAccessIndex", () => data.boards),
-    sessions: repo("listLiveForAccessIndex", (now) => data.sessions.filter((s) => s.expiresAt > now))
+    workspaces: repo("listForAccessIndex", () => data.workspaces, evColl ? { collection: evColl.workspaces } : {}), boards: repo("listForAccessIndex", () => data.boards, evColl ? { collection: evColl.boards } : {}),
+    sessions: repo("listLiveForAccessIndex", (now) => data.sessions.filter((s) => s.expiresAt > now)),
+    ...(evColl ? { activities: { collection: evColl.activities }, apiTokens: { tokens: evColl.tokens } } : {})
   };
   const config = Object.defineProperty({ enabled: true, collection: COLLECTION, dbName: DB_NAME, tenantId: TENANT, viewerObjectIds: [], adminObjectIds: [] }, "uri", { value: "mongodb://directory.invalid", enumerable: false });
   const employees = createEmployees({ config, createClient: () => new EmployeeFakeClient({ docs: people }), idKey: TEST_ID_KEY, now: () => t, logger: silent });
@@ -74,7 +81,8 @@ describe("S0 inventory under shared access", () => {
   test("section A: today vs after, per person and workspace", async () => {
     const w = await world();
     const inv = await w.inv();
-    assert.deepEqual(inv.sections, ["A", "C", "D"]);
+    assert.deepEqual(inv.sections, ["A", "C", "D"], "no evidence repositories in this world: B and E unavailable");
+    assert.deepEqual([inv.usage.available, inv.tokens.available], [false, false]);
     assert.deepEqual(inv.projectedPolicy, { accessPolicy: "role_based", betaOpenEditing: false });
     assert.equal(inv.policy.shared, true);
     assert.deepEqual(inv.workspaces.map((x) => x.name), ["Alpha WS", "Beta WS", "Gamma WS"]);
@@ -100,7 +108,7 @@ describe("S0 inventory under shared access", () => {
     const w = await world();
     const inv = await w.inv();
     const ws = Object.fromEntries(inv.workspaces.map((x) => [x.name, x]));
-    assert.deepEqual(ws["Alpha WS"], { name: "Alpha WS", archived: false, accessToday: 5, accessAfter: 2, losingAccess: 3, adminsToday: 5, adminMembershipsToday: 1, adminMembershipsAfter: 1, systemAdminsAfter: 1, noAdminAfter: false });
+    assert.deepEqual(ws["Alpha WS"], { name: "Alpha WS", archived: false, accessToday: 5, accessAfter: 2, losingAccess: 3, losingUsedAccess: 0, adminsToday: 5, adminMembershipsToday: 1, adminMembershipsAfter: 1, systemAdminsAfter: 1, creator: null, noAdminAfter: false });
     assert.deepEqual([ws["Beta WS"].accessAfter, ws["Beta WS"].adminMembershipsAfter, ws["Beta WS"].noAdminAfter], [2, 0, true]);
     assert.deepEqual([ws["Gamma WS"].archived, ws["Gamma WS"].noAdminAfter], [true, true]);
     assert.deepEqual(inv.global, { loseCreateWorkspaces: 4, loseDeleteWorkspaces: 4, jarcAdmin: { yes: 1, no: 2, unknown: 2 }, owner: null });
@@ -210,5 +218,112 @@ describe("owner.js", () => {
     assert.equal(isOwner(entra(OWNER), new Access({}, {})), false, "no owner configured");
     assert.equal(ownerObjectId(access(), TENANT), OWNER);
     assert.equal(ownerObjectId(access(), "00000000-0000-4000-8000-00000000b002"), null);
+  });
+});
+
+describe("S0 inventory: section B (usage evidence)", () => {
+  const recent = (t) => new Date(t - 5 * 24 * HOUR), old = (t) => new Date(t - 120 * 24 * HOUR);
+  const evidence = ({ W1, W2, W3, u, t }) => ({
+    activities: [
+      ...Array.from({ length: 3 }, () => ({ workspaceId: W3, actorUserId: u.A, createdAt: recent(t) })), // A used Gamma (loses it)
+      { workspaceId: W1, actorUserId: u.C, createdAt: old(t) }, // C: only older than 90 days → not counted
+      { workspaceId: W2, actorUserId: u.D, createdAt: recent(t) }
+    ],
+    boards: [{ workspaceId: W1, createdBy: u.C }], // C created a board in Alpha (loses it)
+    workspaces: [{ _id: W1, createdBy: u.A }, { _id: W2, createdBy: u.E }, { _id: W3 }]
+  });
+  test("per cell and person; totals tell used from unused access", async () => {
+    const w = await world({ evidence });
+    const inv = await w.inv();
+    assert.deepEqual(inv.sections, ["A", "B", "C", "D", "E"]);
+    assert.deepEqual([inv.usage.available, inv.usage.days, inv.usage.signedInDays, inv.usage.truncated], [true, 90, 30, false]);
+    const a = personBy(inv, w.idOf(0));
+    assert.deepEqual(a.cells.find((c) => inv.workspaces[c.workspace].name === "Gamma WS").usage, { activity: 3, boardsCreated: 0 });
+    assert.deepEqual(a.usage, { activity: 3, boardsCreated: 0, losesUsedWorkspaces: 1 });
+    assert.equal(a.signedInWithin30Days, true);
+    const c = personBy(inv, w.idOf(2));
+    assert.deepEqual(c.usage, { activity: 0, boardsCreated: 1, losesUsedWorkspaces: 1 }, "activity older than 90 days isn't counted");
+    const d = personBy(inv, w.idOf(3));
+    assert.deepEqual(d.usage, { activity: 1, boardsCreated: 0, losesUsedWorkspaces: 1 });
+    // A (Gamma), C (Alpha), D (Beta) lose a used workspace; the orphan loses only unused access.
+    assert.deepEqual([inv.usage.cellsLosingUsedAccess, inv.usage.peopleLosingUsedAccess, inv.usage.peopleLosingUnusedAccessOnly], [3, 3, 1]);
+    assert.equal(inv.usage.signedInRecently, 5, "every usable account last signed in 2 hours ago");
+  });
+  test("C: the workspace creator is active, inactive or unknown", async () => {
+    const w = await world({ evidence });
+    const ws = Object.fromEntries((await w.inv()).workspaces.map((x) => [x.name, x.creator]));
+    assert.deepEqual(ws, { "Alpha WS": "active", "Beta WS": "inactive", "Gamma WS": "unknown" });
+  });
+  test("counts only for a non-owner: no per-person usage", async () => {
+    const w = await world({ evidence });
+    const inv = await w.inv(w.index, { owner: false });
+    assert.equal(inv.usage.peopleLosingUsedAccess, 3);
+    assert.ok(!("items" in inv.people));
+  });
+  test("a failed evidence read leaves B out and the rest answers", async () => {
+    const w = await world({ evidence });
+    w.index.repos.activities.collection.aggregate = () => { throw Object.assign(new Error("synthetic outage"), { name: "MongoNetworkError" }); };
+    w.index.repos.boards.collection.aggregate = w.index.repos.activities.collection.aggregate;
+    const inv = await w.inv();
+    assert.deepEqual([inv.usage.available, inv.sections.includes("B"), inv.totals.lostAll], [false, false, 2]);
+    assert.ok(inv.notes.some((n) => /Usage evidence couldn't be read/.test(n)));
+  });
+  test("the evidence is read once per index state", async () => {
+    const w = await world({ evidence });
+    let n = 0;
+    const real = w.index.repos.activities.collection.aggregate.bind(w.index.repos.activities.collection);
+    w.index.repos.activities.collection.aggregate = (...a) => { n += 1; return real(...a); };
+    await w.inv(); await w.inv(); await w.inv(w.index, { owner: false });
+    assert.equal(n, 1);
+  });
+});
+
+describe("S0 inventory: section E (API-key impact)", () => {
+  const future = (t) => new Date(t + 365 * 24 * HOUR);
+  const key = (extra) => ({ revokedAt: null, scopes: ["read"], name: "Synthetic key", requestCount: 7, createdAt: new Date(0), ...extra });
+  const evidence = ({ W1, W2, W3, B1, B2, u, t }) => ({
+    tokens: [
+      key({ name: "A both", ownerUserId: u.A, workspaceId: W1, workspaceIds: [W1, W2], boardIds: [B1, B2], expiresAt: future(t) }), // OK (admin W1, member W2)
+      key({ name: "C alpha", ownerUserId: u.C, workspaceId: W1, boardIds: [B1], expiresAt: future(t) }), // STOPS (shared only)
+      key({ name: "D two", ownerUserId: u.D, workspaceId: W1, workspaceIds: [W1, W3], boardIds: [B1], expiresAt: future(t) }), // STOPS: D has Gamma, but no board there
+      key({ name: "B admin", ownerUserId: u.B, workspaceId: W2, boardIds: [B2], expiresAt: future(t) }), // STOPS: JARC.Admin never rescues a key
+      key({ name: "E disabled", ownerUserId: u.E, workspaceId: W1, boardIds: [B1], expiresAt: future(t) }), // already stopped
+      key({ name: "Ghost", ownerUserId: new ObjectId(), workspaceId: W1, boardIds: [B1], expiresAt: future(t) }), // owner not matched
+      key({ name: "Revoked", ownerUserId: u.A, workspaceId: W1, boardIds: [B1], expiresAt: future(t), revokedAt: new Date(t) }),
+      key({ name: "Expired", ownerUserId: u.A, workspaceId: W1, boardIds: [B1], expiresAt: new Date(t - 1000) }),
+      key({ name: "Fabric", ownerUserId: u.C, product: "fabric", scopes: ["sales.read"], expiresAt: future(t) })
+    ]
+  });
+  test("codes per key, Fabric unaffected, revoked and expired keys not read", async () => {
+    const w = await world({ evidence });
+    const inv = await w.inv();
+    assert.equal(inv.tokens.available, true);
+    assert.deepEqual(inv.tokens.codes, { TOKEN_STOPS: 3, TOKEN_NARROWED: 0, OWNER_NOT_MATCHED: 1, TOKEN_ALREADY_STOPPED: 1, TOKEN_OK: 1 });
+    assert.equal(inv.tokens.fabricUnaffected, 1);
+    const byName = Object.fromEntries(inv.tokens.items.map((x) => [x.name, x]));
+    assert.deepEqual(Object.keys(byName).sort(), ["A both", "B admin", "C alpha", "D two", "E disabled", "Ghost"]);
+    assert.deepEqual([byName["A both"].boardsToday, byName["A both"].boardsAfter, byName["A both"].workspaces], [2, 2, ["Alpha WS", "Beta WS"]]);
+    assert.deepEqual([byName["C alpha"].code, byName["C alpha"].owner.id], ["TOKEN_STOPS", w.idOf(2)]);
+    assert.equal(byName["B admin"].code, "TOKEN_STOPS");
+    assert.deepEqual(byName.Ghost.owner, { id: null, name: null });
+    assert.equal(inv.tokens.items[0].code, "TOKEN_STOPS", "most severe first");
+  });
+  test("narrowed: some boards stay readable", async () => {
+    const w = await world({ evidence: ({ W1, W2, B1, B2, u, t }) => ({ tokens: [key({ ownerUserId: u.A, workspaceId: W1, workspaceIds: [W1, W2], boardIds: [B1, B2], expiresAt: future(t) })] }) });
+    assert.equal((await w.inv()).tokens.codes.TOKEN_OK, 1, "A is a member of both workspaces");
+    const n = await world({ evidence: ({ W1, W2, B1, B2, u, t }) => ({ tokens: [key({ ownerUserId: u.A, workspaceId: W1, workspaceIds: [W1, W2], boardIds: [B1, B2], expiresAt: future(t) })] }) });
+    n.data.memberships.splice(1, 1); // A no longer a Beta member: Beta readable today (shared), not after
+    assert.equal((await n.inv()).tokens.codes.TOKEN_NARROWED, 1);
+  });
+  test("non-owner: counts only; a hidden workspace is never named", async () => {
+    const w = await world({ evidence, listNames: ["Beta WS"] });
+    const other = await w.inv(w.index, { owner: false });
+    assert.deepEqual([other.tokens.countsOnly, "items" in other.tokens], [true, false]);
+    const hidden = new Set([w.W2.toHexString()]);
+    const inv = await w.inv(w.index.forViewer(hidden));
+    const text = JSON.stringify(inv);
+    assert.ok(!text.includes("Beta WS"));
+    assert.ok(!inv.tokens.items.some((x) => x.name === "B admin"), "a key only on the hidden workspace is left out");
+    for (const s of w.secrets) assert.ok(!text.toLowerCase().includes(String(s).toLowerCase()), s);
   });
 });

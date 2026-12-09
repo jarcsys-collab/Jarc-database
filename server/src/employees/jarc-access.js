@@ -57,6 +57,7 @@ const { GUID } = require("./fields");
 const { employeeError, describe } = require("./errors");
 const { roleBasedInventory } = require("./role-based-inventory");
 const { ownerObjectId } = require("./owner");
+const { loadEvidence } = require("./usage-evidence");
 
 const TTL_MS = 60 * 1000;
 const READ_CAP = 5000; // the repositories' limits (users, memberships, boards, sessions)
@@ -148,9 +149,11 @@ class JarcAccessIndex {
     const workspaceById = new Map();
     for (const w of workspaces) workspaceById.set(hex(w._id), Object.freeze({ key: hex(w._id), name: text(w.name) || "Untitled workspace", archived: w.archived === true }));
     const boardsByWorkspace = new Map();
+    const boardWorkspace = new Map(); // internal (S0 inventory API-key impact): board _id → its workspace key, never serialised
     for (const b of boards) {
       const k = hex(b.workspaceId);
       if (!workspaceById.has(k)) continue;
+      if (b._id !== undefined && b._id !== null) boardWorkspace.set(hex(b._id), k);
       const list = boardsByWorkspace.get(k) || [];
       list.push(Object.freeze({ name: text(b.name) || "Untitled board", publicId: Number.isInteger(b.publicId) ? b.publicId : null, archived: b.archived === true, readOnly: b.source?.readOnly === true }));
       boardsByWorkspace.set(k, list);
@@ -179,7 +182,8 @@ class JarcAccessIndex {
       byOid.set(oid, u);
     }
     const evaluated = new Map();
-    for (const [oid, u] of byOid) evaluated.set(oid, this.evaluate(u, { now, workspaceById, membershipsByUser, sessionsByUser }));
+    const oidByUser = new Map(); // internal (S0 inventory evidence): JARC user _id → object ID, never serialised
+    for (const [oid, u] of byOid) { evaluated.set(oid, this.evaluate(u, { now, workspaceById, membershipsByUser, sessionsByUser })); oidByUser.set(hex(u._id), oid); }
     const generatedAt = at.toISOString();
     // A read that reached its cap may have left people, memberships, boards or sessions out: every answer is then marked
     // truncated (status and the access endpoint), with a note that matching or access may be incomplete. Sessions are read
@@ -189,7 +193,7 @@ class JarcAccessIndex {
     this.logger.info?.(`[employees] JARC access index: ${byOid.size} matchable accounts, ${ambiguous.size} ambiguous${truncated ? "; a read reached its cap (truncated)" : ""}`);
     // ambiguousOids (internal, never serialised): object IDs matched by two or more JARC users (review 55 §2 / owner decision B:
     // their answers are Unknown, never "Not registered" / "No").
-    return { generatedAt, policy, workspaceById, boardsByWorkspace, byOid: evaluated, ambiguous: ambiguous.size, ambiguousOids: ambiguous, entraUsers, truncated, capped, joined: new WeakMap() };
+    return { generatedAt, policy, workspaceById, boardsByWorkspace, byOid: evaluated, ambiguous: ambiguous.size, ambiguousOids: ambiguous, oidByUser, boardWorkspace, entraUsers, truncated, capped, joined: new WeakMap() };
   }
 
   // One JARC user's effective access (never holds the user's _id or object ID).
@@ -280,12 +284,17 @@ class JarcAccessIndex {
   // detail), with the hidden workspaces left out. Only built when something is hidden from this viewer.
   forViewer(hidden) {
     if (!hidden?.size) return this;
-    return Object.freeze({ current: () => this.current(), meta: (state) => this.meta(state), joined: (snap, state) => this.joined(snap, state, hidden), detail: (snap, state, record) => this.detail(snap, state, record, hidden), inventory: (snap, state, options) => this.inventory(snap, state, options, hidden) });
+    return Object.freeze({ current: () => this.current(), meta: (state) => this.meta(state), joined: (snap, state) => this.joined(snap, state, hidden), detail: (snap, state, record) => this.detail(snap, state, record, hidden), evidence: (state) => this.evidence(state), inventory: (snap, state, options) => this.inventory(snap, state, options, hidden) });
   }
 
-  // P4-1 S0 inventory (role-based-inventory.js): "what if role_based", read-only, from this index (no extra read).
-  // names: true for the owner only (owner.js); otherwise counts only.
-  inventory(snap, state, { names = false } = {}, hidden = null) { return { ...roleBasedInventory(this, snap, state, hidden, { names, ownerOid: ownerObjectId(this.access, this.tenantId) }), stale: Boolean(this.failure) }; }
+  // P4-1 S0 inventory (role-based-inventory.js): "what if role_based", read-only, from this index plus the evidence reads.
+  // names: true for the owner only (owner.js); otherwise counts only. evidence: evidence(state) (sections B and E), or null.
+  inventory(snap, state, { names = false, evidence = null } = {}, hidden = null) { return { ...roleBasedInventory(this, snap, state, hidden, { names, evidence, ownerOid: ownerObjectId(this.access, this.tenantId) }), stale: Boolean(this.failure) }; }
+  // Sections B and E (usage-evidence.js): read once per index state (60 s TTL), only when the inventory is opened. Never rejects.
+  evidence(state) {
+    state.evidence ??= loadEvidence(this.repos, { now: new Date(this.now()), logger: this.logger });
+    return state.evidence;
+  }
 
   // ---- Directory join (memoised per snapshot and index, and per hidden set)
   // → { rows (directory records with the JARC access values added), byId, summary }.

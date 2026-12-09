@@ -544,6 +544,8 @@ describe("HTTP: who may use the P2 parts", () => {
     assert.deepEqual([outsiderRow.jarcAdmin, outsiderRow.code], ["yes", "SAME"], "a JARC administrator keeps access");
     const ownerRow = owner.body.people.items.find((r) => r.id === idOf(0));
     assert.deepEqual([ownerRow.code, ownerRow.losesWorkspaceCreateDelete], ["LOST_ALL", true]);
+    assert.deepEqual(owner.body.sections, ["A", "B", "C", "D", "E"], "the real repositories serve the evidence reads");
+    assert.deepEqual([owner.body.tokens.total, owner.body.workspaces[0].creator], [0, "unknown"]);
     assert.deepEqual(owner.body.global.owner, { found: true, jarcAdmin: "no", keepsAdminEverywhere: false, workspacesWithoutAdmin: 1 });
     // A second Employee Management administrator (not the owner): counts only, no names or profile IDs. Signed in only here,
     // so the earlier tests' counts don't include their JARC account.

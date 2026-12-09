@@ -272,7 +272,8 @@ class EmployeeService {
     params(rawQuery, []);
     const snap = await this.snapshot.current();
     const state = await jarc.current();
-    return { snapshot: this.snapshot.meta(), ...jarc.inventory(snap, state, { names: owner === true }) };
+    const evidence = typeof jarc.evidence === "function" ? await jarc.evidence(state) : null;
+    return { snapshot: this.snapshot.meta(), ...jarc.inventory(snap, state, { names: owner === true, evidence }) };
   }
 }
 
