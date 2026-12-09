@@ -11,7 +11,7 @@ const { createTokenIssuer } = require("./support/entra-tokens");
 const { createApp } = require("../src/app");
 
 const ROOT = path.resolve(__dirname, "..", "..");
-const APP_URL = "https://jarc-database-production.up.railway.app/";
+const APP_URL = "https://jarc-database.onrender.com/";
 const metaOf = (html) => /<meta name="jarc-storage-default" content="([^"]*)">/.exec(html)?.[1];
 
 describe("Server: default storage mode in index.html", () => {
@@ -93,11 +93,11 @@ describe("GitHub Pages entry page", () => {
   });
 
   test("no loop: the page never redirects to its own host", () => {
-    assert.deepEqual(run("jarc-database-production.up.railway.app"), []);
+    assert.deepEqual(run("jarc-database.onrender.com"), []);
   });
 
   test("self-contained: no assets, scripts or API calls that could break under /Jarc-database/", () => {
-    assert.doesNotMatch(html, /(src|href)="(?!https:\/\/jarc-database-production\.up\.railway\.app\/")/);
+    assert.doesNotMatch(html, /(src|href)="(?!https:\/\/jarc-database\.onrender\.com\/")/);
     assert.doesNotMatch(html, /\/api\/|fetch\(|storage=/);
   });
 

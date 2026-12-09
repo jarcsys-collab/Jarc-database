@@ -15,7 +15,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  APP_URL: https://jarc-database-production.up.railway.app/
+  APP_URL: https://jarc-database.onrender.com/
 
 jobs:
   publish:
