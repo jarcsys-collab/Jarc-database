@@ -69,11 +69,14 @@ class EmployeesObjects {
       // P2, only with jarcAccess: Disabled accounts that still have JARC access (the Disabled list with one filter).
       if (ds === "disabled" && typeof panel.jarcDisabledAvailable === "function" && panel.jarcDisabledAvailable()) out.push({ id: "jarc-disabled", label: "Disabled with JARC access", icon: "flag", href: panel.jarcDisabledHref(), action: "emp-o-jarc-disabled", ds, admin: true });
     }
+    // P4-1 S0 inventory (employees.roleInventory only).
+    if (panel.roleInventory === true) out.push({ id: "inventory", label: EmployeesPanel.INVENTORY_LABEL, icon: "lock", href: `${base}/inventory`, action: "emp-o-inventory", admin: true });
     return out;
   }
   static currentId(panel, nodes = EmployeesObjects.nodes(panel)) {
     const r = panel.route || {};
     if (r.view === "group") return `group-${r.group}`;
+    if (r.view === "inventory") return "inventory";
     const saved = nodes.find((n) => n.saved && n.ds === r.ds)?.items?.find((i) => i.current);
     if (saved) return `saved-${saved.id}`;
     if (typeof panel.isJarcDisabledView === "function" && panel.isJarcDisabledView()) return "jarc-disabled";
@@ -188,6 +191,13 @@ class EmployeesObjects {
       EmployeesObjects.afterChoice(panel, "jarc-disabled");
       panel.openJarcDisabled({ focus: false });
       EmployeesObjects.focusAfterChoice(panel, "jarc-disabled");
+      return;
+    }
+    if (action === "emp-o-inventory") {
+      if (panel.roleInventory !== true) return;
+      EmployeesObjects.afterChoice(panel, "inventory");
+      panel.openInventory({ focus: false });
+      EmployeesObjects.focusAfterChoice(panel, "inventory");
       return;
     }
     if (action === "emp-o-group") {

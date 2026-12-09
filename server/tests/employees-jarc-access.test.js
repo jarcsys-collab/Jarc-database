@@ -558,6 +558,8 @@ describe("HTTP: who may use the P2 parts", () => {
     assert.ok(!("items" in other.body.people));
     for (let i = 0; i < 3; i += 1) assert.ok(!other.text.includes(idOf(i)) && !other.text.includes(people[i].display_name), `p${i + 1}`);
     assert.equal(other.body.totals.lostAll, owner.body.totals.lostAll);
+    assert.equal((await as("owner", "GET", "/api/v1/features")).body.features.employees.roleInventory, true, "/features tells the screen");
+    assert.ok(!("roleInventory" in (await as("viewer", "GET", "/api/v1/features")).body.features.employees), "never for a viewer");
     assert.equal((await as("owner", "GET", `${p}?x=1`)).status, 400);
     assert.equal((await as("owner", "POST", p, {})).status, 405);
   });

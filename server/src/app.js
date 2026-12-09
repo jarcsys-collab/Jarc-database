@@ -336,7 +336,7 @@ function createApp({ testOnly = null, securityHeadersOptions = {}, employees: em
     if (employees) api.use("/admin/employees", identify, employeeRoutes({ employees, savedFilterRepo: dataLayer.repos.employeeSavedFilters || null, jarcAccess, accessAdmin, access, logger, ...(employeeWriteLimiter ? { writeLimiter: employeeWriteLimiter } : {}) }));
     // employees.jarcAccess only when true (an admin, with the index wired): viewers and outsiders never see the key.
     // employees.accessAdmin (P3) only for that admin with the switch on.
-    const employeeFlags = (actor) => { const { jarcAccess: jarc, ...flags } = employees.accessFor(actor); const admin = jarc === true && jarcAccess; return { ...flags, ...(admin ? { jarcAccess: true } : {}), ...(admin && accessAdmin ? { accessAdmin: true } : {}) }; };
+    const employeeFlags = (actor) => { const { jarcAccess: jarc, ...flags } = employees.accessFor(actor); const admin = jarc === true && jarcAccess; return { ...flags, ...(admin ? { jarcAccess: true } : {}), ...(admin && accessAdmin ? { accessAdmin: true } : {}), ...(admin && employees.config.roleInventory === true ? { roleInventory: true } : {}) }; };
     // systemHealth (only for someone who may open it): view, admin (the full view), activity (Activity History).
     const healthViewers = auth ? systemHealth?.viewerObjectIds || [] : [];
     const healthFlags = (actor) => (actor?.isSystemAdmin ? { view: true, admin: true, activity: true } : isSystemHealthViewer(actor, healthViewers, auth?.entra?.tenantId) ? { view: true, admin: false, activity: false } : null);
