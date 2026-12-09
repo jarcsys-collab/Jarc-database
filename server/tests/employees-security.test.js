@@ -403,7 +403,7 @@ describe("Employee Management security (real app)", () => {
       assert.match(h.get("content-security-policy") || "", /object-src 'none'/);
       assert.match(h.get("content-security-policy-report-only") || "", /default-src 'self'.*report-uri \/api\/v1\/csp-report/);
     };
-    for (const p of ["/admin/employees", "/admin/employees/active", "/admin/employees/disabled", `/admin/employees/all/records/${ids.disabled}`, "/admin/employees/groups/department"]) {
+    for (const p of ["/admin/employees", "/admin/employees/active", "/admin/employees/disabled", `/admin/employees/all/records/${ids.disabled}`, "/admin/employees/groups/department", "/admin/employees/inventory"]) {
       for (const who of ["signedOut", "outsider", "owner"]) {
         const client = who === "signedOut" ? new SessionClient(main.url, issuer.config.appOrigin) : await clientOf(main, P[who]);
         const raw = await fetch(main.url + p, { headers: client.cookies.size ? { Cookie: [...client.cookies].map(([k, v]) => `${k}=${v}`).join("; ") } : {} });
