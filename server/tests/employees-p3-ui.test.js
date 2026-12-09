@@ -393,3 +393,22 @@ describe("P3 Manage access: writes", () => {
     assert.deepEqual(env.forbidden, []);
   });
 });
+
+describe("L3: the access summary after the switch (afterSwitch)", () => {
+  const env = load();
+  const answers = (afterSwitch) => ({ [`${BASE}/active/records/${ID1}/manage-access`]: { ...manage(), ...(afterSwitch ? { afterSwitch } : {}) } });
+  test("absent in the body: no row (the tab is as before)", async () => {
+    const ctx = await openManage(env, { answers: answers(null) });
+    assert.ok(!text(ctx.html).includes("If shared access were switched off"));
+  });
+  test("no workspace after the switch, with the unknown-administrator caveat", async () => {
+    const ctx = await openManage(env, { answers: answers({ sharedOn: true, workspacesToday: 2, workspacesAfter: 0, none: true, adminRoleUnknown: true }) });
+    const t = text(ctx.html);
+    assert.match(t, /If shared access were switched off/);
+    assert.match(t, /No workspace: this person would have no JARC workspace access\. Assumes they are not a JARC administrator/);
+  });
+  test("some workspaces kept; shared access already off", () => {
+    assert.equal(env.M.afterSwitchText({ sharedOn: true, today: 3, after: 1, unknown: false }), "1 workspace (today 3 workspaces).");
+    assert.equal(env.M.afterSwitchText({ sharedOn: false, today: 1, after: 1 }), "Shared access is already off: nothing changes.");
+  });
+});
