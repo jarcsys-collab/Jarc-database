@@ -294,6 +294,32 @@ checked again inside the transaction that writes. Otherwise nothing is written a
   A duplicated column (`copyFrom`) must keep the original's type and one/several setting, and a Connect column's linked
   board (`link.boardId`) can't be changed once set.
 
+**Connect and Mirror cells in the browser's CSV export** (`AppController.csvLine`). These values are worked out on the server
+(`/related`) only for rows already loaded on screen, so the export marks what it can't fill instead of leaving a blank that
+reads as "no value". Precedence, first match wins (no-leak order, Column plan doc 43 §8.3):
+1. `[restricted]`: the server lists the column in `restrictedColumns` (this reader can't open the linked board or its column),
+   with Connect on or off, before or after any `/related` answer, whatever the source holds;
+2. `[linked board deleted]`: only when the server's `brokenColumns` name it (sent only to someone authorized for the deleted
+   board's former context);
+3. `[unavailable]` (Mirror): the server says unavailable (Connect or source column missing, a source type it can't show,
+   relations unavailable, `JARC_MIRROR_COLUMNS` off or out of scope), the Mirror's Connect column is missing on this board,
+   or the browser doesn't read relations (not server mode);
+4. `[not loaded]`: no answer in this browser for this row yet (never drawn, request pending or failed); `[partial]` when the
+   server stopped at one of its bounds;
+5. a blank cell: only a loaded, permitted, empty value;
+6. the value, with `[shortened]`, `[+N more]` or `[partial]` marks where they apply.
+
+Steps 4–6 are reached only for columns the server didn't report restricted, so the markers never reveal whether a source the
+reader can't see exists or holds a value. The markers disclose an incomplete export; they don't complete it. Stored values,
+the token API (Mirror always `null`) and the server are unchanged.
+
+**Refresh after a lost live connection** (`AppController.refreshRelatedAfterReconnect`, `BoardModel.expireRelated`). When the
+live-update stream returns to `live` after having been lost (not on the first connection), the open board's cached Connect and
+Mirror answers are marked expired and the rows on screen are asked for again in one batched `/related` request (≤ 200 rows each),
+so the current authorization and `JARC_MIRROR_COLUMNS` scope apply (for example after a restart with another value). What is
+shown stays until the fresh answer replaces it. Only boards with Connect or Mirror columns in a browser that reads relations
+make the request. Tested in `tests/mirror-reconnect-refresh.test.js` and `tests/mirror-csv-markers.test.js`.
+
 IDs are 24-character strings (`id`); dates are ISO 8601. Errors always use
 `{ "error": { "code": "...", "message": "...", "details"? } }`. Unknown `/api` paths return a JSON 404.
 
