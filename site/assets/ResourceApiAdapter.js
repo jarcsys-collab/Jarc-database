@@ -686,13 +686,15 @@ class ResourceApiAdapter {
   }
   // The located record joins this browser's copy of its board, as a model row for BoardModel.mergeLoadedRecords to add at once
   // (as FormsPanel.adoptCreatedRecord does): only when the board's records have started arriving (state not "none": a first load
-  // replaces everything anyway) and the record is still on that board. A copy already held is kept (it may be newer). → row or null.
+  // replaces everything anyway) and the record is still on that board. Stored as any loaded record is (storeLoaded): no save
+  // counts it until the board has it (mergeLoadedRecords → noteShown, in the same step); a copy the board already shows is kept;
+  // a copy only loaded here is replaced only by a newer version (and is then no longer stale). → row or null.
   adoptLocatedRecord(record) {
     const board = record?.id ? this.boards.get(this.resolve(record.boardId)) : null;
     if (!board || !board.load || board.load.state === "none" || record.archived) return null;
     const cached = this.records.get(record.id);
     if (cached && cached.boardId !== board.id) return null;
-    if (!cached) this.records.set(record.id, this.recordFrom(record));
+    this.storeLoaded(record);
     return this.modelRow(this.records.get(record.id), board);
   }
   async loadPeople(workspaceId) {
