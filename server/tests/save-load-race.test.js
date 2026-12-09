@@ -1160,3 +1160,113 @@ describe("Final review: structural saves keep cleared undo cleared; equal versio
     assert.equal(reads.filter((p) => p.includes("ids=")).length, 0, "not read again a second time");
   });
 });
+
+describe("Undo after this tab's own delete: its live update coming back doesn't clear undo; someone else's still does", () => {
+  let ws;
+  before(async () => { ws = (await call("POST", "/api/v1/workspaces", { name: "Race own delete" })).body.workspace.id; });
+  // The live update the server sends every tab (this one too) after a record change, applied as AppController.processRemote does.
+  const live = async (model, adapter, events) => model.applyRemote(adapter.commitRemote(await adapter.fetchRemote(events)).reconcile);
+  const deletedEvent = (boardId, recordId) => ({ action: "record.deleted", boardId, recordId, workspaceId: ws });
+
+  test("U1: own delete of R, then its own record.deleted event → Undo still brings R back (as a new record)", async () => {
+    const small = await makeBoard(ws, "SmallU1", 6);
+    const { model, adapter } = await tab();
+    await open(model, small, ws);
+    const r = model.rows[0], serial = r.serial;
+    model.remove([r.id]); assert.equal(await model.lastSave, true);
+    assert.equal(await serverCount(small.id), 5);
+    assert.equal(await live(model, adapter, [deletedEvent(small.id, r.id)]), false, "nothing of someone else's to apply");
+    assert.equal(model.history.length, 1, "the deletion can still be undone");
+    assert.notEqual(model.undoClearedByRemote, true);
+    writes = [];
+    assert.equal(model.undo(), "Record deletion undone"); assert.equal(await model.lastSave, true); await settle(model);
+    assert.equal(creates().length, 1, "R created again");
+    assert.equal(await serverCount(small.id), 6);
+    assert.ok(model.rows.some((row) => row.serial === serial), "R is back on the board");
+  });
+
+  test("U1b: own batch delete of two records, then their record.deleted events → Undo still brings both back", async () => {
+    const small = await makeBoard(ws, "SmallU1b", 6);
+    const { model, adapter } = await tab();
+    await open(model, small, ws);
+    const [a, b] = model.rows;
+    model.remove([a.id, b.id]); assert.equal(await model.lastSave, true);
+    assert.equal(await serverCount(small.id), 4);
+    assert.equal(await live(model, adapter, [deletedEvent(small.id, a.id), deletedEvent(small.id, b.id)]), false);
+    assert.equal(model.history.length, 1);
+    model.undo(); assert.equal(await model.lastSave, true); await settle(model);
+    assert.equal(await serverCount(small.id), 6);
+  });
+
+  test("U2: a colleague deletes R → the live update still clears undo and takes R off the board; Undo doesn't create R again", async () => {
+    const small = await makeBoard(ws, "SmallU2", 6);
+    const { model, adapter } = await tab();
+    await open(model, small, ws);
+    const [r, s] = model.rows;
+    model.updateCell(s.id, "note", "mine"); assert.equal(await model.lastSave, true); // an undo step whose state holds R
+    const rec = await serverRecord(r.id);
+    assert.equal((await call("DELETE", `/api/v1/records/${r.id}?expectedVersion=${rec.version}`)).status, 200);
+    assert.equal(await live(model, adapter, [deletedEvent(small.id, r.id)]), true, "someone else's change applied");
+    assert.equal(model.history.length, 0, "undo cleared");
+    assert.equal(model.undoClearedByRemote, true);
+    assert.ok(!model.rows.some((row) => row.id === r.id), "the board let go of R");
+    writes = [];
+    model.undo(); await model.lastSave; await settle(model);
+    assert.equal(creates().length, 0, "R not created again");
+    assert.equal(await serverCount(small.id), 5);
+  });
+
+  test("U2b: a colleague deleted R just before this tab's delete of R (its DELETE answers 404) → their live update still clears undo; R isn't created again", async () => {
+    const small = await makeBoard(ws, "SmallU2b", 6);
+    const { model, adapter } = await tab();
+    await open(model, small, ws);
+    const r = model.rows[0];
+    const rec = await serverRecord(r.id);
+    assert.equal((await call("DELETE", `/api/v1/records/${r.id}?expectedVersion=${rec.version}`)).status, 200);
+    model.remove([r.id]); assert.equal(await model.lastSave, true, "already gone: the delete itself succeeds");
+    assert.equal(model.history.length, 1);
+    assert.equal(await live(model, adapter, [deletedEvent(small.id, r.id)]), true, "the colleague's delete is applied");
+    assert.equal(model.history.length, 0, "undo cleared");
+    writes = [];
+    model.undo(); await model.lastSave; await settle(model);
+    assert.equal(creates().length, 0, "R not created again");
+    assert.equal(await serverCount(small.id), 5);
+  });
+
+  test("U3: own delete of R, then a colleague edits S and deletes T (one batch of live updates with R's own event) → undo cleared; nothing of theirs undone or revived", async () => {
+    const small = await makeBoard(ws, "SmallU3", 6);
+    const { model, adapter } = await tab();
+    await open(model, small, ws);
+    const [r, s, t] = model.rows;
+    model.remove([r.id]); assert.equal(await model.lastSave, true);
+    await colleague(s.id, { values: { note: "colleague" } });
+    const tr = await serverRecord(t.id);
+    assert.equal((await call("DELETE", `/api/v1/records/${t.id}?expectedVersion=${tr.version}`)).status, 200);
+    assert.equal(await live(model, adapter, [deletedEvent(small.id, r.id), { action: "record.updated", boardId: small.id, recordId: s.id, workspaceId: ws }, deletedEvent(small.id, t.id)]), true);
+    assert.equal(model.history.length, 0, "undo cleared by the colleague's changes");
+    assert.ok(!model.rows.some((row) => row.id === t.id), "the board let go of T");
+    writes = [];
+    model.undo(); await model.lastSave; await settle(model);
+    assert.equal(creates().length, 0, "neither R nor T created again");
+    assert.equal(sentNote(s.id), false, "S's old note not sent back");
+    assert.equal(await serverNote(s.id), "colleague");
+    assert.equal(await serverCount(small.id), 4);
+  });
+
+  test("U3b: own delete of R, its own event applied (undo kept), then a colleague's edit of S arrives → undo cleared then", async () => {
+    const small = await makeBoard(ws, "SmallU3b", 6);
+    const { model, adapter } = await tab();
+    await open(model, small, ws);
+    const [r, s] = model.rows;
+    model.remove([r.id]); assert.equal(await model.lastSave, true);
+    assert.equal(await live(model, adapter, [deletedEvent(small.id, r.id)]), false);
+    assert.equal(model.history.length, 1);
+    await colleague(s.id, { values: { note: "colleague" } });
+    assert.equal(await live(model, adapter, [{ action: "record.updated", boardId: small.id, recordId: s.id, workspaceId: ws }]), true);
+    assert.equal(model.history.length, 0, "undo cleared");
+    writes = [];
+    model.undo(); await model.lastSave; await settle(model);
+    assert.equal(creates().length, 0);
+    assert.equal(await serverNote(s.id), "colleague");
+  });
+});

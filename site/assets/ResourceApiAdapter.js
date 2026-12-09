@@ -189,6 +189,10 @@ class ResourceApiAdapter {
     this.recordSeq ||= 0; this.recordAddedAt = new Map();
     // vanishedIds: records the board showed that a re-read found gone (deleted / moved by someone else): never created again.
     this.vanishedIds = new Map();
+    // deletedHere: records this tab's own saves deleted (completed). Kept apart from vanishedIds on purpose: an undo of a delete
+    // must still bring the record back. Their live update ("record.deleted", sent to this tab too) finds them gone: that is this
+    // tab's own change coming back, not someone else's, so it neither changes the board nor clears undo (commitRemote).
+    this.deletedHere = new Set();
     this.owedReads = new Map(); // board → re-read guard still owed after a failed one (rereadOwed)
     // staleLoaded: records only loaded here (not shown) that a re-read didn't read again: possibly older than the server's copy
     // (its column change rewrote them). Read again before a page shows them (currentLoaded) or replaced by a newer page.
@@ -844,8 +848,13 @@ class ResourceApiAdapter {
       const b = this.boards.get(boardId); if (!b) continue;
       for (const { id, record } of items) {
         const cached = this.records.get(id);
-        // Deleted: also taken off the board when only the board still had it (the record already left this copy).
-        if (!record) { if (cached) { this.records.delete(id); summary.removed.push({ boardId, id }); } reconcile.removeRecord(boardId, id); continue; }
+        // Deleted: also taken off the board when only the board still had it (the record already left this copy) — except a record
+        // this tab deleted itself: that is its own delete coming back, already off the board, and must not clear undo (applyRemote).
+        if (!record) {
+          if (cached) { this.records.delete(id); summary.removed.push({ boardId, id }); }
+          if (cached || !this.deletedHere.has(String(id))) reconcile.removeRecord(boardId, id);
+          continue;
+        }
         if (record.boardId !== boardId) continue;
         // Kept here but not on the board yet (a re-read found it): shown now, even when this copy is already current.
         const unshown = Boolean(cached) && this.recordAddedAt.get(String(id)) === Infinity;
@@ -1542,16 +1551,18 @@ class ResourceApiAdapter {
   }
   async deleteRecords(boardId, list) {
     const board = this.boards.get(boardId);
+    let goneAlready = null;
     if (list.length === 1) {
       const [{ id, expectedVersion }] = list;
       try { this.noteLinksRemoved(await this.request("DELETE", `/records/${id}?expectedVersion=${expectedVersion}`, undefined, { kind: "record", id, boardId })); }
-      catch (error) { if (error.code !== StorageError.CODES.NOT_FOUND) throw error; } // already gone
+      catch (error) { if (error.code !== StorageError.CODES.NOT_FOUND) throw error; goneAlready = String(id); } // already gone (someone else deleted it)
     } else {
       for (let i = 0; i < list.length; i += ResourceApiAdapter.BATCH_LIMIT) {
         this.noteLinksRemoved(await this.request("POST", `/boards/${boardId}/records/delete`, { records: list.slice(i, i + ResourceApiAdapter.BATCH_LIMIT).map(({ id, expectedVersion }) => ({ id, expectedVersion })) }, { kind: "records", boardId }));
       }
     }
-    for (const { id } of list) { const r = this.records.get(id); if (r && !r.archived && board) board.recordCount = Math.max(0, board.recordCount - 1); this.records.delete(id); }
+    // A record someone else had already deleted (404) is not this tab's delete: their live update still clears undo.
+    for (const { id } of list) { const r = this.records.get(id); if (r && !r.archived && board) board.recordCount = Math.max(0, board.recordCount - 1); this.records.delete(id); if (String(id) !== goneAlready) this.deletedHere.add(String(id)); }
   }
 
   // ---- Order of workspaces and boards (positions), sent only for items whose place changed.
