@@ -329,10 +329,20 @@ class AppController {
       onSessionEnded: () => { this.stopLive(); window.dispatchEvent(new CustomEvent("jarc-session-expired")); },
       // connectAt: when this connection attempt began. A refresh asked for because something failed while disconnected (needsResync)
       // needs data from no earlier than that moment, which the server's own resync fetch already provides (D5 coalescing).
-      onState: (state) => { if (state === "connecting" || state === "reconnecting") this.connectAt = performance.now(); this.liveState = state; this.saveFeedback(); if (state === "live" && this.needsResync) { this.needsResync = false; this.resync(this.connectAt); } }
+      onState: (state) => {
+        if (state === "connecting" || state === "reconnecting") this.connectAt = performance.now();
+        // c541026: back = live again after a lost connection (computed BEFORE liveState changes); the first connection is not a return.
+        const back = state === "live" && this.liveWasLost; this.liveWasLost = state !== "live" && (this.liveWasLost || this.liveState === "live");
+        this.liveState = state; this.saveFeedback(); if (state === "live" && this.needsResync) { this.needsResync = false; this.resync(this.connectAt); }
+        if (back) this.refreshRelatedAfterReconnect();
+      }
     }).start();
     window.addEventListener("pagehide", () => this.stopLive(), { once: true });
   }
+  // Live connection back after a gap (e.g. a server restart with another JARC_MIRROR_COLUMNS value, or access changed meanwhile):
+  // the open board's Connect / Mirror answers are re-asked at once for the rows on screen (one batched /related, ≤ 200 rows per
+  // request), so current authorization and Mirror scope apply. What is shown stays until the server's fresh answer replaces it.
+  refreshRelatedAfterReconnect() { const m = this.model; if (!m.board || !m.relationsReadable) return; m.expireRelated(); this.patchRelationCells(m.board.id); }
   stopLive() { this.live?.stop(); this.live = null; this.liveState = null; clearTimeout(this.remoteTimer); }
   // Reload everything this tab shows (after a gap the server couldn't replay). gapAt (performance.now() time): the data must be
   // fresh from that moment on; processRemote skips a board (or the workspace list) whose full fetch already STARTED at or after it,
@@ -1664,6 +1674,34 @@ class AppController {
       const access=m.accessState?m.accessState(field.key):m.relatedAccess?.(field.key);
       if(access==="restricted")return this.csvCell("[restricted]");
       if(access==="broken"||access==="connect-broken")return this.csvCell("[linked board deleted]");
+      // A Mirror that can't be shown (switched off, not available for this board, or unavailable for another reason): marked, never
+      // an empty cell that would look like "no value".
+      if(field.type==="mirror"&&(access==="unavailable"||access==="mirror-off"||access==="mirror-out-of-scope"))return this.csvCell("[unavailable]");
+      // Mirror export precedence (no-leak order; Column plan doc 43 §8.3). Each step is decided only if the ones before it didn't:
+      //   1. restricted (column-level; the server decides it before anything else) → "[restricted]", Connect on or off (owner
+      //      decision 2026-12-04), whatever this row's load state and whatever the source's state (exists, deleted, missing, valued).
+      //      Checked first from the server's restrictedColumns (records page; above), so it holds before the first /related answer
+      //      and after a failed one, then from the /related answer;
+      //   2. broken / connect-broken (Connect on) → "[linked board deleted]";
+      //   3. unavailable for any server reason (its Connect or source column missing, a source type it can't show, relations
+      //      unavailable, JARC_MIRROR_COLUMNS off / out of scope) → "[unavailable]";
+      //   4. no value in this browser for this row (never drawn on screen, its request pending or failed) → "[not loaded]"; a value the
+      //      server didn't work out because it stopped at a bound → "[partial]" (as before);
+      //   5. loaded, permitted and empty → a blank cell (the ONLY case that exports a blank);
+      //   6. the value (with its [shortened] / [+N more] / [partial] marks).
+      // Steps 4–6 are reached only for a column the server didn't report restricted, so "[not loaded]" vs "[unavailable]" vs a value
+      // never says whether a source this reader can't see exists or holds a value. Before the first answer for this board, access
+      // is unknown and no row is loaded: every Mirror cell is "[not loaded]" for every reader alike. These marks DISCLOSE an
+      // incomplete export; they don't complete it (only rows already loaded on screen have values).
+      // 3b. also "[unavailable]" without asking the server, from this board's own settings only (no linked board is involved, so no
+      //     permission is at stake): a Mirror whose Connect column is missing on this board (the server's connect-missing; with no
+      //     Connect column at all no /related request is ever made), or a browser that doesn't read relations (not server mode).
+      if(field.type==="mirror"){
+        const via=m.board.columns.find((c)=>c.key===field.mirror?.via);
+        if(!via||via.type!=="connect"||m.relationsReadable===false)return this.csvCell("[unavailable]");
+        const values=m.relatedCached?.(row); // a failed request is cached as { values: {}, error: true }: no key → not loaded
+        if(!values||!Object.hasOwn(values,field.key))return this.csvCell(values&&m.relatedPartial?.(row,field.key)?"[partial]":"[not loaded]");
+      }
       // An authorized Connect cell whose linked names aren't here for this row (no complete /related answer for it, no bound
       // reason): "[not loaded]", never the screen's "linked record" placeholders, which read like names. With a complete answer a
       // link without a name is a record that no longer exists (left out, as on screen); with a bound hit the names known so far
@@ -2415,7 +2453,7 @@ class AppController {
     if(column.type==="checkbox"){this.model.updateCell(id,field,!row[field]);this.patchCell(id,field,true);return;}
     if(column.type==="files"){button.scrollIntoView({block:"nearest",inline:"nearest"});this.openFiles(id,field);return;}
     // Owner decision 2026-12-04: "Restricted" for a column this person isn't authorized for, Connect on or off (authorization first).
-    if(column.type==="mirror"){const a=this.model.accessState(field);this.view.toast(a==="restricted"?"Restricted":a==="connect-broken"?"The board this column mirrors was deleted":"Mirrored from a linked board: edit it there");return;}
+    if(column.type==="mirror"){const a=this.model.accessState(field);this.view.toast(a==="restricted"?"Restricted":a==="connect-broken"?"The board this column mirrors was deleted":a==="mirror-off"||a==="mirror-out-of-scope"?AppView.MIRROR_STATE_TEXT[a]:"Mirrored from a linked board: edit it there");return;}
     if(column.type==="connect"){const a=this.model.accessState(field);if(a==="restricted"){this.view.toast("Restricted: links can't be shown or changed");return;}if(a==="broken"){this.view.toast("The linked board was deleted: links can't be added");return;}if(!this.model.relationsAvailable){this.view.toast("Connect columns are switched off for now: links can't be changed");return;}this.openConnectPicker(row,column);return;}
     if(this.view.isChoiceColumn(column)){
       button.scrollIntoView({block:"nearest",inline:"nearest"});

@@ -93,6 +93,9 @@ class ColumnSettings {
     let text;
     if (access === "broken") text = "The linked board was deleted, so this column's links can't be shown and no new links can be added. You can delete the column, or keep it for its history.";
     else if (access === "connect-broken") text = "This mirror follows a Connect column whose linked board was deleted, so it has nothing to show.";
+    // D-35-2 (JARC_MIRROR_COLUMNS): fixed texts, nothing about the linked board, the scope or any workspace.
+    else if (access === "mirror-off") text = "Mirror columns are switched off, so this column shows no values for now. Its settings are kept.";
+    else if (access === "mirror-out-of-scope") text = "Mirror columns aren't available for this board yet, so this column shows no values. Its settings are kept.";
     // Owner decision 2026-12-04 (supersedes "Linked board unavailable" of 2026-12-01): "Restricted", the same for a board this person
     // can't open and a deleted one they aren't authorized for (the server reports both as restricted).
     else if (access === "restricted") text = "Restricted. Its links can't be shown or changed here.";

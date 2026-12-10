@@ -9,7 +9,7 @@
 // Lookups are batched: one query per distinct VISIBLE linked board (not per column), by _id, with only the fields needed.
 const { ObjectId } = require("mongodb");
 const { ApiError } = require("../middleware/errors");
-const { CAP } = require("../auth/capabilities");
+const { CAP, capabilitiesFor, impliedBoardRole } = require("../auth/capabilities");
 const { targetOf, connectsOf, columnVisible, disclosedDeleted } = require("./relation-guard");
 const { archivedAmong, archivedLinkError } = require("../relations/record-links");
 const { MAX_BOARD_IDS } = require("../auth/authz-context");
@@ -32,10 +32,9 @@ const asNumber = (v) => (typeof v === "number" && Number.isFinite(v) ? v : typeo
 const present = (v) => (Array.isArray(v) ? v.length > 0 : v !== undefined && v !== null && v !== "" && v !== false);
 const has = (o, k) => Boolean(o) && Object.prototype.hasOwnProperty.call(o, k);
 const label = (c) => String(c.label || c.key).slice(0, 60);
-// Mirror shows that need a type of source column; another source type is flagged (source-type), never silently null.
-const NUMERIC_SHOWS = new Set(["sum", "avg", "min", "max"]), DATE_SHOWS = new Set(["earliest", "latest"]);
-const NUMERIC_SOURCES = new Set(["number", "text"]), DATE_SOURCES = new Set(["date", "text"]);
-const NOT_MIRRORABLE = new Set(["mirror", "connect", "files"]);
+// Mirror shows that need a type of source column; another source type is flagged (source-type), never silently null. The table is
+// shared with configuration-time checks (domain/mirror-sources.js; doc 35 F2, D-35-3).
+const { sourceFits, SOURCE_POLICY, STRICT } = require("../domain/mirror-sources");
 // D-35-1 (doc 35 F1; doc 25 §20.7 gate G-13): one-way Connect (R7) ships WITHOUT Mirror configuration. While the Connect switch is
 // on, a NEW Mirror column, or a change to a Mirror column's type / settings (and turning any column into a Mirror), is refused —
 // the prototype rules (no source checks, mirror-of-mirror accepted, `count` of values) never reach production. A CODE constant, not
@@ -58,6 +57,34 @@ function redirectedMirror(final, before) {
   }
   return null;
 }
+// Mirror v1 revalidation triggers (doc 35 F2 / F3 / §8.5). A Mirror of the FINAL column list is (re)validated when, compared with
+// the stored columns:
+//   - it is new (its key isn't stored), or a stored column of another type is converted to a Mirror;
+//   - its mirror.via, mirror.column or mirror.show changed (a missing show counts as "list"; label, width, description, visibility
+//     and other display fields don't count);
+//   - the Connect column it follows now links to another board (link.boardId changed), or is gone / no longer a Connect column,
+//     even when the Mirror itself is unchanged.
+// Nothing else re-validates a stored Mirror: it keeps reading under the read-time policy exactly as before.
+const isObj = (c) => Boolean(c) && typeof c === "object" && !Array.isArray(c);
+function mirrorChanges(final, before) {
+  const prev = new Map(before.filter(isObj).map((c) => [c.key, c])), next = new Map(final.filter(isObj).map((c) => [c.key, c]));
+  const config = (m) => JSON.stringify([m.mirror?.via ?? null, m.mirror?.column ?? null, m.mirror?.show ?? "list"]);
+  const viaTarget = (cols, m) => { const c = cols.get(m.mirror?.via); return c?.type === "connect" ? String(c.link?.boardId ?? "") : null; };
+  return final.filter((c) => {
+    if (!isObj(c) || c.type !== "mirror") return false;
+    const p = prev.get(c.key);
+    return !p || p.type !== "mirror" || config(p) !== config(c) || viaTarget(prev, p) !== viaTarget(next, c);
+  });
+}
+// Mirror v1 (doc 35 F2): a Mirror whose Connect column links to a board the author can't open (or that is gone). Generic on purpose.
+const MIRROR_TARGET_FORBIDDEN = "A Mirror column can only follow a Connect column whose linked board you can open.";
+// JARC_MIRROR_COLUMNS (doc 35 §9.3), already validated by config/index.js; null / missing = read.
+const SCOPE_MODES = new Set(["read", "off", "workspaces", "on"]);
+function scopeOf(option) {
+  if (option === null || option === undefined) return Object.freeze({ mode: "read", ids: new Set() });
+  if (!SCOPE_MODES.has(option.mode)) throw new Error("RelatedService: mirrorColumns.mode must be read, off, workspaces or on.");
+  return Object.freeze({ mode: option.mode, ids: new Set(option.mode === "workspaces" ? (option.workspaceIds || []).map(String) : []) });
+}
 const unavailableError = () => new ApiError(503, "RELATIONS_UNAVAILABLE", "Connect and Mirror columns are temporarily read-only: their link index isn't ready. Everything else works as usual.");
 
 class RelatedService {
@@ -71,7 +98,28 @@ class RelatedService {
   // callers, and the routes with the switch off): reads and refusals exactly as before, no workspace read.
   // mirrorConfig: Mirror configuration allowed (MIRROR_CONFIG_ENABLED; only test fixtures outside production pass true, through
   // createApp's testOnly option — never an environment variable).
-  constructor({ repos, access, relations = null, broken = false, archived = false, mirrorConfig = MIRROR_CONFIG_ENABLED }) { this.repos = repos; this.access = access; this.relations = relations; this.brokenState = broken === true; this.archivedState = archived === true; this.mirrorConfig = mirrorConfig === true; this.byteBudget = LIMITS.bytes; }
+  // mirrorChecks: the Mirror v1 configuration path (doc 35 F2 / F3; checkMirrorConfig). Off by default; only createApp's testOnly
+  // option turns it on (refused in production). No environment variable.
+  // strictSources: doc 35 D-35-3 PREPARATION ONLY. D-35-3 is NOT decided by the owner, and nothing passes this outside tests of this
+  // service (no route, no environment variable, no testOnly key). When true, new or materially changed Mirror configurations (see
+  // mirrorChanges) are checked under the STRICT source policy; reads (resolve) and unchanged stored Mirrors keep SOURCE_POLICY.
+  // mirrorColumns: JARC_MIRROR_COLUMNS as parsed by config/index.js ({ mode: read | off | workspaces | on, workspaceIds }). Not given
+  // (null): read (today's behaviour) — except for a caller that passes mirrorConfig: true itself (only test fixtures do, through
+  // createApp's testOnly, refused in production): those keep their meaning, configuration everywhere ("on"; read and on answer every
+  // read identically). Relying on the code constant (mirrorConfig not passed) never widens the default, even once it is true.
+  // Review of bdfdc9e: whenever configuration is permitted through a scope that was actually GIVEN (on / workspaces from
+  // JARC_MIRROR_COLUMNS: server.js always passes config.mirrorColumns), the Mirror v1 checks run (F3 host mirror.configure, the
+  // final configuration, the linked board and the source checks): the prototype rules (Files sources, chains, no source checks)
+  // can never be what a released code constant turns on. Only the legacy test-fixture fallback above (mirrorConfig: true with no
+  // scope, impossible in production) keeps the prototype rules, unless the fixture also asks for mirrorChecks.
+  constructor({ repos, access, relations = null, broken = false, archived = false, mirrorConfig, mirrorChecks = false, strictSources = false, mirrorColumns = null }) { this.repos = repos; this.access = access; this.relations = relations; this.brokenState = broken === true; this.archivedState = archived === true; this.mirrorConfig = mirrorConfig === undefined ? MIRROR_CONFIG_ENABLED === true : mirrorConfig === true; this.mirrorChecks = mirrorChecks === true || (mirrorColumns !== null && mirrorColumns !== undefined && this.mirrorConfig && ["on", "workspaces"].includes(mirrorColumns.mode)); this.strictSources = strictSources === true; this.scope = scopeOf(mirrorColumns ?? (mirrorConfig === true ? { mode: "on" } : null)); this.byteBudget = LIMITS.bytes; }
+
+  // D-35-2 (doc 35 §9.3): the effective Mirror CONFIGURATION permission = the code constant MIRROR_CONFIG_ENABLED (this.mirrorConfig;
+  // only test fixtures pass true, through createApp's testOnly) AND JARC_MIRROR_COLUMNS allows it (on, or workspaces: in scope).
+  // With the constant false no value of the variable enables configuration.
+  get configurable() { return this.mirrorConfig && (this.scope.mode === "on" || this.scope.mode === "workspaces"); }
+  // workspaces: mode: whether a workspace ID (ObjectId or hex) is listed. Always read from STORED boards, never from the request.
+  inScope(workspaceId) { const id = workspaceId ? String(workspaceId) : ""; return HEX.test(id) && this.scope.ids.has(id); }
 
   // C3.0-b: of these loaded linked boards → Map(board hex → "board" | "workspace") for the archived ones (none while off).
   async archivedOf(boards) {
@@ -161,10 +209,12 @@ class RelatedService {
   }
 
   // New or changed Connect columns may only link to a board the person can see.
-  // final: the proposed final column list when the route knows it (PATCH /boards/:id: the submitted list, a full replacement, or the
-  // stored one when columns is absent; POST /boards/:id/columns: stored + the new column). Missing → the stored columns with the
-  // submitted ones replacing / added by key (removals then can't be seen).
-  async checkColumns(ctx, columns = [], before = [], { allowNew = true, final = null } = {}) {
+  // columns: the column objects submitted; before: the board's stored columns ([] for a new board).
+  // host (Mirror v1 path only): { boardId } of the stored board, or { workspaceId } for a board being created: who may configure.
+  // final (the R7 retarget check and the Mirror v1 path): the PROPOSED FINAL column list, passed explicitly by the route (PATCH /boards/:id: the submitted
+  //   list, a full replacement, or the stored list when columns is absent; POST /boards/:id/columns: stored + the new column; board
+  //   create: the submitted list). Missing → the stored list with the submitted columns replacing / added by key.
+  async checkColumns(ctx, columns = [], before = [], { allowNew = true, host = null, final = null } = {}) {
     // Switched off (JARC_FEATURE_CONNECT_BOARDS=false), or the link index isn't ready: no new Connect/Mirror column, and existing
     // ones keep their settings.
     const prev = new Map(before.map((c) => [c.key, c]));
@@ -172,14 +222,21 @@ class RelatedService {
     const touches = columns.some((c) => (c?.type === "connect" || c?.type === "mirror" || ["connect", "mirror"].includes(prev.get(c?.key)?.type)) && changed(c));
     if (!allowNew && touches) throw new ApiError(400, "VALIDATION_ERROR", "Connect and Mirror columns are switched off: they can't be added or changed.");
     // D-35-1 (switch on): no new or changed Mirror column in R7 (before any other check: no read).
-    if (!this.mirrorConfig) { const m = columns.find((c) => (c?.type === "mirror" || prev.get(c?.key)?.type === "mirror") && changed(c)); if (m) throw mirrorRefused(m); }
+    // D-35-2: and while JARC_MIRROR_COLUMNS doesn't allow configuration (read, the default, or off), whatever the code constant.
+    if (!this.configurable) { const m = columns.find((c) => (c?.type === "mirror" || prev.get(c?.key)?.type === "mirror") && changed(c)); if (m) throw mirrorRefused(m); }
     // ... nor a Connect change that makes an unchanged stored Mirror follow another board (switch on only: with the switch off the
     // answers stay exactly as before). Same refusal, before any read: the answer never depends on the target.
-    if (!this.mirrorConfig && allowNew) {
+    if (!this.configurable && allowNew) {
       const r = redirectedMirror(Array.isArray(final) ? final : [...new Map([...before, ...columns].filter((c) => c && typeof c === "object").map((c) => [c.key, c])).values()], before);
       if (r) throw mirrorRefused(r);
     }
     if (this.frozen && touches) throw unavailableError();
+    // Doc 35 F2 / F3 (Mirror v1 code; off unless mirrorChecks, which only createApp's testOnly option passes): host authorization,
+    // then source checks, for new or materially changed Mirrors of the final configuration.
+    // D-35-2 workspaces: (configuration allowed): every new / changed / redirected Mirror needs its CURRENT host board AND its linked
+    // board in listed workspaces (stored data, through the request context), after authorization (no oracle about the target).
+    const scoped = this.configurable && this.scope.mode === "workspaces";
+    if (this.mirrorChecks || scoped) await this.checkMirrorConfig(ctx, host, Array.isArray(final) ? final.filter(isObj) : [...new Map([...before, ...columns].filter(isObj).map((c) => [c.key, c])).values()], before, { checks: this.mirrorChecks, scoped });
     const was = new Map(before.filter((c) => c.type === "connect").map((c) => [c.key, c.link?.boardId]));
     const fresh = columns.filter((c) => c?.type === "connect" && c.link?.boardId && was.get(c.key) !== c.link.boardId);
     if (!fresh.length) return;
@@ -190,6 +247,81 @@ class RelatedService {
     for (const c of fresh) {
       const why = archived.get(String(c.link.boardId));
       if (why) throw new ApiError(400, "VALIDATION_ERROR", `"${label(c)}" can't link to ${why === "workspace" ? "a board in an archived workspace" : "an archived board"}.`, { reason: "connect-archived", column: c.key });
+    }
+  }
+
+  // Mirror v1 (doc 35 F2 / F3), on the proposed FINAL configuration, before anything is written (a refusal leaves the board, its
+  // version and its columns unchanged):
+  //   1. which Mirrors need checking (mirrorChanges); none → nothing is read and nothing is refused (deleting a Mirror, unrelated
+  //      column changes and unchanged stored Mirrors, legacy shapes included, are never re-validated);
+  //   2. F3: CAP.MIRROR_CONFIGURE on the HOST board for the actor (403, a generic message: nothing about any linked board). Reading
+  //      the linked records never grants it. Under today's fixed ladder (MEMBER → EDITOR) it equals the routes' MEMBER check, so it
+  //      adds no new restriction today (defense in depth; it also refuses read-only synchronized hosts);
+  //   3. checkMirrorSources (target RECORD_VIEW through the Connect column, then source checks), under STRICT when strictSources is
+  //      on, else the policy in force (SOURCE_POLICY, CURRENT until D-35-3 is decided).
+  // D-35-2 (scoped): between 2 and 3, checkMirrorScope (workspaces: mode).
+  async checkMirrorConfig(ctx, host, final, before, { checks = true, scoped = false } = {}) {
+    const mirrors = mirrorChanges(final, before);
+    if (!mirrors.length) return;
+    if (checks && !await this.canConfigureMirrors(ctx, host)) throw new ApiError(403, "FORBIDDEN", "You can't add or change Mirror columns on this board.");
+    if (scoped) await this.checkMirrorScope(ctx, host, mirrors, final);
+    if (checks) await this.checkMirrorSources(ctx, mirrors, final, { policy: this.strictSources ? STRICT : SOURCE_POLICY });
+  }
+
+  // D-35-2 workspaces: configuration scope. Refused with the R7 refusal (400 mirror-not-available, the same message in every case)
+  // unless the host board's CURRENT workspace (host { boardId }: re-read through the context; { workspaceId }: the stored workspace
+  // a board is being created in) and every linked board's CURRENT workspace are listed. Order: host scope (no read of any linked
+  // board), then the linked boards' authorization (403, the fixed message: someone who can't open a linked board learns nothing about
+  // its workspace), then their scope.
+  async checkMirrorScope(ctx, host, mirrors, final) {
+    await ctx.visibility();
+    let hostWs = host?.workspaceId ?? null;
+    if (!hostWs && host?.boardId) { const id = String(host.boardId); hostWs = HEX.test(id) ? (await ctx.boards([id], { workspaceId: 1 })).get(id)?.workspaceId ?? null : null; }
+    if (!this.inScope(hostWs)) throw mirrorRefused(mirrors[0]);
+    const byKey = new Map(final.filter(isObj).map((c) => [c.key, c]));
+    const viaOf = (m) => { const c = byKey.get(m.mirror?.via); return c?.type === "connect" ? c : null; };
+    for (const m of mirrors) if (!viaOf(m) || !HEX.test(String(targetOf(viaOf(m)) ?? ""))) throw mirrorRefused(m);
+    const { viewable } = await this.targets(ctx, mirrors.map((m) => targetOf(viaOf(m))), { workspaceId: 1 });
+    for (const m of mirrors) { const t = viewable(targetOf(viaOf(m))); if (!t || !ctx.can(CAP.RECORD_VIEW, t)) throw new ApiError(403, "FORBIDDEN", MIRROR_TARGET_FORBIDDEN); }
+    for (const m of mirrors) if (!this.inScope(viewable(targetOf(viaOf(m))).workspaceId)) throw mirrorRefused(m);
+  }
+
+  // CAP.MIRROR_CONFIGURE on the host, through the request context. host { boardId }: the stored board (reloaded by the context, so
+  // the decision uses its facts); { workspaceId }: a board being created there (the board role its workspace role implies, as
+  // ctx.can decides for a live board of that workspace). No host → refused (fails closed).
+  async canConfigureMirrors(ctx, host) {
+    if (host?.boardId) return Boolean(await ctx.canBoard(CAP.MIRROR_CONFIGURE, host.boardId));
+    if (host?.workspaceId) {
+      await ctx.visibility();
+      return capabilitiesFor({ boardRole: impliedBoardRole(ctx.workspaceRole(host.workspaceId)), realRole: ctx.realRole(host.workspaceId), readOnly: false, mode: ctx.mode }).has(CAP.MIRROR_CONFIGURE);
+    }
+    return false;
+  }
+
+  // Doc 35 F2: configuration-time checks for new or changed Mirror columns. mirrors: those Mirrors; columns: the board's columns
+  // before the change followed by the submitted ones (a later entry with the same key wins). The order means a refusal never tells
+  // an author anything about a board they can't open:
+  //   1. the Mirror follows a Connect column of this board (400 connect-missing; the schema's checkMirrors normally refuses first);
+  //   2. the author can view that column's linked board and its records (403 with ONE fixed message: no column label, board name or
+  //      ID, and nothing about the linked board's columns. The Connect column's label comes from the final list, which on POST
+  //      /columns includes stored host columns; once column visibility (P4-5) can hide a host column, echoing its label would
+  //      disclose it, so the message names no column at all);
+  //   3. the source column exists there and is visible to the author (400 source-missing; a hidden column reads as missing);
+  //   4. its type fits `show` under the shared source policy (400 source-type; domain/mirror-sources.js, D-35-3).
+  // Reads: one boards $in (columns projected) for every linked board, through the request context.
+  async checkMirrorSources(ctx, mirrors, columns, { policy = SOURCE_POLICY } = {}) {
+    if (!mirrors.length) return;
+    const byKey = new Map(columns.filter(Boolean).map((c) => [c.key, c]));
+    const viaOf = (m) => { const c = byKey.get(m.mirror?.via); return c?.type === "connect" ? c : null; };
+    const refuse = (m, reason, text) => new ApiError(400, "VALIDATION_ERROR", `"${label(m)}": ${text}`, { reason, column: String(m.key ?? "").slice(0, 64) });
+    for (const m of mirrors) if (!viaOf(m)) throw refuse(m, "connect-missing", "a Mirror column must follow a Connect column of this board.");
+    const { viewable } = await this.targets(ctx, mirrors.map((m) => targetOf(viaOf(m))), { columns: 1 });
+    for (const m of mirrors) {
+      const via = viaOf(m), target = viewable(targetOf(via));
+      if (!target || !ctx.can(CAP.RECORD_VIEW, target) || !columnVisible(target, via)) throw new ApiError(403, "FORBIDDEN", MIRROR_TARGET_FORBIDDEN);
+      const src = (target.columns || []).find((x) => x.key === m.mirror?.column);
+      if (!src || !columnVisible(target, src)) throw refuse(m, "source-missing", "the column to show doesn't exist on the linked board.");
+      if (!sourceFits(m.mirror?.show, src.type, policy)) throw refuse(m, "source-type", `a ${src.type} column can't be shown as "${m.mirror?.show ?? "list"}".`);
     }
   }
 
@@ -315,13 +447,20 @@ class RelatedService {
       // Host record.view equals board.view until P4-5; the linked records' record.view equals the target's board.view.
       if (!target || !ctx.can(CAP.RECORD_VIEW, target) || !columnVisible(target, c)) { out.restricted.push(c.key, ...via.map((m) => m.key)); continue; }
       const sources = new Map();
+      // D-35-2 (after restricted, so a reader without access learns nothing about scope): off → no Mirror value at all; workspaces:
+      // → only when the host board AND this linked board are CURRENTLY in listed workspaces (stored data, re-read on every request).
+      // The Connect column itself is unaffected. read / on (and unset): nothing changes.
+      const scopeReason = this.scope.mode === "off" ? "mirror-off" : this.scope.mode === "workspaces" && !(this.inScope(board.workspaceId) && this.inScope(target.workspaceId)) ? "mirror-out-of-scope" : null;
       for (const m of via) {
-        if (!computed.has(m.key)) continue;
         const src = (target.columns || []).find((x) => x.key === m.mirror.column);
+        // Precedence restricted → broken → Mirror states → unavailable: a source column this reader can't see is "restricted"
+        // before any scope state or source-type reason (which would otherwise describe a column hidden from them).
+        if (src && !columnVisible(target, src) && (scopeReason || computed.has(m.key))) { out.restricted.push(m.key); if (scopeReason) delete out.partial[m.key]; continue; }
+        if (scopeReason) { unavailable(m.key, scopeReason); delete out.partial[m.key]; continue; }
+        if (!computed.has(m.key)) continue;
         const show = m.mirror.show;
         if (!src) unavailable(m.key, "source-missing");
-        else if (NOT_MIRRORABLE.has(src.type) || (NUMERIC_SHOWS.has(show) && !NUMERIC_SOURCES.has(src.type)) || (DATE_SHOWS.has(show) && !DATE_SOURCES.has(src.type))) unavailable(m.key, "source-type");
-        else if (!columnVisible(target, src)) out.restricted.push(m.key);
+        else if (!sourceFits(show, src.type)) unavailable(m.key, "source-type");
         else sources.set(m.key, src);
       }
       const entry = plan.get(t) || { board: target, columns: [] };
@@ -571,4 +710,4 @@ class RelatedService {
   }
 }
 
-module.exports = { RelatedService, LIMITS, MIRROR_CONFIG_ENABLED };
+module.exports = { RelatedService, LIMITS, MIRROR_CONFIG_ENABLED, mirrorChanges };

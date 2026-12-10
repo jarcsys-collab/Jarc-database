@@ -34,8 +34,9 @@ const { recordWrites, readOnly, writable, createWrites, connectLinkWriter, linki
 // countRunning / facetRunning (review 12 I3): how many of those may run AT ONCE, per person and in this process; a request past
 // that waits up to 2 s in line for a slot, then gets 429 + Retry-After (routes/in-flight.js).
 // testOnly.mirrorConfig: test fixtures only (createApp refuses it in production): lets a test create Mirror columns through the API
-// while R7 refuses them (D-35-1, RelatedService MIRROR_CONFIG_ENABLED).
-function resourceRoutes({ services, access, features = { personalViews: true, connectBoards: true }, relations = null, testOnly = null, countLimiter = searchLimiter({ perWindow: 120, windowMs: 10000 }), facetLimiter = searchLimiter({ perWindow: 40, windowMs: 10000 }), countRunning = inFlightLimiter({ perKey: 4, global: 20 }), facetRunning = inFlightLimiter({ perKey: 2, global: 10 }) }) {
+// while R7 refuses them (D-35-1, RelatedService MIRROR_CONFIG_ENABLED). testOnly.mirrorChecks: test fixtures only, the Mirror v1
+// configuration checks (doc 35 F2 / F3: host mirror.configure, then the linked board and the source, on the final configuration).
+function resourceRoutes({ services, access, features = { personalViews: true, connectBoards: true }, relations = null, testOnly = null, countLimiter = searchLimiter({ perWindow: 120, windowMs: 10000 }), facetLimiter = searchLimiter({ perWindow: 40, windowMs: 10000 }), countRunning = inFlightLimiter({ perKey: 4, global: 20 }), facetRunning = inFlightLimiter({ perKey: 2, global: 10 }), mirrorColumns = null }) {
   const router = express.Router();
   const send = (res, status, body) => res.status(status).set("Cache-Control", "no-store").json(body);
   const deleteQuery = (req) => { allowOnly(req.query, ["expectedVersion"], "the query"); return versionParam(req.query.expectedVersion); };
@@ -57,8 +58,10 @@ function resourceRoutes({ services, access, features = { personalViews: true, co
   // A board as the signed-in person receives it: shared views plus their own personal views (stored apart; serialize.js).
   const personalRepo = services?.records?.repos?.personalViews;
   const boardOut = async (req, doc) => boardToApi(doc, { personal: personalRepo && req.actor?.userId ? await personalRepo.get(doc._id, req.actor.userId) : null });
+  // mirrorColumns: JARC_MIRROR_COLUMNS, parsed (config/index.js); null = not given (RelatedService: read, or "on" for a test fixture
+  // that passes testOnly.mirrorConfig).
   // Connect / Mirror columns: cross-board checks and lookups, always for the person asking (services/related-service.js).
-  const related = new RelatedService({ repos: services?.records?.repos, access, relations, broken: Boolean(features.connectBoards), archived: Boolean(features.connectBoards), ...(testOnly?.mirrorConfig === true ? { mirrorConfig: true } : {}) }); // services is absent only in start-up checks that fail later
+  const related = new RelatedService({ repos: services?.records?.repos, access, relations, broken: Boolean(features.connectBoards), archived: Boolean(features.connectBoards), ...(testOnly?.mirrorConfig === true ? { mirrorConfig: true } : {}), ...(testOnly?.mirrorChecks === true ? { mirrorChecks: true } : {}), mirrorColumns }); // services is absent only in start-up checks that fail later
   // C3.1-1 the single relationship writer (services/record-writes.js connectLinkWriter): ONLY while Connect is on AND the record
   // link index check exists and passed AND the records service has a database connection; otherwise null (R6 behaviour).
   const linkWriter = connectLinkWriter({ services, features, relations });
@@ -142,7 +145,8 @@ function resourceRoutes({ services, access, features = { personalViews: true, co
   router.post("/workspaces/:workspaceId/boards", async (req, res) => {
     const { workspace } = await access.workspace(req.actor, workspaceId(req), "MEMBER");
     noQuery(req);
-    await related.checkColumns(ctxOf(req), columnsIn(req.body), [], { allowNew: features.connectBoards });
+    // Mirror v1 (mirrorChecks only): the host is the board being created in this workspace; its final columns are the submitted ones.
+    await related.checkColumns(ctxOf(req), columnsIn(req.body), [], { allowNew: features.connectBoards, host: { workspaceId: workspace._id }, final: isObject(req.body) && Array.isArray(req.body.columns) ? req.body.columns : [] });
     send(res, 201, { board: await boardOut(req, await services.boards.create(workspace._id, req.body, req.actor)) });
   });
   router.get("/boards/:boardId", async (req, res) => {
@@ -157,8 +161,9 @@ function resourceRoutes({ services, access, features = { personalViews: true, co
     const { board, role } = await access.board(req.actor, boardId(req), viewsOnly ? "VIEWER" : "MEMBER");
     if (board.source?.readOnly && isObject(req.body) && Object.keys(req.body).some((k) => !["expectedVersion", "archived", "savedViews", "position"].includes(k))) throw readOnly(); // only archiving, views and order
     noQuery(req);
-    // final: columns is a full replacement (the stored list when it is absent or not a list, which validation then refuses).
-    await related.checkColumns(ctxOf(req), columnsIn(req.body), board.columns, { allowNew: features.connectBoards, final: isObject(req.body) && Array.isArray(req.body.columns) ? req.body.columns : board.columns });
+    // Mirror v1 (mirrorChecks only): columns is a full replacement, so the submitted list is the final configuration (the stored one
+    // when columns is absent or isn't a list, which validation then refuses).
+    await related.checkColumns(ctxOf(req), columnsIn(req.body), board.columns, { allowNew: features.connectBoards, host: { boardId: board._id }, final: isObject(req.body) && Array.isArray(req.body.columns) ? req.body.columns : board.columns });
     if (isObject(req.body) && req.body.archived !== undefined && !Access.atLeast(role, "WORKSPACE_ADMIN")) throw forbidden("Only workspace admins can archive or restore boards.");
     // canRemoveOptions: removing options through the full column list is for workspace admins, as on PUT …/options. Checked by
     // board-service after its version check, against the exact stored board the write replaces (no race with a concurrent change).
@@ -276,8 +281,10 @@ function resourceRoutes({ services, access, features = { personalViews: true, co
     const { board } = await access.board(req.actor, boardId(req), "MEMBER");
     writable(board);
     noQuery(req);
-    // final: stored + the new column (a duplicate and an Undo re-add send the full column in body.column).
-    await related.checkColumns(ctxOf(req), columnsIn(req.body), board.columns, { allowNew: features.connectBoards, final: [...(board.columns || []), ...(isObject(req.body) && isObject(req.body.column) ? [req.body.column] : [])] });
+    // Mirror v1 (mirrorChecks only): final = stored + the new column. A duplicate (copyFrom) and an Undo re-add of a retired key send
+    // the full column in body.column (the schema service requires a duplicate's Mirror settings to equal the original's), so the
+    // column checked is the column written.
+    await related.checkColumns(ctxOf(req), columnsIn(req.body), board.columns, { allowNew: features.connectBoards, host: { boardId: board._id }, final: [...(board.columns || []), ...(isObject(req.body) && isObject(req.body.column) ? [req.body.column] : [])] });
     const result = await services.schema.addColumn(board._id, req.body, req.actor);
     send(res, 201, { board: await boardOut(req, result.board), recordsChanged: result.recordsChanged });
   });

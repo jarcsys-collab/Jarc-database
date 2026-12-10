@@ -48,6 +48,7 @@ const { fabricApiTokenRoutes } = require("./routes/fabric-api-tokens");
 const { fabricSavedFilterRoutes } = require("./routes/fabric-saved-filters");
 const { validate: validateFabricFilter } = require("./fabric/filter-model");
 const { fabricDataRouter, requireFabricDataRead, canReadFabric, canReadFabricSensitive, canReadFabricCost, canManageFabricApi, canOverseeFabricApi, DATASET_NAMES } = require("./fabric");
+const { normalizeMirrorColumns } = require("./config");
 const { version } = require("../package.json");
 
 // Larger than any state the frontend can produce today: browser storage caps at roughly 5 MB, and backup and CSV
@@ -146,16 +147,19 @@ const resolveFeatures = (features = {}, environment = "development") => { const 
 // apiTokens: { key, perMinute? } turns on API tokens for other systems (config/index.js); Entra sign-in only. Without it their paths don't exist.
 // fabricData: { config, service, limiter? } (config.fabricData with the switch on, and a FabricService from src/fabric) turns on Fabric Data;
 // Entra sign-in only. Without it (or with the switch off) its paths don't exist and /features doesn't mention it.
-function createApp({ testOnly = null, securityHeadersOptions = {}, employees: employeesOption = null, fabricData = null, apiTokens = null, features = {}, repository, environment = "development", enableDevStateApi = true, dataLayer = null, devActor = null, auth = null, enableDevResourceApi = Boolean(dataLayer) && !auth, accessPolicy = "role_based", betaOpenEditing = false, accounts = null, adminPolicy = null, membersOnly = null, live = {}, searchLimiter = null, employeeWriteLimiter = null, systemHealth = null, siteDir = DEFAULT_SITE_DIR, logger = console, slowRequestMs = 0, monitor = defaultMonitor, relations = null } = {}) {
+function createApp({ mirrorColumns: mirrorColumnsOption = null, testOnly = null, securityHeadersOptions = {}, employees: employeesOption = null, fabricData = null, apiTokens = null, features = {}, repository, environment = "development", enableDevStateApi = true, dataLayer = null, devActor = null, auth = null, enableDevResourceApi = Boolean(dataLayer) && !auth, accessPolicy = "role_based", betaOpenEditing = false, accounts = null, adminPolicy = null, membersOnly = null, live = {}, searchLimiter = null, employeeWriteLimiter = null, systemHealth = null, siteDir = DEFAULT_SITE_DIR, logger = console, slowRequestMs = 0, monitor = defaultMonitor, relations = null } = {}) {
   // testOnly: fixtures for tests only (never set by server.js, scripts or any environment variable). Accepted ONLY when createApp
   // runs with environment exactly "test" (the test convention: tests/helpers.js and the test servers pass it; config.nodeEnv maps
   // any unknown or mis-spelled NODE_ENV to "development") AND process NODE_ENV, trimmed and lower-cased, isn't "production". Its
-  // only key is mirrorConfig: true. Anything else → refused at start-up.
+  // only keys are mirrorConfig and mirrorChecks (Mirror v1 configuration checks), each a boolean. Anything else → refused at start-up.
   if (testOnly !== null && testOnly !== undefined) {
     const nodeEnv = String(process.env.NODE_ENV ?? "").trim().toLowerCase();
-    const shapeOk = typeof testOnly === "object" && !Array.isArray(testOnly) && Object.keys(testOnly).every((k) => k === "mirrorConfig") && (testOnly.mirrorConfig === undefined || typeof testOnly.mirrorConfig === "boolean");
+    const shapeOk = typeof testOnly === "object" && !Array.isArray(testOnly) && Object.keys(testOnly).every((k) => k === "mirrorConfig" || k === "mirrorChecks") && ["mirrorConfig", "mirrorChecks"].every((k) => testOnly[k] === undefined || typeof testOnly[k] === "boolean");
     if (environment !== "test" || nodeEnv.startsWith("prod") || !shapeOk) throw new Error("Test-only options can only be used in tests (environment \"test\").");
   }
+  // JARC_MIRROR_COLUMNS (config/index.js, doc 35 §9.3): the parsed scope; missing = read (today's behaviour). A wrong shape stops
+  // start-up. It never enables Mirror configuration by itself (RelatedService: MIRROR_CONFIG_ENABLED AND this value).
+  const mirrorColumns = normalizeMirrorColumns(mirrorColumnsOption);
   if (environment === "production" && (enableDevStateApi || enableDevResourceApi)) {
     throw new Error("Development (pre-auth) APIs can't be enabled in production.");
   }
@@ -303,7 +307,7 @@ function createApp({ testOnly = null, securityHeadersOptions = {}, employees: em
     // advanced (this session mount only): filter= / orderBy= / searchField=, schema capabilities and GET /:dataset/values.
     if (fabric) api.use("/fabric", identify, requireFabricDataRead({ config: fabric.config, tenantId: auth.entra.tenantId }), fabricDataRouter({ service: fabric.service, logger, invoiceViews: fabric.config.invoiceViews === true, advanced: true, values: fabric.values || null, ...(fabric.limiter ? { limiter: fabric.limiter } : {}) }), apiNotFound);
     if (accountService) api.use(identify, accountRoutes({ services: dataLayer.services, repos: dataLayer.repos }));
-    api.use(identify, meRoutes({ repos: dataLayer.repos, mode: auth ? "entra" : "dev", access }), memberRoutes({ services: dataLayer.services, access, repos: dataLayer.repos }), resourceRoutes({ services: dataLayer.services, access, features: enabled, relations: enabled.connectBoards ? relations : null, testOnly }));
+    api.use(identify, meRoutes({ repos: dataLayer.repos, mode: auth ? "entra" : "dev", access }), memberRoutes({ services: dataLayer.services, access, repos: dataLayer.repos }), resourceRoutes({ services: dataLayer.services, access, features: enabled, relations: enabled.connectBoards ? relations : null, mirrorColumns: mirrorColumnsOption === null || mirrorColumnsOption === undefined ? null : mirrorColumns, testOnly }));
     // Column conversions (G4 engine; services/conversion-service.js). Always mounted, so cancel, undo and progress keep working
     // while JARC_FEATURE_COLUMN_CONVERSION is off (new conversions are then refused with 503 CONVERSION_DISABLED).
     const conversions = dataLayer.services?.conversions?.configure({ accountMode, environment, access }) || null;
@@ -351,6 +355,9 @@ function createApp({ testOnly = null, securityHeadersOptions = {}, employees: em
       // recordMove: the server-side move route (POST /boards/:id/records/move) can run: Connect is on AND its link storage is
       // attached (recordLinks; without it the route answers 503 RELATIONS_UNAVAILABLE). Absent: browsers keep their own move.
       const linkFlags = { ...(enabled.connectBoards && relations?.status?.().ok === false ? { connectStatus: "unavailable" } : {}), ...(enabled.connectBoards && recordLinks ? { recordMove: true } : {}) };
+      // mirrorColumns: the JARC_MIRROR_COLUMNS mode (off | workspaces | on), never the workspace IDs. Left out when unset (read), so
+      // /features stays exactly as before until the variable is set.
+      if (mirrorColumns.mode !== "read") linkFlags.mirrorColumns = mirrorColumns.mode;
       res.status(200).set("Cache-Control", "no-store").json({ features: tokenService ? { ...enabled, columnSettings: true, apiTokens: true, apiTokenAdmin: tokenService.isAdmin(req.actor), ...fabricFlags, ...linkFlags } : { ...enabled, columnSettings: true, ...fabricFlags, ...linkFlags } });
     });
     api.use(identify, preferenceRoutes({ repos: dataLayer.repos }));

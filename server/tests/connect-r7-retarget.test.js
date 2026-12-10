@@ -80,12 +80,25 @@ describe("R7: a Connect change can't redirect a stored Mirror (switch ON)", () =
 
   test("the refusal is the same whatever the target (accessible, inaccessible, missing): no read, no oracle", async () => {
     const b = await host("Oracle", "linkless");
-    const answers = [];
-    for (const target of [clients.id, secret.id, new ObjectId().toHexString()]) {
-      const res = await patch(r7, P.editor, b.id, await relinked(b.id, target));
-      answers.push(JSON.stringify([res.status, res.body]));
-    }
+    const answers = [], reads = [];
+    // Board reads made while each PATCH is handled: through any request context (AuthzContext.boards) and the Connect / Mirror
+    // linked-board loader (RelatedService.targets). The refusal comes before the linked board is read at all.
+    const { AuthzContext } = require("../src/auth/authz-context");
+    const { RelatedService } = require("../src/services/related-service");
+    const spied = [[AuthzContext.prototype, "boards"], [RelatedService.prototype, "targets"]].map(([proto, name]) => ({ proto, name, original: proto[name] }));
+    let count = { boards: 0, targets: 0 };
+    for (const s of spied) s.proto[s.name] = function (...args) { count[s.name] += 1; return s.original.apply(this, args); };
+    try {
+      for (const target of [clients.id, secret.id, new ObjectId().toHexString()]) {
+        const body = { expectedVersion: (await board(b.id)).version, columns: await relinked(b.id, target) };
+        count = { boards: 0, targets: 0 };
+        const res = await as(r7, P.editor, "PATCH", `/api/v1/boards/${b.id}`, body);
+        reads.push(count);
+        answers.push(JSON.stringify([res.status, res.body]));
+      }
+    } finally { for (const s of spied) s.proto[s.name] = s.original; }
     assert.equal(new Set(answers).size, 1, answers.join(" | "));
+    for (const r of reads) assert.deepEqual(r, { boards: 0, targets: 0 }, "no board read through the context, no linked-board read");
     assert.doesNotMatch(answers[0], new RegExp(`${clients.id}|${secret.id}|Clients|Secret`));
   });
 
