@@ -191,7 +191,8 @@ class ResourceApiAdapter {
     this.vanishedIds = new Map();
     // deletedHere: records this tab's own saves deleted (completed). Kept apart from vanishedIds on purpose: an undo of a delete
     // must still bring the record back. Their live update ("record.deleted", sent to this tab too) finds them gone: that is this
-    // tab's own change coming back, not someone else's, so it neither changes the board nor clears undo (commitRemote).
+    // tab's own change coming back, not someone else's, so it neither changes the board nor clears undo (commitRemote). A search
+    // result read before the delete is never shown again (adoptLocatedRecord).
     this.deletedHere = new Set();
     this.owedReads = new Map(); // board → re-read guard still owed after a failed one (rereadOwed)
     // staleLoaded: records only loaded here (not shown) that a re-read didn't read again: possibly older than the server's copy
@@ -678,6 +679,34 @@ class ResourceApiAdapter {
     return { records, more: Boolean(group.more) };
   }
   async searchGlobal(params) { return this.request("GET", `/search/global?${params.toString()}`); }
+  // A search result's record, by its ID only (one GET /records/:id, which checks the person may read it): where it is now
+  // (its board may have changed since the result was listed), whether it is archived, and the record as a model row of that
+  // board, so it can be shown without loading the rest of the board. Nothing is stored here: a locate that is cancelled or refused
+  // leaves no record behind that the model doesn't have (a save compares the two and would read it as removed). Only
+  // adoptLocatedRecord stores it, in the same step as the model adds it (AppController.openSearchResult).
+  // → { boardId, archived, record (the server's), known: board listed here } . signal: a newer search replaces it.
+  async locateRecord(recordId, { signal = null } = {}) {
+    const { record: r } = await this.background(`/records/${encodeURIComponent(recordId)}`, { signal });
+    return { boardId: r.boardId, archived: Boolean(r.archived), record: r, known: this.boards.has(this.resolve(r.boardId)) };
+  }
+  // The located record joins this browser's copy of its board, as a model row for BoardModel.mergeLoadedRecords to add at once
+  // (as FormsPanel.adoptCreatedRecord does): only when the board's records have started arriving (state not "none": a first load
+  // replaces everything anyway) and the record is still on that board. Stored as any loaded record is (storeLoaded): no save
+  // counts it until the board has it (mergeLoadedRecords → noteShown, in the same step); a copy the board already shows is kept;
+  // a copy only loaded here is replaced only by a newer version (and is then no longer stale). → row or null.
+  // Called only for a record the model's board doesn't have (AppController.openSearchResult). So a copy held here AS SHOWN means
+  // the person removed it and that delete is still waiting to save: adding it back would undo the delete (withLoadsSince) and
+  // the next save would create it again. A record a re-read found gone (vanishedIds) is not brought back either. Both → null.
+  adoptLocatedRecord(record) {
+    const board = record?.id ? this.boards.get(this.resolve(record.boardId)) : null;
+    if (!board || !board.load || board.load.state === "none" || record.archived) return null;
+    const id = String(record.id), cached = this.records.get(record.id);
+    if (cached && cached.boardId !== board.id) return null;
+    if (cached && this.recordAddedAt.get(id) !== Infinity) return null;
+    if (this.vanishedIds.has(id) || this.deletedHere.has(id)) return null; // gone, or deleted here after the lookup read it
+    this.storeLoaded(record);
+    return this.modelRow(this.records.get(record.id), board);
+  }
   async loadPeople(workspaceId) {
     const id = this.resolve(workspaceId);
     if (!this.workspaces.has(String(id))) return [];
