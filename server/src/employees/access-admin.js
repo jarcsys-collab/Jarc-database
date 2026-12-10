@@ -391,6 +391,9 @@ class AccessAdminService {
       workspaces: rows,
       sharedAccess: { on: shared, note: shared ? "Shared access is on: every signed-in employee is a Workspace admin in every workspace. Removing or demoting a membership takes away only member management and comment moderation; only Suspend and Revoke remove access." : "Shared access is off: workspace memberships decide what this person can see and change." },
       warnings,
+      // L3 (EM plan 49 §3.1, P4-1): the access summary after a switch to role_based, from the same projection as the S0 inventory.
+      // Only with JARC_FEATURE_EMPLOYEE_ROLE_INVENTORY on (absent otherwise: the tab is byte-for-byte as before).
+      ...(this.employees.config?.roleInventory === true ? { afterSwitch: afterSwitchOf({ usable, shared, entry, visibleKeys: new Set(workspaces.map((w) => hex(w._id))) }) } : {}),
       snapshot: { stale: snapshot.stale, ...(snapshot.staleReason ? { staleReason: snapshot.staleReason } : {}), ingestedAt: snapshot.ingestedAt, checkedAt: snapshot.checkedAt }
     };
   }
@@ -724,6 +727,20 @@ class AccessAdminService {
     }));
     return { id: record.id, items, nextBefore: more && anchor ? this.encodeCursor(anchor, record.id) : null };
   }
+}
+
+// L3: what this person keeps if shared access is switched off, over the workspaces this administrator can see (visibleKeys). After the
+// switch a person keeps SYSTEM_ADMIN (the index's JARC administrator "yes") or their real active membership (capped when
+// enforced: the index's `explicit`); an unregistered or unusable person keeps nothing. JARC.Admin "unknown" counts as no.
+function afterSwitchOf({ usable, shared, entry, visibleKeys }) {
+  const sys = Boolean(usable && entry?.sys);
+  let today = 0, after = 0;
+  for (const w of entry?.workspaces || []) {
+    if (!visibleKeys.has(w.key)) continue;
+    if (usable && w.effectiveRole) today += 1;
+    if (usable && (sys || w.explicit)) after += 1;
+  }
+  return { sharedOn: Boolean(shared), workspacesToday: today, workspacesAfter: after, none: after === 0, ...(entry?.jarcAdmin === "unknown" && usable ? { adminRoleUnknown: true } : {}) };
 }
 
 module.exports = { AccessAdminService, TRANSITIONS, CONFIRM_REVOKE, ENTRA_DISABLED_REASON, MESSAGES, END_SESSIONS_NOTE };

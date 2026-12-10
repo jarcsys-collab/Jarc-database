@@ -77,7 +77,7 @@ const FABRIC_LINK_PATH = /^\/fabric\/((inventory|sales)(\/records\/[^/]{1,64})?|
 const FABRIC_INVOICE_LINK_PATH = /^\/fabric\/invoices(\/[^/]{1,400}\/[^/]{1,400})?\/?$/;
 // People directory (Employee Management) links: the screen itself asks the server what this person may see. …/records/{id}/access
 // is the profile's JARC access tab (P2; the page shows it only to Employee Management admins).
-const EMPLOYEES_LINK_PATH = /^\/admin\/employees(?:\/(?:active|all|disabled|guests)(?:\/records\/[A-Za-z0-9_-]{22}(?:\/access|\/manage)?)?|\/groups\/(?:department|jobTitle|officeLocation|emailDomain))?\/?$/;
+const EMPLOYEES_LINK_PATH = /^\/admin\/employees(?:\/(?:active|all|disabled|guests)(?:\/records\/[A-Za-z0-9_-]{22}(?:\/access|\/manage)?)?|\/groups\/(?:department|jobTitle|officeLocation|emailDomain)|\/inventory)?\/?$/;
 // Case-insensitive like Express routing, so /RECORDS/…/ACCESS can't reach the P3 handlers past this parser.
 const EMPLOYEE_P3_WRITE_PATH = /^\/[^/]+\/records\/[^/]+\/(?:access|end-sessions|memberships(?:\/[^/]+)?)\/?$/i;
 const rootRelative = (html) => html.replace(/(\s(?:href|src))="assets\//g, '$1="/assets/');
@@ -340,7 +340,7 @@ function createApp({ mirrorColumns: mirrorColumnsOption = null, testOnly = null,
     if (employees) api.use("/admin/employees", identify, employeeRoutes({ employees, savedFilterRepo: dataLayer.repos.employeeSavedFilters || null, jarcAccess, accessAdmin, access, logger, ...(employeeWriteLimiter ? { writeLimiter: employeeWriteLimiter } : {}) }));
     // employees.jarcAccess only when true (an admin, with the index wired): viewers and outsiders never see the key.
     // employees.accessAdmin (P3) only for that admin with the switch on.
-    const employeeFlags = (actor) => { const { jarcAccess: jarc, ...flags } = employees.accessFor(actor); const admin = jarc === true && jarcAccess; return { ...flags, ...(admin ? { jarcAccess: true } : {}), ...(admin && accessAdmin ? { accessAdmin: true } : {}) }; };
+    const employeeFlags = (actor) => { const { jarcAccess: jarc, ...flags } = employees.accessFor(actor); const admin = jarc === true && jarcAccess; return { ...flags, ...(admin ? { jarcAccess: true } : {}), ...(admin && accessAdmin ? { accessAdmin: true } : {}), ...(admin && employees.config.roleInventory === true ? { roleInventory: true } : {}) }; };
     // systemHealth (only for someone who may open it): view, admin (the full view), activity (Activity History).
     const healthViewers = auth ? systemHealth?.viewerObjectIds || [] : [];
     const healthFlags = (actor) => (actor?.isSystemAdmin ? { view: true, admin: true, activity: true } : isSystemHealthViewer(actor, healthViewers, auth?.entra?.tenantId) ? { view: true, admin: false, activity: false } : null);

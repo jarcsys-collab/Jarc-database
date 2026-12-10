@@ -60,6 +60,11 @@ test("the employee lists are their own: other features' lists are never read int
 
 test("P3: JARC_FEATURE_EMPLOYEE_ACCESS_ADMIN is on only for exactly \"true\", only with the directory on; anything else stops startup", () => {
   assert.equal(loadConfig(on()).employees.accessAdmin, false, "default off");
+  assert.equal(loadConfig(on()).employees.roleInventory, false, "S0 inventory: default off");
+  assert.equal(loadConfig(on({ JARC_FEATURE_EMPLOYEE_ROLE_INVENTORY: "false" })).employees.roleInventory, false);
+  assert.equal(loadConfig(on({ JARC_FEATURE_EMPLOYEE_ROLE_INVENTORY: "true" })).employees.roleInventory, true);
+  assert.equal(loadConfig(entraEnv({ JARC_FEATURE_EMPLOYEE_ROLE_INVENTORY: "true" })).employees.roleInventory, false, "meaningless while the directory is off");
+  fails(on({ JARC_FEATURE_EMPLOYEE_ROLE_INVENTORY: "yes" }), /JARC_FEATURE_EMPLOYEE_ROLE_INVENTORY must be true or false/);
   assert.equal(loadConfig(on({ JARC_FEATURE_EMPLOYEE_ACCESS_ADMIN: "" })).employees.accessAdmin, false);
   assert.equal(loadConfig(on({ JARC_FEATURE_EMPLOYEE_ACCESS_ADMIN: "false" })).employees.accessAdmin, false);
   assert.equal(loadConfig(on({ JARC_FEATURE_EMPLOYEE_ACCESS_ADMIN: "true" })).employees.accessAdmin, true);

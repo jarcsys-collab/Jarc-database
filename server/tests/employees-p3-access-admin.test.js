@@ -26,7 +26,7 @@ function makeLogger() {
   return { lines, errors: lines, error: push("error"), warn: push("warn"), info: push("info") };
 }
 
-async function boot({ issuer, P, accessAdmin = true, writeLimiter = () => true }) {
+async function boot({ issuer, P, accessAdmin = true, writeLimiter = () => true, roleInventory = false }) {
   const fake = new FakeMongoClient();
   const connection = new MongoConnection({ uri: "mongodb://fake.invalid", dbName: "jarc_database", createClient: () => fake });
   await connection.connect();
@@ -35,7 +35,7 @@ async function boot({ issuer, P, accessAdmin = true, writeLimiter = () => true }
   const dataLayer = createDataLayer({ connection, logger, fileStore: new MemoryFileStore(), environment: "test" });
   const docs = syntheticPeople(KEYS.length, { seed: "p3" });
   KEYS.forEach((k, i) => { docs[i].user_id = P[k].oid; docs[i].user_type = "Member"; docs[i].account_enabled = k !== "dana"; });
-  const config = Object.defineProperty({ enabled: true, collection: COLLECTION, dbName: DB_NAME, tenantId: issuer.config.tenantId, viewerObjectIds: [P.viewer.oid], adminObjectIds: [P.owner.oid, P.admin2.oid], accessAdmin }, "uri", { value: "mongodb://directory.invalid", enumerable: false });
+  const config = Object.defineProperty({ enabled: true, collection: COLLECTION, dbName: DB_NAME, tenantId: issuer.config.tenantId, viewerObjectIds: [P.viewer.oid], adminObjectIds: [P.owner.oid, P.admin2.oid], accessAdmin, ...(roleInventory ? { roleInventory: true } : {}) }, "uri", { value: "mongodb://directory.invalid", enumerable: false });
   const employees = createEmployees({ config, createClient: () => new EmployeeFakeClient({ docs }), idKey: TEST_ID_KEY, logger });
   const started = await startApp({ dataLayer, logger, employees, auth: { mode: "entra", entra: issuer.config, verify: createEntraVerifier({ ...issuer.config, keySet: issuer.keySet }) }, accessPolicy: "development_shared", betaOpenEditing: true, apiTokens: { key: Buffer.alloc(32, 9), adminObjectIds: [] }, ...(writeLimiter ? { employeeWriteLimiter: writeLimiter } : {}) });
   return { ...started, fake, logger, db: connection.db, repos: dataLayer.repos, employees, close: async () => { await started.close(); await employees.close(); } };
@@ -163,6 +163,28 @@ describe("P3 Access Administration (real app)", () => {
       assert.equal((await as("viewer", "GET", `${BASE}/active/records/${idOf("alice")}`)).status, 200);
       assert.equal((await as("viewer", "GET", `${BASE}/active/records/${idOf("alice")}/jarc-access`)).status, 403);
       assert.equal((await as("viewer", "POST", `${BASE}/active/records`, {})).status, 405, "data routes stay GET-only");
+    });
+  });
+
+  // L3 (EM plan 49 §3.1): the access summary after a switch to role_based, only with JARC_FEATURE_EMPLOYEE_ROLE_INVENTORY on.
+  describe("L3 access summary after the switch", () => {
+    test("absent while the switch is off", async () => {
+      const body = (await manage("alice")).body;
+      assert.ok(!("afterSwitch" in body));
+    });
+    test("on: workspaces today vs after; nobody without a membership keeps any", async () => {
+      const inv = await boot({ issuer, P, roleInventory: true });
+      try {
+        for (const k of ["owner", "alice", "frank"]) await clientOf(inv, k);
+        const now = new Date(), WA = new ObjectId(), WB = new ObjectId();
+        await inv.db.collection("workspaces").insertMany([{ _id: WA, name: "Alpha WS", archived: false, position: 1, createdAt: now, updatedAt: now, version: 1 }, { _id: WB, name: "Beta WS", archived: false, position: 2, createdAt: now, updatedAt: now, version: 1 }]);
+        const alice = await inv.db.collection("users").findOne({ entraObjectId: P.alice.oid });
+        await inv.repos.memberships.add({ workspaceId: WA, userId: alice._id, role: "MEMBER", now });
+        const get = async (k) => (await as("owner", "GET", `${BASE}/all/records/${idOf(k)}/manage-access`, undefined, undefined, inv)).body.afterSwitch;
+        assert.deepEqual(await get("alice"), { sharedOn: true, workspacesToday: 2, workspacesAfter: 1, none: false });
+        assert.deepEqual(await get("frank"), { sharedOn: true, workspacesToday: 2, workspacesAfter: 0, none: true });
+        assert.deepEqual(await get("hal"), { sharedOn: true, workspacesToday: 0, workspacesAfter: 0, none: true }, "never signed in");
+      } finally { await inv.close(); }
     });
   });
 

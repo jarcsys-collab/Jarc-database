@@ -141,7 +141,10 @@ class EmployeeManage {
     const version = Number.isInteger(d?.version) && d.version >= 0 ? d.version : null;
     const snap = EmployeeManage.obj(d?.snapshot) || {};
     const suggested = EmployeeManage.str(acc.suggestedSuspendReason, 200);
-    return { acc, state, actions, workspaces, targetWarnings, snapshot: { stale: snap.stale === true, ingestedAt: snap.ingestedAt }, suggested, tokens: { jarc: EmployeeManage.int(tokens.jarcActive), fabric: EmployeeManage.int(tokens.fabricActive), jarcAtLeast: tokens.jarcActiveAtLeast === true }, shared: { on: shared.on === true, note: EmployeeManage.explain(shared.note, "") }, warnings, version };
+    // L3: the access summary after a switch to role_based (only when the server sends it).
+    const as = EmployeeManage.obj(d?.afterSwitch);
+    const afterSwitch = as && EmployeeManage.int(as.workspacesAfter) !== null ? { sharedOn: as.sharedOn === true, today: EmployeeManage.int(as.workspacesToday), after: EmployeeManage.int(as.workspacesAfter), unknown: as.adminRoleUnknown === true } : null;
+    return { afterSwitch, acc, state, actions, workspaces, targetWarnings, snapshot: { stale: snap.stale === true, ingestedAt: snap.ingestedAt }, suggested, tokens: { jarc: EmployeeManage.int(tokens.jarcActive), fabric: EmployeeManage.int(tokens.fabricActive), jarcAtLeast: tokens.jarcActiveAtLeast === true }, shared: { on: shared.on === true, note: EmployeeManage.explain(shared.note, "") }, warnings, version };
   }
 
   // ---- States
@@ -184,6 +187,13 @@ class EmployeeManage {
     return `<div class="emp-manage" data-state="${e(m.state || "unknown")}"${busy ? ' aria-busy="true"' : ""}>${parts.join("")}</div>`;
   }
 
+  // L3 wording: a fact from the projection, never advice (the onboarding path after the switch is an owner decision, D-M4).
+  static afterSwitchText(a) {
+    if (!a.sharedOn) return "Shared access is already off: nothing changes.";
+    const ws = (n) => EmployeeManage.plural(n, "workspace", "workspaces");
+    const base = a.after === 0 ? "No workspace: this person would have no JARC workspace access." : `${ws(a.after)} (today ${ws(a.today ?? 0)}).`;
+    return a.unknown ? `${base} Assumes they are not a JARC administrator (unknown until they sign in).` : base;
+  }
   static STATE_NOTES = {
     not_registered: "No JARC account yet. Grant pre-provisions one from the directory record; Revoke blocks a future first sign-in.",
     active: "The person can sign in to JARC. Suspend or Revoke removes their JARC access.",
@@ -211,6 +221,7 @@ class EmployeeManage {
       // P4-0: the JARC administrator role as JARC last saw it (the server's wording: "seen at their last sign-in" or "unknown").
       EmployeeManage.str(acc.jarcAdministratorLabel) ? row("JARC administrator", `<span class="emp-p__text">${e(EmployeeManage.str(acc.jarcAdministratorLabel))}</span>`, "jarc-admin") : "",
       acc.isSelf === true ? row("Your account", `<span class="emp-p__text">Yes, this is you</span>`, "self") : "",
+      m.afterSwitch ? row("If shared access were switched off", `<span class="emp-p__text">${e(EmployeeManage.afterSwitchText(m.afterSwitch))}</span>`, "after-switch") : "",
       m.state === "not_registered" ? "" : row("API tokens", `<span class="emp-p__text">JARC API: ${e(jarcTok(m.tokens.jarc))} · Fabric API: ${e(tok(m.tokens.fabric))}</span>`, "tokens")
     ].join("");
     // The actions the server lists: allowed ones as buttons; refused ones disabled with the server's reason, or hidden without one.

@@ -63,3 +63,17 @@
   .fx-app .emp-basic dt { margin-top: 6px; }
 }
 @media (forced-colors: active) { .fx-app.emp-app { border-color: CanvasText; } }
+
+/* P4-1 S0 inventory ("Access switch check", EmployeesPanel.inventoryHtml) */
+.fx-app .emp-inv { padding: 0 16px 24px; overflow: auto; }
+.fx-app .emp-inv__tiles { display: grid; grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); gap: 8px; margin: 8px 0 12px; }
+.fx-app .emp-inv__tile { display: flex; flex-direction: column; gap: 2px; padding: 10px 12px; border: 1px solid var(--fx-border-strong); border-radius: 8px; }
+.fx-app .emp-inv__tile--warn { border-color: var(--warning, #b7791f); }
+.fx-app .emp-inv__tile--bad { border-color: var(--danger, #c53030); }
+.fx-app .emp-inv__value { font-size: 1.4rem; font-weight: 600; font-variant-numeric: tabular-nums; }
+.fx-app .emp-inv__label { font-size: 0.85rem; }
+.fx-app .emp-inv__h { margin: 16px 0 6px; font-size: 1rem; }
+.fx-app .emp-inv__notes, .fx-app .emp-inv__list { margin: 4px 0; padding-left: 18px; }
+.fx-app .emp-inv__list--flags { font-size: 0.85rem; }
+.fx-app .emp-inv__row--warn th, .fx-app .emp-inv__flag { color: var(--danger, #c53030); }
+.fx-app .emp-inv__grid { max-height: none; }

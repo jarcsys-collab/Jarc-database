@@ -12,6 +12,10 @@
 // P3 (employees.accessAdmin, the employee administrator with the access-administration switch on): a third tab, Manage access,
 // /admin/employees/{ds}/records/{id}/manage (EmployeeManage.js draws it and makes its requests; its state is this.manage).
 //
+// P4-1 S0 inventory (employees.roleInventory: an employee administrator with jarcAccess and JARC_FEATURE_EMPLOYEE_ROLE_INVENTORY
+// on): /admin/employees/inventory, "Access switch check", loaded from …/role-based-inventory (read-only; the server sends the person
+// and key rows to the JARC owner only, counts to other administrators). Drawn by inventoryHtml().
+//
 // Nothing read here is ever stored in the browser: no localStorage, IndexedDB or BoardCache. The only browser-storage entries are
 // the explorer's column NAMES (FabricExplorer's "jarc.fabric.columns.<user>.<active|all|disabled|guests>") and the Objects panel's expanded node IDs
 // (EmployeesObjects). Rows, profiles, counts and the snapshot live in memory and are dropped on sign-out, expiry or denial.
@@ -26,7 +30,12 @@ class EmployeesPanel {
   static ID = /^[A-Za-z0-9_-]{22}$/;
   // A profile's JARC access tab (P2, employee administrators only) is /admin/employees/{ds}/records/{id}/access.
   // P3: …/records/{id}/manage is the Manage access tab (employees.accessAdmin only).
-  static PATH = /^\/admin\/employees(?:\/(active|all|disabled|guests)(?:\/records\/([A-Za-z0-9_-]{22})(\/access|\/manage)?)?|\/groups\/(department|jobTitle|officeLocation|emailDomain))?\/?$/;
+  static PATH = /^\/admin\/employees(?:\/(active|all|disabled|guests)(?:\/records\/([A-Za-z0-9_-]{22})(\/access|\/manage)?)?|\/groups\/(department|jobTitle|officeLocation|emailDomain)|\/(inventory))?\/?$/;
+  static INVENTORY_LABEL = "Access switch check";
+  static ROLE_LABELS = { SYSTEM_ADMIN: "JARC administrator", WORKSPACE_ADMIN: "Workspace admin", MEMBER: "Member", VIEWER: "Viewer" };
+  static PERSON_CODE_LABELS = { LOST_ALL: "Loses all access", LOSES_SOME: "Loses some access", SAME: "No change" };
+  static TOKEN_CODE_LABELS = { TOKEN_STOPS: "Stops working", TOKEN_NARROWED: "Reads fewer boards", OWNER_NOT_MATCHED: "Owner not matched", TOKEN_ALREADY_STOPPED: "Already not working", TOKEN_OK: "No change" };
+  static CREATOR_LABELS = { active: "Active", inactive: "No longer active", not_matched: "Not a matched account", unknown: "Not recorded" };
   static TAB_PATHS = { access: "/access", manage: "/manage" };
   // The administrators' "Disabled with JARC access" list: the Disabled accounts list with this one condition.
   static JARC_DISABLED_FILTER = { v: 1, op: "and", items: [{ field: "jarcDisabledWithAccess", op: "isTrue" }] };
@@ -57,11 +66,13 @@ class EmployeesPanel {
     const query = typeof FabricExplorer === "function" ? FabricExplorer.parseQuery(search) : null;
     if (!m) return { view: "list", ds: "active", recordId: "", query: null, unknown: true };
     if (m[4]) return { view: "group", group: m[4] };
+    if (m[5]) return { view: "inventory" };
     return { view: "list", ds: m[1] || "active", recordId: m[2] || "", query, ...(m[2] && m[3] ? { tab: m[3] === "/manage" ? "manage" : "access" } : {}) };
   }
   static formatPath(route) {
     const r = route || { view: "list", ds: "active" };
     if (r.view === "group" && EmployeesPanel.GROUPS.some(([f]) => f === r.group)) return { path: `${EmployeesPanel.BASE}/groups/${r.group}`, search: "" };
+    if (r.view === "inventory") return { path: `${EmployeesPanel.BASE}/inventory`, search: "" };
     const ds = EmployeesPanel.DATASET_VIEWS.includes(r.ds) ? r.ds : "active";
     const rec = r.recordId && EmployeesPanel.ID.test(r.recordId) ? `/records/${encodeURIComponent(r.recordId)}${Object.hasOwn(EmployeesPanel.TAB_PATHS, r.tab ?? "") ? EmployeesPanel.TAB_PATHS[r.tab] : ""}` : "";
     return { path: `${EmployeesPanel.BASE}/${ds}${rec}`, search: typeof FabricExplorer === "function" && r.query ? FabricExplorer.formatQuery(r.query) : "" };
@@ -121,6 +132,7 @@ class EmployeesPanel {
     this.status = null; this.statusLoading = false; this.statusError = null;
     this.groups = {}; this.denied = false; this.forbiddenView = false; this.announced = "";
     this.access = EmployeesPanel.slot(); this.profileTab = { ds: "", id: "", tab: "" };
+    this.inventory = EmployeesPanel.slot();
     this.manage = EmployeesPanel.manager() ? EmployeesPanel.manager().slot() : null;
   }
   forget() { this.reset(); }
@@ -133,6 +145,8 @@ class EmployeesPanel {
   // P2: JARC access visibility (employee administrators only). /features says so (employees.jarcAccess); a status answer that
   // says otherwise wins. The server refuses the access endpoint and the JARC fields to everyone else either way.
   get jarcAccess() { return Boolean(this.admin && this.features?.jarcAccess === true && this.status?.access?.jarcAccess !== false); }
+  // P4-1 S0 inventory: /features says employees.roleInventory (the server's switch is on and this person has jarcAccess).
+  get roleInventory() { return Boolean(this.jarcAccess && this.features?.roleInventory === true); }
   // P3: Manage access (the employee administrator with JARC_FEATURE_EMPLOYEE_ACCESS_ADMIN on). /features says so with
   // employees.accessAdmin === true (absent = off); a status answer saying accessAdmin false wins. No flag, no tab and no hint.
   get accessAdmin() { return Boolean(this.admin && this.features?.accessAdmin === true && this.status?.access?.accessAdmin !== false && EmployeesPanel.manager()); }
@@ -156,6 +170,7 @@ class EmployeesPanel {
     const before = this.routeKey();
     this.forbiddenView = false;
     if (r.view === "group") this.route = { view: "group", ds: "active", group: r.group };
+    else if (r.view === "inventory") { this.route = { view: "inventory", ds: "active", group: "" }; if (!this.roleInventory) this.forbiddenView = true; }
     else {
       const ds = this.isDataset(r.ds) ? r.ds : "active";
       // A dataset this person may not open (a typed or shared address): the no-access state, and nothing is requested.
@@ -171,6 +186,7 @@ class EmployeesPanel {
   routeForUrl() {
     if (!this.visible) return { view: "list", ds: "active" };
     if (this.route.view === "group") return { view: "group", group: this.route.group };
+    if (this.route.view === "inventory") return { view: "inventory" };
     const ds = this.route.ds;
     if (!this.datasetAllowed(ds)) return { view: "list", ds };
     const x = this.explorers[ds];
@@ -252,6 +268,7 @@ class EmployeesPanel {
   }
   sectionLabel() {
     if (this.route.view === "group") return `Group by ${EmployeesPanel.groupLabel(this.route.group).toLowerCase()}`;
+    if (this.route.view === "inventory") return EmployeesPanel.INVENTORY_LABEL;
     if (this.isJarcDisabledView()) {
       if (!this.jarcDisabledInclusive()) return "Disabled with JARC access";
       const n = Number.isInteger(this.status?.jarcAccess?.disabledWithAccessUnknown) ? this.status.jarcAccess.disabledWithAccessUnknown : null;
@@ -274,7 +291,7 @@ class EmployeesPanel {
   // views and a profile; never in the no-access states.
   headerRefresh() {
     if (!this.visible || this.denied || this.forbiddenView) return false;
-    if (this.route.view === "group") return true;
+    if (this.route.view === "group" || this.route.view === "inventory") return true;
     return Boolean(this.explorer?.recordId);
   }
   redrawObjects() { if (typeof EmployeesObjects === "function") EmployeesObjects.redraw(this); }
@@ -316,6 +333,7 @@ class EmployeesPanel {
     if (this.forbiddenView) return this.visible ? this.adminOnlyHtml() : this.deniedHtml();
     if (this.statusError?.kind === "unavailable" && !this.status) return this.unavailableHtml();
     if (this.route.view === "group") return this.groupHtml();
+    if (this.route.view === "inventory") return this.roleInventory ? this.inventoryHtml() : this.adminOnlyHtml();
     const x = this.explorer;
     return x ? x.html() : this.deniedHtml();
   }
@@ -327,6 +345,7 @@ class EmployeesPanel {
     if (!this.status && !this.statusLoading && !this.statusError) this.loadStatus();
     if (this.forbiddenView) return;
     if (this.route.view === "group") { this.ensureGroup(this.route.group); return; }
+    if (this.route.view === "inventory") { this.ensureInventory(); return; }
     this.explorer?.ensure();
     // A profile closed (Back, another list): its tab choice is dropped, so the next profile opens on Profile.
     if (!this.explorer?.recordId && this.profileTab.id) this.profileTab = { ds: "", id: "", tab: "" };
@@ -361,6 +380,75 @@ class EmployeesPanel {
     this.redraw();
     if (slot.error) this.announce(slot.error.message);
     else this.announce(`${(slot.data.values || []).length} values`);
+  }
+
+  // ---- P4-1 S0 inventory ("Access switch check"): one read-only request, kept until Refresh.
+  static INVENTORY_API = "/admin/employees/role-based-inventory";
+  ensureInventory({ keep = false } = {}) {
+    if (!this.roleInventory) return;
+    const slot = this.inventory;
+    if (slot.key === EmployeesPanel.INVENTORY_API && !keep) return;
+    this.loadInventory(slot, keep);
+  }
+  async loadInventory(slot, keep) {
+    const seq = ++slot.seq;
+    if (!keep) slot.data = null;
+    slot.key = EmployeesPanel.INVENTORY_API; slot.loading = true; slot.error = null; this.redraw();
+    try { const data = await this.adapter.request("GET", EmployeesPanel.INVENTORY_API); if (slot.seq !== seq) return; slot.data = data && typeof data === "object" ? data : {}; }
+    catch (error) { if (slot.seq !== seq) return; slot.error = EmployeesPanel.errorInfo(error); if (slot.error.kind === "denied") { slot.loading = false; this.deny(); return; } }
+    finally { if (slot.seq === seq) slot.loading = false; }
+    if (this.denied) return;
+    this.redraw();
+    this.announce(slot.error ? slot.error.message : "Access switch check loaded");
+  }
+  openInventory({ focus = true } = {}) {
+    if (!this.roleInventory) return;
+    this.forbiddenView = false; this.route = { view: "inventory", ds: "active", group: "" };
+    this.c.update();
+    if (focus) this.focus("#emp-inv-title");
+  }
+  static num(v) { return Number.isFinite(Number(v)) ? String(Number(v)) : "–"; }
+  roleText(role) { return role ? this.esc(EmployeesPanel.ROLE_LABELS[role] || role) : '<span class="muted">No access</span>'; }
+  inventoryHtml() {
+    const slot = this.inventory, n = EmployeesPanel.num;
+    const head = `<div class="emp-group__head emp-inv__head"><h2 class="emp-group__title" id="emp-inv-title" tabindex="-1">If shared access were switched off</h2><p class="fabric-help">What would change if JARC used only real memberships (ACCESS_POLICY role_based, beta open editing off). Nothing is changed by this page.</p></div>`;
+    if (slot.error) return head + this.errorHtml(slot.error, "emp-inv-retry");
+    if (!slot.data) return head + this.skeleton(4, 6);
+    const d = slot.data, t = d.totals || {}, g = d.global || {}, u = d.usage || {}, k = d.tokens || {};
+    const tile = (label, value, tone = "") => `<div class="emp-inv__tile${tone ? ` emp-inv__tile--${tone}` : ""}"><span class="emp-inv__value">${n(value)}</span><span class="emp-inv__label">${this.esc(label)}</span></div>`;
+    const tiles = `<div class="emp-inv__tiles" role="list">${[
+      tile("People with JARC access", t.usable), tile("Would lose all access", t.lostAll, t.lostAll ? "bad" : ""), tile("Would lose some access", t.losesSome, t.losesSome ? "warn" : ""),
+      tile("Unchanged", t.same), tile("Would lose creating and deleting workspaces", g.loseCreateWorkspaces, g.loseCreateWorkspaces ? "warn" : ""),
+      ...(u.available ? [tile(`Would lose a workspace they used in the last ${n(u.days)} days`, u.peopleLosingUsedAccess, u.peopleLosingUsedAccess ? "bad" : "")] : []),
+      ...(k.available ? [tile("API keys that stop or read fewer boards", (k.codes?.TOKEN_STOPS || 0) + (k.codes?.TOKEN_NARROWED || 0), (k.codes?.TOKEN_STOPS || 0) + (k.codes?.TOKEN_NARROWED || 0) ? "bad" : "")] : [])
+    ].map((x) => x.replace('<div class="emp-inv__tile', '<div role="listitem" class="emp-inv__tile')).join("")}</div>`;
+    const notes = Array.isArray(d.notes) && d.notes.length ? `<ul class="emp-inv__notes">${d.notes.map((x) => `<li>${this.esc(x)}</li>`).join("")}</ul>` : "";
+    const owner = g.owner && g.owner.found === true ? `<p class="fabric-help">${g.owner.keepsAdminEverywhere ? "The JARC owner keeps administration in every workspace." : `<strong>The JARC owner would not be an administrator in ${this.esc(n(g.owner.workspacesWithoutAdmin))} workspace(s).</strong>`}</p>` : g.owner && g.owner.found === false ? '<p class="fabric-help"><strong>The JARC owner has no JARC account yet.</strong></p>' : "";
+    const ws = Array.isArray(d.workspaces) ? d.workspaces : [];
+    const wsRows = ws.map((w) => `<tr${w.noAdminAfter ? ' class="emp-inv__row--warn"' : ""}><th scope="row">${this.esc(w.name)}${w.archived ? ' <span class="fx-chip">Archived</span>' : ""}${w.membersOnly ? ' <span class="fx-chip">Members only</span>' : ""}</th><td class="fx-grid__num">${n(w.accessToday)}</td><td class="fx-grid__num">${n(w.accessAfter)}</td><td class="fx-grid__num">${n(w.losingAccess)}${u.available ? ` <span class="muted">(${n(w.losingUsedAccess)} used)</span>` : ""}</td><td class="fx-grid__num">${n(w.adminMembershipsAfter)}${w.noAdminAfter ? ' <strong class="emp-inv__flag">No workspace admin</strong>' : ""}</td><td>${w.creator ? this.esc(EmployeesPanel.CREATOR_LABELS[w.creator] || w.creator) : '<span class="muted">Not checked</span>'}</td></tr>`).join("");
+    const wsTable = `<h3 class="emp-inv__h">Workspaces</h3><div class="fx-grid emp-inv__grid" tabindex="0" role="region" aria-label="Workspaces"><table class="fx-grid__table"><thead><tr><th scope="col">Workspace</th><th scope="col">Access today</th><th scope="col">Access after</th><th scope="col">Losing access</th><th scope="col">Workspace admins after</th><th scope="col">Creator</th></tr></thead><tbody>${wsRows || '<tr><td colspan="6" class="muted">No workspaces</td></tr>'}</tbody></table></div>`;
+    const people = d.people || {};
+    let peopleHtml;
+    if (people.countsOnly) peopleHtml = `<h3 class="emp-inv__h">People</h3><p class="fabric-help">${this.esc(n(people.total))} people. The list of names is shown to the JARC owner only.</p>`;
+    else {
+      const items = Array.isArray(people.items) ? people.items : [];
+      const rows = items.map((p) => {
+        const name = p.name ? this.esc(p.name) : '<span class="muted">No directory record</span>';
+        const link = p.id && EmployeesPanel.ID.test(p.id) ? `<a class="fx-link fabric-link" href="${this.attr(`${EmployeesPanel.BASE}/all/records/${encodeURIComponent(p.id)}/access`)}">${name}</a>` : name;
+        const changes = (Array.isArray(p.cells) ? p.cells : []).map((c) => `<li>${this.esc(ws[c.workspace]?.name || "")}: ${this.roleText(c.today)} → ${this.roleText(c.after)}${c.usage && (c.usage.activity || c.usage.boardsCreated) ? ` <span class="muted">(${this.esc(n(c.usage.activity))} changes, ${this.esc(n(c.usage.boardsCreated))} boards created)</span>` : ""}</li>`).join("");
+        const flags = [p.losesWorkspaceCreateDelete ? "Loses creating and deleting workspaces" : "", p.adminRoleUnknown ? "JARC administrator role unknown" : "", p.signedInWithin30Days === false ? "Not signed in for 30 days" : ""].filter(Boolean).map((x) => `<li>${this.esc(x)}</li>`).join("");
+        return `<tr><th scope="row">${link}</th><td>${this.esc(EmployeesPanel.PERSON_CODE_LABELS[p.code] || p.code)}</td><td class="fx-grid__num">${n(p.workspacesToday)} → ${n(p.workspacesAfter)}</td><td>${changes ? `<ul class="emp-inv__list">${changes}</ul>` : '<span class="muted">None</span>'}${flags ? `<ul class="emp-inv__list emp-inv__list--flags">${flags}</ul>` : ""}</td></tr>`;
+      }).join("");
+      peopleHtml = `<h3 class="emp-inv__h">People</h3>${people.truncated ? `<p class="fabric-help">Showing ${this.esc(n(people.shown))} of ${this.esc(n(people.total))}.</p>` : ""}<div class="fx-grid emp-inv__grid" tabindex="0" role="region" aria-label="People"><table class="fx-grid__table"><thead><tr><th scope="col">Person</th><th scope="col">Result</th><th scope="col">Workspaces</th><th scope="col">Changes</th></tr></thead><tbody>${rows || '<tr><td colspan="4" class="muted">Nobody</td></tr>'}</tbody></table></div>`;
+    }
+    let keysHtml = "";
+    if (k.available) {
+      const codes = Object.entries(EmployeesPanel.TOKEN_CODE_LABELS).map(([c, label]) => `<li>${this.esc(label)}: ${this.esc(n(k.codes?.[c] || 0))}</li>`).join("");
+      const rows = Array.isArray(k.items) ? k.items.map((x) => `<tr><th scope="row">${this.esc(x.name || "")}</th><td>${x.owner?.name ? this.esc(x.owner.name) : '<span class="muted">Not matched</span>'}</td><td>${this.esc((x.workspaces || []).join(", "))}</td><td class="fx-grid__num">${n(x.boardsToday)} → ${n(x.boardsAfter)}</td><td>${this.esc(EmployeesPanel.TOKEN_CODE_LABELS[x.code] || x.code)}</td></tr>`).join("") : "";
+      keysHtml = `<h3 class="emp-inv__h">API keys</h3><ul class="emp-inv__list">${codes}<li>Fabric Data keys (not affected): ${this.esc(n(k.fabricUnaffected))}</li></ul>${k.countsOnly ? '<p class="fabric-help">The list of keys is shown to the JARC owner only.</p>' : rows ? `<div class="fx-grid emp-inv__grid" tabindex="0" role="region" aria-label="API keys"><table class="fx-grid__table"><thead><tr><th scope="col">Key</th><th scope="col">Owner</th><th scope="col">Workspaces</th><th scope="col">Boards readable</th><th scope="col">Result</th></tr></thead><tbody>${rows}</tbody></table></div>` : ""}`;
+    }
+    const when = this.time(d.generatedAt);
+    return `${head}<div class="emp-inv" data-focus-key="results">${when ? `<p class="fabric-help">Checked ${when}.</p>` : ""}${tiles}${owner}${notes}${wsTable}${peopleHtml}${keysHtml}</div>`;
   }
 
   // ---- States (the explorer calls errorHtml and skeleton)
@@ -483,6 +571,7 @@ class EmployeesPanel {
   refresh() {
     this.status = null; this.statusError = null;
     if (this.route.view === "group") { this.ensureGroup(this.route.group, { keep: true }); this.loadStatus(); return; }
+    if (this.route.view === "inventory") { this.ensureInventory({ keep: true }); this.loadStatus(); return; }
     this.explorer?.refresh();
     this.ensureAccess({ keep: true });
     if (this.explorer && this.profileTabFor(this.explorer) === "manage" && this.manage && !this.manage.busy) this.ensureManage({ keep: true });
@@ -492,6 +581,7 @@ class EmployeesPanel {
     if (this.statusError) { this.statusError = null; this.status = null; }
     for (const g of Object.values(this.groups)) if (g.error) g.key = null;
     if (this.access.error) this.access.key = null;
+    if (this.inventory.error) this.inventory.key = null;
     if (this.manage?.error) this.manage.key = null;
     this.explorer?.retry();
     this.c.update();
@@ -513,6 +603,7 @@ class EmployeesPanel {
     if (action === "emp-retry" || action === "fabric-retry") { this.retry(); return; }
     if (action === "emp-open-active") { this.openDataset("active"); return; }
     if (action === "emp-check-again") { this.denied = false; this.status = null; this.statusError = null; this.c.update(); return; }
+    if (action === "emp-inv-retry") { this.inventory.key = null; this.ensure(); return; }
     if (action === "emp-group-retry") { const g = this.groups[target.dataset.group]; if (g) g.key = null; this.ensure(); return; }
     if (action === "emp-group-open") { this.openGroupValue(target.dataset.group, target.dataset.blank === "true", target.dataset.value ?? ""); }
   }

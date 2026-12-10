@@ -389,6 +389,8 @@ function loadFabricDataConfig(env, authMode) {
 //                                   unset, empty or "false" is off; anything else stops startup. Only meaningful while
 //                                   JARC_FEATURE_EMPLOYEES=true (otherwise always off). While off, its paths answer 404 and
 //                                   /features doesn't mention it.
+//   JARC_FEATURE_EMPLOYEE_ROLE_INVENTORY  P4-1 S0 inventory ("what if role_based", read-only; EMPLOYEE_ADMIN_OIDS only, names
+//                                   for the owner only). Same value rules as above; unset = off. While off, its path answers 404.
 const EMPLOYEE_COLLECTION = /^[A-Za-z0-9_.-]{1,64}$/;
 
 // System Health viewers (routes/system-health.js). JARC administrators (JARC.Admin) keep the full System Health and Activity
@@ -405,8 +407,10 @@ function loadEmployeeConfig(env, authMode) {
   if (value !== undefined && value !== "" && value !== "true" && value !== "false") throw new ConfigError("JARC_FEATURE_EMPLOYEES must be true or false.");
   const adminSwitch = env.JARC_FEATURE_EMPLOYEE_ACCESS_ADMIN;
   if (adminSwitch !== undefined && adminSwitch !== "" && adminSwitch !== "true" && adminSwitch !== "false") throw new ConfigError("JARC_FEATURE_EMPLOYEE_ACCESS_ADMIN must be true or false.");
+  const inventorySwitch = env.JARC_FEATURE_EMPLOYEE_ROLE_INVENTORY;
+  if (inventorySwitch !== undefined && inventorySwitch !== "" && inventorySwitch !== "true" && inventorySwitch !== "false") throw new ConfigError("JARC_FEATURE_EMPLOYEE_ROLE_INVENTORY must be true or false.");
   const hide = (config, uri, idKey) => Object.freeze(Object.defineProperties(config, { uri: { value: uri, enumerable: false }, idKey: { value: idKey, enumerable: false } }));
-  if (value !== "true") return hide({ enabled: false, collection: null, dbName: null, tenantId: null, viewerObjectIds: Object.freeze([]), adminObjectIds: Object.freeze([]), accessAdmin: false }, null, null);
+  if (value !== "true") return hide({ enabled: false, collection: null, dbName: null, tenantId: null, viewerObjectIds: Object.freeze([]), adminObjectIds: Object.freeze([]), accessAdmin: false, roleInventory: false }, null, null);
   if (authMode !== "entra") throw new ConfigError("JARC_FEATURE_EMPLOYEES=true needs AUTH_MODE=entra.");
   const missing = ["EMPLOYEE_DIRECTORY_COLLECTION", "FABRIC_MONGODB_URI", "FABRIC_MONGODB_DB_NAME", "JARC_API_TOKEN_KEY"].filter((name) => !env[name]);
   if (missing.length) throw new ConfigError(`JARC_FEATURE_EMPLOYEES=true needs ${missing.join(", ")}.`);
@@ -432,7 +436,7 @@ function loadEmployeeConfig(env, authMode) {
   const viewerObjectIds = loadObjectIdList(env, "EMPLOYEE_VIEWER_OIDS", 50);
   const adminObjectIds = loadObjectIdList(env, "EMPLOYEE_ADMIN_OIDS", 20);
   const tenantId = String(env.ENTRA_TENANT_ID || "").toLowerCase() || null;
-  return hide({ enabled: true, collection, dbName, tenantId, viewerObjectIds, adminObjectIds, queryTimeMs: 8000, accessAdmin: adminSwitch === "true" }, uri, idKey);
+  return hide({ enabled: true, collection, dbName, tenantId, viewerObjectIds, adminObjectIds, queryTimeMs: 8000, accessAdmin: adminSwitch === "true", roleInventory: inventorySwitch === "true" }, uri, idKey);
 }
 
 // The lowercased host names (without ports or credentials) of a MongoDB connection string, or null when it isn't one.
