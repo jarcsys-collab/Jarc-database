@@ -375,12 +375,19 @@ describe("Records that arrive while a save waits are never read as removed", () 
     const found = await adapter.locateRecord(x.id); // read while X still exists
     // Hold the save right after its DELETE has completed (deleteRecords returned), before the save finishes: the only window in
     // which X is in syncDeleted and not yet in deletedHere.
+    // A failed real delete releases `reached` with its error, so the test fails at once instead of waiting for a timeout.
     const reached = deferred(), gate = deferred(), deleteRecords = adapter.deleteRecords;
-    adapter.deleteRecords = async (...args) => { const out = await deleteRecords.apply(adapter, args); reached.release(); await gate.promise; return out; };
+    assert.equal(Object.hasOwn(adapter, "deleteRecords"), false, "deleteRecords is the prototype method (restored by delete)");
+    adapter.deleteRecords = async (...args) => {
+      let out;
+      try { out = await deleteRecords.apply(adapter, args); } catch (error) { reached.release(error); throw error; }
+      reached.release(null); await gate.promise; return out;
+    };
     let row;
     try {
       model.remove([x.id]); const del = model.lastSave;
-      await reached.promise;
+      const failed = await reached.promise;
+      if (failed) throw failed;
       assert.equal((await call("GET", `/api/v1/records/${x.id}`)).status, 404, "the server already deleted X");
       assert.equal(adapter.syncDeleted?.has(String(x.id)), true, "X is this save's delete");
       assert.equal(adapter.deletedHere.has(String(x.id)), false, "not yet counted as deleted here");
@@ -388,7 +395,7 @@ describe("Records that arrive while a save waits are never read as removed", () 
       if (row) model.mergeLoadedRecords(big.id, { records: [row], activity: null }); // as openSearchResult does when adopt answers
       gate.release();
       assert.equal(await del, true, "the delete's save succeeds");
-    } finally { gate.release(); adapter.deleteRecords = deleteRecords; }
+    } finally { gate.release(); delete adapter.deleteRecords; }
     await settle(model);
     assert.equal(row, null, "adopt refused X while its delete was saving");
     assert.ok(!model.rows.some((r) => r.id === x.id), "the deleted record does not reappear");
