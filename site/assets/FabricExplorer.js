@@ -214,6 +214,9 @@ class FabricExplorer {
     // The company shortcuts of Phase 4 are gone: Company is an ordinary filter field (with its value list), and the Objects
     // panel (FabricObjects.js) is the navigation.
     this.selectedId = ""; this.shown = null;
+    // The server's default date window from the last answer without chosen dates: shown while the next page loads, so the
+    // required window's chip never drops out of the chips row for a moment (the answer then replaces it).
+    this.defaultWindow = null;
   }
   // The rows of the page on screen (FabricRecordView reads these for prev/next; nothing is fetched for it).
   get items() { const d = this.records.data; return Array.isArray(d?.items) ? d.items : []; }
@@ -536,6 +539,7 @@ class FabricExplorer {
       slot.data = data;
       if (slot === this.schema) { this.info = FabricExplorer.normalize(data); this.chooseColumns(); }
       if (slot === this.records && data && Array.isArray(data.items)) this.shown = { data, cols: (this.columns || []).join(",") };
+      if (slot === this.records && data?.window?.defaulted && data.window.dateFrom && data.window.dateTo) this.defaultWindow = data.window; // only a window the server says it chose (never an empty "all" window)
     } catch (error) {
       if (stale()) return;
       slot.error = this.errorInfo(error);
@@ -584,7 +588,8 @@ class FabricExplorer {
   shownWindow() {
     if (!this.datesApply()) return { dateFrom: "", dateTo: "" };
     if (this.query.dateFrom && this.query.dateTo) return { dateFrom: this.query.dateFrom, dateTo: this.query.dateTo };
-    const w = this.records.data?.window, day = (v) => (typeof v === "string" && FabricExplorer.isDay(v.slice(0, 10)) ? v.slice(0, 10) : "");
+    // While a page loads (its data is cleared), the last default window stands in for the one the answer will bring.
+    const s = this.records, w = s.data ? s.data.window : s.loading ? this.defaultWindow : null, day = (v) => (typeof v === "string" && FabricExplorer.isDay(v.slice(0, 10)) ? v.slice(0, 10) : "");
     return { dateFrom: day(w?.dateFrom), dateTo: day(w?.dateTo) };
   }
   rangeProblem() {
