@@ -367,6 +367,35 @@ describe("Records that arrive while a save waits are never read as removed", () 
     assert.equal(row, null);
   });
 
+  test("(e8) X located, its delete done on the server but the save still running (syncDeleted, not yet deletedHere) → not adopted", async () => {
+    const big = await makeBoard(ws, "BigE8", BIG);
+    const { model, adapter } = await tab();
+    await open(model, big, ws);
+    const [, x] = model.rows;
+    const found = await adapter.locateRecord(x.id); // read while X still exists
+    // Hold the save right after its DELETE has completed (deleteRecords returned), before the save finishes: the only window in
+    // which X is in syncDeleted and not yet in deletedHere.
+    const reached = deferred(), gate = deferred(), deleteRecords = adapter.deleteRecords;
+    adapter.deleteRecords = async (...args) => { const out = await deleteRecords.apply(adapter, args); reached.release(); await gate.promise; return out; };
+    let row;
+    try {
+      model.remove([x.id]); const del = model.lastSave;
+      await reached.promise;
+      assert.equal((await call("GET", `/api/v1/records/${x.id}`)).status, 404, "the server already deleted X");
+      assert.equal(adapter.syncDeleted?.has(String(x.id)), true, "X is this save's delete");
+      assert.equal(adapter.deletedHere.has(String(x.id)), false, "not yet counted as deleted here");
+      row = adapter.adoptLocatedRecord(found.record);
+      if (row) model.mergeLoadedRecords(big.id, { records: [row], activity: null }); // as openSearchResult does when adopt answers
+      gate.release();
+      assert.equal(await del, true, "the delete's save succeeds");
+    } finally { gate.release(); adapter.deleteRecords = deleteRecords; }
+    await settle(model);
+    assert.equal(row, null, "adopt refused X while its delete was saving");
+    assert.ok(!model.rows.some((r) => r.id === x.id), "the deleted record does not reappear");
+    assert.equal(adapter.records.has(x.id), false, "nothing stored");
+    assert.equal(adapter.deletedHere.has(String(x.id)), true, "counted as deleted here once the save succeeded");
+  });
+
   test("(f) another board's first load queued behind a save, a delete on this board queued behind it → the other board keeps every record", async () => {
     const one = await makeBoard(ws, "OneF", 10), two = await makeBoard(ws, "TwoF", 25);
     const { model, events } = await tab();

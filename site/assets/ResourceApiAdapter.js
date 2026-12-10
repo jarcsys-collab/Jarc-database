@@ -703,7 +703,9 @@ class ResourceApiAdapter {
     const id = String(record.id), cached = this.records.get(record.id);
     if (cached && cached.boardId !== board.id) return null;
     if (cached && this.recordAddedAt.get(id) !== Infinity) return null;
-    if (this.vanishedIds.has(id) || this.deletedHere.has(id)) return null; // gone, or deleted here after the lookup read it
+    // gone, or deleted here after the lookup read it (deletedHere), or deleted by the save still running here (syncDeleted: the
+    // server has already deleted it; it becomes deletedHere only once that save succeeds)
+    if (this.vanishedIds.has(id) || this.deletedHere.has(id) || this.syncDeleted?.has(id)) return null;
     this.storeLoaded(record);
     return this.modelRow(this.records.get(record.id), board);
   }
