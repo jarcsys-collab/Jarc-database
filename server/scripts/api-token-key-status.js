@@ -10,12 +10,16 @@
 //   JARC_API_TOKEN_KEY_PREVIOUS             optional: the key being retired
 //
 // A token's digest can't be tested without its secret, so the count uses digestKeyId (auth/api-token.js keyIdOf), stored on
-// create and on re-hash by this code. Groups: current, previous, legacy (no digestKeyId: issued before this code and not used
-// since; stored under whichever key was current when it was issued, normally the previous one during a rotation) and other.
+// create and on re-hash by this code. Groups: current, previous, legacy and other.
+//   legacy = no digestKeyId: issued by code without key rotation (a03345c or earlier) and not re-hashed since. Stored under
+//            whichever key that code had: normally the OLD one, BUT a token a03345c issued while running with the NEW key (after
+//            a rollback) is legacy too and on the new key. This code never stamps it (it re-hashes only on a current-key
+//            MISMATCH), so "legacy" can stay above 0 for good although those tokens are safe.
 //
 // Rollback (services/api-token-service.js verify): code without key rotation (a03345c) accepts only JARC_API_TOKEN_KEY. With
-// it = NEW key, "previous" and "legacy" tokens fail; with it = OLD key, "current" tokens fail (and tokens issued after the
-// rotation). JARC_API_TOKEN_KEY_PREVIOUS can be removed once "previous" and "legacy" are 0 (or those tokens are re-issued).
+// it = NEW key, "previous" tokens and legacy tokens on the old key fail; with it = OLD key, "current" tokens fail (and tokens
+// issued after the rotation). Remove JARC_API_TOKEN_KEY_PREVIOUS once "previous" is 0 and each remaining legacy token is
+// confirmed to work on the current key alone or re-issued (README "Rotating the keys").
 "use strict";
 const { MongoClient } = require("mongodb");
 const { keyIdOf } = require("../src/auth/api-token");

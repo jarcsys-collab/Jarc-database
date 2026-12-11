@@ -25,6 +25,17 @@ class IntegrationRepository {
     const result = await this.integrations.updateOne({ _id: provider, [`${field}.iv`]: before.iv, [`${field}.tag`]: before.tag, [`${field}.data`]: before.data }, { $set: { [field]: after } });
     return result.modifiedCount === 1;
   }
+  // Key rotation: a "needs_reconnect" written ONLY because no configured key opened the stored token (lastError
+  // GDRIVE_TOKEN_KEY_MISMATCH, e.g. by an overlapping or rolled-back instance holding another key) goes back to "connected",
+  // only while that same encrypted value (`box`) is still stored and the status and error are still exactly that. A revoked
+  // grant (GDRIVE_ACCESS_REVOKED), a disconnect or a reconnect meanwhile is never overwritten. True when this call changed it.
+  async healKeyMismatch(provider, box) {
+    const result = await this.integrations.updateOne(
+      { _id: provider, status: "needs_reconnect", lastError: "GDRIVE_TOKEN_KEY_MISMATCH", "refreshToken.iv": box.iv, "refreshToken.tag": box.tag, "refreshToken.data": box.data },
+      { $set: { status: "connected", lastError: null, lastErrorAt: null } }
+    );
+    return result.modifiedCount === 1;
+  }
   async unset(provider, fields) { await this.integrations.updateOne({ _id: provider }, { $unset: Object.fromEntries(fields.map((f) => [f, ""])) }); }
   // Only one server instance gets to schedule the periodic reconciliation each period.
   async claimSchedule(provider, now, nextAt) { return Boolean(await this.integrations.findOneAndUpdate({ _id: provider, $or: [{ nextReconcileAt: { $lte: now } }, { nextReconcileAt: { $exists: false } }] }, { $set: { nextReconcileAt: nextAt } })); }

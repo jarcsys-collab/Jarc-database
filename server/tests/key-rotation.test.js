@@ -59,9 +59,9 @@ describe("API token key rotation: configuration", () => {
 
 describe("API token key rotation: verify", () => {
   // The real repository on the fake database; the service with the given keys.
-  function setup({ key = NEW, previousKey = OLD } = {}) {
+  function setup({ key = NEW, previousKey = OLD, rehashSettleMs = 0 } = {}) {
     const db = freshDb(), repo = new ApiTokenRepository(db);
-    const service = new ApiTokenService({ repos: { apiTokens: repo }, connection: null, logger: quiet }).configure({ key, previousKey, access: new Access({}), tenantId: "t" });
+    const service = new ApiTokenService({ repos: { apiTokens: repo }, connection: null, logger: quiet }).configure({ key, previousKey, access: new Access({}), tenantId: "t", rehashSettleMs });
     const seen = [];
     const digestWith = service.digestWith.bind(service);
     service.digestWith = (k, token) => { seen.push(k.equals(NEW) ? "new" : k.equals(OLD) ? "old" : "other"); return digestWith(k, token); };
@@ -174,6 +174,27 @@ describe("API token key rotation: verify", () => {
     assert.equal((await stored(db, doc._id)).digest, digestOf(NEW, token));
   });
 
+  test("settle window after start: a previous-key token is authenticated but not re-hashed (no write, no audit) until it ends", async () => {
+    const { db, repo, service } = setup({ rehashSettleMs: 10 * 60 * 1000 });
+    const { token, doc } = await storeToken(repo, OLD);
+    assert.equal(String((await service.verify(token))._id), String(doc._id));
+    assert.equal((await stored(db, doc._id)).digest, digestOf(OLD, token), "an overlapping old-key instance still accepts it");
+    assert.equal((await audits(db)).length, 0);
+    // Meanwhile a single-key old instance (previous key unset, the code being replaced) keeps working on the same database.
+    const oldInstance = new ApiTokenService({ repos: { apiTokens: repo }, connection: null, logger: quiet }).configure({ key: OLD, access: new Access({}), tenantId: "t" });
+    assert.equal(String((await oldInstance.verify(token))._id), String(doc._id));
+    service.rehashAfter = 0; // the window has passed
+    await service.verify(token);
+    assert.equal((await stored(db, doc._id)).digest, digestOf(NEW, token));
+    assert.equal((await audits(db)).filter((a) => a.action === "token.rehashed").length, 1);
+  });
+  test("default settle window is 10 minutes (production never configures it)", () => {
+    const service = new ApiTokenService({ repos: { apiTokens: new ApiTokenRepository(freshDb()) }, connection: null, logger: quiet });
+    const before_ = Date.now();
+    service.configure({ key: NEW, previousKey: OLD, access: new Access({}), tenantId: "t" });
+    assert.ok(service.rehashAfter >= before_ + 10 * 60 * 1000 && service.rehashAfter <= Date.now() + 10 * 60 * 1000);
+  });
+
   test("rollback matrix on one stored database (single-key code = previous key unset)", async () => {
     const { repo, service } = setup();
     const rehashed = await storeToken(repo, OLD), untouched = await storeToken(repo, OLD);
@@ -224,7 +245,12 @@ describe("API token key rotation: the real app", () => {
     await oldApp.close();
 
     const call = async (target) => (await fetch(`${target.url}/api/v1/external/me`, { headers: { Authorization: `Bearer ${secret}` } })).status;
-    const rotated = await startEntraApp({ issuer, fake, apiTokens: { key: NEW, previousKey: OLD, issuePerHour: 1000 } });
+    // Default settle window: an old-key token works but is NOT re-hashed yet (an overlapping old instance would still accept it).
+    const settling = await startEntraApp({ issuer, fake, apiTokens: { key: NEW, previousKey: OLD, issuePerHour: 1000 } });
+    assert.equal(await call(settling), 200);
+    assert.equal((await settling.db.collection("apiTokens").findOne({})).digest, digestOf(OLD, secret), "not re-hashed during the settle window");
+    await settling.close();
+    const rotated = await startEntraApp({ issuer, fake, apiTokens: { key: NEW, previousKey: OLD, issuePerHour: 1000, rehashSettleMs: 0 } });
     assert.equal(await call(rotated), 200);
     const doc = await rotated.db.collection("apiTokens").findOne({});
     assert.equal(doc.digest, digestOf(NEW, secret));
@@ -274,10 +300,10 @@ describe("Google Drive token key rotation", () => {
     };
     return { fetch, seen };
   }
-  async function setup({ storedWith, config = driveConfig({ GOOGLE_DRIVE_TOKEN_KEY_PREVIOUS: b64(OLD) }) }) {
-    const db = freshDb(), repo = new IntegrationRepository(db), g = google();
-    await repo.set("google-drive", { status: "connected", folderId: "folder-synthetic", refreshToken: encrypt("rt-synthetic", storedWith) });
-    const drive = new GoogleDriveService({ repos: { integrations: repo }, config, fetch: g.fetch, logger: quiet, sleep: async () => {} });
+  async function setup({ storedWith, config = driveConfig({ GOOGLE_DRIVE_TOKEN_KEY_PREVIOUS: b64(OLD) }), rewriteSettleMs = 0, db = freshDb(), seed = true }) {
+    const repo = new IntegrationRepository(db), g = google();
+    if (seed) await repo.set("google-drive", { status: "connected", folderId: "folder-synthetic", refreshToken: encrypt("rt-synthetic", storedWith) });
+    const drive = new GoogleDriveService({ repos: { integrations: repo }, config, fetch: g.fetch, logger: quiet, sleep: async () => {}, rewriteSettleMs });
     return { db, repo, drive, g, rec: () => repo.get("google-drive") };
   }
 
@@ -328,17 +354,104 @@ describe("Google Drive token key rotation", () => {
     assert.equal(decrypt((await rec()).refreshToken, NEW), "rt-reconnected");
   });
 
+  test("settle window after start: a previous-key token is used but not re-encrypted; a new token from Google keeps that key", async () => {
+    const { drive, g, rec, repo } = await setup({ storedWith: OLD, rewriteSettleMs: 10 * 60 * 1000 });
+    assert.equal(await drive.accessToken(), "at-synthetic");
+    assert.equal(decrypt((await rec()).refreshToken, OLD), "rt-synthetic", "still on the old key: an overlapping old instance opens it");
+    // Google sends a new refresh token while settling: it is saved under the key the stored one is on (OLD), not the current one.
+    drive.cached = null;
+    drive.fetchImpl = async () => new Response(JSON.stringify({ access_token: "at-2", expires_in: 3600, refresh_token: "rt-rotated-by-google" }), { status: 200, headers: { "Content-Type": "application/json" } });
+    assert.equal(await drive.accessToken(), "at-2");
+    assert.equal(decrypt((await rec()).refreshToken, OLD), "rt-rotated-by-google");
+    // After the window, the next refresh re-encrypts with the current key.
+    drive.cached = null; drive.rewriteAfter = 0; drive.fetchImpl = g.fetch;
+    await repo.set("google-drive", { refreshToken: encrypt("rt-synthetic", OLD) });
+    assert.equal(await drive.accessToken(), "at-synthetic");
+    assert.equal(decrypt((await rec()).refreshToken, NEW), "rt-synthetic");
+  });
+
+  test("a key-mismatch needs_reconnect heals when this server's key opens the stored token (status, open, refresh)", async () => {
+    const { drive, repo, rec } = await setup({ storedWith: NEW });
+    await repo.set("google-drive", { status: "needs_reconnect", lastError: "GDRIVE_TOKEN_KEY_MISMATCH", lastErrorAt: new Date() });
+    assert.equal((await drive.status({ canManage: true })).state, "connected");
+    assert.equal((await rec()).status, "connected"); assert.equal((await rec()).lastError, null);
+    await repo.set("google-drive", { status: "needs_reconnect", lastError: "GDRIVE_TOKEN_KEY_MISMATCH" });
+    assert.equal(await drive.isConnected(), true);
+    await repo.set("google-drive", { status: "needs_reconnect", lastError: "GDRIVE_TOKEN_KEY_MISMATCH" });
+    assert.equal(await drive.accessToken(), "at-synthetic");
+    assert.equal((await rec()).status, "connected");
+  });
+
+  test("never healed: a revoked grant, a token no configured key opens, a disconnect, or a token replaced meanwhile", async () => {
+    const revoked = await setup({ storedWith: NEW });
+    await revoked.repo.set("google-drive", { status: "needs_reconnect", lastError: "GDRIVE_ACCESS_REVOKED" });
+    assert.equal(await revoked.drive.isConnected(), false);
+    assert.equal((await revoked.rec()).status, "needs_reconnect");
+    const foreign = await setup({ storedWith: OTHER });
+    await foreign.repo.set("google-drive", { status: "needs_reconnect", lastError: "GDRIVE_TOKEN_KEY_MISMATCH" });
+    assert.equal(await foreign.drive.isConnected(), false);
+    assert.equal((await foreign.rec()).status, "needs_reconnect");
+    const gone = await setup({ storedWith: NEW });
+    await gone.repo.set("google-drive", { status: "disconnected", lastError: null });
+    assert.equal(await gone.drive.isConnected(), false);
+    // Conditional: the heal only applies to the exact encrypted value that was checked.
+    const raced = await setup({ storedWith: NEW });
+    const checked = (await raced.rec()).refreshToken;
+    await raced.repo.set("google-drive", { status: "needs_reconnect", lastError: "GDRIVE_TOKEN_KEY_MISMATCH", refreshToken: encrypt("rt-other", NEW) });
+    assert.equal(await raced.repo.healKeyMismatch("google-drive", checked), false);
+    assert.equal((await raced.rec()).status, "needs_reconnect");
+  });
+
+  test("deploy overlap: an old single-key instance and a new two-key instance on one database never leave Drive disconnected", async () => {
+    const db = freshDb();
+    // The new instance past its settle window (worst case) re-encrypts on first use; the old one (OLD only) still runs.
+    const fresh = await setup({ storedWith: OLD, db, rewriteSettleMs: 0 });
+    const old = await setup({ db, seed: false, config: driveConfig({ GOOGLE_DRIVE_TOKEN_KEY: b64(OLD) }) });
+    assert.equal(await fresh.drive.accessToken(), "at-synthetic");
+    assert.equal(decrypt((await fresh.rec()).refreshToken, NEW), "rt-synthetic");
+    await assert.rejects(old.drive.accessToken(), (e) => e.code === "STORAGE_NOT_CONNECTED"); // old instance: mismatch
+    assert.equal((await fresh.rec()).status, "needs_reconnect");
+    fresh.drive.cached = null;
+    assert.equal(await fresh.drive.accessToken(), "at-synthetic", "the new instance heals it on its next use");
+    assert.equal((await fresh.rec()).status, "connected");
+    // With the default settle window instead, nothing is re-encrypted while both run: the old instance never fails.
+    const db2 = freshDb();
+    const settling = await setup({ storedWith: OLD, db: db2, rewriteSettleMs: 10 * 60 * 1000 });
+    const old2 = await setup({ db: db2, seed: false, config: driveConfig({ GOOGLE_DRIVE_TOKEN_KEY: b64(OLD) }) });
+    assert.equal(await settling.drive.accessToken(), "at-synthetic");
+    assert.equal(await old2.drive.accessToken(), "at-synthetic");
+    assert.equal((await settling.rec()).status, "connected");
+  });
+
+  test("rollback and roll-forward: a key-mismatch status written by single-key code with the wrong key heals once the right key runs", async () => {
+    const db = freshDb();
+    const r2 = await setup({ storedWith: NEW, db, rewriteSettleMs: 0, config: driveConfig() });
+    // Rolled back with the WRONG key (the OLD one, token already on NEW): mismatch, needs_reconnect.
+    const wrong = await setup({ db, seed: false, config: driveConfig({ GOOGLE_DRIVE_TOKEN_KEY: b64(OLD) }) });
+    await assert.rejects(wrong.drive.accessToken(), (e) => e.code === "STORAGE_NOT_CONNECTED");
+    assert.equal((await r2.rec()).lastError, "GDRIVE_TOKEN_KEY_MISMATCH");
+    // This code with the right key (roll forward, or the key corrected) heals it without a reconnect.
+    assert.equal(await r2.drive.accessToken(), "at-synthetic");
+    assert.equal((await r2.rec()).status, "connected");
+  });
+
   test("script: dry run by default (read-only), --apply re-encrypts once, then reports current; never prints the token", async () => {
     const { db, rec } = await setup({ storedWith: OLD });
     const env = { MONGODB_URI: "mongodb://fake.invalid", MONGODB_DB_NAME: "jarc_database", GOOGLE_DRIVE_TOKEN_KEY: b64(NEW), GOOGLE_DRIVE_TOKEN_KEY_PREVIOUS: b64(OLD) };
     const lines = [], opts = { createClient: () => ({ connect: async () => {}, db: () => db, close: async () => {} }), log: (l) => lines.push(String(l)) };
     const before_ = JSON.stringify(await rec());
-    assert.deepEqual(await driveScript.main([], env, opts), { mode: "dry-run", state: "previous", reencrypted: false });
+    const ok = { status: "connected", lastError: null };
+    assert.deepEqual(await driveScript.main([], env, opts), { mode: "dry-run", state: "previous", reencrypted: false, ...ok });
     assert.equal(JSON.stringify(await rec()), before_, "dry run writes nothing");
-    assert.deepEqual(await driveScript.main(["--apply"], env, opts), { mode: "apply", state: "previous", reencrypted: true });
+    assert.deepEqual(await driveScript.main(["--apply"], env, opts), { mode: "apply", state: "previous", reencrypted: true, ...ok });
     assert.equal(decrypt((await rec()).refreshToken, NEW), "rt-synthetic");
-    assert.deepEqual(await driveScript.main(["--apply"], env, opts), { mode: "apply", state: "current", reencrypted: false });
-    assert.deepEqual(await driveScript.main([], { ...env, GOOGLE_DRIVE_TOKEN_KEY: b64(OTHER), GOOGLE_DRIVE_TOKEN_KEY_PREVIOUS: "" }, opts), { mode: "dry-run", state: "unreadable", reencrypted: false });
+    assert.deepEqual(await driveScript.main(["--apply"], env, opts), { mode: "apply", state: "current", reencrypted: false, ...ok });
+    assert.deepEqual(await driveScript.main([], { ...env, GOOGLE_DRIVE_TOKEN_KEY: b64(OTHER), GOOGLE_DRIVE_TOKEN_KEY_PREVIOUS: "" }, opts), { mode: "dry-run", state: "unreadable", reencrypted: false, ...ok });
+    // The status is reported, and a dry run never heals or writes, even when a key-mismatch status could be healed.
+    await db.collection("integrations").updateOne({ _id: "google-drive" }, { $set: { status: "needs_reconnect", lastError: "GDRIVE_TOKEN_KEY_MISMATCH" } });
+    const mismatched = JSON.stringify(await rec());
+    assert.deepEqual(await driveScript.main([], env, opts), { mode: "dry-run", state: "current", reencrypted: false, status: "needs_reconnect", lastError: "GDRIVE_TOKEN_KEY_MISMATCH" });
+    assert.equal(JSON.stringify(await rec()), mismatched, "dry run doesn't heal");
     assert.ok(!lines.join("\n").includes("rt-synthetic") && !lines.join("\n").includes(b64(NEW)));
     await assert.rejects(driveScript.main(["--force"], env, opts), /Unknown argument/);
   });

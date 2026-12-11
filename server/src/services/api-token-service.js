@@ -84,6 +84,9 @@ const WRITE_OPERATIONS = Object.freeze(["record.create", "record.edit", "record.
 // The role an issuer and a key's owner need on a board to write records there (the session's record-create minimum).
 const WRITER_ROLE = "MEMBER";
 const WRITE_DEFAULTS = Object.freeze({ enabled: false, ratePerMinute: 30, maxBodyBytes: 32 * 1024, boardIds: null });
+// Key rotation: re-hashing waits this long after configure() (server start), so the instance a deploy replaces, which may know
+// only the old key, has stopped before any stored digest moves to the new key (it would answer 401 for that token meanwhile).
+const REHASH_SETTLE_MS = 10 * 60 * 1000;
 // JARC_FEATURE_API_WRITE=restricted (config/index.js loadApiWriteConfig): writes only on the listed boards, for everyone.
 const boardNotAllowed = (details) => new ApiError(403, "WRITE_BOARD_NOT_ALLOWED", "Writes through the API are limited to specific boards right now, and this board isn't one of them.", details);
 // write.boardIds → null (every board) or { objectIds: Set<hex>, publicIds: Set<number> }; anything malformed is refused.
@@ -165,7 +168,9 @@ class ApiTokenService {
   // account mode: staged/enforced, users.status active, account active, account.apiKeys true); omitted = nobody but the API
   // administrators may create keys.
   // previousKey: JARC_API_TOKEN_KEY_PREVIOUS (key rotation, see verify); null = only the current key (behaviour of a03345c).
-  configure({ key, previousKey = null, access, tenantId, adminObjectIds = [], maxActive = LIMITS.activePerOwner, write = null, accountPermissions = null }) {
+  // rehashSettleMs: see REHASH_SETTLE_MS (tests pass 0).
+  configure({ key, previousKey = null, access, tenantId, adminObjectIds = [], maxActive = LIMITS.activePerOwner, write = null, accountPermissions = null, rehashSettleMs = REHASH_SETTLE_MS }) {
+    this.rehashAfter = Date.now() + rehashSettleMs;
     if (write !== null && (typeof write !== "object" || typeof write.enabled !== "boolean")) throw new Error("API tokens: write must be config.apiTokens.write.");
     if (accountPermissions !== null && typeof accountPermissions?.mayCreateApiKeys !== "function") throw new Error("API tokens: accountPermissions must offer mayCreateApiKeys(user).");
     this.write = Object.freeze({ ...WRITE_DEFAULTS, ...(write || {}) });
@@ -718,7 +723,8 @@ class ApiTokenService {
     const now = new Date();
     if (doc.revokedAt) { this.auditOnce(doc, "token.use_refused", "revoked"); throw new ApiError(401, "TOKEN_REVOKED", "This API token has been revoked."); }
     if (doc.expiresAt <= now) { this.auditOnce(doc, "token.use_refused", "expired"); throw new ApiError(401, "TOKEN_EXPIRED", "This API token has expired. Create or rotate a token in JARC."); }
-    if (!matchesCurrent) return this.rehash(doc, digest);
+    // Settle window after start: authenticated on the previous key, not re-hashed yet (the next use after the window does it).
+    if (!matchesCurrent) return Date.now() >= this.rehashAfter ? this.rehash(doc, digest) : doc;
     return doc;
   }
   // The token was presented with its right secret; only its stored digest is on the previous key. A failure to save is logged

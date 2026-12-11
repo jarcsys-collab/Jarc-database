@@ -19,10 +19,13 @@
 //   key rotation  GOOGLE_DRIVE_TOKEN_KEY_PREVIOUS (optional) = the key being retired, GOOGLE_DRIVE_TOKEN_KEY = the new one. Every
 //               decryption tries the current key, then the previous one (openSecret). A stored refresh token that only the
 //               previous key opens is re-encrypted with the current key and saved at once, only while the stored value is
-//               unchanged (replaceEncrypted), on the first refresh or by scripts/drive-token-reencrypt.js (reencryptStored).
-//               Neither key opens it: GDRIVE_TOKEN_KEY_MISMATCH / needs_reconnect, as before. Unset: behaviour of a03345c.
-//               ROLLBACK: code without this (a03345c) knows one key. Once re-encrypted, it needs GOOGLE_DRIVE_TOKEN_KEY = the NEW
-//               key; before re-encryption, the OLD key. scripts/drive-token-reencrypt.js (dry run) says which key opens it now.
+//               unchanged (replaceEncrypted), on the first refresh after the settle window (10 min after start, so the
+//               instance a deploy replaces has stopped) or by scripts/drive-token-reencrypt.js (reencryptStored).
+//               Neither key opens it: GDRIVE_TOKEN_KEY_MISMATCH / needs_reconnect, as before. Unset: behaviour of a03345c,
+//               except that a key-mismatch needs_reconnect heals (record()) once this server's key opens the token.
+//               ROLLBACK: code without this (a03345c) knows one key and never heals. Once re-encrypted, it needs
+//               GOOGLE_DRIVE_TOKEN_KEY = the NEW key; before re-encryption, the OLD key; and a needs_reconnect written meanwhile
+//               stays until a reconnect or a roll-forward. scripts/drive-token-reencrypt.js (dry run) reports key and status.
 const crypto = require("crypto");
 const { ApiError } = require("../../middleware/errors");
 const { randomToken, encrypt, decrypt, sameText } = require("../monday/secrets");
@@ -38,6 +41,7 @@ const FOLDER_NAME = "JARC Attachments";
 const STATE_TTL_MS = 10 * 60 * 1000;
 const EXPIRY_MARGIN_MS = 60 * 1000;
 const TOKEN_RETRIES = 3;
+const REWRITE_SETTLE_MS = 10 * 60 * 1000;
 
 const fail = (status, code, message) => new ApiError(status, code, message);
 const notConnected = () => fail(503, "STORAGE_NOT_CONNECTED", "JARC's Google Drive storage isn't connected. Ask a JARC administrator to reconnect it.");
@@ -45,8 +49,11 @@ const sha256 = (text) => crypto.createHash("sha256").update(String(text)).digest
 const iso = (date) => date?.toISOString?.() || null;
 
 class GoogleDriveService {
-  constructor({ repos, config, fetch = globalThis.fetch, logger = console, now = () => new Date(), sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)), activeForUploads = false, chunkBytes }) {
+  // rewriteSettleMs: the automatic re-encryption (refresh) waits this long after this process started, so the instance a
+  // deploy replaces (which may hold only the old key) has stopped before the stored token changes key. Default 10 minutes.
+  constructor({ repos, config, fetch = globalThis.fetch, logger = console, now = () => new Date(), sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)), activeForUploads = false, chunkBytes, rewriteSettleMs = REWRITE_SETTLE_MS }) {
     Object.assign(this, { repos, config, fetchImpl: fetch, logger, now, sleep, activeForUploads, cached: null, refreshing: null, generation: 0 });
+    this.rewriteAfter = now().getTime() + rewriteSettleMs;
     this.client = this.newClient({ getToken: () => this.accessToken(), invalidateToken: () => { this.cached = null; } });
     this.store = new GoogleDriveFileStore({ open: () => this.open(), isConnected: () => this.isConnected(), ...(chunkBytes ? { chunkBytes } : {}) });
     this.chunkBytes = chunkBytes;
@@ -62,17 +69,35 @@ class GoogleDriveService {
   }
   // The stored refresh token, re-encrypted with the current key when only the previous key opens it. Read-only with dryRun.
   // → { state: "absent" | "current" | "previous" | "unreadable", reencrypted: boolean }. Never returns or logs the token.
+  // status / lastError are reported too: a "needs_reconnect" from a key mismatch heals on the server's next use (record());
+  // one from a revoked grant needs an administrator to reconnect whatever key is set. The dry run never writes (raw read).
   async reencryptStored({ dryRun = false } = {}) {
-    const rec = await this.record();
-    if (!rec?.refreshToken) return { state: "absent", reencrypted: false };
+    const rec = await this.repos.integrations.get(PROVIDER);
+    const facts = { status: rec?.status || null, lastError: rec?.lastError || null };
+    if (!rec?.refreshToken) return { state: "absent", reencrypted: false, ...facts };
     let opened;
-    try { opened = this.openSecret(rec.refreshToken); } catch { return { state: "unreadable", reencrypted: false }; }
-    if (opened.key === "current" || dryRun) return { state: opened.key, reencrypted: false };
+    try { opened = this.openSecret(rec.refreshToken); } catch { return { state: "unreadable", reencrypted: false, ...facts }; }
+    if (opened.key === "current" || dryRun) return { state: opened.key, reencrypted: false, ...facts };
     const reencrypted = await this.repos.integrations.replaceEncrypted(PROVIDER, "refreshToken", rec.refreshToken, encrypt(opened.text, this.config.tokenKey));
     this.logger.log?.(`[google-drive] refresh token ${reencrypted ? "re-encrypted with the current key" : "changed meanwhile; not re-encrypted"}`);
-    return { state: "previous", reencrypted };
+    return { state: "previous", reencrypted, ...facts };
   }
-  record() { return this.repos.integrations.get(PROVIDER); }
+  // The stored connection. A "needs_reconnect" caused ONLY by a key mismatch (another instance, or a rollback, that held a
+  // different GOOGLE_DRIVE_TOKEN_KEY wrote it) heals here when this instance's keys open the stored token: deploy overlap and
+  // rollback can't leave Drive disconnected while the right key is configured. Decryption only, no Google call; a revoked
+  // grant (invalid_grant → GDRIVE_ACCESS_REVOKED) stays needs_reconnect until an administrator reconnects.
+  async record() {
+    const rec = await this.repos.integrations.get(PROVIDER);
+    if (rec?.status !== "needs_reconnect" || rec.lastError !== "GDRIVE_TOKEN_KEY_MISMATCH" || !rec.refreshToken || !rec.folderId) return rec;
+    try { this.openSecret(rec.refreshToken); } catch { return rec; } // still no configured key opens it: a real mismatch
+    try {
+      if (typeof this.repos.integrations.healKeyMismatch === "function" && await this.repos.integrations.healKeyMismatch(PROVIDER, rec.refreshToken)) {
+        this.logger.log?.("[google-drive] key mismatch cleared: the stored token opens with this server's key(s)");
+        return { ...rec, status: "connected", lastError: null, lastErrorAt: null };
+      }
+    } catch (error) { this.logger.error(`[google-drive] a key mismatch couldn't be cleared: ${error?.name || "Error"}`); return rec; }
+    return this.repos.integrations.get(PROVIDER); // changed meanwhile (healed elsewhere, reconnected, disconnected): read it again
+  }
   usable(rec) { return Boolean(rec?.refreshToken && rec.folderId && rec.status === "connected"); }
   async isConnected() { return this.usable(await this.record()); }
   async open() {
@@ -228,9 +253,11 @@ class GoogleDriveService {
     let refreshToken, openedWith;
     try { ({ text: refreshToken, key: openedWith } = this.openSecret(rec.refreshToken)); }
     catch { await this.noteError("GDRIVE_TOKEN_KEY_MISMATCH", { status: "needs_reconnect" }); throw notConnected(); }
-    // Key rotation: stored under the previous key → re-encrypted with the current one now, before Google is asked (conditional on
-    // the stored value; a failure to save is logged and retried on the next refresh, the token still works meanwhile).
-    if (openedWith === "previous") {
+    // Key rotation: stored under the previous key → re-encrypted with the current one, before Google is asked (conditional on
+    // the stored value; a failure to save is logged and retried on the next refresh, the token still works meanwhile). Not
+    // during the settle window after start: an overlapping old instance would no longer open it (it would mark a key mismatch,
+    // which record() heals, but its own requests would fail until it stops). Until then the previous key simply opens it.
+    if (openedWith === "previous" && this.now().getTime() >= this.rewriteAfter) {
       try {
         const saved = await this.repos.integrations.replaceEncrypted(PROVIDER, "refreshToken", rec.refreshToken, encrypt(refreshToken, this.config.tokenKey));
         if (saved) this.logger.log?.("[google-drive] refresh token re-encrypted with the current key");
@@ -242,7 +269,9 @@ class GoogleDriveService {
       try { res = await this.fetchImpl(TOKEN_URL, { method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded", Accept: "application/json" }, body, signal: AbortSignal.timeout(30000) }); data = await res.json().catch(() => null); } catch { res = null; }
       if (res?.ok && data?.access_token) {
         if (generation !== this.generation) throw notConnected(); // disconnected or reconnected while this was running
-        const set = { ...(data.refresh_token && data.refresh_token !== refreshToken ? { refreshToken: encrypt(data.refresh_token, this.config.tokenKey) } : {}), ...(String(rec.lastError || "").startsWith("GDRIVE_REFRESH_") ? { lastError: null, lastErrorAt: null } : {}) }; // only a token problem is cleared by a working token
+        // A new refresh token from Google keeps the key the stored one is on while settling (see above), else the current key.
+        const saveKey = openedWith === "previous" && this.now().getTime() < this.rewriteAfter ? this.config.previousTokenKey : this.config.tokenKey;
+        const set = { ...(data.refresh_token && data.refresh_token !== refreshToken ? { refreshToken: encrypt(data.refresh_token, saveKey) } : {}), ...(String(rec.lastError || "").startsWith("GDRIVE_REFRESH_") ? { lastError: null, lastErrorAt: null } : {}) }; // only a token problem is cleared by a working token
         if (Object.keys(set).length) await this.repos.integrations.set(PROVIDER, set);
         this.cached = { token: data.access_token, expiresAt: this.now().getTime() + Number(data.expires_in || 3600) * 1000, generation };
         return data.access_token;
