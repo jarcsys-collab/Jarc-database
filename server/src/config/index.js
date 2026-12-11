@@ -204,18 +204,40 @@ function loadConversionBoardIds(env) {
 // API tokens (auth/api-token.js, routes/external-api.js). Off in every environment unless JARC_FEATURE_API_TOKENS=true, because they
 // need a secret of their own. While off, their API paths don't exist, the Settings section is hidden and nothing is added to the database.
 //   JARC_API_TOKEN_KEY         required when on: 32 random bytes, base64-encoded (openssl rand -base64 32). Tokens are stored as digests
-//                              keyed with it, so replacing it ends every existing token.
+//                              keyed with it, so replacing it alone ends every existing token (see the _PREVIOUS key below).
+//   JARC_API_TOKEN_KEY_PREVIOUS  optional, key rotation: the key being retired (same format, must differ from JARC_API_TOKEN_KEY,
+//                              needs it). Tokens stored under it keep working and are re-hashed under the current key on their
+//                              next use (services/api-token-service.js verify, which also explains rollback). Remove it once
+//                              scripts/api-token-key-status.js shows no live token left on it. Unset: behaviour of a03345c.
+//                              Non-enumerable like the key: never in JSON, logs or configuration dumps.
 //   JARC_API_TOKEN_RATE_PER_MINUTE  optional: requests per minute for each token (default 120).
+const KEY_FORMAT = "32 random bytes, base64-encoded (for example: openssl rand -base64 32)";
+// A 32-byte key from base64 text, or null when unset/empty. A wrong length stops startup.
+function keySetting(env, name) {
+  if (!env[name]) return null;
+  const key = Buffer.from(env[name], "base64");
+  if (key.length !== 32) throw new ConfigError(`${name} must be ${KEY_FORMAT}.`);
+  return key;
+}
+// The optional previous key of a rotation: needs the current one and must differ from it.
+function previousKeySetting(env, name, currentName, current) {
+  const previous = keySetting(env, name);
+  if (!previous) return null;
+  if (!current) throw new ConfigError(`${name} needs ${currentName}.`);
+  if (previous.equals(current)) throw new ConfigError(`${name} must differ from ${currentName} (it is the key being retired).`);
+  return previous;
+}
 function loadApiTokenConfig(env, authMode) {
   const value = env.JARC_FEATURE_API_TOKENS;
   if (value !== undefined && value !== "" && value !== "true" && value !== "false") throw new ConfigError("JARC_FEATURE_API_TOKENS must be true or false.");
   const enabled = value === "true";
-  let key = null;
-  if (env.JARC_API_TOKEN_KEY) { key = Buffer.from(env.JARC_API_TOKEN_KEY, "base64"); if (key.length !== 32) throw new ConfigError("JARC_API_TOKEN_KEY must be 32 random bytes, base64-encoded (for example: openssl rand -base64 32)."); }
+  const key = keySetting(env, "JARC_API_TOKEN_KEY");
+  const previousKey = previousKeySetting(env, "JARC_API_TOKEN_KEY_PREVIOUS", "JARC_API_TOKEN_KEY", key);
   if (enabled && authMode !== "entra") throw new ConfigError("JARC_FEATURE_API_TOKENS=true needs AUTH_MODE=entra.");
   if (enabled && !key) throw new ConfigError("JARC_FEATURE_API_TOKENS=true needs JARC_API_TOKEN_KEY.");
   const config = { enabled, perMinute: wholeNumberSetting(env, "JARC_API_TOKEN_RATE_PER_MINUTE", 120, 10, 6000), adminObjectIds: loadApiAdminObjectIds(env) };
   Object.defineProperty(config, "key", { value: key, enumerable: false });
+  Object.defineProperty(config, "previousKey", { value: previousKey, enumerable: false });
   // write: { enabled, ratePerMinute, maxBodyBytes, boardIds } (loadApiWriteConfig). Non-enumerable like key, only so the
   // existing whole-config comparisons in tests keep their shape; read it as config.apiTokens.write.
   Object.defineProperty(config, "write", { value: loadApiWriteConfig(env), enumerable: false });
@@ -383,7 +405,7 @@ function loadFabricDataConfig(env, authMode) {
 //                                   Empty: nobody. Both matched within ENTRA_TENANT_ID only; never JARC.Admin, workspace roles,
 //                                   open access or any other feature's list.
 // Also needs (when on) AUTH_MODE=entra, FABRIC_MONGODB_URI, FABRIC_MONGODB_DB_NAME (same rules as there) and JARC_API_TOKEN_KEY
-// (the key of the opaque profile IDs; no new secret).
+// (the key of the opaque profile IDs; no new secret), or EMPLOYEE_ID_KEY instead (optional; see loadEmployeeConfig).
 //   JARC_FEATURE_EMPLOYEE_ACCESS_ADMIN  P3 (Access Administration: grant, suspend, restore and revoke JARC access, workspace
 //                                   memberships, history; EMPLOYEE_ADMIN_OIDS only). Only the exact value "true" turns it on;
 //                                   unset, empty or "false" is off; anything else stops startup. Only meaningful while
@@ -410,9 +432,14 @@ function loadEmployeeConfig(env, authMode) {
   const inventorySwitch = env.JARC_FEATURE_EMPLOYEE_ROLE_INVENTORY;
   if (inventorySwitch !== undefined && inventorySwitch !== "" && inventorySwitch !== "true" && inventorySwitch !== "false") throw new ConfigError("JARC_FEATURE_EMPLOYEE_ROLE_INVENTORY must be true or false.");
   const hide = (config, uri, idKey) => Object.freeze(Object.defineProperties(config, { uri: { value: uri, enumerable: false }, idKey: { value: idKey, enumerable: false } }));
+  // EMPLOYEE_ID_KEY (optional, same format): the key of the profile IDs, workspace references and access-history cursors INSTEAD of
+  // JARC_API_TOKEN_KEY. Unset: JARC_API_TOKEN_KEY, exactly as before. To rotate the API token key without changing every profile
+  // ID (bookmarks, links, history cursors), set EMPLOYEE_ID_KEY to the OLD JARC_API_TOKEN_KEY value at the same time. Checked
+  // whenever set, so a wrong value stops startup even while the directory is off. Non-enumerable, never logged.
+  const employeeIdKey = keySetting(env, "EMPLOYEE_ID_KEY");
   if (value !== "true") return hide({ enabled: false, collection: null, dbName: null, tenantId: null, viewerObjectIds: Object.freeze([]), adminObjectIds: Object.freeze([]), accessAdmin: false, roleInventory: false }, null, null);
   if (authMode !== "entra") throw new ConfigError("JARC_FEATURE_EMPLOYEES=true needs AUTH_MODE=entra.");
-  const missing = ["EMPLOYEE_DIRECTORY_COLLECTION", "FABRIC_MONGODB_URI", "FABRIC_MONGODB_DB_NAME", "JARC_API_TOKEN_KEY"].filter((name) => !env[name]);
+  const missing = ["EMPLOYEE_DIRECTORY_COLLECTION", "FABRIC_MONGODB_URI", "FABRIC_MONGODB_DB_NAME", ...(employeeIdKey ? [] : ["JARC_API_TOKEN_KEY"])].filter((name) => !env[name]);
   if (missing.length) throw new ConfigError(`JARC_FEATURE_EMPLOYEES=true needs ${missing.join(", ")}.`);
   const collection = env.EMPLOYEE_DIRECTORY_COLLECTION;
   if (!EMPLOYEE_COLLECTION.test(collection) || collection.toLowerCase().startsWith("system.")) throw new ConfigError("EMPLOYEE_DIRECTORY_COLLECTION must be 1 to 64 letters, digits, \"_\", \".\" or \"-\" (not a system collection).");
@@ -431,8 +458,7 @@ function loadEmployeeConfig(env, authMode) {
     const jarcHosts = mongoHosts(env.MONGODB_URI) || [];
     if (hosts.some((host) => jarcHosts.includes(host))) throw new ConfigError("FABRIC_MONGODB_URI must point to a different cluster from MONGODB_URI.");
   }
-  const idKey = Buffer.from(env.JARC_API_TOKEN_KEY, "base64");
-  if (idKey.length !== 32) throw new ConfigError("JARC_API_TOKEN_KEY must be 32 random bytes, base64-encoded (for example: openssl rand -base64 32).");
+  const idKey = employeeIdKey || keySetting(env, "JARC_API_TOKEN_KEY");
   const viewerObjectIds = loadObjectIdList(env, "EMPLOYEE_VIEWER_OIDS", 50);
   const adminObjectIds = loadObjectIdList(env, "EMPLOYEE_ADMIN_OIDS", 20);
   const tenantId = String(env.ENTRA_TENANT_ID || "").toLowerCase() || null;
@@ -611,13 +637,16 @@ const MAX_DRIVE_ADMINS = 20;
 function loadGoogleDriveConfig(env, nodeEnv, authMode) {
   const value = env.GOOGLE_DRIVE_ENABLED;
   if (value !== undefined && value !== "" && value !== "true" && value !== "false") throw new ConfigError("GOOGLE_DRIVE_ENABLED must be true or false.");
-  const hide = (config, clientSecret, tokenKey) => { Object.defineProperties(config, { clientSecret: { value: clientSecret, enumerable: false }, tokenKey: { value: tokenKey, enumerable: false } }); return Object.freeze(config); };
+  const hide = (config, clientSecret, tokenKey, previousTokenKey = null) => { Object.defineProperties(config, { clientSecret: { value: clientSecret, enumerable: false }, tokenKey: { value: tokenKey, enumerable: false }, previousTokenKey: { value: previousTokenKey, enumerable: false } }); return Object.freeze(config); };
   if (value !== "true") return hide({ enabled: false, clientId: null, redirectUri: null, accountEmail: null, maxTotalBytes: null }, null, null);
   if (authMode !== "entra") throw new ConfigError("GOOGLE_DRIVE_ENABLED=true needs AUTH_MODE=entra.");
   const missing = ["GOOGLE_DRIVE_CLIENT_ID", "GOOGLE_DRIVE_CLIENT_SECRET", "GOOGLE_DRIVE_REDIRECT_URI", "GOOGLE_DRIVE_TOKEN_KEY", "GOOGLE_DRIVE_ACCOUNT_EMAIL", "ATTACHMENTS_GDRIVE_MAX_TOTAL_MB"].filter((name) => !env[name]);
   if (missing.length) throw new ConfigError(`GOOGLE_DRIVE_ENABLED=true needs ${missing.join(", ")}.`);
-  const tokenKey = Buffer.from(env.GOOGLE_DRIVE_TOKEN_KEY, "base64");
-  if (tokenKey.length !== 32) throw new ConfigError("GOOGLE_DRIVE_TOKEN_KEY must be 32 random bytes, base64-encoded (for example: openssl rand -base64 32).");
+  const tokenKey = keySetting(env, "GOOGLE_DRIVE_TOKEN_KEY");
+  // GOOGLE_DRIVE_TOKEN_KEY_PREVIOUS (optional, key rotation): the key being retired. The stored refresh token still encrypted
+  // with it is read and re-encrypted with GOOGLE_DRIVE_TOKEN_KEY on first use (integrations/google-drive/service.js), or by
+  // scripts/drive-token-reencrypt.js. Unset: behaviour of a03345c. Must differ from the current key. Non-enumerable.
+  const previousTokenKey = previousKeySetting(env, "GOOGLE_DRIVE_TOKEN_KEY_PREVIOUS", "GOOGLE_DRIVE_TOKEN_KEY", tokenKey);
   let redirect;
   try { redirect = new URL(env.GOOGLE_DRIVE_REDIRECT_URI); } catch { throw new ConfigError("GOOGLE_DRIVE_REDIRECT_URI must be a full URL."); }
   const local = redirect.protocol === "http:" && redirect.hostname === "localhost" && nodeEnv !== "production";
@@ -630,7 +659,7 @@ function loadGoogleDriveConfig(env, nodeEnv, authMode) {
   if (admins.some((id) => !GUID.test(id))) throw new ConfigError("GOOGLE_DRIVE_ADMIN_OIDS must list Microsoft Entra object IDs (GUIDs), separated by commas.");
   const adminObjectIds = Object.freeze([...new Set(admins)]);
   if (adminObjectIds.length > MAX_DRIVE_ADMINS) throw new ConfigError(`GOOGLE_DRIVE_ADMIN_OIDS can list at most ${MAX_DRIVE_ADMINS} people.`);
-  return hide({ enabled: true, clientId: env.GOOGLE_DRIVE_CLIENT_ID, redirectUri: redirect.href, accountEmail: email, maxTotalBytes: Number(env.ATTACHMENTS_GDRIVE_MAX_TOTAL_MB) * 1024 * 1024, adminObjectIds }, env.GOOGLE_DRIVE_CLIENT_SECRET, tokenKey);
+  return hide({ enabled: true, clientId: env.GOOGLE_DRIVE_CLIENT_ID, redirectUri: redirect.href, accountEmail: email, maxTotalBytes: Number(env.ATTACHMENTS_GDRIVE_MAX_TOTAL_MB) * 1024 * 1024, adminObjectIds }, env.GOOGLE_DRIVE_CLIENT_SECRET, tokenKey, previousTokenKey);
 }
 
 // Machine Installation Database attachment import (services/mid-attachment-run.js). TEMPORARY: set for the import,

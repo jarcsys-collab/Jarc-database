@@ -9,7 +9,9 @@ const { COLLECTIONS } = require("../../db/bootstrap");
 // M1): the record's own Activity keeps the change (with "via API key"), and the key's requestCount / lastUsedAt its use. The
 // record_created / record_updated / record_archived actions stay listed so entries written by an earlier build still read.
 const WRITE_AUDIT_ACTIONS = Object.freeze(["api_token.write.record_created", "api_token.write.record_updated", "api_token.write.record_archived", "api_token.write.refused"]);
-const AUDIT_ACTIONS = Object.freeze(["token.created", "token.rotated", "token.revoked", "token.auth_failed", "token.use_refused", "token.rate_limited", ...WRITE_AUDIT_ACTIONS]);
+// token.rehashed: a token presented with its right secret whose stored digest was made with JARC_API_TOKEN_KEY_PREVIOUS was
+// re-stored under the current key (key rotation; no secret, digest or key in the entry). A lifecycle entry: kept.
+const AUDIT_ACTIONS = Object.freeze(["token.created", "token.rotated", "token.revoked", "token.rehashed", "token.auth_failed", "token.use_refused", "token.rate_limited", ...WRITE_AUDIT_ACTIONS]);
 const SECURITY_ACTIONS = new Set(["token.auth_failed", "token.use_refused", "token.rate_limited", ...WRITE_AUDIT_ACTIONS]);
 // Issuance entries (created, rotated) of board keys record the scopes issued: exactly one of these lists, and its access.
 const ISSUED_SCOPES = Object.freeze({ read: Object.freeze(["read"]), read_write: Object.freeze(["read", "records.write"]) });
@@ -61,6 +63,13 @@ class ApiTokenRepository {
   // Marks a token as replaced, once only. Null when it was revoked or rotated meanwhile. Board tokens only (Fabric tokens aren't rotated).
   markRotated(id, ownerUserId, set, { session } = {}) {
     return this.tokens.findOneAndUpdate({ _id: id, ownerUserId, revokedAt: null, rotatedToId: null, ...ofProduct() }, { $set: set }, { returnDocument: "after", session });
+  }
+
+  // Key rotation: replaces a digest made with the previous key by the current key's digest, only while the stored digest is still
+  // the old one (so concurrent requests re-hash once). True when this call changed it.
+  async rehashDigest(id, oldDigest, newDigest, digestKeyId) {
+    const result = await this.tokens.updateOne({ _id: id, digest: oldDigest }, { $set: { digest: newDigest, digestKeyId } });
+    return result.modifiedCount === 1;
   }
 
   async recordUse(id, at, requests) { await this.tokens.updateOne({ _id: id }, { $set: { lastUsedAt: at }, $inc: { requestCount: requests } }); }

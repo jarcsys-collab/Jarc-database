@@ -34,4 +34,10 @@ function sameDigest(a, b) {
 // The non-secret part shown in the interface.
 const displayPrefix = (publicId) => `jarc_${String(publicId).slice(0, 8)}`;
 
-module.exports = { generateToken, digestOf, publicIdOf, sameDigest, displayPrefix, LOOKS_LIKE_TOKEN };
+// KEY ROTATION (JARC_API_TOKEN_KEY_PREVIOUS, services/api-token-service.js verify). digestKeyId: the first 8 hex characters of
+// SHA-256(key), stored next to a digest (on create and on re-hash) so a read-only count can tell which key a stored digest was
+// made with (scripts/api-token-key-status.js). 32 bits of a hash of a 256-bit random key: it identifies, it can't be reversed.
+// Documents written before this field existed have none (made with whatever key was current then).
+const keyIdOf = (key) => crypto.createHash("sha256").update(key).digest("hex").slice(0, 8);
+
+module.exports = { generateToken, digestOf, publicIdOf, sameDigest, displayPrefix, keyIdOf, LOOKS_LIKE_TOKEN };

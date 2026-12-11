@@ -1,5 +1,6 @@
 // Opaque, stable profile IDs: base64url(HMAC-SHA256(key, "jarc-employee-profile:v1:" + lowercase(user_id))), first 22
-// characters. The key is the existing API-token key (config.apiTokens.key, JARC_API_TOKEN_KEY): no new secret. The same
+// characters. The key is config.employees.idKey: EMPLOYEE_ID_KEY when set, else the API-token key (JARC_API_TOKEN_KEY). IDs are
+// stored as accountAudit.targetRef, so pin EMPLOYEE_ID_KEY to the old value when rotating JARC_API_TOKEN_KEY. The same
 // account keeps its ID across snapshots and restarts; the Entra object ID is never returned and can't be derived from it.
 const crypto = require("crypto");
 

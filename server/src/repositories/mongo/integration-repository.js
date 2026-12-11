@@ -19,6 +19,12 @@ class IntegrationRepository {
   get(provider) { return this.integrations.findOne({ _id: provider }); }
   async set(provider, fields) { await this.integrations.updateOne({ _id: provider }, { $set: fields }, { upsert: true }); }
   async markHealthy(provider) { await this.integrations.updateOne({ _id: provider, status: "needs_reconnect" }, { $set: { status: "connected" } }); }
+  // Key rotation: replaces an encrypted value ({ v, iv, tag, data }) only while the stored one is still exactly `before` (a
+  // reconnect, disconnect or refresh meanwhile wins). True when this call changed it.
+  async replaceEncrypted(provider, field, before, after) {
+    const result = await this.integrations.updateOne({ _id: provider, [`${field}.iv`]: before.iv, [`${field}.tag`]: before.tag, [`${field}.data`]: before.data }, { $set: { [field]: after } });
+    return result.modifiedCount === 1;
+  }
   async unset(provider, fields) { await this.integrations.updateOne({ _id: provider }, { $unset: Object.fromEntries(fields.map((f) => [f, ""])) }); }
   // Only one server instance gets to schedule the periodic reconciliation each period.
   async claimSchedule(provider, now, nextAt) { return Boolean(await this.integrations.findOneAndUpdate({ _id: provider, $or: [{ nextReconcileAt: { $lte: now } }, { nextReconcileAt: { $exists: false } }] }, { $set: { nextReconcileAt: nextAt } })); }

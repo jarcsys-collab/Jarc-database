@@ -16,6 +16,13 @@
 //               removes everything granted to the project, and nothing Google publishes says drive.file access to existing files
 //               returns afterwards. With attachments there, an administrator can still revoke in the Google account, knowingly.
 //   reconnect   checks a sample of existing files and warns if any can't be reached, so lost access can't go unnoticed.
+//   key rotation  GOOGLE_DRIVE_TOKEN_KEY_PREVIOUS (optional) = the key being retired, GOOGLE_DRIVE_TOKEN_KEY = the new one. Every
+//               decryption tries the current key, then the previous one (openSecret). A stored refresh token that only the
+//               previous key opens is re-encrypted with the current key and saved at once, only while the stored value is
+//               unchanged (replaceEncrypted), on the first refresh or by scripts/drive-token-reencrypt.js (reencryptStored).
+//               Neither key opens it: GDRIVE_TOKEN_KEY_MISMATCH / needs_reconnect, as before. Unset: behaviour of a03345c.
+//               ROLLBACK: code without this (a03345c) knows one key. Once re-encrypted, it needs GOOGLE_DRIVE_TOKEN_KEY = the NEW
+//               key; before re-encryption, the OLD key. scripts/drive-token-reencrypt.js (dry run) says which key opens it now.
 const crypto = require("crypto");
 const { ApiError } = require("../../middleware/errors");
 const { randomToken, encrypt, decrypt, sameText } = require("../monday/secrets");
@@ -45,6 +52,26 @@ class GoogleDriveService {
     this.chunkBytes = chunkBytes;
   }
   newClient(auth) { return new DriveClient({ ...auth, fetch: this.fetchImpl, sleep: this.sleep }); }
+  // An encrypted value → { text, key: "current" | "previous" }. Throws (as decrypt does) when neither configured key opens it.
+  openSecret(box) {
+    try { return { text: decrypt(box, this.config.tokenKey), key: "current" }; }
+    catch (error) {
+      if (!this.config.previousTokenKey) throw error;
+      return { text: decrypt(box, this.config.previousTokenKey), key: "previous" };
+    }
+  }
+  // The stored refresh token, re-encrypted with the current key when only the previous key opens it. Read-only with dryRun.
+  // → { state: "absent" | "current" | "previous" | "unreadable", reencrypted: boolean }. Never returns or logs the token.
+  async reencryptStored({ dryRun = false } = {}) {
+    const rec = await this.record();
+    if (!rec?.refreshToken) return { state: "absent", reencrypted: false };
+    let opened;
+    try { opened = this.openSecret(rec.refreshToken); } catch { return { state: "unreadable", reencrypted: false }; }
+    if (opened.key === "current" || dryRun) return { state: opened.key, reencrypted: false };
+    const reencrypted = await this.repos.integrations.replaceEncrypted(PROVIDER, "refreshToken", rec.refreshToken, encrypt(opened.text, this.config.tokenKey));
+    this.logger.log?.(`[google-drive] refresh token ${reencrypted ? "re-encrypted with the current key" : "changed meanwhile; not re-encrypted"}`);
+    return { state: "previous", reencrypted };
+  }
   record() { return this.repos.integrations.get(PROVIDER); }
   usable(rec) { return Boolean(rec?.refreshToken && rec.folderId && rec.status === "connected"); }
   async isConnected() { return this.usable(await this.record()); }
@@ -90,7 +117,7 @@ class GoogleDriveService {
     if (error !== undefined) return { cancelled: true };
     if (typeof code !== "string" || !code || code.length > 2000) throw fail(400, "OAUTH_CODE_MISSING", "Google didn't send an authorization code.");
 
-    const tokens = await this.exchange(code, decrypt(saved.verifier, this.config.tokenKey));
+    const tokens = await this.exchange(code, this.openSecret(saved.verifier).text); // a state saved just before a key rotation still opens
     // Not revoked: this may be the same account as a working connection, whose grant a revocation would also end.
     if (!String(tokens.scope || "").split(/\s+/).includes(SCOPE)) throw fail(400, "GDRIVE_SCOPE_DENIED", "Google Drive access wasn't granted. Connect again and allow it.");
     if (!tokens.refresh_token) throw fail(502, "GDRIVE_NO_REFRESH_TOKEN", "Google didn't provide long-term access. Connect again.");
@@ -165,7 +192,7 @@ class GoogleDriveService {
   async disconnect() {
     const rec = await this.record();
     let token = null;
-    try { token = rec?.refreshToken ? decrypt(rec.refreshToken, this.config.tokenKey) : null; } catch { /* a replaced key: nothing can be revoked */ }
+    try { token = rec?.refreshToken ? this.openSecret(rec.refreshToken).text : null; } catch { /* a replaced key: nothing can be revoked */ }
     const keepsGrant = await this.repos.attachments.countInProvider("gdrive") > 0;
     this.generation += 1; this.cached = null;
     await this.repos.integrations.set(PROVIDER, { status: "disconnected", disconnectedAt: this.now(), lastError: null, lastErrorAt: null });
@@ -198,9 +225,17 @@ class GoogleDriveService {
   async refresh() {
     const generation = this.generation, rec = await this.record();
     if (!this.usable(rec)) throw notConnected();
-    let refreshToken;
-    try { refreshToken = decrypt(rec.refreshToken, this.config.tokenKey); }
+    let refreshToken, openedWith;
+    try { ({ text: refreshToken, key: openedWith } = this.openSecret(rec.refreshToken)); }
     catch { await this.noteError("GDRIVE_TOKEN_KEY_MISMATCH", { status: "needs_reconnect" }); throw notConnected(); }
+    // Key rotation: stored under the previous key → re-encrypted with the current one now, before Google is asked (conditional on
+    // the stored value; a failure to save is logged and retried on the next refresh, the token still works meanwhile).
+    if (openedWith === "previous") {
+      try {
+        const saved = await this.repos.integrations.replaceEncrypted(PROVIDER, "refreshToken", rec.refreshToken, encrypt(refreshToken, this.config.tokenKey));
+        if (saved) this.logger.log?.("[google-drive] refresh token re-encrypted with the current key");
+      } catch (error) { this.logger.error(`[google-drive] the refresh token couldn't be re-encrypted: ${error?.name || "Error"}`); }
+    }
     const body = new URLSearchParams({ grant_type: "refresh_token", client_id: this.config.clientId, client_secret: this.config.clientSecret, refresh_token: refreshToken }).toString();
     for (let attempt = 0; ; attempt += 1) {
       let res = null, data = null;

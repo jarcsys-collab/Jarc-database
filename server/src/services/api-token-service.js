@@ -55,7 +55,7 @@ const { ApiError } = require("../middleware/errors");
 const { Access } = require("../auth/access");
 const { accountOf } = require("../auth/accounts");
 const { allowOnly, parseId, requireBody, text, fail } = require("../validation/common");
-const { generateToken, digestOf, publicIdOf, sameDigest, displayPrefix } = require("../auth/api-token");
+const { generateToken, digestOf, publicIdOf, sameDigest, displayPrefix, keyIdOf } = require("../auth/api-token");
 const { hex, iso } = require("../api/serialize");
 const { FABRIC_PRODUCT } = require("../repositories/mongo/api-token-repository");
 const { TOKEN_WRITE_SCOPE } = require("../auth/capabilities");
@@ -164,7 +164,8 @@ class ApiTokenService {
   // accountPermissions: { mayCreateApiKeys(user) → boolean } (auth/accounts.js mayCreateApiKeys(user, mode) bound to the configured
   // account mode: staged/enforced, users.status active, account active, account.apiKeys true); omitted = nobody but the API
   // administrators may create keys.
-  configure({ key, access, tenantId, adminObjectIds = [], maxActive = LIMITS.activePerOwner, write = null, accountPermissions = null }) {
+  // previousKey: JARC_API_TOKEN_KEY_PREVIOUS (key rotation, see verify); null = only the current key (behaviour of a03345c).
+  configure({ key, previousKey = null, access, tenantId, adminObjectIds = [], maxActive = LIMITS.activePerOwner, write = null, accountPermissions = null }) {
     if (write !== null && (typeof write !== "object" || typeof write.enabled !== "boolean")) throw new Error("API tokens: write must be config.apiTokens.write.");
     if (accountPermissions !== null && typeof accountPermissions?.mayCreateApiKeys !== "function") throw new Error("API tokens: accountPermissions must offer mayCreateApiKeys(user).");
     this.write = Object.freeze({ ...WRITE_DEFAULTS, ...(write || {}) });
@@ -174,7 +175,9 @@ class ApiTokenService {
     if (!Buffer.isBuffer(key) || key.length !== 32) throw new Error("API tokens need a 32-byte key.");
     if (!(access instanceof Access)) throw new Error("API tokens need the access rules.");
     if (!Array.isArray(adminObjectIds) || adminObjectIds.some((id) => typeof id !== "string")) throw new Error("API tokens need the administrators' object IDs as a list.");
+    if (previousKey !== null && (!Buffer.isBuffer(previousKey) || previousKey.length !== 32 || previousKey.equals(key))) throw new Error("API tokens: the previous key must be a different 32-byte key.");
     Object.defineProperty(this, "key", { value: key, enumerable: false, writable: true });
+    Object.defineProperty(this, "previousKey", { value: previousKey, enumerable: false, writable: true });
     this.access = access; this.tenantId = tenantId; this.maxActive = maxActive;
     this.adminObjectIds = Object.freeze([...new Set(adminObjectIds.map((id) => id.toLowerCase()))]);
     return this;
@@ -455,7 +458,7 @@ class ApiTokenService {
   // scopes: ["read"] (default) or ["read", "records.write"], already validated (create) or copied exactly (rotate).
   newDocument({ name, description = "", ownerUserId, workspaceIds, boardIds, expiresAt, now, rotatedFromId = null, scopes = SCOPES }) {
     const { publicId, token, digest } = generateToken(this.key);
-    return { token, doc: { _id: new ObjectId(), publicId, digest, name, ...(description ? { description } : {}), ownerUserId, ...scopeFields(workspaceIds), boardIds, scopes: [...scopes], createdAt: now, expiresAt, revokedAt: null, lastUsedAt: null, requestCount: 0, rotatedFromId, rotatedToId: null } };
+    return { token, doc: { _id: new ObjectId(), publicId, digest, digestKeyId: keyIdOf(this.key), name, ...(description ? { description } : {}), ownerUserId, ...scopeFields(workspaceIds), boardIds, scopes: [...scopes], createdAt: now, expiresAt, revokedAt: null, lastUsedAt: null, requestCount: 0, rotatedFromId, rotatedToId: null } };
   }
 
   // An eligible owner's own keys, or every owner's keys for an API administrator (mayAdministerKeys). Each token's status and names
@@ -686,19 +689,49 @@ class ApiTokenService {
 
   // ---- Using a token
   // The token text → its document, or a refusal. Only someone holding the right secret learns that a token was revoked or expired.
+  //
+  // KEY ROTATION (JARC_API_TOKEN_KEY_PREVIOUS = the key being retired, JARC_API_TOKEN_KEY = the new one). While a previous key
+  // is configured, the digest is worked out with BOTH keys on every request (whether or not the document exists, whichever
+  // matches), and both comparisons are constant-time, so the time taken doesn't tell which key a token was stored under. A token
+  // that matches only the previous key is authenticated as before and its stored digest is replaced by the current key's
+  // (rehashDigest, conditional on the old digest: concurrent requests re-hash once, one "token.rehashed" audit entry, no secret).
+  // Only live tokens are re-hashed (a revoked or expired one is refused as before and left alone). Unset: exactly as a03345c.
+  //
+  // ROLLBACK: code without this (a03345c and earlier) knows one key only. After tokens have been re-hashed, it must run with
+  // JARC_API_TOKEN_KEY = the NEW key; tokens not yet re-hashed (still on the old key) then fail with 401 until they are used once
+  // more on this code or re-issued. With JARC_API_TOKEN_KEY = the OLD key instead, the re-hashed tokens fail. Count both groups
+  // first with scripts/api-token-key-status.js (digestKeyId).
+  digestWith(key, token) { return digestOf(key, token); }
   async verify(token) {
     const publicId = publicIdOf(token);
     if (!publicId) throw invalidToken();
     const doc = await this.repos.apiTokens.findByPublicId(publicId);
-    const digest = digestOf(this.key, token); // worked out whether or not the document exists
-    if (!doc || !sameDigest(doc.digest, digest)) {
+    const digest = this.digestWith(this.key, token); // worked out whether or not the document exists
+    const previous = this.previousKey ? this.digestWith(this.previousKey, token) : null;
+    const stored = doc ? doc.digest : "";
+    const matchesCurrent = sameDigest(stored, digest);
+    const matchesPrevious = previous !== null && sameDigest(stored, previous); // compared even when the current key matched
+    if (!doc || (!matchesCurrent && !matchesPrevious)) {
       if (doc) this.auditOnce(doc, "token.auth_failed", "wrong secret");
       throw invalidToken();
     }
     const now = new Date();
     if (doc.revokedAt) { this.auditOnce(doc, "token.use_refused", "revoked"); throw new ApiError(401, "TOKEN_REVOKED", "This API token has been revoked."); }
     if (doc.expiresAt <= now) { this.auditOnce(doc, "token.use_refused", "expired"); throw new ApiError(401, "TOKEN_EXPIRED", "This API token has expired. Create or rotate a token in JARC."); }
+    if (!matchesCurrent) return this.rehash(doc, digest);
     return doc;
+  }
+  // The token was presented with its right secret; only its stored digest is on the previous key. A failure to save is logged
+  // (no values) and the request goes on: the token is still valid, and the next use tries again.
+  async rehash(doc, digest) {
+    const digestKeyId = keyIdOf(this.key);
+    try {
+      if (await this.repos.apiTokens.rehashDigest(doc._id, doc.digest, digest, digestKeyId)) {
+        await this.repos.apiTokens.appendAudit({ action: "token.rehashed", tokenId: doc._id, ownerUserId: doc.ownerUserId, workspaceId: doc.workspaceId ?? null, workspaceIds: doc.workspaceIds ?? null, reason: "key rotation", ...(doc.product === FABRIC_PRODUCT ? { product: FABRIC_PRODUCT } : {}) })
+          .catch((error) => this.logger?.error?.(`[api-tokens] couldn't record an audit entry: ${error.name}`));
+      }
+    } catch (error) { this.logger?.error?.(`[api-tokens] couldn't re-hash a token under the current key: ${error.name}`); return doc; }
+    return { ...doc, digest, digestKeyId };
   }
 
   // The owner's access right now. A separate step so rate limiting can come first.
@@ -903,7 +936,7 @@ class FabricTokenService {
     const { maxActive } = this.tokens;
     if (await this.repos.apiTokens.countActive(actor.userId, now, { product: FABRIC_PRODUCT }) >= maxActive) throw conflict("TOKEN_LIMIT_REACHED", `You can have ${maxActive} active Fabric API tokens. Revoke one you no longer need.`);
     const { publicId, token, digest } = generateToken(this.tokens.key);
-    const doc = { _id: new ObjectId(), publicId, digest, name, ...(description ? { description } : {}), ownerUserId: actor.userId, product: FABRIC_PRODUCT, boardIds: [], scopes, createdAt: now, expiresAt, revokedAt: null, lastUsedAt: null, requestCount: 0 };
+    const doc = { _id: new ObjectId(), publicId, digest, digestKeyId: keyIdOf(this.tokens.key), name, ...(description ? { description } : {}), ownerUserId: actor.userId, product: FABRIC_PRODUCT, boardIds: [], scopes, createdAt: now, expiresAt, revokedAt: null, lastUsedAt: null, requestCount: 0 };
     await this.tokens.connection.withTransaction(async (session) => {
       await this.repos.apiTokens.insert(doc, { session });
       await this.repos.apiTokens.appendAudit({ action: "token.created", tokenId: doc._id, ownerUserId: actor.userId, actorUserId: actor.userId, actorName: actor.displayName, product: FABRIC_PRODUCT, at: now }, { session });
