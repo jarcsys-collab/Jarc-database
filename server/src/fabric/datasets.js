@@ -151,7 +151,9 @@ const DATASETS = freezeDeep(Object.assign(Object.create(null), {
     // Rows no caller ever sees (v1, fail-safe): Posting_Group "EMPLOYEE" (employees' receivables). Added by repository.js and
     // source.js to every query on the dataset (records, record by id, counts, value lists, date bounds). The size estimate
     // (collection metadata) can't be filtered: it decides small vs indexed mode only and is never presented as a row count.
-    baseFilter: { Posting_Group: { $ne: "EMPLOYEE" } },
+    // Case- and space-insensitive (review MINOR 2): "Employee", " EMPLOYEE " etc. from a later upstream load are excluded too.
+    // (Case-insensitive by the pattern itself, so no $options is needed anywhere the filter is evaluated.)
+    baseFilter: { Posting_Group: { $not: { $regex: "^\\s*[Ee][Mm][Pp][Ll][Oo][Yy][Ee][Ee]\\s*$" } } },
     // Neither exists in production yet (only _id_): above FABRIC_UNINDEXED_SCAN_MAX the dataset answers 503 FABRIC_INDEX_REQUIRED.
     indexes: {
       date: { name: "fabric_custledger_date", keys: { Posting_Date: -1, Company: 1, Entry_No: 1, _id: 1 } },

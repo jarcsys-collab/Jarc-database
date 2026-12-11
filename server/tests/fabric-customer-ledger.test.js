@@ -59,7 +59,11 @@ describe("The registry entry", () => {
     assert.deepEqual(ds.filtering.valueSearch, ["Document_No"]);
     assert.equal(ds.filtering.categories.includes("Posting_Group"), false);
     assert.deepEqual(ds.filtering.disabled, ["ETag", "Reason_Code"]);
-    assert.deepEqual(ds.baseFilter, { Posting_Group: { $ne: "EMPLOYEE" } });
+    assert.deepEqual(ds.baseFilter, { Posting_Group: { $not: { $regex: "^\\s*[Ee][Mm][Pp][Ll][Oo][Yy][Ee][Ee]\\s*$" } } });
+    // Any spelling of the employee group is excluded; the other groups (and a missing value) are kept.
+    const re = new RegExp(ds.baseFilter.Posting_Group.$not.$regex);
+    for (const v of ["EMPLOYEE", "Employee", "employee", " EMPLOYEE ", "EMPLOYEE\t"]) assert.equal(re.test(v), true, v);
+    for (const v of ["DOMESTIC", "INTERCOMPANY", "FOREIGN", "EMPLOYEES", "EX-EMPLOYEE", ""]) assert.equal(re.test(v), false, v);
     assert.ok(Object.isFrozen(ds) && Object.isFrozen(ds.baseFilter));
   });
 
@@ -255,7 +259,8 @@ describe("Session access (small mode: the ledger has only _id and few rows)", ()
       }
     }
     // The base filter is in every ledger query that reached the fake.
-    for (const p of env.fabricClient.pipelines.filter((pl) => JSON.stringify(pl).includes("DOCL-"))) assert.ok(JSON.stringify(p[0]).includes("EMPLOYEE"));
+    const base = JSON.stringify(DATASETS.customerLedger.baseFilter.Posting_Group);
+    for (const p of env.fabricClient.pipelines.filter((pl) => JSON.stringify(pl).includes("DOCL-"))) assert.ok(JSON.stringify(p[0]).includes(base));
   });
 
   test("values: blank due dates are null, decimals exact text, Unapplied boolean, Entry_No a number", async () => {
