@@ -36,7 +36,7 @@
 // input. FabricSavedFilters: the builder's "Save filter" applies the draft, then calls FabricSavedFilters.onAction(explorer,
 // "fabric-s-save"); fabric-s-* actions, submits and keys are handed to it.
 class FabricExplorer {
-  static DATASETS = { inventory: "Inventory", sales: "Sales" };
+  static DATASETS = { inventory: "Inventory", sales: "Sales", customerLedger: "Customer Ledger" };
   static PAGE_SIZES = [50, 100, 200];
   static DEFAULT_LIMIT = 100;
   static RESERVED = new Set(["dateFrom", "dateTo", "q", "sort", "dir", "limit", "cursor", "fields", "filter", "orderBy", "searchField"]);

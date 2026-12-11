@@ -175,7 +175,8 @@ function viewerView(full) {
     // Write-path metrics (counts and timings only): the same allow-list for viewers.
     writes: writesView(full.writes),
     // Fabric index health (only while Fabric Data is on): rebuilt again through the same allow-lists; never the admin extras.
-    ...(full.fabric ? { fabric: full.fabric.detail === true ? detailedView(full.fabric, { admin: false }) : generalView(full.fabric) } : {})
+    // (full.fabric was already limited to this caller's granted datasets; keep exactly those.)
+    ...(full.fabric ? { fabric: full.fabric.detail === true ? detailedView(full.fabric, { admin: false, datasets: Object.keys(full.fabric.datasets || {}) }) : generalView(full.fabric) } : {})
   };
 }
 
@@ -183,12 +184,14 @@ function viewerView(full) {
 // plus scope: "admin"); a listed viewer gets viewerView (scope: "viewer"); Activity History stays JARC administrators only.
 // fabricHealth: FabricIndexHealth (src/fabric/health.js) while Fabric Data is on, else null (no "fabric" part).
 // canSeeFabricDetail(actor): a Fabric reader (detailedView); anyone else gets generalView (healthy | degraded | unavailable).
+// fabricDatasetsFor(actor): the datasets that reader is granted (access.js); detailedView shows only those (default: the
+// "readers" datasets, never the customer ledger).
 // adminPolicy / adminObserver / superAdmin: JARC_ADMIN_POLICY (auth/admin-policy.js); counts only, administrators only.
 // Members-only workspaces: counts only (listed, not found), administrators only. Never an ID.
 // recordLinks: the RecordLinkService while JARC_FEATURE_CONNECT_BOARDS is on, else null (no relationCleanup part at all, for anyone).
 // Its full summary (doc 25 §21.2: counts, words, ages, cleanup job IDs, error classes, load) is for JARC administrators; a listed viewer
 // gets the §21.3 subset (relationCleanupView: counts and fixed words only).
-function systemHealthRoutes({ dataLayer, access, environment, version, monitor = defaultMonitor, writeMetrics = defaultWriteMetrics, requestLatency = defaultRequestLatency, canManageDrive = () => false, enabled = {}, viewerObjectIds = [], tenantId = null, fabricHealth = null, canSeeFabricDetail = () => false, adminPolicy = null, adminObserver = null, superAdmin = null, membersOnlyCheck = null, recordLinks = null }) {
+function systemHealthRoutes({ dataLayer, access, environment, version, monitor = defaultMonitor, writeMetrics = defaultWriteMetrics, requestLatency = defaultRequestLatency, canManageDrive = () => false, enabled = {}, viewerObjectIds = [], tenantId = null, fabricHealth = null, canSeeFabricDetail = () => false, fabricDatasetsFor = null, adminPolicy = null, adminObserver = null, superAdmin = null, membersOnlyCheck = null, recordLinks = null }) {
   const router = express.Router();
   const send = (res, body) => res.status(200).set("Cache-Control", "no-store").json(body);
   const admin = (req) => access.requireSystemAdmin(req.actor);
@@ -231,7 +234,7 @@ function systemHealthRoutes({ dataLayer, access, environment, version, monitor =
       part(async () => (services.conversions ? conversionHealth(services.conversions, repos) : null))
     ]);
     let fabric = null;
-    if (fabricHealth) { let detail = false; try { detail = canSeeFabricDetail(req.actor) === true; } catch { detail = false; } fabric = detail ? detailedView(fabricRaw, { admin: !viewer }) : generalView(fabricRaw); }
+    if (fabricHealth) { let detail = false; try { detail = canSeeFabricDetail(req.actor) === true; } catch { detail = false; } let granted; try { granted = fabricDatasetsFor ? fabricDatasetsFor(req.actor) : undefined; } catch { granted = []; } fabric = detail ? detailedView(fabricRaw, { admin: !viewer, ...(granted ? { datasets: granted } : {}) }) : generalView(fabricRaw); }
     const snap = monitor.snapshot();
     const search = dataLayer.searchIndex;
     const full = {

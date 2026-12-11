@@ -8,8 +8,11 @@
 // session ends (expired, denied, signed out) or the server refuses access.
 // Every value from the server is shown through AppView.escape()/attr(); path segments always go through encodeURIComponent.
 class FabricDataPanel {
-  static SECTIONS = [["inventory", "Inventory", "database"], ["sales", "Sales", "records"], ["invoices", "Invoices", "columns"], ["api", "API Management", "lock"]];
-  static DATASET_VIEWS = ["inventory", "sales"];
+  static SECTIONS = [["inventory", "Inventory", "database"], ["sales", "Sales", "records"], ["customerLedger", "Customer Ledger", "text"], ["invoices", "Invoices", "columns"], ["api", "API Management", "lock"]];
+  static DATASET_VIEWS = ["inventory", "sales", "customerLedger"];
+  // The datasets every Fabric reader has (shown when an older /features names no list). Any other dataset (the customer
+  // ledger) is shown ONLY when /features lists it for this person: it fails closed.
+  static READER_DATASETS = ["inventory", "sales"];
   // Actions the panel hands to the explorer named by data-ds: its list (x), filter builder (f), column menus (c) and record page (r).
   static EXPLORER_PREFIXES = ["fabric-x-", "fabric-f-", "fabric-c-", "fabric-r-"];
   static DETAIL_TABS = [["overview", "Overview"], ["lines", "Sales Lines"], ["fields", "All Fields"], ["keys", "Keys"]];
@@ -20,7 +23,7 @@ class FabricDataPanel {
   static LINE_PAGE = 100; // at most 200 (the server's limit)
   // /fabric/{inventory|sales}[/records/{id}] and /fabric/api; the v1 /fabric/invoices[/{company}/{invoiceNo}] (only with
   // invoiceViews, otherwise Sales) and /fabric/sales-lines (now Sales). The same pages as the server's HTML route and EntraAuth.
-  static DATASET_PATH = /^\/fabric\/(inventory|sales)(?:\/records\/([A-Fa-f0-9]{24}))?\/?$/;
+  static DATASET_PATH = /^\/fabric\/(inventory|sales|customerLedger)(?:\/records\/([A-Fa-f0-9]{24}))?\/?$/;
   static PATH = /^\/fabric\/(invoices|sales-lines|api)(?:\/([^/]{1,400})\/([^/]{1,400}))?\/?$/;
   static DAY = /^\d{4}-\d{2}-\d{2}$/;
   static CAPABILITY = { invoices: "invoiceList", invoice: "invoiceDetail" };
@@ -167,8 +170,12 @@ class FabricDataPanel {
   get visible() { return Boolean(this.features?.read && this.adapter?.request); }
   get apiVisible() { return Boolean(this.visible && this.features?.apiAdmin && this.features?.apiTokens && this.api); }
   get invoiceViews() { return Boolean(this.visible && this.features?.invoiceViews === true); }
-  // A dataset tab, unless /features lists the datasets this person may read and leaves it out.
-  datasetAllowed(ds) { const list = this.features?.datasets; return FabricDataPanel.DATASET_VIEWS.includes(ds) && (!Array.isArray(list) || list.includes(ds)); }
+  // A dataset tab only when /features lists it for this person; without a list, only the datasets every reader has.
+  datasetAllowed(ds) {
+    const list = this.features?.datasets;
+    if (!FabricDataPanel.DATASET_VIEWS.includes(ds)) return false;
+    return Array.isArray(list) ? list.includes(ds) : FabricDataPanel.READER_DATASETS.includes(ds);
+  }
   sections() { return FabricDataPanel.SECTIONS.filter(([id]) => (id === "api" ? this.apiVisible : id === "invoices" ? this.invoiceViews : this.datasetAllowed(id))); }
   defaultView() { return FabricDataPanel.DATASET_VIEWS.find((ds) => this.datasetAllowed(ds)) || (this.invoiceViews ? "invoices" : this.apiVisible ? "api" : "inventory"); }
   isDataset(view) { return FabricDataPanel.DATASET_VIEWS.includes(view); }

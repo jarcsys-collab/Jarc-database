@@ -8,6 +8,8 @@
 // separately, so the cheap index re-check after an empty answer doesn't re-read them.
 const { detectSorts, CACHE_MS } = require("./indexes");
 const { fabricError, isFabricError } = require("./errors");
+// The dataset's base filter (datasets.js) is part of every date-bound query too: excluded rows never shape the dates shown.
+const { scoped } = require("./repository");
 
 // The earliest date BSON can hold that JS can too: { field: { $gte: MIN_DATE } } keeps dates only (type bracketing) and gives an
 // index bound.
@@ -80,13 +82,13 @@ class DatasetSource {
       try {
         if (hint) {
           const one = async (dir) => {
-            const [doc] = await this.repository.aggregate([{ $match: { [field]: { $gte: MIN_DATE } } }, { $sort: { [field]: dir } }, { $limit: 1 }, { $project: { _id: 0, [field]: 1 } }], { collection: ds.collection, hint });
+            const [doc] = await this.repository.aggregate([{ $match: scoped(ds, { [field]: { $gte: MIN_DATE } }) }, { $sort: { [field]: dir } }, { $limit: 1 }, { $project: { _id: 0, [field]: 1 } }], { collection: ds.collection, hint });
             return doc?.[field] instanceof Date ? doc[field] : null;
           };
           value = { latestDate: await one(-1), earliestDate: await one(1) };
         } else if (info.small && await this.stillSmall()) {
           const [doc] = await this.repository.aggregate([
-            { $match: { [field]: { $gte: MIN_DATE } } }, { $limit: this.scanMax + 1 }, { $project: { _id: 0, d: "$" + field } },
+            { $match: scoped(ds, { [field]: { $gte: MIN_DATE } }) }, { $limit: this.scanMax + 1 }, { $project: { _id: 0, d: "$" + field } },
             { $group: { _id: null, min: { $min: "$d" }, max: { $max: "$d" } } }
           ], { collection: ds.collection, unindexed: true });
           value = { earliestDate: doc?.min instanceof Date ? doc.min : null, latestDate: doc?.max instanceof Date ? doc.max : null };

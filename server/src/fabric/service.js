@@ -1,10 +1,11 @@
-// Fabric Data, read only: the dataset explorers (sales → FactSales, inventory → FactInventory; datasets.js) and the v1 invoice
+// Fabric Data, read only: the dataset explorers (sales → FactSales, inventory → FactInventory, customerLedger →
+// FactDetailedCustLedgerEntry; datasets.js) and the v1 invoice
 // views over FactSales (FABRIC_INVOICE_VIEWS). Dataset access = { datasets: Set, sensitive: boolean }: sensitive fields are
 // never projected or returned without it. Invoice access = { cost: boolean } (= sensitive): landed cost, profit and margin are
 // computed only for it. Output values: JS numbers stay numbers, Decimal128 becomes an exact string, dates ISO strings,
 // ObjectIds hex; no driver type reaches JSON.
 const { FIELD_NAMES, COST_FIELD, DOTTED_FIELD, KEY_FIELDS, HEADER_FIELDS, isRestricted } = require("./fields");
-const { DATASET_NAMES, datasetNamed, permittedFields, typeOfField } = require("./datasets");
+const { DATASET_NAMES, datasetNamed, permittedFields, typeOfField, sensitiveFor } = require("./datasets");
 const { DatasetSource } = require("./source");
 const { and, afterInOrder, sortKeys, prefix, contains, valueOf } = require("./repository");
 const { fabricError, isFabricError } = require("./errors");
@@ -88,8 +89,9 @@ function lineItem(doc, cost) {
 }
 
 // ---- Dataset explorers ----
-// The access a dataset response reports: the datasets this caller may read and whether it sees sensitive fields.
-const datasetAccess = (access) => ({ datasets: DATASET_NAMES.filter((n) => access?.datasets?.has?.(n)), sensitive: access?.sensitive === true });
+// The access a dataset response reports: the datasets this caller may read and whether it sees sensitive fields (of `ds` when
+// given: the customer ledger has its own sensitive list, datasets.js sensitiveFor; /status reports the readers' flag).
+const datasetAccess = (access, ds = null) => ({ datasets: DATASET_NAMES.filter((n) => access?.datasets?.has?.(n)), sensitive: ds ? sensitiveFor(access, ds) : access?.sensitive === true });
 // A field's value as JSON carries it; Business Central's blank dates (0001-01-01) become null.
 function outValue(ds, field, raw) {
   if (raw instanceof Date && ds.blankDateFields.includes(field) && raw.getUTCFullYear() < 1900) return null;
@@ -199,7 +201,7 @@ class FabricService {
 
   baseSchema(name, access) {
     const ds = datasetNamed(name);
-    const sensitive = access?.sensitive === true;
+    const sensitive = sensitiveFor(access, ds);
     const filterFields = new Set(Object.values(ds.filters).map((f) => f.field));
     const searchFields = new Set(ds.searchFields.map(([f]) => f));
     const sortOf = Object.fromEntries(Object.entries(ds.sorts).map(([s, def]) => [def.lead, s]));
@@ -212,7 +214,7 @@ class FabricService {
       sorts: Object.entries(ds.sorts).map(([s, def]) => ({ name: s, field: def.lead, keys: def.keys.map(([f]) => f), default: s === ds.defaultSort, requiresCompany: def.requiresCompany === true, dateRange: def.noDateWindow !== true })),
       search: ds.searchFields.map(([field, match]) => ({ field, match })),
       defaultColumns: [...ds.defaultColumns], dateField: ds.dateField, companyField: ds.companyField, recordKey: [...ds.recordKey],
-      access: datasetAccess(access)
+      access: datasetAccess(access, ds)
     };
   }
 
@@ -221,7 +223,7 @@ class FabricService {
   // stays its own top-level conjunct: nothing in the filter, at any depth, can replace or widen it.
   async listRecords(name, rawQuery, access, { advanced = false } = {}) {
     const ds = datasetNamed(name), source = this.source(name);
-    const sensitive = access?.sensitive === true;
+    const sensitive = sensitiveFor(access, ds);
     const now = this.now();
     const query = recordsQuery(ds, rawQuery, { sensitive, advanced, now }); // 400s before any database call
     // orderBy: walks the index it is a prefix of when there is one; otherwise only small mode may sort by it (in memory).
@@ -306,7 +308,7 @@ class FabricService {
       pagination: { limit: query.limit, hasMore: more, nextCursor, ...(advanced && more && !nextCursor ? { cursorTooLong: true } : {}) },
       window: window ? { field: ds.dateField, dateFrom: window.dateFrom, dateTo: window.dateTo, defaulted: window.defaulted } : { field: ds.dateField, dateFrom: null, dateTo: null, defaulted: false, all: true },
       sort: query.orderBy ? { name: null, dir: keys[0][1] === 1 ? "asc" : "desc" } : { name: query.sort, dir: query.dir === 1 ? "asc" : "desc" },
-      access: datasetAccess(access)
+      access: datasetAccess(access, ds)
     };
     if (advanced) {
       out.appliedFilter = query.filter;
@@ -319,7 +321,7 @@ class FabricService {
   // GET /:dataset/records/:id: every permitted field in the verified order, and the display key.
   async getRecord(name, id, access) {
     const ds = datasetNamed(name), source = this.source(name);
-    const fields = permittedFields(ds, access?.sensitive === true);
+    const fields = permittedFields(ds, sensitiveFor(access, ds));
     const doc = await this.repository.record(ds, { id, fields });
     if (!doc) { source.invalidate(); await source.info(); throw fabricError("FABRIC_RECORD_NOT_FOUND"); }
     return {
@@ -329,7 +331,7 @@ class FabricService {
         key: Object.fromEntries(ds.recordKey.map((f) => [f, outValue(ds, f, valueOf(doc, f))])),
         fields: fields.map((f) => { const raw = valueOf(doc, f); return { name: f, value: outValue(ds, f, raw), type: typeOf(raw) }; })
       },
-      access: datasetAccess(access)
+      access: datasetAccess(access, ds)
     };
   }
 

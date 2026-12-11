@@ -1,5 +1,6 @@
 // Fabric Data field metadata (presentation only): friendly labels, Overview groups, value formatting and record-key flags for
-// the two verified Fabric datasets (FactSales: 85 fields, FactInventory: 87 fields; server/src/fabric/fields.js and datasets.js).
+// the verified Fabric datasets (FactSales: 85 fields, FactInventory: 87 fields, FactDetailedCustLedgerEntry: 26 fields;
+// server/src/fabric/fields.js and datasets.js). Customer ledger amounts are shown money-like (sign kept, at least 2 decimals).
 // API field names are never changed: labels are shown next to them, and every request still uses the original names.
 // Pure: no DOM, no requests, no storage. Which fields a person actually sees is decided by the server (restricted fields are left
 // out of the response); a group here only lists names, it never makes a value appear.
@@ -25,14 +26,22 @@ class FabricFieldMeta {
       ["posting", "Posting", ["Posting_Date", "Global_Dimension_1_Code", "Global_Dimension_2_Code", "Shortcut_Dimension_3_Code", "Shortcut_Dimension_4_Code", "Shortcut_Dimension_5_Code", "Shortcut_Dimension_6_Code", "Shortcut_Dimension_7_Code", "Shortcut_Dimension_8_Code", "Dimension_Set_ID", "Date_Filter", "date_today"]],
       ["cost", "Amounts & cost", ["Sales_Amount_Expected", "Sales_Amount_Actual", "Cost_Amount_Expected", "Cost_Amount_Actual", "Cost_Amount_Non_Invtbl", "Cost_Amount_Expected_ACY", "Cost_Amount_Actual_ACY", "Cost_Amount_Non_Invtbl_ACY", "landed_cost", "distributors_price", "trade_price"]],
       ["technical", "Technical identifiers", ["join_key_bc_company_item_uom", "join_key_warehouse_company_code", "pulse_id_product_db", "pulse_id_new_main_product_db", "new_main_product_database_v2", "ETag"]]
+    ]),
+    customerLedger: Object.freeze([
+      ["entry", "Ledger entry", ["Entry_No", "Cust_Ledger_Entry_No", "Company", "Entry_Type", "Posting_Date", "Unapplied", "Unapplied_by_Entry_No"]],
+      ["document", "Customer & document", ["Customer_No", "Document_Type", "Document_No", "Initial_Document_Type", "Initial_Entry_Due_Date"]],
+      ["amounts", "Amounts", ["Amount", "Amount_LCY", "Debit_Amount", "Debit_Amount_LCY", "Credit_Amount", "Credit_Amount_LCY", "Currency_Code"]],
+      ["posting", "Posting", ["Posting_Group", "Source_Code", "Reason_Code", "Initial_Entry_Global_Dim_1", "Initial_Entry_Global_Dim_2", "User_ID"]],
+      ["technical", "Technical identifiers", ["ETag"]]
     ])
   });
   static OTHER = Object.freeze({ id: "other", title: "Other" });
   // The display record key (datasets.js recordKey) and the join/connect keys shown on the Keys tab.
-  static RECORD_KEYS = Object.freeze({ sales: Object.freeze(["Company", "invoice_id", "Line_No"]), inventory: Object.freeze(["Company", "Entry_No"]) });
+  static RECORD_KEYS = Object.freeze({ sales: Object.freeze(["Company", "invoice_id", "Line_No"]), inventory: Object.freeze(["Company", "Entry_No"]), customerLedger: Object.freeze(["Company", "Entry_No"]) });
   static JOIN_KEYS = Object.freeze({
     sales: Object.freeze(["join_key_Company_Invoice", "join_key_Invoice_CustLedger", "join_key_bc_company_item_uom", "join_key_bc_valueEntries_Sales_Invoice", "join_key_company_salesperson_code", "connect_to_rmr", "connect_to_salescreditmemo", "Ref"]),
-    inventory: Object.freeze(["join_key_bc_company_item_uom", "join_key_warehouse_company_code"])
+    inventory: Object.freeze(["join_key_bc_company_item_uom", "join_key_warehouse_company_code"]),
+    customerLedger: Object.freeze([])
   });
   // Identifier-like values: shown in the mono font.
   static MONO = /^(join_key_|connect_to_|pulse_id_)|^(Ref|ETag|Dimension_Set_ID)$/;
@@ -82,6 +91,15 @@ class FabricFieldMeta {
       warehouse_company: "Warehouse company", warehouse_code: "Warehouse code", warehouse_name: "Warehouse name", warehouse_address: "Warehouse address",
       warehouse_post_code: "Warehouse post code", warehouse_city: "Warehouse city", warehouse_country_region_code: "Warehouse country/region",
       join_key_warehouse_company_code: "Join key: warehouse company · code", distributors_price: "Distributors' price", trade_price: "Trade price", date_today: "Snapshot date"
+    }),
+    customerLedger: Object.freeze({
+      Entry_No: "Entry no.", Cust_Ledger_Entry_No: "Customer ledger entry no.", Customer_No: "Customer no.", Document_No: "Document no.",
+      Document_Type: "Document type", Initial_Document_Type: "Initial document type", Entry_Type: "Entry type", Posting_Date: "Posting date",
+      Initial_Entry_Due_Date: "Due date (initial entry)", Amount: "Amount", Amount_LCY: "Amount (LCY)", Debit_Amount: "Debit amount",
+      Debit_Amount_LCY: "Debit amount (LCY)", Credit_Amount: "Credit amount", Credit_Amount_LCY: "Credit amount (LCY)", Currency_Code: "Currency code",
+      Posting_Group: "Posting group", Source_Code: "Source code", Initial_Entry_Global_Dim_1: "Global dimension 1 (initial entry)",
+      Initial_Entry_Global_Dim_2: "Global dimension 2 (initial entry)", Unapplied: "Unapplied", Unapplied_by_Entry_No: "Unapplied by entry no.",
+      User_ID: "User ID", Reason_Code: "Reason code", ETag: "ETag"
     })
   });
 
@@ -119,6 +137,21 @@ class FabricFieldMeta {
   // ("10000", not "10,000"). Quantities and amounts keep grouping.
   static IDENT = /(^|_)(No|ID|Id|id)$|ID$/;
   static isIdentifier(field) { return FabricFieldMeta.IDENT.test(String(field ?? "")); }
+  // Customer ledger amounts (decimal): shown money-like. The names are the ledger's own (no other dataset uses them).
+  static MONEY = /^(Amount|Debit_Amount|Credit_Amount)(_LCY)?$/;
+  static isMoney(field) { return FabricFieldMeta.MONEY.test(String(field ?? "")); }
+  // An exact decimal text as money: digit grouping, the sign kept ("-1,234.50"), at least two decimals; never rounded (extra
+  // non-zero decimals stay, trailing zeros past two are dropped). Anything unexpected (exponent forms) is shown as received.
+  static money(s) {
+    const m = /^([+-]?)(\d+)(?:\.(\d+))?$/.exec(String(s).trim());
+    if (!m) return null;
+    const { group, decimal } = FabricFieldMeta.separators();
+    let frac = (m[3] || "").replace(/0+$/, "");
+    if (frac.length < 2) frac = frac.padEnd(2, "0");
+    const zero = /^0+$/.test(m[2]) && /^0+$/.test(frac);
+    const sign = m[1] === "-" && !zero ? "-" : "";
+    return { text: `${sign}${m[2].replace(/^0+(?=\d)/, "").replace(/\B(?=(\d{3})+(?!\d))/g, group)}${decimal}${frac}`, negative: sign === "-" };
+  }
 
   // ---- Values → { text, cls, title }. Text is plain (callers escape it); cls is a space-separated class list.
   static NONE = Object.freeze({ text: "—", cls: "fx-null", title: "No value" });
@@ -150,6 +183,10 @@ class FabricFieldMeta {
     if (typeof value === "boolean") return { text: value ? "Yes" : "No", cls: "fx-bool", title: value ? "Yes" : "No" };
     const mono = FabricFieldMeta.isMono(field) ? " fx-mono" : "";
     if (t === "date" && (typeof value === "string" || value instanceof Date)) { const d = FabricFieldMeta.date(value); if (d) return { text: d.text, cls: "fx-date", title: d.title }; }
+    if (FabricFieldMeta.isMoney(field) && FabricFieldMeta.NUMERIC.has(t) && (typeof value === "string" || typeof value === "number")) {
+      const m = FabricFieldMeta.money(typeof value === "number" ? String(value) : value);
+      if (m) return { text: m.text, cls: `fx-num fx-money${m.negative ? " fx-neg" : ""}`, title: String(value) };
+    }
     const ident = FabricFieldMeta.isIdentifier(field);
     if (ident && typeof value === "number" && Number.isInteger(value)) return { text: String(value), cls: "fx-num fx-id", title: String(value) };
     if (ident && typeof value === "string" && FabricFieldMeta.NUMERIC.has(t) && /^[+-]?\d+$/.test(value.trim())) return { text: value.trim(), cls: "fx-num fx-id", title: value };

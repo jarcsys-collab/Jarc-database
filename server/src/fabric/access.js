@@ -1,7 +1,14 @@
 // Who may read Fabric Data. Only the Microsoft Entra object IDs in FABRIC_DATA_READER_OIDS (config.fabricData), only within
 // JARC's own tenant, and only with a JARC session. Nothing else grants it: not JARC.Admin, isSystemAdmin, workspace roles,
 // ACCESS_POLICY=development_shared, JARC_BETA_OPEN_EDITING or account roles. Empty lists mean nobody (fails closed).
-// Readers read both datasets (sales, inventory).
+// Which datasets a reader reads is decided per dataset by its audience (datasets.js):
+//   "readers"                every reader: sales and inventory (as before)
+//   "customerLedgerReaders"  only readers also in FABRIC_CUSTOMER_LEDGER_READER_OIDS (config.customerLedgerReaderObjectIds);
+//                            unset or empty: nobody. Its sensitive fields need FABRIC_CUSTOMER_LEDGER_SENSITIVE_OIDS
+//                            (customerLedgerSensitive), never FABRIC_DATA_COST_READER_OIDS.
+// Every place that lists datasets for a session (/status, /features, the tabs, saved filters, System Health) uses the granted set
+// from here, never DATASET_NAMES. A dataset a session isn't granted answers 404 when its audience isn't "readers" (router.js), so
+// its existence isn't revealed. Fabric API tokens never read a dataset outside "readers" (no token scope names one).
 //   sensitive FABRIC_DATA_COST_READER_OIDS as well (name kept for compatibility): the sensitive financial and inventory fields
 //             (landed cost, cost amounts, prices) and, in the invoice views, cost, profit and margin. `cost` is its alias.
 //   apiAdmin FABRIC_API_ADMIN_OIDS as well: issues Fabric API tokens and lists, revokes and reads the activity of THEIR OWN tokens
@@ -9,7 +16,7 @@
 //             Fabric token. Empty or unset: nobody (fails closed: adding people to FABRIC_API_ADMIN_OIDS never lets them manage
 //             other people's tokens).
 const { sendError } = require("../middleware/errors");
-const { DATASET_NAMES } = require("./datasets");
+const { DATASET_NAMES, DATASETS } = require("./datasets");
 
 // identity: { tenantId, objectId } as verified at Microsoft sign-in (a session, or a token owner's stored user).
 const listed = (identity, list = [], tenantId) => {
@@ -25,12 +32,29 @@ function fabricIdentityAccess(identity, cfg, tenantId) {
   const apiAdmin = read && listed(identity, cfg?.apiAdminObjectIds, tenantId);
   return { read, sensitive, cost: sensitive, apiAdmin, apiOversight: apiAdmin && listed(identity, cfg?.apiOversightObjectIds, tenantId) };
 }
+// Per audience: whether a reader (read already true) is in it. Unknown audiences: nobody.
+const AUDIENCE_LISTS = Object.freeze({ readers: null, customerLedgerReaders: "customerLedgerReaderObjectIds" });
+function inAudience(audience, identity, cfg, tenantId) {
+  if (!Object.hasOwn(AUDIENCE_LISTS, audience)) return false;
+  const list = AUDIENCE_LISTS[audience];
+  return list === null ? true : listed(identity, cfg?.[list], tenantId);
+}
+// The dataset names a verified identity's JARC session may read (DATASET_NAMES order), and whether it sees the customer
+// ledger's sensitive fields. Not readers: nothing.
+function fabricSessionGrants(identity, cfg, tenantId) {
+  const read = listed(identity, cfg?.readerObjectIds, tenantId);
+  if (!read) return { datasets: [], customerLedgerSensitive: false };
+  const datasets = DATASET_NAMES.filter((n) => inAudience(DATASETS[n].audience, identity, cfg, tenantId));
+  const customerLedgerSensitive = datasets.includes("customerLedger") && listed(identity, cfg?.customerLedgerSensitiveObjectIds, tenantId);
+  return { datasets, customerLedgerSensitive };
+}
 const identityOf = (actor) => (actor?.kind === "entra" ? { tenantId: actor.tenantId, objectId: actor.entraObjectId } : null);
 const canReadFabric = (actor, cfg, tenantId) => fabricIdentityAccess(identityOf(actor), cfg, tenantId).read;
 const canReadFabricSensitive = (actor, cfg, tenantId) => fabricIdentityAccess(identityOf(actor), cfg, tenantId).sensitive;
 const canReadFabricCost = canReadFabricSensitive; // the earlier name
 const canManageFabricApi = (actor, cfg, tenantId) => fabricIdentityAccess(identityOf(actor), cfg, tenantId).apiAdmin;
 const canOverseeFabricApi = (actor, cfg, tenantId) => fabricIdentityAccess(identityOf(actor), cfg, tenantId).apiOversight;
+const fabricDatasetsFor = (actor, cfg, tenantId) => fabricSessionGrants(identityOf(actor), cfg, tenantId).datasets;
 
 // Session routes (/api/v1/fabric/*), after `identify`. A bearer token is never accepted here (tokens use /external/fabric).
 function requireFabricDataRead({ config, tenantId }) {
@@ -39,10 +63,12 @@ function requireFabricDataRead({ config, tenantId }) {
     if (!req.actor) return sendError(res, 401, "UNAUTHENTICATED", "Sign in to JARC to use Fabric Data.");
     const access = fabricIdentityAccess(identityOf(req.actor), config, tenantId);
     if (!access.read) return sendError(res, 403, "FABRIC_DATA_FORBIDDEN", "You don't have access to Fabric Data. Ask a JARC administrator if you need it.");
-    // Session readers read both datasets.
-    req.fabricAccess = Object.freeze({ datasets: new Set(DATASET_NAMES), sensitive: access.sensitive, cost: access.sensitive, via: "session", actorId: String(req.actor.userId) });
+    // Session readers read the datasets their audiences grant (sales and inventory: every reader). sensitive covers the
+    // "readers" datasets; the customer ledger's sensitive fields have their own list (customerLedgerSensitive).
+    const grants = fabricSessionGrants(identityOf(req.actor), config, tenantId);
+    req.fabricAccess = Object.freeze({ datasets: new Set(grants.datasets), sensitive: access.sensitive, cost: access.sensitive, customerLedgerSensitive: grants.customerLedgerSensitive, via: "session", actorId: String(req.actor.userId) });
     return next();
   };
 }
 
-module.exports = { canReadFabric, canReadFabricSensitive, canReadFabricCost, canManageFabricApi, canOverseeFabricApi, fabricIdentityAccess, requireFabricDataRead };
+module.exports = { canReadFabric, canReadFabricSensitive, canReadFabricCost, canManageFabricApi, canOverseeFabricApi, fabricIdentityAccess, fabricSessionGrants, fabricDatasetsFor, requireFabricDataRead };

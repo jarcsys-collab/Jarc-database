@@ -1,5 +1,6 @@
-// The ONLY module that talks to the Fabric database driver, and only to read the datasets' collections (datasets.js: FactSales
-// and FactInventory; connection.js refuses any other name). It has no write method of any kind, never lists collections, and
+// The ONLY module that talks to the Fabric database driver, and only to read the datasets' collections (datasets.js: FactSales,
+// FactInventory and FactDetailedCustLedgerEntry; connection.js refuses any other name). A dataset's baseFilter (datasets.js) is
+// added to every dataset query here (records, record, countMatching, distinctValues). It has no write method of any kind, never lists collections, and
 // builds every query itself from validated, typed parameters (client text only ever becomes an escaped regular expression or
 // an equality value, never a field name or an operator). Every query carries maxTimeMS, a limit and an explicit projection, and
 // a hint naming a detected index unless the caller (source.js small-collection mode) passes unindexed: true. Sensitive fields
@@ -53,6 +54,8 @@ function windowMatch({ from, toExcl, company, q }, search) {
   return match;
 }
 const and = (...filters) => { const parts = filters.filter((f) => f && Object.keys(f).length); return parts.length > 1 ? { $and: parts } : parts[0] || {}; };
+// A dataset query's match with the dataset's constant base filter (datasets.js baseFilter) added, when it has one.
+const scoped = (dataset, match) => (dataset?.baseFilter ? and(dataset.baseFilter, match) : match);
 
 // Keyset: documents strictly after `values` in the order `keys` ([[field, 1|-1], …]). BSON order puts null (and missing) first.
 function after(keys, values) {
@@ -216,7 +219,7 @@ class FabricRepository {
 
   // ---- Dataset explorers ----
   // Documents matching `filter` (built by the service from validated values), counted only up to `limit`.
-  countMatching(dataset, filter, { hint, limit }) { return this.countDocuments(filter, { collection: dataset.collection, limit, ...(hint ? { hint } : { unindexed: true }) }); }
+  countMatching(dataset, filter, { hint, limit }) { return this.countDocuments(scoped(dataset, filter), { collection: dataset.collection, limit, ...(hint ? { hint } : { unindexed: true }) }); }
 
   // One page of records: `match`, in `keys` order, limit + 1 rows, projected to `fields` plus the sort keys and _id.
   // Indexed: $match, $sort, $limit, $project (one index walked in order). Small mode: $match, $project, $sort, $limit (sorted
@@ -224,7 +227,7 @@ class FabricRepository {
   records(dataset, { match, keys, limit, fields, hint }) {
     const projection = { $project: datasetProjection([...new Set([...fields, ...keys.map(([f]) => f).filter((f) => f !== "_id")])]) };
     const sort = { $sort: toSort(keys) }, lim = { $limit: limit + 1 };
-    const pipeline = hint ? [{ $match: match }, sort, lim, projection] : [{ $match: match }, projection, sort, lim];
+    const pipeline = hint ? [{ $match: scoped(dataset, match) }, sort, lim, projection] : [{ $match: scoped(dataset, match) }, projection, sort, lim];
     return this.aggregate(pipeline, { collection: dataset.collection, ...(hint ? { hint } : { unindexed: true }) });
   }
 
@@ -240,7 +243,7 @@ class FabricRepository {
     const ref = "$" + field;
     const blank = { $or: [{ $eq: [{ $ifNull: [ref, null] }, null] }, { $eq: [ref, ""] }, { $eq: [ref, " "] }] };
     const pipeline = [
-      { $match: match },
+      { $match: scoped(dataset, match) },
       { $limit: rowCap + 1 },
       { $project: { _id: 0, v: { $cond: [blank, null, ref] } } },
       { $group: { _id: "$v", n: { $sum: 1 } } },
@@ -252,7 +255,7 @@ class FabricRepository {
 
   // One record by _id with the given fields (the _id index always exists, so this is the same in every mode).
   async record(dataset, { id, fields }) {
-    const [doc] = await this.aggregate([{ $match: { _id: id } }, { $limit: 1 }, { $project: datasetProjection(fields) }], { collection: dataset.collection, hint: "_id_" });
+    const [doc] = await this.aggregate([{ $match: scoped(dataset, { _id: id }) }, { $limit: 1 }, { $project: datasetProjection(fields) }], { collection: dataset.collection, hint: "_id_" });
     return doc || null;
   }
 
@@ -338,4 +341,4 @@ const dottedAlias = (name) => `dot_${Buffer.from(name).toString("hex")}`;
 const datasetProjection = (fields) => ({ _id: 1, ...Object.fromEntries(fields.map((f) => (f.includes(".") ? [dottedAlias(f), { $getField: f }] : [f, 1]))) });
 const valueOf = (doc, name) => (name.includes(".") ? doc[dottedAlias(name)] : doc[name]);
 
-module.exports = { FabricRepository, InFlightLimit, assertSafePipeline, after, afterInOrder, and, sortKeys, LINE_KEYS, INVOICE_SORTS, escapeRegex, prefix, contains, valueOf, SALES };
+module.exports = { scoped, FabricRepository, InFlightLimit, assertSafePipeline, after, afterInOrder, and, sortKeys, LINE_KEYS, INVOICE_SORTS, escapeRegex, prefix, contains, valueOf, SALES };

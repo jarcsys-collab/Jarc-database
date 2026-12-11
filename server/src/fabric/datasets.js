@@ -1,6 +1,11 @@
-// The Fabric Data datasets: the ONLY place a Fabric collection is named. Two datasets, a constant allow-list:
-//   sales     → FactSales
-//   inventory → FactInventory
+// The Fabric Data datasets: the ONLY place a Fabric collection is named. Three datasets, a constant allow-list:
+//   sales          → FactSales                     audience "readers"
+//   inventory      → FactInventory                 audience "readers"
+//   customerLedger → FactDetailedCustLedgerEntry   audience "customerLedgerReaders"
+// audience: who a JARC session may read the dataset as (access.js AUDIENCES). "readers" = every FABRIC_DATA_READER_OIDS member;
+// "customerLedgerReaders" = only the readers also in FABRIC_CUSTOMER_LEDGER_READER_OIDS (unset or empty: nobody). Fabric API
+// tokens are unaffected: their dataset scopes (api-token-service.js FABRIC_DATASET_SCOPES) name sales and inventory only, so a
+// token never reads a dataset that is not in that map, whatever its audience.
 // No other collection (user directories or anything added upstream later) is ever named, listed, counted, queried or returned, and
 // nothing in src/fabric lists collections. Each dataset declares its ordered field allow-list (the verified schema), the fields
 // that need the sensitive permission, its date (window) and company fields, search fields, allow-listed equality filters,
@@ -27,6 +32,16 @@ const INVENTORY_FIELDS = Object.freeze([
 ]);
 if (INVENTORY_FIELDS.length !== 87 || new Set(INVENTORY_FIELDS).size !== 87) throw new Error("fabric/datasets: the verified inventory field list must have 87 distinct names.");
 
+// FactDetailedCustLedgerEntry: the 26 names after _id (27 with _id), every one present in 100% of the discovery sample
+// (Fabric-Data-Plan/phase8-customer-ledger/01-DISCOVERY.md). Record key (Company, Entry_No): Entry_No alone repeats across companies.
+const CUSTOMER_LEDGER_FIELDS = Object.freeze([
+  "Entry_No", "Cust_Ledger_Entry_No", "Company", "Customer_No", "Document_No", "Document_Type", "Initial_Document_Type", "Entry_Type",
+  "Posting_Date", "Initial_Entry_Due_Date", "Amount", "Amount_LCY", "Debit_Amount", "Debit_Amount_LCY", "Credit_Amount", "Credit_Amount_LCY",
+  "Currency_Code", "Posting_Group", "Source_Code", "Initial_Entry_Global_Dim_1", "Initial_Entry_Global_Dim_2", "Unapplied",
+  "Unapplied_by_Entry_No", "User_ID", "Reason_Code", "ETag"
+]);
+if (CUSTOMER_LEDGER_FIELDS.length !== 26 || new Set(CUSTOMER_LEDGER_FIELDS).size !== 26) throw new Error("fabric/datasets: the verified customer ledger field list must have 26 distinct names.");
+
 // Main BSON type per field (schema only; values are always typed from what the document holds). Unlisted fields are "string".
 const SALES_TYPES = Object.freeze({
   invoice_due_date: "date", invoice_date: "date", invoice_date_month_start: "date", is_invoice_cancelled: "bool", is_invoice_closed: "bool",
@@ -44,11 +59,20 @@ const INVENTORY_TYPES = Object.freeze({
   ...Object.fromEntries(["Completely_Invoiced", "Open", "Drop_Shipment", "Assemble_to_Order", "Applied_Entry_to_Adjust"].map((f) => [f, "bool"]))
 });
 
+const CUSTOMER_LEDGER_TYPES = Object.freeze({
+  Entry_No: "number", Cust_Ledger_Entry_No: "number", Unapplied_by_Entry_No: "number",
+  Posting_Date: "date", Initial_Entry_Due_Date: "date",
+  ...Object.fromEntries(["Amount", "Amount_LCY", "Debit_Amount", "Debit_Amount_LCY", "Credit_Amount", "Credit_Amount_LCY"].map((f) => [f, "decimal"])),
+  Unapplied: "bool"
+});
+// Who a JARC session may read a dataset as (access.js): every reader, or only the customer ledger readers.
+const AUDIENCES = Object.freeze(["readers", "customerLedgerReaders"]);
+
 const freezeDeep = (value) => { if (value && typeof value === "object" && !Object.isFrozen(value)) { Object.freeze(value); Object.values(value).forEach(freezeDeep); } return value; };
 
 const DATASETS = freezeDeep(Object.assign(Object.create(null), {
   sales: {
-    name: "sales", label: "Sales", collection: "FactSales",
+    name: "sales", label: "Sales", collection: "FactSales", audience: "readers",
     fields: SALES_FIELDS, types: SALES_TYPES,
     // landed_cost, plus Text, Custom, custom_1 and Custom.2 until their business meaning is confirmed (fields.js).
     sensitive: [...SALES_RESTRICTED],
@@ -74,7 +98,7 @@ const DATASETS = freezeDeep(Object.assign(Object.create(null), {
     }
   },
   inventory: {
-    name: "inventory", label: "Inventory", collection: "FactInventory",
+    name: "inventory", label: "Inventory", collection: "FactInventory", audience: "readers",
     fields: INVENTORY_FIELDS, types: INVENTORY_TYPES,
     sensitive: ["Cost_Amount_Expected", "Cost_Amount_Actual", "Cost_Amount_Non_Invtbl", "Cost_Amount_Expected_ACY", "Cost_Amount_Actual_ACY", "Cost_Amount_Non_Invtbl_ACY", "landed_cost", "distributors_price", "trade_price"],
     dateField: "Posting_Date", companyField: "Company",
@@ -105,14 +129,58 @@ const DATASETS = freezeDeep(Object.assign(Object.create(null), {
         "Date_Filter", "Transfer_Type", "ETag", "Prod_Order_Comp_Line_No", "Open", "Drop_Shipment", "Assemble_to_Order",
         "RunningBalance", "RunningBalanceLoc", "Shipped_Qty_Not_Returned", "Reserved_Quantity", "Sales_Amount_Expected"]
     }
+  },
+  customerLedger: {
+    name: "customerLedger", label: "Customer Ledger", collection: "FactDetailedCustLedgerEntry", audience: "customerLedgerReaders",
+    fields: CUSTOMER_LEDGER_FIELDS, types: CUSTOMER_LEDGER_TYPES,
+    // User_ID: Business Central user logins (personal data). Proposal pending the owner's confirmation; the amounts are the
+    // purpose of a ledger and are not sensitive here (adding one is a one-line change to this list).
+    sensitive: ["User_ID"],
+    dateField: "Posting_Date", companyField: "Company",
+    searchFields: [["Customer_No", "prefix"], ["Document_No", "prefix"]],
+    filters: { company: { field: "Company", type: "company" }, documentType: { field: "Document_Type", type: "string" }, entryType: { field: "Entry_Type", type: "string" }, customerNo: { field: "Customer_No", type: "string" }, documentNo: { field: "Document_No", type: "string" }, postingGroup: { field: "Posting_Group", type: "string" }, currencyCode: { field: "Currency_Code", type: "string" } },
+    sorts: {
+      date: { lead: "Posting_Date", keys: [["Posting_Date", -1], ["Company", 1], ["Entry_No", 1], ["_id", 1]] },
+      // As inventory: one company (required), no date window, in entry order.
+      entryNo: { lead: "Entry_No", keys: [["Company", 1], ["Entry_No", 1], ["_id", 1]], requiresCompany: true, noDateWindow: true }
+    },
+    defaultSort: "date",
+    defaultColumns: ["Posting_Date", "Company", "Customer_No", "Document_Type", "Document_No", "Entry_Type", "Amount", "Currency_Code", "Initial_Entry_Due_Date", "Unapplied"],
+    recordKey: ["Company", "Entry_No"],
+    // Rows no caller ever sees (v1, fail-safe): Posting_Group "EMPLOYEE" (employees' receivables). Added by repository.js and
+    // source.js to every query on the dataset (records, record by id, counts, value lists, date bounds). The size estimate
+    // (collection metadata) can't be filtered: it decides small vs indexed mode only and is never presented as a row count.
+    baseFilter: { Posting_Group: { $ne: "EMPLOYEE" } },
+    // Neither exists in production yet (only _id_): above FABRIC_UNINDEXED_SCAN_MAX the dataset answers 503 FABRIC_INDEX_REQUIRED.
+    indexes: {
+      date: { name: "fabric_custledger_date", keys: { Posting_Date: -1, Company: 1, Entry_No: 1, _id: 1 } },
+      entryNo: { name: "fabric_custledger_entry", keys: { Company: 1, Entry_No: 1, _id: 1 } }
+    },
+    maxDays: 92, windowOptionalWhenSmall: true,
+    // Business Central writes 0001-01-01 for "no due date": returned as null.
+    blankDateFields: ["Initial_Entry_Due_Date"],
+    filtering: {
+      // Posting_Group is not a value list (its counts would describe the excluded employee rows); Customer_No is not either
+      // (a value list would enumerate every customer). Both stay searchable / filterable by exact value.
+      categories: ["Company", "Document_Type", "Initial_Document_Type", "Entry_Type", "Currency_Code", "Source_Code", "Initial_Entry_Global_Dim_1", "Initial_Entry_Global_Dim_2"],
+      valueSearch: ["Document_No"],
+      // ETag is always null; Reason_Code was constant in the discovery sample.
+      disabled: ["ETag", "Reason_Code"]
+    }
   }
 }));
 
 const DATASET_NAMES = Object.freeze(Object.keys(DATASETS));
 const COLLECTIONS = Object.freeze(DATASET_NAMES.map((n) => DATASETS[n].collection));
+// The datasets every Fabric reader reads (audience "readers"): what callers without a per-identity grant may be shown.
+const READER_DATASET_NAMES = Object.freeze(DATASET_NAMES.filter((n) => DATASETS[n].audience === "readers"));
 
 // The dataset for a URL segment, or null. Exact names only ("Sales" or a collection name is not a dataset).
 const datasetNamed = (name) => (typeof name === "string" && Object.hasOwn(DATASETS, name) ? DATASETS[name] : null);
+// Whether an access object sees a dataset's sensitive fields: "readers" datasets use access.sensitive (FABRIC_DATA_COST_READER_OIDS);
+// the customer ledger only access.customerLedgerSensitive (FABRIC_CUSTOMER_LEDGER_SENSITIVE_OIDS). Anything else: no.
+const SENSITIVE_FLAG = Object.freeze({ readers: "sensitive", customerLedgerReaders: "customerLedgerSensitive" });
+const sensitiveFor = (access, ds) => Boolean(ds && Object.hasOwn(SENSITIVE_FLAG, ds.audience) && access?.[SENSITIVE_FLAG[ds.audience]] === true);
 // The fields a caller may see, in the verified order.
 const permittedFields = (ds, sensitive) => ds.fields.filter((f) => sensitive || !ds.sensitive.includes(f));
 const typeOfField = (ds, field) => ds.types[field] || "string";
@@ -120,6 +188,10 @@ const typeOfField = (ds, field) => ds.types[field] || "string";
 // Self-check at load: nothing sensitive is filterable, sortable, searchable, a default column or part of the record key, and
 // every name refers to an allow-listed field.
 for (const ds of Object.values(DATASETS)) {
+  if (!AUDIENCES.includes(ds.audience)) throw new Error(`fabric/datasets: ${ds.name} needs a known audience.`);
+  // A base filter is constant equality-style data on allow-listed, non-sensitive fields only (never client text).
+  if (ds.baseFilter !== undefined) for (const f of Object.keys(ds.baseFilter)) if (!ds.fields.includes(f) || ds.sensitive.includes(f) || f.startsWith("$")) throw new Error(`fabric/datasets: ${ds.name} base filter names a field it may not.`);
+  for (const f of ds.blankDateFields) if (ds.types[f] !== "date") throw new Error(`fabric/datasets: ${ds.name} blank date field is not a date.`);
   const all = new Set([...ds.fields, "_id"]);
   const used = [ds.dateField, ds.companyField, ...ds.searchFields.map(([f]) => f), ...Object.values(ds.filters).map((f) => f.field),
     ...Object.values(ds.sorts).flatMap((s) => s.keys.map(([f]) => f)), ...ds.defaultColumns, ...ds.recordKey];
@@ -140,4 +212,4 @@ for (const ds of Object.values(DATASETS)) {
   }
 }
 
-module.exports = { DATASETS, DATASET_NAMES, COLLECTIONS, datasetNamed, permittedFields, typeOfField, INVENTORY_FIELDS };
+module.exports = { DATASETS, DATASET_NAMES, READER_DATASET_NAMES, AUDIENCES, sensitiveFor, COLLECTIONS, datasetNamed, permittedFields, typeOfField, INVENTORY_FIELDS, CUSTOMER_LEDGER_FIELDS };
