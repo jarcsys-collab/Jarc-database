@@ -66,9 +66,10 @@ class ApiTokenRepository {
   }
 
   // Key rotation: replaces a digest made with the previous key by the current key's digest, only while the stored digest is still
-  // the old one (so concurrent requests re-hash once). True when this call changed it.
+  // the old one (so concurrent requests re-hash once) and the token is not revoked (a revoke racing the request wins). True when
+  // this call changed it.
   async rehashDigest(id, oldDigest, newDigest, digestKeyId) {
-    const result = await this.tokens.updateOne({ _id: id, digest: oldDigest }, { $set: { digest: newDigest, digestKeyId } });
+    const result = await this.tokens.updateOne({ _id: id, digest: oldDigest, revokedAt: null }, { $set: { digest: newDigest, digestKeyId } });
     return result.modifiedCount === 1;
   }
 

@@ -464,6 +464,14 @@ Switching it on creates the `apiTokens` and `apiTokenAudit` collections and the 
 2. Each token is re-hashed on its next use; the Drive refresh token is re-encrypted on the next refresh, or at once with `node scripts/drive-token-reencrypt.js --apply` (dry run without `--apply`).
 3. `node scripts/api-token-key-status.js` (read-only) counts live tokens by the key their digest is stored under (`current`, `previous`, `legacy` = no `digestKeyId`, issued before this code and not used since). Remove the `_PREVIOUS` variables once `previous` and `legacy` are 0, or after re-issuing the remaining tokens.
 
+**When the old key may be compromised** (security review of this change):
+- **While `_PREVIOUS` is set, any token whose digest was made with the old key is re-hashed and survives the rotation.** That includes a token document an attacker inserted with database write access plus the old key. Without `_PREVIOUS`, replacing the key would kill such a document.
+- So if database write credentials may have been exposed too:
+  1. **Rotate the database credentials first.**
+  2. Before setting `_PREVIOUS`, have every token owner confirm their live tokens (Developer Center lists name, created and last used), and revoke anything unknown.
+  3. Or skip `_PREVIOUS` and re-issue all tokens.
+- **Pinning `EMPLOYEE_ID_KEY` to the old key** keeps that key in use for profile IDs. Whoever holds it can link profile IDs to Entra object IDs and compute history cursors. That is a deliberate trade-off: stable IDs versus fully retiring the old key.
+
 **Rollback after a rotation** (to code without these variables, e.g. a03345c, which knows one key): use `JARC_API_TOKEN_KEY` = the NEW key. Re-hashed tokens and tokens issued since then work; tokens not yet re-hashed fail with `401` until re-issued (or until this code with both keys runs again). `JARC_API_TOKEN_KEY` = the OLD key instead makes the re-hashed and newer tokens fail. Drive: use `GOOGLE_DRIVE_TOKEN_KEY` = whichever key the dry run reports as opening the stored token (NEW once re-encrypted). Old code ignores `EMPLOYEE_ID_KEY` and derives profile IDs from `JARC_API_TOKEN_KEY`, so under it with the NEW key profile IDs, workspace references and history cursors change: profile links stop matching, and Access History entries stored with only a profile ID (`targetRef`, e.g. rejected attempts) no longer appear under that person. Entries with `targetUserId` are unaffected.
 
 **Who may do what (self-service keys):**
