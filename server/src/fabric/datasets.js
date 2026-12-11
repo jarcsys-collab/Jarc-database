@@ -32,13 +32,14 @@ const INVENTORY_FIELDS = Object.freeze([
 ]);
 if (INVENTORY_FIELDS.length !== 87 || new Set(INVENTORY_FIELDS).size !== 87) throw new Error("fabric/datasets: the verified inventory field list must have 87 distinct names.");
 
-// FactDetailedCustLedgerEntry: the 26 names after _id (27 with _id), every one present in 100% of the discovery sample
+// FactDetailedCustLedgerEntry: the 26 names after _id (27 with _id), in the source's own order (key order of a stored document,
+// read-only discovery pass 3, 2026-12-11), every one present in 100% of the discovery sample
 // (Fabric-Data-Plan/phase8-customer-ledger/01-DISCOVERY.md). Record key (Company, Entry_No): Entry_No alone repeats across companies.
 const CUSTOMER_LEDGER_FIELDS = Object.freeze([
-  "Entry_No", "Cust_Ledger_Entry_No", "Company", "Customer_No", "Document_No", "Document_Type", "Initial_Document_Type", "Entry_Type",
-  "Posting_Date", "Initial_Entry_Due_Date", "Amount", "Amount_LCY", "Debit_Amount", "Debit_Amount_LCY", "Credit_Amount", "Credit_Amount_LCY",
-  "Currency_Code", "Posting_Group", "Source_Code", "Initial_Entry_Global_Dim_1", "Initial_Entry_Global_Dim_2", "Unapplied",
-  "Unapplied_by_Entry_No", "User_ID", "Reason_Code", "ETag"
+  "Entry_No", "Posting_Date", "Entry_Type", "Document_Type", "Document_No", "Customer_No", "Initial_Entry_Global_Dim_1",
+  "Initial_Entry_Global_Dim_2", "Posting_Group", "Currency_Code", "Amount", "Amount_LCY", "Debit_Amount", "Debit_Amount_LCY", "Credit_Amount",
+  "Credit_Amount_LCY", "Initial_Document_Type", "Initial_Entry_Due_Date", "User_ID", "Source_Code", "Reason_Code", "Unapplied",
+  "Unapplied_by_Entry_No", "Cust_Ledger_Entry_No", "ETag", "Company"
 ]);
 if (CUSTOMER_LEDGER_FIELDS.length !== 26 || new Set(CUSTOMER_LEDGER_FIELDS).size !== 26) throw new Error("fabric/datasets: the verified customer ledger field list must have 26 distinct names.");
 
