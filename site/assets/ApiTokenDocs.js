@@ -1,9 +1,10 @@
 // Developer → Documentation. Text only: placeholders stand in for every secret, and the base URL is this server's own.
 // Every path and field here is checked against the real API by server/tests/api-tokens.test.js.
 const ApiTokenDocs = {
-  // Copy-ready integration examples for one board (placeholders for every secret). PRIMARY (m, jsExport, python, curlExport):
+  // Copy-ready integration examples for one board (placeholders for every secret). PRIMARY (m, jsExport, python):
   // the export endpoint, no dates, complete only with the last line {"type":"end","complete":true}; a missing end line is a
-  // failure (thrown error / exit code 1). ADVANCED (automate, n8n, apps, postman): page through /records where the client can't
+  // failure (thrown error / exit code 1). QUICK CHECK (curlExport): one export response, exit 1 without the complete end line;
+  // it doesn't continue, retry or de-duplicate. ADVANCED (automate, n8n, apps, postman): page through /records where the client can't
   // stream; a finished loop means only that this paged query is finished. Each retries 429/503 after Retry-After, follows
   // continuations, and keeps each record once (by id). Tested: server/tests/api-docs-node-example.test.js and
   // api-docs-examples-real.test.js (the primary Node.js and Python scripts against the real app).
@@ -105,8 +106,11 @@ Options → Pagination:
   Limit Pages Fetched:       off   (a page limit would stop early and look complete)
   Interval Between Requests: 600 ms   (stays below 120 reads a minute)
 
-Settings → Retry On Fail: on, Max Tries 5, Wait Between Tries 5000 ms.
+Settings → Retry On Fail: on, Max Tries 5, Wait Between Tries 5000 ms (n8n's maximum: the tries span about 20 s,
+  less than a 60-second Retry-After).
   A refused page (429 or 503) fails the node; the retry reads again from the first page, so nothing is repeated.
+  So that a 429 doesn't end the read early, also set Settings → On Error: Continue (using error output), and
+  connect that output to a Wait node (Resume: After Time Interval, 60 seconds) that leads back into this node.
 
 Then a Code node (Run Once for All Items) proves the read is complete and keeps each record once:
   const pages = $input.all().map((item) => item.json);
@@ -340,7 +344,9 @@ if ((code === 429 || code === 503) && retries < 5) {
 }
 
 5. Don't export or share the environment with the secret in it.`;
-    const curlExport = `# Every record of one board (no dates, no page size), saved to board.ndjson (one JSON object per line):
+    const curlExport = `# QUICK CHECK: detects an incomplete export; it doesn't continue, retry or de-duplicate. To retrieve every
+# record, use the Node.js, Python or Power BI example.
+# One export response (no dates, no page size), saved to board.ndjson (one JSON object per line):
 curl -sS -N --fail-with-body -H "Authorization: Bearer $JARC_API_TOKEN" \\
   "${records}/export" -o board.ndjson
 
@@ -448,7 +454,8 @@ tail -n 1 board.ndjson | grep -q '^{"type":"end","complete":true' \\
         ["Response duration", `One export response runs for at most 10 minutes, then ends with ${c('{"type":"end","complete":false,"reason":"time_limit","cursor":"…"}')}.`, `Continue with ${c("?cursor=")} that cursor, until an end line says ${c('"complete":true')}.`]
       ])}
       <p>A ${c("/records")} page with ${c("pagination.complete: true")}, or an export filtered with ${c("updatedSince")} or ${c("groupId")}, only means <em>that query</em> is finished: it is not all of the board's data.</p>
-      ${code("curl-export", "cURL: save a whole board, then check the last line", curlExport)}
+      <p><strong>Quick check (detects an incomplete export; doesn't continue):</strong> the cURL lines below save one export response and exit with code 1 unless its last line is ${c('{"type":"end","complete":true}')}. They don't continue, retry or de-duplicate: to retrieve every record, use the Node.js, Python or Power BI example (<em>Integration examples</em>).</p>
+      ${code("curl-export", "Quick check with cURL: one export response, then check the last line (doesn't continue)", curlExport)}
 
       <h3>Example request and response</h3>
       ${code("curl", "cURL", curl)}
@@ -594,7 +601,7 @@ tail -n 1 board.ndjson | grep -q '^{"type":"end","complete":true' \\
       <li>Revoke any token you think has been exposed, and check “Last used” for tokens you don't recognise.</li></ul>
 
       <h3>Integration examples</h3>
-      <p>Replace ${c("BOARD_ID")} with an ID from ${c("GET /workspaces/:workspaceId/boards")}. <strong>Primary:</strong> the export examples (Node.js, Python, Power BI, and cURL under <em>Reading all records</em>) read every record with ${c("GET /boards/:boardId/records/export")} and succeed only when the last line is ${c('{"type":"end","complete":true}')}. A response without that line is a failure (the scripts exit with code 1), never success. Each follows ${c('"complete":false')} end lines to their cursor, keeps each record once (by ${c("id")}), and waits ${c("Retry-After")} on ${c("429")} and ${c("503")}.</p>
+      <p>Replace ${c("BOARD_ID")} with an ID from ${c("GET /workspaces/:workspaceId/boards")}. <strong>Primary:</strong> the export examples (Node.js, Python, Power BI) read every record with ${c("GET /boards/:boardId/records/export")} and succeed only when the last line is ${c('{"type":"end","complete":true}')}. A response without that line is a failure (the scripts exit with code 1), never success. Each follows ${c('"complete":false')} end lines to their cursor, keeps each record once (by ${c("id")}), and waits ${c("Retry-After")} on ${c("429")} and ${c("503")}. The cURL lines under <em>Reading all records</em> are only a quick check: they detect an incomplete export but don't continue.</p>
       <p><strong>Advanced:</strong> the paged examples (Node.js page by page, Power Automate, n8n, Apps Script, Postman) page through ${c("/records")}, for tools that can't read a streamed response. They follow ${c("nextCursor")} to the last page and fail when they can't; a finished loop means only that this paged query is finished.</p>
       <h4>Primary: Node.js 18+ (fetch), from a secure backend: the export</h4>
       <p>Streams the export line by line. It returns only after the end line with ${c("complete: true")}; after a ${c("complete: false")} end line it continues at once from its cursor. A response with no end line is retried from the last checkpoint at most twice in a row, then the script fails (exit code 1). For a very large board, write each record to your own store (by ${c("id")}) instead of keeping them all in memory.</p>
@@ -609,7 +616,7 @@ tail -n 1 board.ndjson | grep -q '^{"type":"end","complete":true' \\
       <p>This reads every page of one paged query. On ${c("429")} or ${c("503")} it waits and asks for the same page again (up to 5 times in a row), so a busy moment never ends the read early or returns a partial list.</p>
       ${code("js", "Node.js", js)}
       <h4>Advanced: Power Automate (HTTP action, pages through /records)</h4>
-      <p>Initialise a string variable ${c("cursor")} (empty: the first page) and an array variable ${c("records")}. In a <em>Do until</em> loop, run this action, append ${c("body('HTTP')?['items']")} to ${c("records")}, then set ${c("cursor")} to ${c("@{coalesce(body('HTTP')?['pagination']?['nextCursor'], '')}")}. Loop until ${c("@empty(variables('cursor'))")}. <strong>Raise the loop's limits</strong> (Change limits: Count 5000, the most Power Automate allows, and Timeout PT12H): by default a Do until stops after 60 rounds (60 pages of 500 = 30,000 records) or 1 hour, <strong>without an error</strong>. Even 5000 rounds is 2,500,000 records at most; for larger boards use the export endpoint from a script instead. After the loop, add a Condition: unless ${c("body('HTTP')?['pagination']?['nextCursor']")} is ${c("null")} and ${c("body('HTTP')?['pagination']?['hasMore']")} is ${c("false")}, <em>Terminate</em> with status Failed, because the read is incomplete. The retry policy asks for the same page again after ${c("429")} or ${c("503")} (a minute is at least the read limit's ${c("Retry-After")}); a page is appended only once it has been read, so nothing is added twice. If a run fails part-way its list is partial: run it again (or save ${c("cursor")} after each page, for example in a Dataverse row, and start from it). Keep the key in a secure environment variable or Azure Key Vault, and turn on Secure Inputs and Outputs for the action.</p>
+      <p>Initialise a string variable ${c("cursor")} (empty: the first page) and an array variable ${c("records")}. In a <em>Do until</em> loop, run this action, append ${c("body('HTTP')?['items']")} to ${c("records")}, then set ${c("cursor")} to ${c("@{coalesce(body('HTTP')?['pagination']?['nextCursor'], '')}")}. Loop until ${c("@empty(variables('cursor'))")}. <strong>Raise the loop's limits</strong> (Change limits: Count 5000, the most Power Automate allows, and Timeout PT12H): by default a Do until stops after 60 rounds (60 pages of 500 = 30,000 records) or 1 hour, <strong>without an error</strong>. Even 5000 rounds is 2,500,000 records at most; for larger boards use the export endpoint from a script instead. After the loop, add a Condition: unless ${c("body('HTTP')?['pagination']?['nextCursor']")} is ${c("null")} and ${c("body('HTTP')?['pagination']?['hasMore']")} is ${c("false")}, <em>Terminate</em> with status Failed, because the read is incomplete. The retry policy asks for the same page again after ${c("429")} or ${c("503")}. A Power Automate retry policy (fixed or exponential interval) can't be set to read ${c("Retry-After")}, so this one waits a fixed minute: at least the longest ${c("Retry-After")} the read limit sends (60 seconds, as its limit is per minute). A page is appended only once it has been read, so nothing is added twice. If a run fails part-way its list is partial: run it again (or save ${c("cursor")} after each page, for example in a Dataverse row, and start from it). Keep the key in a secure environment variable or Azure Key Vault, and turn on Secure Inputs and Outputs for the action.</p>
       ${code("automate", "Action definition", automate)}
       <h4>Advanced: n8n (HTTP Request node, pages through /records)</h4>
       <p>Follows ${c("nextCursor")} until it is ${c("null")}, then a Code node fails the workflow unless the last page had no ${c("nextCursor")}. n8n doesn't wait for ${c("Retry-After")}: the interval keeps the node below the read limit, and Retry On Fail reads again from the first page.</p>

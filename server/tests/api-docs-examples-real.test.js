@@ -189,6 +189,12 @@ describe("The primary examples are the export ones", () => {
     assert.ok(at('id="apitok-example-curl-export"') < at("<h3>Advanced: page through /records"));
     assert.ok(at("<h4>Primary: Node.js 18+") < at("<h4>Primary: Python") && at("<h4>Primary: Python") < at("<h4>Primary: Power BI") && at("<h4>Primary: Power BI") < at("<h4>Advanced: JavaScript fetch"));
     for (const h of ["Power Automate", "n8n", "Google Apps Script", "Postman"]) assert.match(html, new RegExp(`<h4>Advanced: ${h}`), h);
+    // cURL only detects an incomplete export (it doesn't continue): labelled Quick check, never Primary.
+    assert.match(html, /<span>Quick check with cURL[^<]*<\/span><button[^>]*data-example="curl-export"/);
+    assert.doesNotMatch(html, /Primary[^<]*cURL|cURL[^<]*Primary/);
+    // Power Automate and n8n say how their retries relate to a 60-second Retry-After.
+    assert.match(html, /can(&#39;|')t be set to read <code>Retry-After<\/code>/);
+    assert.match(html, /Wait node \(Resume: After Time Interval, 60 seconds\)/);
     // The export section separates total data from the limits, with the server's own numbers.
     const { PAGE, RATE } = require("../src/routes/external-api");
     const { EXPORT_DEFAULTS } = require("../src/routes/board-export");
@@ -219,6 +225,14 @@ describe("The primary examples are the export ones", () => {
     assert.ok(limits.includes(`at most ${EXPORT_DEFAULTS.maxMs / 60000} minutes`) && limits.includes("future-dated rows included") && limits.includes("rows without a date"));
     for (const id of ["automate", "n8n", "apps"]) assert.match(html, new RegExp(`<span>Advanced: [^<]*</span><button[^>]*data-example="${id}"`), id);
     for (const id of ["python", "js", "m"]) assert.match(html, new RegExp(`<span>Primary: [^<]*</span><button[^>]*data-example="${id}"`), id);
+    assert.match(html, /<span>Quick check with curl[^<]*<\/span><button[^>]*data-example="curl"/);
+    assert.ok(at('id="fabric-api-example-m"') < at('id="fabric-api-example-curl"'), "the quick check comes after the Primary examples");
+    assert.match(html, /Wait node \(Resume: After Time Interval, 60 seconds\)/);
+    // The end-line-only export error codes are documented, with the status the code gives them.
+    for (const [status, code] of [["500", "EXPORT_POSITION_TOO_LONG"], ["501", "FABRIC_UNDATED_UNSUPPORTED"]]) {
+      assert.ok(s.window.FabricApiDocs.ERRORS.some(([st, codes, meaning]) => st === status && codes.includes(code) && /end line only/i.test(meaning)), code);
+      assert.match(fs.readFileSync(path.join(__dirname, "..", "src", "fabric", "export.js"), "utf8"), new RegExp(`new ApiError\\(${status}, "${code}"`));
+    }
   });
 });
 

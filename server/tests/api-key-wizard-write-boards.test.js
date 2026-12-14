@@ -184,11 +184,15 @@ test("Connect an application: every example reads ALL records (the shared ApiTok
   assert.match(text("postman"), /ONE page[\s\S]*setNextRequest/);
   assert.ok(text("python").includes(`${records}/export`) && text("python").includes('end.get("complete") is True'));
   for (const kind of ["powerbi", "automate", "n8n", "apps", "fetch", "python", "postman", "curl"]) assert.doesNotMatch(text(kind), /More pages: while|For the next page add cursor/, kind);
-  // P12 docs: the export examples come first and are labelled Primary; the paged ones are labelled Advanced.
+  // P12 docs: the export examples that retrieve everything come first and are labelled Primary; the cURL one only detects an
+  // incomplete export (Quick check, it doesn't continue); the paged ones are labelled Advanced.
   const html = p.connectionHtml({ name: "Synthetic", prefix: "jarc_x", scopes: ["read"], workspaces: [], boards: [] });
   const options = [...html.matchAll(/<option value="(\w+)">([^<]*)<\/option>/g)].map((m) => [m[1], m[2]]);
   assert.deepEqual(options.slice(0, 4).map(([id]) => id), ["fetch", "python", "powerbi", "curl"]);
-  assert.ok(options.slice(0, 4).every(([, label]) => label.startsWith("Primary:")) && options.slice(4).every(([, label]) => label.startsWith("Advanced:")));
+  assert.ok(options.slice(0, 3).every(([, label]) => label.startsWith("Primary:")) && options.slice(4).every(([, label]) => label.startsWith("Advanced:")));
+  assert.match(options[3][1], /^Quick check: .*doesn(&#39;|')?t continue/);
+  assert.match(text("curl"), /QUICK CHECK: detects an incomplete export; it doesn't continue/);
+  assert.match(text("automate"), /can't read Retry-After/);
   assert.match(html, /<strong>Primary:<\/strong> the <strong>export endpoint<\/strong>[\s\S]*<strong>Advanced:<\/strong> the <strong>records endpoint<\/strong>/);
   for (const kind of ["automate", "n8n", "apps", "postman"]) assert.match(text(kind), /ADVANCED/, kind);
 });

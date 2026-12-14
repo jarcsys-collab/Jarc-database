@@ -30,6 +30,10 @@ const FabricApiDocs = {
     ["405", ["METHOD_NOT_ALLOWED"], "Anything other than GET or HEAD. The Allow header says GET, HEAD."],
     ["422", ["FABRIC_RANGE_TOO_LARGE"], "Too many rows: narrow the date range or add a company filter."],
     ["400", ["CURSOR_EXPIRED"], "An export cursor from before a server restart (or from another request). Continue the export with resumeFrom (the value the message names) instead."],
+    // Export end lines only (fabric/export.js): these come as the error of a {"type":"end","complete":false,"reason":"error"}
+    // line, after the response has started (200), never as the response's own status.
+    ["500", ["EXPORT_POSITION_TOO_LONG"], "Export end line only: a position in the export couldn't be carried in a cursor, even after the partition was split down to one day. The export ends incomplete; narrow it (filters) and try again."],
+    ["501", ["FABRIC_UNDATED_UNSUPPORTED"], "Export end line only: this server can't read the rows without a date, so a full-history export can't be completed. The export ends incomplete; never treat the rows received as all the data."],
     ["429", ["EXPORT_IN_PROGRESS"], "This key is already running an export (one at a time per key), or the server is running as many as it allows. Wait for the Retry-After seconds, then try again."],
     ["429", ["RATE_LIMITED"], "Over the key's requests per minute or the short-burst limit (wait for the Retry-After seconds), or too many failed attempts from your address (wait a minute)."],
     ["503", ["FABRIC_BUSY"], "Too many requests from this key at the same time, or Fabric Data is busy. Wait for the Retry-After seconds and send requests one after another."],
@@ -51,8 +55,9 @@ curl -s -H "Authorization: Bearer $FABRIC_API_KEY" "${base}/status"
 # The fields, filters and sorts of a dataset (sales, inventory or customerLedger):
 curl -s -H "Authorization: Bearer $FABRIC_API_KEY" "${base}/inventory/schema"
 
-# PRIMARY: EVERY row, the FULL history (no dateFrom/dateTo; all partitions, future-dated and undated rows too),
-# streamed as NDJSON, one JSON object per line:
+# QUICK CHECK (detects an incomplete export; doesn't continue, retry or de-duplicate: to retrieve everything use the
+# Python, Node.js or Power BI example). One response of the export, the FULL history (no dateFrom/dateTo; all
+# partitions, future-dated and undated rows too), streamed as NDJSON, one JSON object per line:
 curl -sS -N --fail-with-body -H "Authorization: Bearer $FABRIC_API_KEY" "${base}/sales/export" -o sales.ndjson
 # Complete ONLY if the last line is {"type":"end","complete":true,...}. Anything else is a FAILURE:
 tail -n 1 sales.ndjson | grep -q '^{"type":"end","complete":true' \\
@@ -206,7 +211,10 @@ Options → Pagination:
   Pagination Complete When: Other
   Complete Expression: {{ !$response.body.pagination.hasMore || !$response.body.pagination.nextCursor }}
   Limit Pages Fetched: off;  Interval Between Requests: 1000 ms (stays under 60 per minute)
-Settings → Retry On Fail: on, Max Tries 5, Wait Between Tries 5000 ms.
+Settings → Retry On Fail: on, Max Tries 5, Wait Between Tries 5000 ms (n8n's maximum: the tries span about 20 s,
+  less than a 60-second Retry-After). So that a 429 doesn't end the read early, also set Settings → On Error:
+  Continue (using error output), and connect that output to a Wait node (Resume: After Time Interval, 60 seconds)
+  that leads back into this node. The interval above keeps the node under the limit in the first place.
 
 Node 4:  HTTP Request, named "Undated" — Settings → Execute Once: on
   GET ${base}/sales/export?resumeFrom=undated   (the rows whose date is null, missing or not a date: they are
@@ -473,12 +481,13 @@ if (typeof module !== "undefined" && require.main === module) {
       <p>Each key may make 60 requests per minute unless your administrator set another limit: the ${c("X-RateLimit-Limit")}, ${c("X-RateLimit-Remaining")} and ${c("X-RateLimit-Reset")} headers say how many. Short bursts are limited as well, and a key may run only a few requests at the same time. A ${c("429 RATE_LIMITED")} or ${c("503 FABRIC_BUSY")} answer has a ${c("Retry-After")} header: wait that many seconds. Fetch pages one after another rather than in parallel. Each key may run one export at a time (${c("429 EXPORT_IN_PROGRESS")}).</p></section>
 
       <section class="fx-api-docs__section"><h3>Examples</h3>
-      <p><strong>Primary:</strong> the export examples (Python, Node.js, Power BI, and the first part of curl) read the full history with ${c("GET /{dataset}/export")} and no dates, and succeed only when the last line is ${c('{"type":"end","complete":true}')}. A response without that line is a failure (the scripts exit with code 1), never success. Each follows ${c('"complete":false')} end lines to their cursor (or ${c("resumeFrom")}), keeps each row once (by ${c("id")}), and waits ${c("Retry-After")} on ${c("429")} and ${c("503")}.</p>
+      <p><strong>Primary:</strong> the export examples (Python, Node.js, Power BI) read the full history with ${c("GET /{dataset}/export")} and no dates, and succeed only when the last line is ${c('{"type":"end","complete":true}')}. A response without that line is a failure (the scripts exit with code 1), never success. Each follows ${c('"complete":false')} end lines to their cursor (or ${c("resumeFrom")}), keeps each row once (by ${c("id")}), and waits ${c("Retry-After")} on ${c("429")} and ${c("503")}.</p>
+      <p><strong>Quick check (detects an incomplete export; doesn't continue):</strong> the curl example saves one export response and exits with code 1 unless its last line is ${c('{"type":"end","complete":true}')}. It doesn't continue, retry or de-duplicate, so it is not a way to retrieve everything.</p>
       <p><strong>Advanced:</strong> the window examples (Power Automate, n8n, Apps Script) page through ${c("/records")} in explicit 92-day windows from ${c("/status")}'s earliest to latest date, for tools that can't read a streamed response. A finished window is only that window; they fail unless every window reached its last page and the rows without a date were read or don't exist. Change ${c("sales")} to ${c("inventory")} or ${c("customerLedger")} (with its scope) as needed.</p>
-      ${code("curl", "curl: Primary export (then Advanced: one page of /records)", curl)}
       ${code("python", "Primary: Python (requests), the full history with the export endpoint", python)}
       ${code("js", "Primary: Node.js 18+ (fetch), the full history with the export endpoint", js)}
       ${code("m", "Primary: Power BI (Power Query M), the full history with the export endpoint (List.Generate over continuations), the key in a parameter", m)}
+      ${code("curl", "Quick check with curl: one export response, exit 1 without the complete end line (doesn't continue); then Advanced: one page of /records", curl)}
       ${code("automate", "Advanced: Power Automate, pages through /records window by window, each in a Do until loop (raise the loop limits)", automate)}
       ${code("n8n", "Advanced: n8n, windows from /status, HTTP Request node with pagination, completeness check", n8n)}
       ${code("apps", "Advanced: Google Apps Script, key in Script Properties, schema test, every window and page with retries, continued across runs", apps)}</section>
