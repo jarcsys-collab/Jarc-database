@@ -47,7 +47,7 @@ const { externalFabricRoutes } = require("./routes/external-fabric");
 const { fabricApiTokenRoutes } = require("./routes/fabric-api-tokens");
 const { fabricSavedFilterRoutes } = require("./routes/fabric-saved-filters");
 const { validate: validateFabricFilter } = require("./fabric/filter-model");
-const { fabricDataRouter, requireFabricDataRead, canReadFabric, canReadFabricSensitive, canReadFabricCost, canManageFabricApi, canOverseeFabricApi, fabricDatasetsFor } = require("./fabric");
+const { fabricDataRouter, requireFabricDataRead, canReadFabric, canReadFabricSensitive, canReadFabricCost, canManageFabricApi, canOverseeFabricApi, fabricDatasetsFor, fabricSessionGrants } = require("./fabric");
 const { normalizeMirrorColumns } = require("./config");
 const { version } = require("../package.json");
 
@@ -277,7 +277,8 @@ function createApp({ mirrorColumns: mirrorColumnsOption = null, testOnly = null,
     } : null;
     if (fabric) app.locals.fabric = Object.freeze({ service: fabric.service, config: fabric.config, tenantId: auth.entra.tenantId, router: fabricDataRouter, canReadFabric, canReadFabricSensitive, canReadFabricCost, canManageFabricApi, canOverseeFabricApi });
     // Fabric API tokens (only with both switches on): the same token system as the board API (secret, digest, expiry, revocation,
-    // audit), told apart by product "fabric" and the fabric.sales.read / fabric.inventory.read / fabric.sensitive.read scopes. A
+    // audit), told apart by product "fabric" and the fabric.sales.read / fabric.inventory.read / fabric.sensitive.read scopes
+    // (plus fabric.customerLedger.read / fabric.customerLedger.sensitive.read, issuable only by ledger readers). A
     // Fabric token never reads boards (board authorize needs "read") and a board token never reads Fabric (403 INSUFFICIENT_SCOPE).
     // Who may issue them: FABRIC_API_ADMIN_OIDS ∩ readers (each manages their own); every person's: FABRIC_API_OVERSIGHT_OIDS ∩ admins.
     const fabricTokens = fabric && tokenService ? { permissions: {
@@ -285,6 +286,10 @@ function createApp({ mirrorColumns: mirrorColumnsOption = null, testOnly = null,
       isApiOversight: (identity) => canOverseeFabricApi(identity, fabric.config, auth.entra.tenantId),
       isReader: (identity) => canReadFabric(identity, fabric.config, auth.entra.tenantId),
       isSensitiveReader: (identity) => canReadFabricSensitive(identity, fabric.config, auth.entra.tenantId),
+      // Customer Ledger token scopes (fabric.customerLedger.read / .sensitive.read): only FABRIC_CUSTOMER_LEDGER_READER_OIDS
+      // (and _SENSITIVE_OIDS for User_ID) may issue them, re-checked for the token's owner on every request.
+      isCustomerLedgerReader: (identity) => fabricDatasetsFor(identity, fabric.config, auth.entra.tenantId).includes("customerLedger"),
+      isCustomerLedgerSensitiveReader: (identity) => identity?.kind === "entra" && fabricSessionGrants({ tenantId: identity.tenantId, objectId: identity.entraObjectId }, fabric.config, auth.entra.tenantId).customerLedgerSensitive === true,
       // The earlier name of the same check (the token service accepts either; remove once nothing reads it).
       isCostReader: (identity) => canReadFabricSensitive(identity, fabric.config, auth.entra.tenantId) }, failures: windowLimiter(apiTokens.failedAuth || FAILED_AUTH) } : null;
     if (tokenService) {

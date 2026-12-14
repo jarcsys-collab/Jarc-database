@@ -372,7 +372,7 @@ describe("Without its index (more rows than FABRIC_UNINDEXED_SCAN_MAX, only _id,
   });
 });
 
-describe("Fabric API tokens never read the customer ledger", () => {
+describe("Fabric API tokens read the customer ledger only with its explicit scope", () => {
   let env;
   before(async () => { env = await boot(); });
   after(() => env.close());
@@ -815,13 +815,13 @@ describe("Frontend: the Customer Ledger tab", () => {
     assert.equal(get("EntraAuth").FABRIC_PATH.test("/fabric/customerLedger/records/" + "a".repeat(24)), true);
   });
 
-  test("API keys never offer the ledger, even for a person who reads it", () => {
+  test("API keys offer the ledger only to a person who reads it (explicit scope)", () => {
     const get = load();
     const panel = panelFor(get, { read: true, apiAdmin: true, apiTokens: true, datasets: ["sales", "inventory", LEDGER] });
     assert.ok(panel.api);
-    assert.deepEqual(JSON.parse(JSON.stringify(panel.api.datasetScopes.map(([ds]) => ds))), ["sales", "inventory"]);
-    const FabricApiPanel = get("FabricApiPanel");
-    assert.equal(JSON.stringify(FabricApiPanel.DATASET_SCOPES).includes("edger"), false);
+    assert.deepEqual(JSON.parse(JSON.stringify(panel.api.datasetScopes.map(([ds]) => ds))), ["sales", "inventory", LEDGER]);
+    const without = panelFor(get, { read: true, apiAdmin: true, apiTokens: true, datasets: ["sales", "inventory"] });
+    assert.deepEqual(JSON.parse(JSON.stringify(without.api.datasetScopes.map(([ds]) => ds))), ["sales", "inventory"]);
   });
 
   test("field metadata: labels, every field in one group, money-like amounts with their sign, blank dates and booleans", () => {

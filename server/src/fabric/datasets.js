@@ -4,8 +4,8 @@
 //   customerLedger → FactDetailedCustLedgerEntry   audience "customerLedgerReaders"
 // audience: who a JARC session may read the dataset as (access.js AUDIENCES). "readers" = every FABRIC_DATA_READER_OIDS member;
 // "customerLedgerReaders" = only the readers also in FABRIC_CUSTOMER_LEDGER_READER_OIDS (unset or empty: nobody). Fabric API
-// tokens are unaffected: their dataset scopes (api-token-service.js FABRIC_DATASET_SCOPES) name sales and inventory only, so a
-// token never reads a dataset that is not in that map, whatever its audience.
+// tokens read a dataset only through its scope in api-token-service.js FABRIC_DATASET_SCOPES; the ledger's scope
+// (fabric.customerLedger.read) is issued only to, and re-checked against, the ledger reader list.
 // No other collection (user directories or anything added upstream later) is ever named, listed, counted, queried or returned, and
 // nothing in src/fabric lists collections. Each dataset declares its ordered field allow-list (the verified schema), the fields
 // that need the sensitive permission, its date (window) and company fields, search fields, allow-listed equality filters,

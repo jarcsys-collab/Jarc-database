@@ -8,7 +8,8 @@
 //                            (customerLedgerSensitive), never FABRIC_DATA_COST_READER_OIDS.
 // Every place that lists datasets for a session (/status, /features, the tabs, saved filters, System Health) uses the granted set
 // from here, never DATASET_NAMES. A dataset a session isn't granted answers 404 when its audience isn't "readers" (router.js), so
-// its existence isn't revealed. Fabric API tokens never read a dataset outside "readers" (no token scope names one).
+// its existence isn't revealed. Fabric API tokens read the ledger only with the explicit fabric.customerLedger.read scope, issued
+// to and re-checked against this same ledger reader list (api-token-service.js); existing tokens never gain it.
 //   sensitive FABRIC_DATA_COST_READER_OIDS as well (name kept for compatibility): the sensitive financial and inventory fields
 //             (landed cost, cost amounts, prices) and, in the invoice views, cost, profit and margin. `cost` is its alias.
 //   apiAdmin FABRIC_API_ADMIN_OIDS as well: issues Fabric API tokens and lists, revokes and reads the activity of THEIR OWN tokens
