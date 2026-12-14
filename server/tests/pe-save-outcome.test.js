@@ -495,7 +495,7 @@ describe("MINOR-1: what was typed into an unconfirmed new record is kept in memo
     await open(model, board, ws);
     const before = (await serverRecords(board.id)).length;
     let checksStopped = 0; storage.stopChecks = () => { checksStopped += 1; };
-    const ctrl = { model, saveFeedback() {} };
+    const ctrl = { model, signedIn: true, saveFeedback() {} };
     const keep = () => AppController.prototype.keepUnsavedCreates.call(ctrl);
     // The server never made it, but answered with its own JSON 503: the outcome is unknown to the browser.
     appError(isRecordsPost, 503, { forward: false });
@@ -530,13 +530,21 @@ describe("MINOR-1: what was typed into an unconfirmed new record is kept in memo
     ctrl.unsavedCreates = [entry];
     AppController.prototype.stopReconnect.call(ctrl);
     assert.equal(checksStopped, 1); assert.deepEqual(ctrl.unsavedCreates, [], "cleared on sign-out / Lock / session end");
+    // Security review LOW: a rollback that arrives after the session ended (gate / Lock) keeps nothing.
+    ctrl.signedIn = false;
+    appError(isRecordsPost, 503, { forward: false });
+    model.upsert({ serial: "Typed name 8", note: "Typed note 8" });
+    await settle(model);
+    assert.equal(storage.unconfirmed?.create, true);
+    assert.equal(keep(), false, "nothing kept while signed out or locked");
+    assert.deepEqual(ctrl.unsavedCreates, [], "stays cleared");
   });
 
   test("a CONFIRMED failure of an edit keeps nothing (only unconfirmed creates are kept)", async () => {
     const board = await makeBoard(ws, "Nothing kept");
     const { model } = await tab();
     await open(model, board, ws);
-    const ctrl = { model, saveFeedback() {} };
+    const ctrl = { model, signedIn: true, saveFeedback() {} };
     appError(isRecordPatch, 503, { forward: false });
     model.updateCell(model.board.records[0].id, "note", "x"); await settle(model);
     assert.equal(AppController.prototype.keepUnsavedCreates.call(ctrl), false);

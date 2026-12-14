@@ -2003,6 +2003,7 @@ class AppController {
   // Nothing is ever created again by itself. Taken from the failed state (model.failure) when the save is rolled back.
   static UNSAVED_MAX = 20;
   keepUnsavedCreates(){
+    if(!this.signedIn)return false; // a rollback arriving after the gate / Lock / Sign out never brings back what stopReconnect cleared
     const pending=this.model.storage?.unconfirmed, ids=this.model.storage?.adapter?.uncertainIds, text=this.model.failure?.text;
     if(!pending?.create||pending.kind!=="record"||!ids?.size||!text)return false;
     let data; try{ ({data}=JSON.parse(text)); }catch{ return false; }
