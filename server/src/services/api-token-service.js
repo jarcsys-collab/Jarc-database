@@ -1087,7 +1087,9 @@ class FabricTokenService {
     if (!access) { this.tokens.auditOnce(doc, "token.use_refused", "owner disabled"); throw new ApiError(403, "TOKEN_OWNER_DISABLED", "The person who created this API token can no longer use JARC."); }
     if (!access.read) { this.tokens.auditOnce(doc, "token.use_refused", "owner lost access"); throw new ApiError(403, "TOKEN_ACCESS_REVOKED", "The person who created this API token can no longer read Fabric data."); }
     const granted = grantedDatasetsOf(doc.scopes, access);
-    if (granted.length < datasets.length) this.tokens.auditOnce(doc, "token.use_refused", "owner lost customer ledger access");
+    // Audited only when the request is refused (a ledger-only token): a mixed token keeps being served for its other datasets, so
+    // "Request refused" would be wrong there (P12 review NIT-3); its ledger paths answer 404.
+    if (!granted.length) this.tokens.auditOnce(doc, "token.use_refused", "owner lost customer ledger access");
     if (!granted.length) throw new ApiError(403, "TOKEN_ACCESS_REVOKED", "The person who created this API token can no longer read the Fabric data it was given.");
     const customerLedgerSensitive = granted.includes("customerLedger") && doc.scopes.includes(FABRIC_SCOPES.customerLedgerSensitive) && access.customerLedgerSensitive === true;
     return { datasets: new Set(granted), sensitive: doc.scopes.includes(FABRIC_SCOPES.sensitive) && access.sensitive === true, customerLedgerSensitive };

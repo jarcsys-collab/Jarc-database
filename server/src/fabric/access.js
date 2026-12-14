@@ -16,7 +16,7 @@
 //   apiOversight FABRIC_API_OVERSIGHT_OIDS as well (each must be an apiAdmin): sees, revokes and reads the activity of EVERY
 //             Fabric token. Empty or unset: nobody (fails closed: adding people to FABRIC_API_ADMIN_OIDS never lets them manage
 //             other people's tokens).
-const { sendError } = require("../middleware/errors");
+const { sendError, ApiError } = require("../middleware/errors");
 const { DATASET_NAMES, DATASETS } = require("./datasets");
 
 // identity: { tenantId, objectId } as verified at Microsoft sign-in (a session, or a token owner's stored user).
@@ -66,8 +66,15 @@ function requireFabricDataRead({ config, tenantId }) {
     if (!access.read) return sendError(res, 403, "FABRIC_DATA_FORBIDDEN", "You don't have access to Fabric Data. Ask a JARC administrator if you need it.");
     // Session readers read the datasets their audiences grant (sales and inventory: every reader). sensitive covers the
     // "readers" datasets; the customer ledger's sensitive fields have their own list (customerLedgerSensitive).
-    const grants = fabricSessionGrants(identityOf(req.actor), config, tenantId);
-    req.fabricAccess = Object.freeze({ datasets: new Set(grants.datasets), sensitive: access.sensitive, cost: access.sensitive, customerLedgerSensitive: grants.customerLedgerSensitive, via: "session", actorId: String(req.actor.userId) });
+    const accessNow = () => {
+      const a = fabricIdentityAccess(identityOf(req.actor), config, tenantId);
+      if (!a.read) throw new ApiError(403, "FABRIC_DATA_FORBIDDEN", "You don't have access to Fabric Data.");
+      const grants = fabricSessionGrants(identityOf(req.actor), config, tenantId);
+      return Object.freeze({ datasets: new Set(grants.datasets), sensitive: a.sensitive, cost: a.sensitive, customerLedgerSensitive: grants.customerLedgerSensitive, via: "session", actorId: String(req.actor.userId) });
+    };
+    req.fabricAccess = accessNow();
+    // P12 exports (fabric/export.js): the reader and ledger lists checked again during a long response.
+    req.fabricRecheck = async () => accessNow();
     return next();
   };
 }

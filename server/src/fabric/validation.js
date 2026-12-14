@@ -5,7 +5,8 @@
 // API's records route (advanced), where filter models and orderBy keys make longer positions. The session API (advanced) also takes filter= (the v1 model, filter-model.js), orderBy= and
 // searchField=; the external API refuses them as unknown parameters.
 const crypto = require("crypto");
-const { ObjectId, Decimal128 } = require("mongodb");
+const { ObjectId, Decimal128, BSON } = require("mongodb");
+const { EJSON } = BSON;
 const { ApiError } = require("../middleware/errors");
 const fm = require("./filter-model");
 
@@ -85,7 +86,13 @@ const encodeValue = (v) => {
   if (v instanceof Date) return { d: v.toISOString() };
   if (v?._bsontype === "ObjectId") return { o: v.toHexString() };
   if (v?._bsontype === "Decimal128") { const text = v.toString(); return DECIMAL_TEXT.test(text) ? { m: text } : null; }
-  return null;
+  // Any other BSON value (a document, an array, a Long, a Timestamp…; in practice the export's undated partition, where the date
+  // field holds whatever the source wrote): its canonical Extended JSON, so the keyset compares the exact value again. Before
+  // P12 these became null, which could repeat or skip rows. Too long or not serializable: undefined, and no cursor is made.
+  if (typeof v === "object") {
+    try { const x = EJSON.stringify(v, { relaxed: false }); return x.length <= 400 ? { x } : undefined; } catch { return undefined; }
+  }
+  return undefined;
 };
 const decodeValue = (v) => {
   if (v === null) return null;
@@ -96,6 +103,9 @@ const decodeValue = (v) => {
   if (typeof v.d === "string" && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(v.d) && !Number.isNaN(Date.parse(v.d))) return new Date(v.d);
   if (typeof v.o === "string" && /^[0-9a-f]{24}$/.test(v.o)) return ObjectId.createFromHexString(v.o);
   if (typeof v.m === "string" && v.m.length <= 80 && DECIMAL_TEXT.test(v.m)) { try { return Decimal128.fromString(v.m); } catch { return fail("cursor is not valid."); } }
+  // Only ever compared as a literal ($literal in the keyset), never read as an operator; and signed (readCursor).
+  // Relaxed: plain JS numbers for the numeric types (MongoDB compares numbers by value whatever their BSON type).
+  if (typeof v.x === "string" && v.x.length <= 400) { try { return EJSON.parse(v.x, { relaxed: true }); } catch { return fail("cursor is not valid."); } }
   return fail("cursor is not valid.");
 };
 // A cursor is signed (HMAC-SHA256 with a random key made when the process starts) over the route, every filter and sort that
@@ -111,6 +121,7 @@ const signatureOf = (route, binding, encoded, t) => crypto.createHmac("sha256", 
 function encodeCursor(route, binding, values, max = CURSOR_MAX, { issuedAt } = {}) {
   if (max > CURSOR_MAX && values.some((v) => typeof v === "string" && v.length > 400)) return null;
   const encoded = values.map(encodeValue);
+  if (encoded.includes(undefined)) return null; // a position that can't be carried: no further page (never a wrong one)
   const timed = Number.isSafeInteger(issuedAt) && issuedAt >= 0;
   const payload = timed ? { b: signatureOf(route, binding, encoded, issuedAt), v: encoded, t: issuedAt } : { b: signatureOf(route, binding, encoded), v: encoded };
   const text = Buffer.from(JSON.stringify(payload)).toString("base64url");
@@ -254,7 +265,7 @@ function exportQuery(query) {
   for (const key of Object.keys(query || {})) {
     const value = query[key];
     if (typeof value !== "string") fail(`${key} must be given once.`);
-    if (key === "limit" || key === "sort" || key === "dir") fail(`${key} isn't accepted here: an export returns every record in date order. Continue an interrupted export with resumeFrom= (or cursor=).`);
+    if (key === "limit" || key === "sort" || key === "dir" || key === "orderBy") fail(`${key} isn't accepted here: an export returns every record in date order. Continue an interrupted export with resumeFrom= (or cursor=).`);
     else if (key === "dateFrom") from = utcDay(value, "dateFrom");
     else if (key === "dateTo") to = utcDay(value, "dateTo");
     else if (key === "resumeFrom") resumeFrom = value === UNDATED ? UNDATED : dayText(utcDay(value, "resumeFrom"));

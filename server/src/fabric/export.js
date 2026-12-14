@@ -29,6 +29,8 @@ const { beginExport, ExportSlots, endError, stopReason, NDJSON } = require("../r
 const FABRIC_EXPORT_CAPS = Object.freeze({ perCaller: 1, global: 2 });
 const fabricSlots = new ExportSlots(FABRIC_EXPORT_CAPS);
 const DAY_MS = 24 * 60 * 60 * 1000;
+// Waits before retrying a batch refused with FABRIC_BUSY (review MINOR-3); then the export ends complete:false.
+const BUSY_RETRY_MS = Object.freeze([500, 1000, 2000]);
 
 const startOf = (p) => (p.undated ? v.UNDATED : p.dateFrom);
 const describePartition = (p) => (p.undated ? { dateFrom: null, dateTo: null, undated: true } : { dateFrom: p.dateFrom, dateTo: p.dateTo });
@@ -72,7 +74,26 @@ function fabricExportHandler({ service, datasetOf, accessOf, advanced = false, l
     if (!stream) return undefined;
 
     const fullHistory = !q.from && !q.to;
+    const retryDelays = Array.isArray(limits.busyRetryMs) ? limits.busyRetryMs : BUSY_RETRY_MS;
+    const pause = (ms) => new Promise((resolve) => { const t = setTimeout(resolve, ms); t.unref?.(); });
+    // One batch. FABRIC_BUSY (the shared Fabric pool is full) is retried after a bounded backoff, FABRIC_UNAVAILABLE once; still
+    // failing (or the export stopped meanwhile): the error, and the export ends complete:false.
     const fetch = async (p, inner) => {
+      for (let attempt = 0; ; attempt += 1) {
+        try { return await fetchOnce(p, inner); } catch (error) {
+          const retry = (error?.code === "FABRIC_BUSY" && attempt < retryDelays.length) || (error?.code === "FABRIC_UNAVAILABLE" && attempt < 1);
+          if (!retry || stream.stopped) throw error;
+          await pause(retryDelays[Math.min(attempt, retryDelays.length - 1)] ?? 1000);
+        }
+      }
+    };
+    // P12 review MINOR-4: the caller's access again (req.fabricRecheck, set by the token and session mounts) every few batches:
+    // the dataset must still be granted, and sensitive fields still allowed when this export started with them.
+    const accessHolds = () => stream.accessHolds(typeof req.fabricRecheck === "function" ? async () => {
+      const now = await req.fabricRecheck();
+      return Boolean(now?.datasets?.has?.(name)) && (!sensitiveFor(access, ds) || sensitiveFor(now, ds));
+    } : null);
+    const fetchOnce = async (p, inner) => {
       if (p.undated && !undatedSupported(service)) throw unsupported();
       const page = await service.listRecords(name, { ...q.rest, ...(p.undated ? {} : { dateFrom: p.dateFrom, dateTo: p.dateTo }), dir: "asc", limit: String(v.LIMITS.recordPageMax), ...(inner ? { cursor: inner } : {}) }, access, { ...(advanced ? { advanced: true } : {}), ...(p.undated ? { undated: true } : {}) });
       // Fail closed: a service that ignored { undated } would have answered with its default window instead.
@@ -84,9 +105,10 @@ function fabricExportHandler({ service, datasetOf, accessOf, advanced = false, l
 
     // Before the first line (ordinary JSON answers): the date bounds (FABRIC_INDEX_REQUIRED / FABRIC_UNAVAILABLE) and, when
     // continuing with a cursor, that cursor's first batch (400 CURSOR_EXPIRED once the server has restarted).
-    let bounds = null, queue = [], walkFrom = null, undatedPending = false, page = null, to = null;
+    let bounds = null, queue = [], walkFrom = null, undatedPending = false, page = null, to = null, resumeSplit = null;
     try {
-      bounds = fullHistory || !q.from || !q.to ? await service.dateBounds(name) : null;
+      // Fresh bounds (P12 review MINOR-1): a reload in the last minute may have added later (or earlier) dates.
+      if (fullHistory || !q.from || !q.to) { service.source(name).invalidate({ bounds: true }); bounds = await service.dateBounds(name); }
       const from = q.from || bounds?.dateFrom || null;
       to = q.to || bounds?.dateTo || null;
       undatedPending = fullHistory && bounds?.undated === true;
@@ -98,7 +120,9 @@ function fabricExportHandler({ service, datasetOf, accessOf, advanced = false, l
       if (q.cursor) {
         try { page = await fetch(queue[0], q.cursor.inner); } catch (error) {
           if (isCursorRefusal(error)) throw new ApiError(400, "CURSOR_EXPIRED", `This cursor has expired (the server restarted since it was issued) or doesn't belong to this request. Resume with resumeFrom=${startOf(queue[0])}.`, { resumeFrom: startOf(queue[0]) });
-          throw error;
+          // A recount on resume found the window too large (or it timed out): split it as mid-stream (NIT-4).
+          resumeSplit = SPLITTABLE.has(error?.code) && !queue[0].undated ? v.halves(queue[0]) : null;
+          if (!resumeSplit) throw error;
         }
       }
     } catch (error) {
@@ -130,11 +154,17 @@ function fabricExportHandler({ service, datasetOf, accessOf, advanced = false, l
     const incomplete = (reason, extra = {}) => stream.end({ type: "end", complete: false, reason, resumeFrom: position.resumeFrom, cursor: position.cursor, count, ...extra });
     // A7: from the first line on, every failure ends with a complete:false end line.
     try {
-      await stream.start({
+      if (!await stream.start({
         type: "start", dataset: name, dateFrom: q.from || bounds?.dateFrom || null, dateTo: to, fullHistory, undated: fullHistory ? bounds?.undated === true : false,
         partitioning: { maxDays: ds.maxDays, startsAt: "next existing date" }, ...(q.resumeFrom ? { resumedFrom: q.resumeFrom } : {}), complete: false
-      });
-      let p = page ? queue[0] : await nextPartition();
+      })) return undefined; // the client has gone
+      if (resumeSplit) {
+        // The client already holds rows of this window from the earlier response: they come again.
+        if (!await stream.write({ type: "split", ...describePartition(queue[0]), into: resumeSplit, resend: true })) return undefined;
+        queue.splice(0, 1, ...resumeSplit);
+        position = { resumeFrom: startOf(queue[0]), cursor: null };
+      }
+      let p = page || resumeSplit ? queue[0] : await nextPartition();
       while (p) {
         if (!page) {
           try { page = await fetch(p, null); } catch (error) {
@@ -157,6 +187,7 @@ function fabricExportHandler({ service, datasetOf, accessOf, advanced = false, l
           position = { resumeFrom: startOf(p), cursor: v.encodeExportCursor(p.undated ? null : p, next) };
           if (!await stream.write({ type: "checkpoint", ...position, count })) return undefined;
           if (stream.stopped) return incomplete(stopReason(stream.stopped) || "aborted");
+          if (!await accessHolds()) return incomplete("access_revoked");
           try { page = await fetch(p, next); } catch (error) {
             // Mid-partition: split and read the halves from their start (the rows already sent come again).
             const parts = SPLITTABLE.has(error?.code) && !p.undated ? v.halves(p) : null;
@@ -171,7 +202,10 @@ function fabricExportHandler({ service, datasetOf, accessOf, advanced = false, l
         if (!await stream.write({ type: "partition", ...describePartition(p), count: inPartition })) return undefined;
         queue.shift(); inPartition = 0;
         position = { resumeFrom: nextStart(), cursor: null };
-        if (stream.stopped) return incomplete(stopReason(stream.stopped) || "aborted");
+        // Stopped after the last partition: everything was sent, so the export is complete (review MINOR-6).
+        if (stream.stopped && position.resumeFrom !== null) return incomplete(stopReason(stream.stopped) || "aborted");
+        if (stream.stopped) return stream.end({ type: "end", complete: true, count });
+        if (!await accessHolds()) return incomplete("access_revoked");
         p = await nextPartition();
         if (p) {
           position = { resumeFrom: startOf(p), cursor: null };

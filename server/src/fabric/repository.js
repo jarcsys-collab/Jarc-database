@@ -83,7 +83,11 @@ const field = (name) => ({ $ifNull: ["$" + name, null] });
 // pinned: how many leading keys the query already fixes by equality (inventory entryNo: Company, always given). They're left
 // out, so the next key (Entry_No) becomes the index bound and a later page starts at its position instead of re-walking the
 // whole company from its first entry.
-function afterInOrder(allKeys, allValues, pinned = 0) {
+// typedBound false (the export's undated partition only, service.js { undated }): no index bound from the lead value. A typed
+// $gte/$lte matches only the lead value's own BSON type (type bracketing), and the undated rows' date field can hold several
+// types (null, numbers, strings, booleans, objects…): only the $expr keyset, which compares across types in BSON order, is kept.
+// That read is already index-bounded by DatasetSource.undatedMatch.
+function afterInOrder(allKeys, allValues, pinned = 0, { typedBound = true } = {}) {
   if (!allValues) return null;
   const keys = allKeys.slice(pinned), values = allValues.slice(pinned);
   const branches = keys.map(([name, dir], i) => {
@@ -92,7 +96,7 @@ function afterInOrder(allKeys, allValues, pinned = 0) {
   });
   const [[lead, dir]] = keys;
   // After a null lead value: going up, anything; going down, only the other null (or missing) ones.
-  const bound = values[0] === null ? (dir === 1 ? {} : { [lead]: null }) :{ [lead]: { [dir === 1 ? "$gte" : "$lte"]: values[0] } };
+  const bound = !typedBound ? {} : values[0] === null ? (dir === 1 ? {} : { [lead]: null }) :{ [lead]: { [dir === 1 ? "$gte" : "$lte"]: values[0] } };
   return and(bound, { $expr: { $or: branches } });
 }
 

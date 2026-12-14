@@ -19,7 +19,9 @@ const { allowOnly, fail } = require("../validation/common");
 const { ApiError, sendError } = require("../middleware/errors");
 
 const NDJSON = "application/x-ndjson; charset=utf-8";
-const EXPORT_DEFAULTS = Object.freeze({ perCaller: 1, global: 4, maxMs: 10 * 60 * 1000, retryAfterS: 5, forceCloseMs: 5000 });
+// recheckBatches / recheckMs: the caller's access is checked again after this many batches or this long, whichever comes first
+// (token validity, scope, the owner's current access; a loss ends the export with reason "access_revoked").
+const EXPORT_DEFAULTS = Object.freeze({ perCaller: 1, global: 4, maxMs: 10 * 60 * 1000, retryAfterS: 5, forceCloseMs: 5000, recheckBatches: 10, recheckMs: 60 * 1000 });
 // Records read per batch by the board export (the board API's page maximum).
 const BOARD_BATCH = 500;
 
@@ -56,8 +58,9 @@ function refuseBusy(res, which, retryAfterS) {
 }
 
 class ExportStream {
-  constructor(req, res, { release, maxMs, forceCloseMs, logger }) {
+  constructor(req, res, { release, maxMs, forceCloseMs, recheckBatches = EXPORT_DEFAULTS.recheckBatches, recheckMs = EXPORT_DEFAULTS.recheckMs, logger }) {
     this.req = req; this.res = res; this.release = release; this.maxMs = maxMs; this.forceCloseMs = forceCloseMs; this.logger = logger;
+    this.recheckBatches = recheckBatches; this.recheckMs = recheckMs; this.batchesSinceCheck = 0; this.checkedAt = Date.now();
     this.reason = null; // "aborted" | "time_limit" | "shutdown"
     this.closed = false; this.ended = false;
     this.wakers = new Set();
@@ -68,7 +71,9 @@ class ExportStream {
     open.add(this);
   }
 
+  // false when the client has already gone (then nothing is armed or written).
   start(line) {
+    if (this.closed) return Promise.resolve(false);
     this.res.status(200).set({ "Content-Type": NDJSON, "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff", "X-Accel-Buffering": "no" });
     this.timer = setTimeout(() => this.stop("time_limit"), this.maxMs);
     this.timer.unref?.();
@@ -77,6 +82,20 @@ class ExportStream {
 
   // Why the export must stop now, or null.
   get stopped() { return this.reason; }
+
+  // Called once per batch read: runs check() (which throws, or returns false, when access is gone) after recheckBatches batches
+  // or recheckMs. → true while access holds.
+  async accessHolds(check) {
+    if (typeof check !== "function") return true;
+    this.batchesSinceCheck += 1;
+    if (this.batchesSinceCheck < this.recheckBatches && Date.now() - this.checkedAt < this.recheckMs) return true;
+    this.batchesSinceCheck = 0; this.checkedAt = Date.now();
+    try { return (await check()) !== false; } catch (error) {
+      // Only a refusal means "no access"; anything else (the database) is an ordinary error.
+      if (error?.status && error.status >= 400 && error.status < 500) return false;
+      throw error;
+    }
+  }
 
   stop(reason) {
     if (!this.reason) this.reason = reason;
@@ -126,7 +145,7 @@ function beginExport(req, res, { key, slots = sharedSlots, limits = {}, logger =
   const l = { ...EXPORT_DEFAULTS, ...limits };
   const release = slots.take(key);
   if (typeof release !== "function") { refuseBusy(res, release.refused, l.retryAfterS); return null; }
-  return new ExportStream(req, res, { release, maxMs: l.maxMs, forceCloseMs: l.forceCloseMs, logger });
+  return new ExportStream(req, res, { release, maxMs: l.maxMs, forceCloseMs: l.forceCloseMs, recheckBatches: l.recheckBatches, recheckMs: l.recheckMs, logger });
 }
 
 // Server shutdown (server.js): every open export writes its complete:false end line (reason "shutdown") after the batch it is
@@ -153,7 +172,8 @@ const stopReason = (reason) => (reason === "time_limit" || reason === "shutdown"
 // passed in by routes/external-api.js). The order is the paged route's: by ID (every record once), or with updatedSince by last
 // change then ID (a record edited during the export comes again later: keep the last copy of each ID). Checkpoint cursors are
 // the paged route's cursors: they survive a restart.
-function boardExportHandler({ repos, scopedBoard, boardParam, parseRecordQuery, parseColumns, restrictedFor, recordToExternal, encodeCursor, projectionFor, queryTimeMs, limits = {}, slots = sharedSlots, batch = BOARD_BATCH, logger = console }) {
+// recheck(req, board): throws (401/403/404) or returns false once the token, its board scope or its owner's access is gone.
+function boardExportHandler({ repos, scopedBoard, boardParam, parseRecordQuery, parseColumns, restrictedFor, recordToExternal, encodeCursor, projectionFor, queryTimeMs, recheck = null, limits = {}, slots = sharedSlots, batch = BOARD_BATCH, logger = console }) {
   return async (req, res) => {
     const board = await scopedBoard(req, boardParam(req));
     if (Object.hasOwn(req.query, "limit")) fail("limit isn't accepted here: an export returns every record. Continue an interrupted export with cursor=.");
@@ -172,7 +192,7 @@ function boardExportHandler({ repos, scopedBoard, boardParam, parseRecordQuery, 
     const startCursor = req.query.cursor || null;
     let cursor = startCursor, count = 0;
     const boardId = String(board._id);
-    await stream.start({ type: "start", boardId, complete: false, ...(startCursor ? { resumedFrom: startCursor } : {}) });
+    if (!await stream.start({ type: "start", boardId, complete: false, ...(startCursor ? { resumedFrom: startCursor } : {}) })) return undefined;
     try {
       for (;;) {
         for (const doc of page.items) {
@@ -185,6 +205,7 @@ function boardExportHandler({ repos, scopedBoard, boardParam, parseRecordQuery, 
         if (!await stream.write({ type: "checkpoint", cursor, count })) return undefined;
         // Stopped (time limit, shutdown, or the client went away): no further database read.
         if (stream.stopped) return stream.end({ type: "end", complete: false, reason: stopReason(stream.stopped) || "aborted", cursor, count });
+        if (!await stream.accessHolds(recheck && (() => recheck(req, board)))) return stream.end({ type: "end", complete: false, reason: "access_revoked", cursor, count });
         page = await read(query.byUpdated ? { id: last._id, updatedAt: last.updatedAt } : { id: last._id });
       }
     } catch (error) {

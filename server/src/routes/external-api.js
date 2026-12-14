@@ -424,7 +424,17 @@ function externalApiRoutes({ tokens, repos, environment = "development", rate = 
 
   // Complete mode (P12): every record of the query as NDJSON, in bounded batches (routes/board-export.js). The same scope,
   // columns, restricted columns and record shape as /records below; counts once against this token's request limit.
-  router.get("/boards/:boardId/records/export", boardExportHandler({ repos, scopedBoard, boardParam, parseRecordQuery, parseColumns, restrictedFor, recordToExternal, encodeCursor, projectionFor, queryTimeMs: QUERY_TIME_MS, limits: exportLimits || {}, ...(exportSlots ? { slots: exportSlots } : {}) }));
+  // During a long export the token is checked again every few batches (board-export.js accessHolds): still valid (revocation,
+  // expiry), its owner's current workspaces (members-only included), and the board still in its scope (scopedBoard). Neither the
+  // rate limit nor the usage metadata is touched.
+  const recheckExport = async (req, board) => {
+    const doc = await tokens.verify(bearerToken(req));
+    const { workspaceIds } = await tokens.authorize(doc);
+    req.apiToken = { ...req.apiToken, doc, boardIds: new Set(doc.boardIds.map(hex)), workspaceIds: new Set(workspaceIds.map(hex)), workspaceList: workspaceIds };
+    await scopedBoard(req, board._id);
+    return true;
+  };
+  router.get("/boards/:boardId/records/export", boardExportHandler({ repos, scopedBoard, boardParam, parseRecordQuery, parseColumns, restrictedFor, recordToExternal, encodeCursor, projectionFor, queryTimeMs: QUERY_TIME_MS, recheck: recheckExport, limits: exportLimits || {}, ...(exportSlots ? { slots: exportSlots } : {}) }));
   router.get("/boards/:boardId/records", async (req, res) => {
     const board = await scopedBoard(req, boardParam(req));
     const query = parseRecordQuery(req.query, board, ["columns"]);
