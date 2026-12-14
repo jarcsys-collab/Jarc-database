@@ -1,13 +1,17 @@
 // Fabric Data → API Management → Documentation. Text only: placeholders stand in for every key and value (never real data), and
 // the base URL is this server's own. Paths, response shapes and error codes are the ones the server actually sends
 // (server/src/routes/external-fabric.js, external-api.js readOnlyGuard/bearerToken, ApiTokenService.verify,
-// FabricTokenService.authorize, fabric/router.js, fabric/errors.js, fabric/validation.js): the Sales and Inventory datasets only.
+// FabricTokenService.authorize, fabric/router.js, fabric/errors.js, fabric/validation.js): the Sales, Inventory and (with its own scope) Customer Ledger datasets. The export endpoint
+// (/{dataset}/export, NDJSON) and the pagination.complete / window fields follow the P12 complete-retrieval contract.
 const FabricApiDocs = {
   // The restricted fields of each dataset (fabric/datasets.js `sensitive`): returned only with fabric.sensitive.read AND while the
   // key's owner may still read sensitive fields. Field names only; never their values.
   RESTRICTED: Object.freeze({
     sales: Object.freeze(["landed_cost", "Text", "Custom", "custom_1", "Custom.2"]),
-    inventory: Object.freeze(["Cost_Amount_Expected", "Cost_Amount_Actual", "Cost_Amount_Non_Invtbl", "Cost_Amount_Expected_ACY", "Cost_Amount_Actual_ACY", "Cost_Amount_Non_Invtbl_ACY", "landed_cost", "distributors_price", "trade_price"])
+    inventory: Object.freeze(["Cost_Amount_Expected", "Cost_Amount_Actual", "Cost_Amount_Non_Invtbl", "Cost_Amount_Expected_ACY", "Cost_Amount_Actual_ACY", "Cost_Amount_Non_Invtbl_ACY", "landed_cost", "distributors_price", "trade_price"]),
+    // Customer Ledger: only with fabric.customerLedger.sensitive.read AND the owner's ledger sensitive-fields permission
+    // (fabric.sensitive.read does not unlock it).
+    customerLedger: Object.freeze(["User_ID"])
   }),
   // [status, code(s), meaning]: every refusal the external Fabric API can answer, in the order they are checked.
   ERRORS: Object.freeze([
@@ -35,50 +39,259 @@ const FabricApiDocs = {
     const table = (label, head, rows) => `<div class="fx-grid fx-api-docs__grid" role="region" aria-label="${esc(label)}" tabindex="0"><table class="fx-grid__table fx-api-docs__table"><thead><tr>${head.map((h) => `<th>${h}</th>`).join("")}</tr></thead><tbody>${rows.map((r) => `<tr>${r.map((cell, i) => `<td${i === 0 ? ' class="fx-api-docs__nowrap"' : ""}>${cell}</td>`).join("")}</tr>`).join("")}</tbody></table></div>`;
     const fieldList = (names) => names.map((n) => c(n)).join(", ");
 
-    const curl = `# Keep the key in your shell, not in scripts:\n#   export FABRIC_API_KEY="<FABRIC_API_KEY>"\n\n# What the key can read, and each dataset's state:\ncurl -s -H "Authorization: Bearer $FABRIC_API_KEY" "${base}/status"\n\n# The fields, filters and sorts of a dataset (sales or inventory):\ncurl -s -H "Authorization: Bearer $FABRIC_API_KEY" "${base}/inventory/schema"\n\n# One page of rows (UTC days, at most 92 days for Sales; leave the dates out for the default window):\ncurl -s -H "Authorization: Bearer $FABRIC_API_KEY" \\\n  "${base}/sales/records?dateFrom=2026-06-01&dateTo=2026-06-30&limit=200"\n\n# Next page: the same request plus &cursor=<pagination.nextCursor from the previous answer>.\n# One record (every field the key may read):\ncurl -s -H "Authorization: Bearer $FABRIC_API_KEY" "${base}/sales/records/RECORD_ID"`;
-    const m = `// Power BI: Get data → Blank query → Advanced editor.\n// First create a parameter named FabricToken (Manage Parameters → New) holding the key; never paste the key into the query text.\n// When asked for credentials, choose Anonymous: the key travels in the header.\nlet\n    Base   = "${origin}",\n    Key    = FabricToken,\n    Get    = (cursor as nullable text) =>\n        Json.Document(Web.Contents(Base, [\n            RelativePath = "api/v1/external/fabric/sales/records",\n            Query = [dateFrom = "2026-06-01", dateTo = "2026-06-30", limit = "200"]\n                    & (if cursor = null then [] else [cursor = cursor]),\n            Headers = [Authorization = "Bearer " & Key]\n        ])),\n    Pages  = List.Generate(\n        () => Get(null),\n        each _ <> null,\n        each if _[pagination][hasMore] then Get(_[pagination][nextCursor]) else null,\n        each _[items]),\n    Rows   = List.Combine(Pages),\n    Table  = Table.FromRecords(List.Transform(Rows, each Record.AddField([values], "id", [id])), null, MissingField.UseNull)\nin\n    Table`;
-    const automate = `// 1. Initialize variable cursor (String, empty) and hasMore (Boolean, true).\n// 2. Do until hasMore is equal to false, with this HTTP action (code view).\n//    cursor is left out of the first request: it is added only once the variable has a value.\n{\n  "type": "Http",\n  "inputs": {\n    "method": "GET",\n    "uri": "${base}/inventory/records?limit=200@{if(empty(variables('cursor')),'',concat('&cursor=',encodeUriComponent(variables('cursor'))))}",\n    "headers": {\n      "Authorization": "Bearer @{parameters('FabricApiKey')}"\n    }\n  }\n}\n// 3. Parse JSON on body('HTTP'); Apply to each over body('HTTP')?['items'] (each row's fields: item()?['values']).\n// 4. Set variable hasMore = body('HTTP')?['pagination']?['hasMore']\n//    and cursor = body('HTTP')?['pagination']?['nextCursor'].\n// Keep the key in a secure parameter or environment variable and turn on Secure inputs.\n// Add a retry policy that respects 429 and 503 with Retry-After.`;
-    const n8n = `Node:    HTTP Request\nMethod:  GET\nURL:     ${base}/sales/records\n\nAuthentication:  Generic Credential Type → Header Auth\n  Name:   Authorization\n  Value:  Bearer <FABRIC_API_KEY>   (kept in n8n's encrypted credentials)\n\nSend Query Parameters:\n  dateFrom = 2026-06-01\n  dateTo   = 2026-06-30\n  limit    = 200\n\nOptions → Pagination:\n  Pagination Mode:  Update a Parameter in Each Request\n  Type: Query   Name: cursor\n  Value: {{ $response.body.pagination.nextCursor }}\n  Pagination Complete When: Other\n  Complete Expression: {{ !$response.body.pagination.hasMore }}\n  Limit Pages Fetched: on;  Interval Between Requests: 1000 ms (stays under 60 per minute)\n\nThen a Split Out node on "items" gives one item per record.`;
-    // Google Apps Script: the key and the base URL in Script Properties (never in the code or the URL), a schema test, then every
-    // page of one explicit window (limit=200, cursor while hasMore), retrying 429 / 503 after Retry-After.
-    const apps = `// Google Apps Script. Project Settings → Script Properties:\n//   FABRIC_API_KEY  = your Fabric API key (never in the code or in the URL)\n//   FABRIC_BASE_URL = ${base}\n// The base URL is a prefix: every call adds /{dataset}/schema or /{dataset}/records.\n\nfunction fabricGet_(path, params) {\n  const props = PropertiesService.getScriptProperties();\n  const key = props.getProperty("FABRIC_API_KEY");\n  const base = props.getProperty("FABRIC_BASE_URL");\n  if (!key || !base) throw new Error("Set FABRIC_API_KEY and FABRIC_BASE_URL in Script Properties.");\n  const query = Object.keys(params || {})\n    .map((name) => encodeURIComponent(name) + "=" + encodeURIComponent(params[name])).join("&");\n  const url = base.replace(/\\/+$/, "") + path + (query ? "?" + query : "");\n  for (let attempt = 1; ; attempt++) {\n    const response = UrlFetchApp.fetch(url, {\n      method: "get",\n      headers: { Authorization: "Bearer " + key },   // the key travels only in this header\n      muteHttpExceptions: true\n    });\n    const status = response.getResponseCode();\n    if (status === 200) return JSON.parse(response.getContentText());\n    if ((status === 429 || status === 503) && attempt < 5) {\n      const headers = response.getHeaders();\n      const wait = Number(headers["Retry-After"] || headers["retry-after"]) || attempt * 2;\n      Utilities.sleep(Math.min(wait, 60) * 1000);   // honour Retry-After, then try again\n      continue;\n    }\n    let error = {};\n    try { error = JSON.parse(response.getContentText()).error || {}; } catch (e) {}\n    throw new Error("Fabric API " + status + " " + (error.code || "") + ": " + (error.message || ""));\n  }\n}\n\n// 1. Connection test: the fields this key may read.\nfunction testFabricSchema() {\n  const schema = fabricGet_("/sales/schema");\n  Logger.log(schema.dataset + ": " + schema.fields.length + " fields, date field " + schema.dateField);\n}\n\n// 2. Every row of one window: UTC days, both inclusive, at most 92 days; 200 rows per page.\nfunction readFabricSales() {\n  const params = { dateFrom: "2026-06-01", dateTo: "2026-06-30", limit: "200" };\n  const rows = [];\n  let page;\n  do {\n    page = fabricGet_("/sales/records", params);\n    page.items.forEach((item) => rows.push(item.values));\n    params.cursor = page.pagination.nextCursor;   // same parameters + cursor for the next page\n  } while (page.pagination.hasMore);\n  Logger.log(rows.length + " rows, " + page.window.dateFrom + " to " + page.window.dateTo);\n  return rows;\n}`;
+    const curl = `# Keep the key in your shell, not in scripts:
+#   export FABRIC_API_KEY="<FABRIC_API_KEY>"
+
+# What the key can read, and each dataset's state (earliestDate, latestDate):
+curl -s -H "Authorization: Bearer $FABRIC_API_KEY" "${base}/status"
+
+# The fields, filters and sorts of a dataset (sales, inventory or customerLedger):
+curl -s -H "Authorization: Bearer $FABRIC_API_KEY" "${base}/inventory/schema"
+
+# EVERY row: the FULL history (no dateFrom/dateTo; all partitions, future-dated and undated rows too),
+# streamed as NDJSON, one JSON object per line:
+curl -sS -N -H "Authorization: Bearer $FABRIC_API_KEY" "${base}/sales/export" -o sales.ndjson
+# Complete ONLY if the last line is {"type":"end","complete":true,...}:
+tail -n 1 sales.ndjson
+# Otherwise continue (append, then keep each row id once): ?cursor=<cursor of the last checkpoint or end line>,
+# or, after 400 CURSOR_EXPIRED (the server restarted), ?resumeFrom=<its resumeFrom>.
+
+# ONE page of one explicit window (UTC days, at most 92 days). This is NOT all the data: without dates, /records
+# reads only the default window (the 30 days up to the latest date; pagination.windowIsDefault is true):
+curl -s -H "Authorization: Bearer $FABRIC_API_KEY" \\
+  "${base}/sales/records?dateFrom=2026-06-01&dateTo=2026-06-30&limit=200"
+# Next page, while pagination.hasMore is true: the same request plus &cursor=<pagination.nextCursor>.
+
+# One record (every field the key may read):
+curl -s -H "Authorization: Bearer $FABRIC_API_KEY" "${base}/sales/records/RECORD_ID"`;
+    const m = `// Power BI: Get data → Blank query → Advanced editor.
+// First create a parameter named FabricToken (Manage Parameters → New) holding the key; never paste the key into the query text.
+// When asked for credentials, choose Anonymous: the key travels in the header.
+// Reads the FULL history with the export endpoint: no dateFrom/dateTo, so NOT the 30-day default window of /records.
+// It loads a table only when the export ends with {"type":"end","complete":true}; otherwise the refresh fails, so a partial
+// table is never loaded. A stopped export continues from its cursor (or from resumeFrom after 400 CURSOR_EXPIRED);
+// 429 and 503 wait Retry-After, then retry. Each row is kept once (by id).
+let
+    Base    = "${origin}",
+    Dataset = "sales",
+    Export = (position as record, attempt as number) =>
+        let
+            Raw = Web.Contents(Base, [
+                RelativePath = "api/v1/external/fabric/" & Dataset & "/export",
+                Query = if position[cursor] <> null then [cursor = position[cursor]]
+                        else if position[resumeFrom] <> null then [resumeFrom = position[resumeFrom]] else [],
+                Headers = [Authorization = "Bearer " & FabricToken, Accept = "application/x-ndjson"],
+                Timeout = #duration(0, 0, 15, 0),
+                ManualStatusHandling = {400, 429, 503},
+                IsRetry = attempt > 0
+            ]),
+            Status = Value.Metadata(Raw)[Response.Status],
+            Wait = Number.From(Record.FieldOrDefault(Value.Metadata(Raw)[Headers], "Retry-After", "60")),
+            Refusal = Json.Document(Raw)[#"error"],
+            Items = List.Transform(List.Select(Lines.FromBinary(Raw, null, null, TextEncoding.Utf8), each Text.Trim(_) <> ""), Json.Document),
+            Ends = List.Select(Items, each _[#"type"] = "end"),
+            Marks = List.Select(Items, each _[#"type"] = "checkpoint" or _[#"type"] = "end"),
+            End = if List.IsEmpty(Ends) then null else List.Last(Ends),
+            Mark = if List.IsEmpty(Marks) then null else List.Last(Marks),
+            Result = [
+                Rows = List.Transform(List.Select(Items, each _[#"type"] = "record"), each _[record]),
+                Complete = End <> null and Record.FieldOrDefault(End, "complete") = true,
+                Next = if Mark = null then position
+                       else [cursor = Record.FieldOrDefault(Mark, "cursor"), resumeFrom = Record.FieldOrDefault(Mark, "resumeFrom", position[resumeFrom])]
+            ]
+        in
+            if Status = 429 or Status = 503 then
+                (if attempt >= 5 then error "Fabric answered " & Text.From(Status) & " five times in a row. Try again later."
+                 else Function.InvokeAfter(() => @Export(position, attempt + 1), #duration(0, 0, 0, Wait)))
+            else if Status = 400 then
+                (if Refusal[code] = "CURSOR_EXPIRED" and position[resumeFrom] <> null and attempt < 5
+                 then @Export([cursor = null, resumeFrom = position[resumeFrom]], attempt + 1)
+                 else error Refusal[message])
+            else Result,
+    Responses = List.Generate(
+        () => [Response = Export([cursor = null, resumeFrom = null], 0), Round = 1],
+        each _ <> null,
+        each if _[Response][Complete] then null
+             else if _[Round] >= 200 then error "The Fabric export did not complete after 200 continuations: not every row was read."
+             else [Response = Export(_[Response][Next], 0), Round = _[Round] + 1],
+        each _[Response]
+    ),
+    Checked = if List.Last(Responses)[Complete] then Responses else error "The Fabric export is incomplete: not every row was read.",
+    Rows    = List.Combine(List.Transform(Checked, each _[Rows])),
+    Table   = Table.FromRecords(List.Transform(Rows, each Record.AddField(_[values], "id", _[id])), null, MissingField.UseNull),
+    Unique  = Table.Distinct(Table, {"id"})
+in
+    Unique`;
+    const automate = `// Power Automate reads the FULL history window by window: /records without dates would return only the
+// default 30 days. GET /status gives the dataset's earliestDate and latestDate; one window covers at most 92 days.
+// 1. Initialize variables: from (String) = the earliestDate's day (yyyy-MM-dd), last (String) = the latestDate's day,
+//    to (String), cursor (String, empty) and hasMore (Boolean).
+// 2. Do until @greater(ticks(variables('from')), ticks(variables('last')))
+//    Change limits: Count 5000, Timeout PT12H. The defaults (60 rounds, 1 hour) stop a loop early WITHOUT an error.
+//    a. Set to = the earlier of addDays(from, 91, 'yyyy-MM-dd') and last; set cursor = '' and hasMore = true.
+//    b. Do until hasMore is equal to false (also Count 5000), with this HTTP action (code view):
+{
+  "type": "Http",
+  "inputs": {
+    "method": "GET",
+    "uri": "${base}/inventory/records?limit=200&dateFrom=@{variables('from')}&dateTo=@{variables('to')}@{if(empty(variables('cursor')),'',concat('&cursor=',encodeUriComponent(variables('cursor'))))}",
+    "headers": {
+      "Authorization": "Bearer @{parameters('FabricApiKey')}"
+    },
+    "retryPolicy": {
+      "type": "fixed",
+      "count": 5,
+      "interval": "PT1M"
+    }
+  }
+}
+//    c. Apply to each over body('HTTP')?['items'] (each row's fields: item()?['values']).
+//    d. Set hasMore = body('HTTP')?['pagination']?['hasMore'] and cursor = coalesce(body('HTTP')?['pagination']?['nextCursor'], '').
+//       If hasMore is true and cursor is empty, Terminate as Failed: that window can't be continued (incomplete).
+//    e. After the inner loop: set from = addDays(variables('to'), 1, 'yyyy-MM-dd').
+// 3. After the outer loop: Terminate as Failed unless from is after last (a loop limit stopped it early).
+// The retry policy repeats the SAME page after 429 or 503 (a minute is at least the per-minute limit's Retry-After).
+// Rows without a date are in no window: only the export endpoint returns them. Keep the key in a secure parameter
+// or environment variable and turn on Secure inputs.`;
+    const n8n = `Node 1:  HTTP Request  GET ${base}/status   (same Header Auth credential as node 3)
+         → the dataset's earliestDate and latestDate
+
+Node 2:  Code, named "Windows" — one item per window of at most 92 days, covering the FULL history
+         (/records without dates would return only the default 30 days):
+  const s = $input.first().json.datasets.sales;
+  const day = (d) => new Date(d).toISOString().slice(0, 10);
+  const last = new Date(day(s.latestDate));
+  const windows = [];
+  for (let from = new Date(day(s.earliestDate)); from <= last; ) {
+    const to = new Date(Math.min(from.getTime() + 91 * 86400000, last.getTime()));
+    windows.push({ json: { dateFrom: day(from), dateTo: day(to) } });
+    from = new Date(to.getTime() + 86400000);
+  }
+  return windows;
+
+Node 3:  HTTP Request (runs once for each window)
+Method:  GET
+URL:     ${base}/sales/records
+
+Authentication:  Generic Credential Type → Header Auth
+  Name:   Authorization
+  Value:  Bearer <FABRIC_API_KEY>   (kept in n8n's encrypted credentials)
+
+Send Query Parameters:
+  dateFrom = {{ $json.dateFrom }}
+  dateTo   = {{ $json.dateTo }}
+  limit    = 200
+
+Options → Pagination:
+  Pagination Mode:  Update a Parameter in Each Request
+  Type: Query   Name: cursor
+  Value: {{ $response.body.pagination.nextCursor }}
+  Pagination Complete When: Other
+  Complete Expression: {{ !$response.body.pagination.hasMore || !$response.body.pagination.nextCursor }}
+  Limit Pages Fetched: off;  Interval Between Requests: 1000 ms (stays under 60 per minute)
+Settings → Retry On Fail: on, Max Tries 5, Wait Between Tries 5000 ms.
+
+Node 4:  Code (Run Once for All Items) — proves every window reached its last page, keeps each row once:
+  const pages = $input.all().map((item) => item.json);
+  const windows = $("Windows").all().length;
+  const finished = pages.filter((page) => page.pagination.hasMore === false).length;
+  if (finished !== windows) throw new Error("Fabric read incomplete: " + finished + " of " + windows + " windows reached their last page.");
+  const byId = new Map();
+  for (const page of pages) for (const row of page.items) byId.set(row.id, row);
+  return [...byId.values()].map((json) => ({ json }));
+
+Rows without a date are in no window: only the export endpoint returns them.`;
+    // Google Apps Script: the key and the base URL in Script Properties (never in the code or the URL), a schema test, then the
+    // full history in explicit 92-day windows (limit=200, cursor while hasMore), retrying 429 / 503 after Retry-After, and
+    // continuing across runs (the 6-minute limit) from the window and cursor saved in Script Properties.
+    const apps = `// Google Apps Script. Project Settings → Script Properties:\n//   FABRIC_API_KEY  = your Fabric API key (never in the code or in the URL)\n//   FABRIC_BASE_URL = ${base}\n// The base URL is a prefix: every call adds /{dataset}/schema or /{dataset}/records.\n\nfunction fabricGet_(path, params) {\n  const props = PropertiesService.getScriptProperties();\n  const key = props.getProperty("FABRIC_API_KEY");\n  const base = props.getProperty("FABRIC_BASE_URL");\n  if (!key || !base) throw new Error("Set FABRIC_API_KEY and FABRIC_BASE_URL in Script Properties.");\n  const query = Object.keys(params || {})\n    .map((name) => encodeURIComponent(name) + "=" + encodeURIComponent(params[name])).join("&");\n  const url = base.replace(/\\/+$/, "") + path + (query ? "?" + query : "");\n  for (let attempt = 1; ; attempt++) {\n    const response = UrlFetchApp.fetch(url, {\n      method: "get",\n      headers: { Authorization: "Bearer " + key },   // the key travels only in this header\n      muteHttpExceptions: true\n    });\n    const status = response.getResponseCode();\n    if (status === 200) return JSON.parse(response.getContentText());\n    if ((status === 429 || status === 503) && attempt < 5) {\n      const headers = response.getHeaders();\n      const wait = Number(headers["Retry-After"] || headers["retry-after"]) || attempt * 2;\n      Utilities.sleep(Math.min(wait, 60) * 1000);   // honour Retry-After, then try again\n      continue;\n    }\n    let error = {};\n    try { error = JSON.parse(response.getContentText()).error || {}; } catch (e) {}\n    throw Object.assign(new Error("Fabric API " + status + " " + (error.code || "") + ": " + (error.message || "")), { status: status });\n  }\n}\n\n// 1. Connection test: the fields this key may read.\nfunction testFabricSchema() {\n  const schema = fabricGet_("/sales/schema");\n  Logger.log(schema.dataset + ": " + schema.fields.length + " fields, date field " + schema.dateField);\n}\n\nfunction addDays_(day, n) {\n  const d = new Date(day + "T00:00:00Z");\n  d.setUTCDate(d.getUTCDate() + n);\n  return d.toISOString().slice(0, 10);\n}\n\n// 2. Every row of the FULL history, window by window (at most 92 days each, 200 rows per page). /records without\n//    dates would read only the default 30 days, so this sends explicit windows from the dataset's earliest to its\n//    latest date (GET /status). Apps Script stops a run after 6 minutes and limits one response's size, so it saves\n//    its place (window and cursor) in Script Properties: run it again, or on a time-driven trigger, until it logs\n//    COMPLETE. A page read twice is written once (by id). Rows without a date are in no window: only the export has them.\nfunction readFabricSales() {\n  const props = PropertiesService.getScriptProperties();\n  const book = SpreadsheetApp.getActive();\n  const sheet = book.getSheetByName("Fabric sales") || book.insertSheet("Fabric sales");\n  let state = JSON.parse(props.getProperty("FABRIC_SALES_STATE") || "null");\n  if (!state || state.done) {   // a new read: from the first window\n    const status = fabricGet_("/status").datasets.sales;\n    if (!status || !status.earliestDate || !status.latestDate) throw new Error("Sales has no date range yet (GET /status).");\n    state = { from: String(status.earliestDate).slice(0, 10), last: String(status.latestDate).slice(0, 10), cursor: null, done: false };\n    sheet.clear();\n    sheet.appendRow(["id", "values"]);\n  }\n  const seen = new Set(sheet.getRange(1, 1, sheet.getLastRow(), 1).getValues().map((row) => row[0]));\n  const startedAt = Date.now();\n  while (Date.now() - startedAt < 4.5 * 60 * 1000) {   // stop well before the 6-minute limit\n    const to = addDays_(state.from, 91) < state.last ? addDays_(state.from, 91) : state.last;\n    const params = { dateFrom: state.from, dateTo: to, limit: "200" };\n    if (state.cursor) params.cursor = state.cursor;\n    let page;\n    try {\n      page = fabricGet_("/sales/records", params);\n    } catch (e) {\n      if (e.status === 400 && state.cursor) { state.cursor = null; continue; }   // cursor expired (restart): redo this window\n      throw e;\n    }\n    const rows = page.items.filter((item) => !seen.has(item.id)).map((item) => [item.id, JSON.stringify(item.values)]);\n    rows.forEach((row) => seen.add(row[0]));\n    if (rows.length) sheet.getRange(sheet.getLastRow() + 1, 1, rows.length, 2).setValues(rows);\n    if (page.pagination.hasMore) {\n      if (!page.pagination.nextCursor) throw new Error("Incomplete: more rows exist in " + state.from + " to " + to + " but no cursor was returned.");\n      state.cursor = page.pagination.nextCursor;   // same parameters + cursor for the next page\n    } else if (to >= state.last) {\n      state.done = true;\n      props.setProperty("FABRIC_SALES_STATE", JSON.stringify(state));\n      Logger.log("COMPLETE: " + (sheet.getLastRow() - 1) + " rows up to " + state.last);\n      return;\n    } else {\n      state.from = addDays_(to, 1);   // the next window\n      state.cursor = null;\n    }\n    props.setProperty("FABRIC_SALES_STATE", JSON.stringify(state));   // saved after the page is written\n  }\n  Logger.log("PARTIAL: stopped before Apps Script's time limit at " + state.from + ". Run readFabricSales again to continue.");\n}`;
+    const python = `# Python 3 with requests, on your server. Keep the key in an environment variable or secret store.
+# Reads the FULL history of a dataset with the export endpoint: no dateFrom/dateTo, so not the 30-day default
+# window of /records. Complete ONLY when the last line is {"type": "end", "complete": true}; otherwise it continues
+# from the last cursor (or from resumeFrom after 400 CURSOR_EXPIRED), keeping each row once (by id).
+# 429 and 503 (also 429 EXPORT_IN_PROGRESS: one export per key at a time) wait Retry-After seconds, then ask again.
+import json, os, time
+import requests
+
+EXPORT_URL = "${base}/sales/export"
+HEADERS = {"Authorization": "Bearer " + os.environ["FABRIC_API_KEY"], "Accept": "application/x-ndjson"}
+
+def export_all_rows():
+    rows, cursor, resume_from, failures = {}, None, None, 0  # rows by id: a continued export never duplicates one
+    while True:
+        start, end, wait = (cursor, resume_from), None, None
+        params = {"cursor": cursor} if cursor else ({"resumeFrom": resume_from} if resume_from else None)
+        try:
+            with requests.get(EXPORT_URL, headers=HEADERS, params=params, stream=True, timeout=(10, 300)) as response:
+                if response.status_code in (429, 503):
+                    wait = float(response.headers.get("Retry-After") or 60)
+                elif response.status_code == 400 and cursor and "CURSOR_EXPIRED" in response.text:
+                    cursor = None  # the server restarted: redo the partition from resumeFrom (repeats are dropped by id)
+                    continue
+                elif response.status_code != 200:
+                    raise RuntimeError(f"Fabric answered {response.status_code}: {response.text[:300]}")
+                else:
+                    for line in response.iter_lines():
+                        if not line:
+                            continue
+                        item = json.loads(line)
+                        kind = item["type"]
+                        if kind == "record":
+                            rows[item["record"]["id"]] = item["record"]
+                        elif kind == "checkpoint" or (kind == "end" and item.get("complete") is not True):
+                            cursor = item.get("cursor")
+                            resume_from = item.get("resumeFrom") or resume_from
+                        if kind == "end":
+                            end = item
+        except (requests.ConnectionError, requests.Timeout, requests.exceptions.ChunkedEncodingError, json.JSONDecodeError):
+            pass  # the connection dropped: continue from the last checkpoint
+        if end and end.get("complete") is True:
+            return list(rows.values())  # the only proof that every row was read
+        failures = 0 if (cursor, resume_from) != start else failures + 1
+        if failures > 5:
+            raise RuntimeError("Fabric export incomplete: not every row was read.")
+        time.sleep(wait if wait is not None else 2 ** failures)`;
     const schema = `{\n  "dataset": "inventory",\n  "label": "Inventory",\n  "fields": [\n    { "name": "FIELD_A", "type": "date", "filterable": true, "sortable": true, "searchable": false },\n    { "name": "FIELD_B", "type": "string", "filterable": false, "sortable": false, "searchable": true }\n  ],\n  "filters": "allow-listed equality filters, by API name",\n  "sorts": "allow-listed sorts, by API name",\n  "defaultColumns": ["FIELD_A", "FIELD_B"],\n  "dateField": "FIELD_A",\n  "recordKey": ["FIELD_B"]\n}`;
-    const page = `{\n  "dataset": "sales",\n  "fields": ["FIELD_A", "FIELD_B"],\n  "items": [\n    { "id": "RECORD_ID", "values": { "FIELD_A": "2026-06-15T00:00:00.000Z", "FIELD_B": "EXAMPLE" } }\n  ],\n  "pagination": { "limit": 200, "hasMore": true, "nextCursor": "OPAQUE_CURSOR" },\n  "window": { "field": "FIELD_A", "dateFrom": "2026-06-01", "dateTo": "2026-06-30", "defaulted": false },\n  "sort": { "name": "date", "dir": "desc" }\n}`;
+    const page = `{\n  "dataset": "sales",\n  "fields": ["FIELD_A", "FIELD_B"],\n  "items": [\n    { "id": "RECORD_ID", "values": { "FIELD_A": "2026-06-15T00:00:00.000Z", "FIELD_B": "EXAMPLE" } }\n  ],\n  "pagination": {\n    "limit": 200, "hasMore": true, "nextCursor": "OPAQUE_CURSOR", "complete": false,\n    "window": { "dateFrom": "2026-06-01", "dateTo": "2026-06-30" }, "windowIsDefault": false\n  },\n  "window": { "field": "FIELD_A", "dateFrom": "2026-06-01", "dateTo": "2026-06-30", "defaulted": false },\n  "sort": { "name": "date", "dir": "desc" }\n}`;
     const record = `{\n  "record": {\n    "id": "RECORD_ID",\n    "key": { "FIELD_B": "EXAMPLE" },\n    "fields": [ { "name": "FIELD_A", "value": "2026-06-15T00:00:00.000Z", "type": "date" } ]\n  }\n}`;
     const errorShape = `{\n  "error": {\n    "code": "INVALID_TOKEN",\n    "message": "This API token isn't valid."\n  }\n}`;
 
     return `<article class="fx-api-docs apitok-docs fabric-docs">
       <section class="fx-api-docs__section"><h3>Getting started</h3>
-      <p>The Fabric API lets Power BI, Power Automate, n8n and your own scripts read the <strong>Sales</strong> and <strong>Inventory</strong> datasets a key was given. It is <strong>read-only</strong>: there is nothing it can create, change or delete.</p>
-      <dl class="fx-api-docs__facts"><div><dt>Base URL (prefix)</dt><dd>${c(base)}: not callable by itself (it answers 404). Add ${c("/{dataset}/schema")} or ${c("/{dataset}/records")}, for example ${c(`${base}/sales/records`)}.</dd></div><div><dt>Authentication</dt><dd>${c("Authorization: Bearer <FABRIC_API_KEY>")}</dd></div><div><dt>Format</dt><dd>JSON over HTTPS, GET only</dd></div><div><dt>Datasets</dt><dd>${c("sales")}, ${c("inventory")}</dd></div></dl>
+      <p>The Fabric API lets Power BI, Power Automate, n8n and your own scripts read the <strong>Sales</strong>, <strong>Inventory</strong> and <strong>Customer Ledger</strong> datasets a key was given. It is <strong>read-only</strong>: there is nothing it can create, change or delete.</p>
+      <dl class="fx-api-docs__facts"><div><dt>Base URL (prefix)</dt><dd>${c(base)}: not callable by itself (it answers 404). Add ${c("/{dataset}/schema")}, ${c("/{dataset}/records")} or ${c("/{dataset}/export")}, for example ${c(`${base}/sales/records`)}.</dd></div><div><dt>Authentication</dt><dd>${c("Authorization: Bearer <FABRIC_API_KEY>")}</dd></div><div><dt>Format</dt><dd>JSON over HTTPS, GET only (the export: NDJSON)</dd></div><div><dt>Datasets</dt><dd>${c("sales")}, ${c("inventory")}, ${c("customerLedger")}</dd></div></dl>
       <p>Send the key only in the ${c("Authorization")} header: a key in the URL is refused (${c("400 TOKEN_IN_QUERY")}). Fabric keys can't read boards, and board keys can't read Fabric Data. A key stops working as soon as its owner loses Fabric Data access.</p></section>
 
       <section class="fx-api-docs__section"><h3>Scopes</h3>
       ${table("Scopes", ["Scope", "What it allows"], [
         [c("fabric.sales.read"), `Read the ${c("sales")} dataset.`],
         [c("fabric.inventory.read"), `Read the ${c("inventory")} dataset.`],
-        [c("fabric.sensitive.read"), "Also return the restricted fields (below) of the datasets above. Only together with a dataset scope, and granted only by an administrator who may see those fields."]
+        [c("fabric.sensitive.read"), "Also return the restricted fields (below) of the Sales and Inventory datasets. Only together with a dataset scope, and granted only by an administrator who may see those fields. It never unlocks Customer Ledger fields."],
+        [c("fabric.customerLedger.read"), `Read the ${c("customerLedger")} dataset. An explicit scope of its own: existing keys never gain it. It can be given only to a key whose owner may read the Customer Ledger, and every request checks again that the owner still may.`],
+        [c("fabric.customerLedger.sensitive.read"), `Also return the Customer Ledger's restricted fields (below). Only together with ${c("fabric.customerLedger.read")}, and only while the owner may see those fields.`]
       ])}
-      <p>A request for a dataset the key wasn't given answers ${c("403 INSUFFICIENT_SCOPE")}.</p></section>
+      <p>A request for a dataset the key wasn't given answers ${c("403 INSUFFICIENT_SCOPE")}; the Customer Ledger answers ${c("404")} to a key without its scope, as if it did not exist. Rows of the staff-receivables posting group are never returned from the Customer Ledger, to any key or person.</p></section>
 
       <section class="fx-api-docs__section"><h3>Restricted fields</h3>
       <p>These fields are returned <strong>only</strong> when the key has ${c("fabric.sensitive.read")} <strong>and</strong> the key's owner still has the sensitive-fields permission at the time of the request. Otherwise they are absent from the schema, the rows and the records, and naming one as a field, filter, sort or search answers ${c("400 VALIDATION_ERROR")}, exactly like a field that doesn't exist.</p>
       ${table("Restricted fields", ["Dataset", "Restricted fields"], [
         [c("sales"), fieldList(FabricApiDocs.RESTRICTED.sales)],
-        [c("inventory"), fieldList(FabricApiDocs.RESTRICTED.inventory)]
+        [c("inventory"), fieldList(FabricApiDocs.RESTRICTED.inventory)],
+        [c("customerLedger"), `${fieldList(FabricApiDocs.RESTRICTED.customerLedger)}: hidden unless the key has ${c("fabric.customerLedger.sensitive.read")} and its owner may see them (${c("fabric.sensitive.read")} does not unlock them)`]
       ])}</section>
 
       <section class="fx-api-docs__section"><h3>Endpoints</h3>
       ${table("Endpoints", ["Request", "What it returns"], [
-        [c("GET /status"), "Whether Fabric Data is available, the datasets this key can read and each one's state (latest date, whether indexes are missing), and the limits."],
+        [c("GET /status"), "Whether Fabric Data is available, the datasets this key can read and each one's state (earliest and latest date, whether indexes are missing), and the limits."],
         [c("GET /{dataset}/schema"), `The fields this key may read (name and type, and which can be filtered, sorted or searched), the allow-listed ${c("filters")} and ${c("sorts")}, ${c("defaultColumns")}, ${c("dateField")} and ${c("recordKey")}.`],
         [c("GET /{dataset}/records"), `One page of rows. Query: ${c("dateFrom")}, ${c("dateTo")} (YYYY-MM-DD, UTC days, both inclusive; without them the server uses its default window, the 30 days up to the dataset's latest date), ${c("company")} (${c("~")} = no company), ${c("q")} (search), any filter the schema lists, ${c("sort")} (a name from the schema), ${c("dir")} (${c("asc|desc")}), ${c("limit")} (1–200, 100 by default), ${c("cursor")}, ${c("fields")} (a comma list from the schema; the default columns otherwise). No totals are returned.`],
-        [c("GET /{dataset}/records/{id}"), `One record with every field the key may read.`]
+        [c("GET /{dataset}/records/{id}"), `One record with every field the key may read.`],
+        [c("GET /{dataset}/export"), `<strong>Every row</strong> in one streamed response (NDJSON), proven complete by its last line. Without ${c("dateFrom")}/${c("dateTo")} it covers the <strong>full history</strong> the key may read, including future-dated rows and rows without a date. Query: the same filters and ${c("fields")} as ${c("/records")}, optional ${c("dateFrom")}/${c("dateTo")}, ${c("resumeFrom")} and ${c("cursor")} to continue; no ${c("limit")}, ${c("sort")} or ${c("dir")}. See <em>Complete export</em> below.`]
       ])}</section>
 
       <section class="fx-api-docs__section"><h3>Responses</h3>
       ${table("Response shapes", ["Request", "Shape"], [
-        [c("/records"), `${c("items[]")} of ${c("{ id, values }")} (${c("values")} holds the requested fields by API name); ${c("pagination")} ${c("{ limit, hasMore, nextCursor }")}; ${c("window")} ${c("{ field, dateFrom, dateTo, defaulted }")} (${c("defaulted")} is true when the server chose the window; without a date window ${c("dateFrom")}/${c("dateTo")} are null and ${c("all")} is true); also ${c("dataset")}, ${c("fields")} and ${c("sort")}.`],
+        [c("/records"), `${c("items[]")} of ${c("{ id, values }")} (${c("values")} holds the requested fields by API name); ${c("pagination")} ${c("{ limit, hasMore, nextCursor, complete, window: { dateFrom, dateTo }, windowIsDefault }")} (${c("complete")} is ${c("!hasMore")}: true only on the last page of this query; ${c("windowIsDefault")} is true when you sent no dates, so the page covers only the default 30-day window, not all data); ${c("window")} ${c("{ field, dateFrom, dateTo, defaulted }")} (${c("defaulted")} is true when the server chose the window; without a date window ${c("dateFrom")}/${c("dateTo")} are null and ${c("all")} is true); also ${c("dataset")}, ${c("fields")} and ${c("sort")}.`],
         [c("/records/{id}"), `${c("{ record: { id, key, fields: [{ name, value, type }] } }")}`]
       ])}
       ${code("page", "GET /sales/records (placeholder names and values)", page)}
@@ -86,21 +299,39 @@ const FabricApiDocs = {
       ${code("schema", "GET /inventory/schema (shape, placeholder names)", schema)}</section>
 
       <section class="fx-api-docs__section"><h3>Identifiers and paging</h3>
-      <ul><li>Paging uses an opaque ${c("pagination.nextCursor")}. Leave ${c("cursor")} out of the first request, then send ${c("nextCursor")} back unchanged as ${c("cursor")} with the same filters while ${c("pagination.hasMore")} is true. When it is false, ${c("nextCursor")} is null.</li>
+      <ul><li>Paging uses an opaque ${c("pagination.nextCursor")}. Leave ${c("cursor")} out of the first request, then send ${c("nextCursor")} back unchanged as ${c("cursor")} with the same filters while ${c("pagination.hasMore")} is true. When it is false, ${c("nextCursor")} is null and ${c("pagination.complete")} is true.</li>
+      <li><strong>Complete or partial.</strong> A paged read is complete only for its window, and only once a page says ${c("hasMore: false")}. A page with ${c("hasMore: true")} but no ${c("nextCursor")} can't be continued: treat the read as incomplete and fail, never as done. Without ${c("dateFrom")}/${c("dateTo")}, ${c("/records")} reads only the default window (${c("pagination.windowIsDefault: true")}), never all the data. For everything, use the export endpoint, or read explicit windows from ${c("/status")}'s ${c("earliestDate")} to its ${c("latestDate")} (rows without a date are only in the export).</li>
       <li>A cursor is tied to its list and filters, and stops being valid when the server restarts: a refused cursor answers ${c("400 VALIDATION_ERROR")}; start again from the first page.</li>
       <li>Record IDs aren't permanent: they change when the data is reloaded upstream. Don't store them; a stale ID answers ${c("404 FABRIC_RECORD_NOT_FOUND")}. Use the dataset's ${c("recordKey")} fields to identify a row in your own system.</li>
       <li>One Sales request covers at most 92 days: read longer periods in 92-day slices.</li>
       <li>Exact decimals can be strings (for example ${c('"10.00"')}); dates are ISO 8601 strings in UTC.</li></ul></section>
 
+      <section class="fx-api-docs__section"><h3>Complete export</h3>
+      <p>${c("GET /{dataset}/export")} streams every row the key may read, with the same fields and restricted-field rules as ${c("/records")}, as ${c("application/x-ndjson")}: one JSON object per line. Without dates it reads the full history in consecutive partitions of at most 92 days, then the rows without a date.</p>
+      ${table("Export lines", ["Line", "Meaning"], [
+        [c('{"type":"start","dataset":"…","dateFrom":"…","dateTo":"…","partitions":[…],"complete":false}'), "The export has started; the partitions it will read."],
+        [c('{"type":"record","record":{ id, values }}'), `One row, exactly as in ${c("/records")} ${c("items")}.`],
+        [c('{"type":"checkpoint","resumeFrom":"…","cursor":"…","count":N}'), "Everything before it has been sent. Keep the last one."],
+        [c('{"type":"partition","dateFrom":"…","dateTo":"…","count":N}'), "A partition is finished."],
+        [c('{"type":"end","complete":true,"count":N}'), "The only proof that every row was sent."],
+        [c('{"type":"end","complete":false,"reason":"…","resumeFrom":"…","cursor":"…"}'), `The server stopped early (${c("time_limit")}, ${c("shutdown")} or ${c("error")}): continue.`]
+      ])}
+      <ul><li>An export is complete <strong>only</strong> when its last line is ${c('{"type":"end","complete":true}')}. A response without an end line (the connection dropped) is partial.</li>
+      <li>To continue, request the export again with ${c("cursor")} (the last checkpoint's or end line's). A cursor works only until the server restarts; after that it answers ${c("400 CURSOR_EXPIRED")}: continue with ${c("resumeFrom")} instead, which restarts that partition from its beginning. Rows already received may then come again: keep each row ${c("id")} once.</li>
+      <li>One response runs for at most 10 minutes, then ends with ${c("complete: false")} and where to continue. Each key may run <strong>one export at a time</strong>: another answers ${c("429 EXPORT_IN_PROGRESS")} with ${c("Retry-After")}. An export counts as one request against the key's rate limit. On ${c("429")} or ${c("503")}, wait ${c("Retry-After")} seconds and ask again from the same place.</li>
+      <li>A dataset that needs an index answers ${c("503 FABRIC_INDEX_REQUIRED")} here too.</li></ul></section>
+
       <section class="fx-api-docs__section"><h3>Rate limits</h3>
-      <p>Each key may make 60 requests per minute unless your administrator set another limit: the ${c("X-RateLimit-Limit")}, ${c("X-RateLimit-Remaining")} and ${c("X-RateLimit-Reset")} headers say how many. Short bursts are limited as well, and a key may run only a few requests at the same time. A ${c("429 RATE_LIMITED")} or ${c("503 FABRIC_BUSY")} answer has a ${c("Retry-After")} header: wait that many seconds. Fetch pages one after another rather than in parallel.</p></section>
+      <p>Each key may make 60 requests per minute unless your administrator set another limit: the ${c("X-RateLimit-Limit")}, ${c("X-RateLimit-Remaining")} and ${c("X-RateLimit-Reset")} headers say how many. Short bursts are limited as well, and a key may run only a few requests at the same time. A ${c("429 RATE_LIMITED")} or ${c("503 FABRIC_BUSY")} answer has a ${c("Retry-After")} header: wait that many seconds. Fetch pages one after another rather than in parallel. Each key may run one export at a time (${c("429 EXPORT_IN_PROGRESS")}).</p></section>
 
       <section class="fx-api-docs__section"><h3>Examples</h3>
+      <p>Every example reads <strong>all</strong> of a dataset, not the default 30-day window: the export endpoint with no dates (the full history), or explicit 92-day windows from ${c("/status")}'s earliest to latest date. Each waits ${c("Retry-After")} on ${c("429")} and ${c("503")} and asks again for the same page or checkpoint, continues after an interruption without duplicates (by row ${c("id")}), and fails loudly when the read can't be proven complete. Change ${c("sales")} to ${c("inventory")} or ${c("customerLedger")} (with its scope) as needed.</p>
       ${code("curl", "curl", curl)}
-      ${code("m", "Power BI (Power Query M): all pages with List.Generate, the key in a parameter", m)}
-      ${code("automate", "Power Automate: HTTP action in a Do until loop", automate)}
-      ${code("n8n", "n8n: HTTP Request node with pagination", n8n)}
-      ${code("apps", "Google Apps Script: key in Script Properties, schema test, every page with retries", apps)}</section>
+      ${code("m", "Power BI (Power Query M): the full history with the export endpoint (List.Generate over continuations), the key in a parameter", m)}
+      ${code("python", "Python (requests): the full history with the export endpoint", python)}
+      ${code("automate", "Power Automate: every 92-day window, each in a Do until loop (raise the loop limits)", automate)}
+      ${code("n8n", "n8n: windows from /status, HTTP Request node with pagination, completeness check", n8n)}
+      ${code("apps", "Google Apps Script: key in Script Properties, schema test, every window and page with retries, continued across runs", apps)}</section>
 
       <section class="fx-api-docs__section"><h3>Errors</h3>
       <p>Every refusal has the same shape; ${c("error.message")} is safe to show and ${c("error.code")} is what to test for.</p>

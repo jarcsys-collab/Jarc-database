@@ -161,3 +161,26 @@ test("the pruning notice names the removed boards (escaped)", () => {
   p.drawPicker();
   assert.match(html, /removed from this write key's selection: “Sync &lt;b&gt;”/);
 });
+
+test("Connect an application: every example reads ALL records (the shared ApiTokenDocs.examples), none stops at the first page", () => {
+  const origin = "https://jarc.example.invalid";
+  const context = { window: { location: { origin } }, document: { querySelector: () => null, querySelectorAll: () => [] }, console, icon: () => "", CSS: { escape: (v) => v }, TextDecoder };
+  vm.createContext(context);
+  vm.runInContext(read("ApiTokenDocs.js"), context);
+  vm.runInContext(read("ApiTokensPanel.js"), context);
+  vm.runInContext("window.ApiTokensPanel = ApiTokensPanel;", context);
+  vm.runInContext(read("ApiKeyWizard.js"), context);
+  const P = context.window.ApiTokensPanel, p = Object.create(P.prototype);
+  p.c = { view: { escape: (v) => String(v) } };
+  const records = `${origin}/api/v1/external/boards/${EDIT}/records`;
+  const text = (kind) => p.exampleHtml(kind, EDIT);
+  const ex = context.window.ApiTokenDocs.examples(origin, EDIT);
+  assert.ok(text("powerbi").includes(ex.m) && ex.m.includes(`${origin}/api/v1/external/boards/${EDIT}`) && ex.m.includes("records/export"));
+  assert.ok(text("fetch").includes(`${records}/export`) && /end\?\.complete === true/.test(text("fetch")));
+  assert.ok(text("curl").includes(`${records}/export`) && text("curl").includes("tail -n 1"));
+  assert.match(text("automate"), /Count 5000[\s\S]*30,000 records[\s\S]*"retryPolicy"/);
+  assert.match(text("n8n"), /nextCursor !== null \|\| last\.pagination\.hasMore === true/);
+  assert.match(text("apps"), /JARC_CURSOR[\s\S]*COMPLETE/);
+  assert.match(text("postman"), /ONE page[\s\S]*setNextRequest/);
+  for (const kind of ["powerbi", "automate", "n8n", "apps", "fetch", "postman", "curl"]) assert.doesNotMatch(text(kind), /More pages: while|For the next page add cursor/, kind);
+});

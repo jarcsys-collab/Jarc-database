@@ -70,8 +70,16 @@ describe("Connect switched off: Column settings and API docs as on 3da5a98", () 
 
   test("API documentation: identical with the switch off; the deleted-board sentence only with it on", { skip: !baseDocs && `${BASE} not available` }, () => {
     const now = docsOf(current("ApiTokenDocs.js")), before = docsOf(baseDocs);
-    assert.equal(now.html(esc, "https://jarc.example.test"), before.html(esc, "https://jarc.example.test"));
-    assert.equal(now.html(esc, "https://jarc.example.test", { connectOn: false }), before.html(esc, "https://jarc.example.test"));
+    // P12 (complete retrieval, 2026-12-14) deliberately rewrote the sections below (export endpoint, pagination.complete,
+    // complete-read examples); none holds Connect text. Every other section must still be identical to the baseline.
+    const P12_CHANGED = new Set(["Endpoints", "Example request and response", "Pagination", "Integration examples"]);
+    const sections = (html) => new Map(html.split("<h3>").map((s) => [s.slice(0, s.indexOf("</h3>")), s]));
+    for (const options of [undefined, { connectOn: false }]) {
+      const a = sections(now.html(esc, "https://jarc.example.test", options)), b = sections(before.html(esc, "https://jarc.example.test"));
+      assert.deepEqual([...a.keys()], [...b.keys()], "the same sections, in the same order");
+      for (const [title, text] of b) if (!P12_CHANGED.has(title)) assert.equal(a.get(title), text, title);
+    }
+    assert.doesNotMatch(now.html(esc, "https://jarc.example.test"), /never tells a deleted board from one this key can't read/);
     assert.match(now.html(esc, "https://jarc.example.test", { connectOn: true }), /never tells a deleted board from one this key can't read/);
     assert.match(current("ApiTokensPanel.js"), /ApiTokenDocs\.html\(\(v\) => this\.esc\(v\), window\.location\.origin, \{ connectOn: this\.c\.model\.features\?\.connectBoards === true \}\)/);
   });

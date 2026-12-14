@@ -369,7 +369,7 @@ describe("Fabric API Management: documentation", () => {
   test("restricted fields per dataset match the server's lists, with the sensitive-scope AND owner-permission rule", () => {
     const env = load();
     const { datasetNamed } = require("../src/fabric/datasets");
-    for (const ds of ["sales", "inventory"]) assert.deepEqual([...env.FabricApiDocs.RESTRICTED[ds]], [...datasetNamed(ds).sensitive], ds);
+    for (const ds of ["sales", "inventory", "customerLedger"]) assert.deepEqual([...env.FabricApiDocs.RESTRICTED[ds]], [...datasetNamed(ds).sensitive], ds);
     assert.deepEqual([...env.FabricApiDocs.RESTRICTED.sales], ["landed_cost", "Text", "Custom", "custom_1", "Custom.2"]);
     assert.deepEqual([...env.FabricApiDocs.RESTRICTED.inventory], ["Cost_Amount_Expected", "Cost_Amount_Actual", "Cost_Amount_Non_Invtbl", "Cost_Amount_Expected_ACY", "Cost_Amount_Actual_ACY", "Cost_Amount_Non_Invtbl_ACY", "landed_cost", "distributors_price", "trade_price"]);
     const html = docs(env);
@@ -386,13 +386,13 @@ describe("Fabric API Management: documentation", () => {
     assert.match(automate, /if\(empty\(variables\('cursor'\)\),'',concat\('&cursor=',encodeUriComponent\(variables\('cursor'\)\)\)\)/);
     assert.doesNotMatch(automate, /"cursor": "@\{variables\('cursor'\)\}"/, "no empty cursor on the first call");
     const m = block("m");
-    assert.match(m, /Key {4}= FabricToken/); assert.match(m, /Manage Parameters/); assert.match(m, /MissingField\.UseNull/);
-    assert.match(m, /if cursor = null then \[\] else \[cursor = cursor\]/); assert.match(m, /RelativePath = "api\/v1\/external\/fabric\/sales\/records"/);
-    assert.match(block("n8n"), /\{\{ !\$response\.body\.pagination\.hasMore \}\}/);
+    assert.match(m, /"Bearer " & FabricToken/); assert.match(m, /Manage Parameters/); assert.match(m, /MissingField\.UseNull/);
+    assert.match(m, /if position\[cursor\] <> null then \[cursor = position\[cursor\]\]/); assert.match(m, /RelativePath = "api\/v1\/external\/fabric\/" & Dataset & "\/export"/);
+    assert.match(block("n8n"), /\{\{ !\$response\.body\.pagination\.hasMore \|\| !\$response\.body\.pagination\.nextCursor \}\}/);
     assert.match(block("curl"), /-H "Authorization: Bearer \$FABRIC_API_KEY"/);
     const page = JSON.parse(block("page"));
     assert.deepEqual(Object.keys(page.items[0]), ["id", "values"]);
-    assert.deepEqual(Object.keys(page.pagination), ["limit", "hasMore", "nextCursor"]);
+    assert.deepEqual(Object.keys(page.pagination), ["limit", "hasMore", "nextCursor", "complete", "window", "windowIsDefault"], "P12: pagination.complete and the applied window");
     assert.deepEqual(Object.keys(page.window), ["field", "dateFrom", "dateTo", "defaulted"]);
     assert.deepEqual(Object.keys(JSON.parse(block("record")).record), ["id", "key", "fields"]);
     for (const id of ["schema", "errors"]) JSON.parse(block(id));
@@ -504,14 +504,64 @@ describe("Fabric API Management: connection details (per-dataset endpoints, Copy
     assert.match(apps, /FABRIC_BASE_URL = https:\/\/jarc\.example\.test\/api\/v1\/external\/fabric/);
     assert.match(apps, /headers: \{ Authorization: "Bearer " \+ key \}/);
     assert.match(apps, /fabricGet_\("\/sales\/schema"\)/);
-    assert.match(apps, /dateFrom: "2026-06-01", dateTo: "2026-06-30", limit: "200"/);
-    assert.match(apps, /params\.cursor = page\.pagination\.nextCursor/); assert.match(apps, /while \(page\.pagination\.hasMore\)/);
+    // P12: the full history in explicit windows from /status (never the default 30-day window), continued across runs.
+    assert.match(apps, /fabricGet_\("\/status"\)\.datasets\.sales/); assert.match(apps, /earliestDate/); assert.match(apps, /addDays_\(state\.from, 91\)/);
+    assert.match(apps, /dateFrom: state\.from, dateTo: to, limit: "200"/);
+    assert.match(apps, /state\.cursor = page\.pagination\.nextCursor/); assert.match(apps, /if \(page\.pagination\.hasMore\)/);
+    assert.match(apps, /if \(!page\.pagination\.nextCursor\) throw new Error\("Incomplete/, "hasMore without a cursor fails loudly");
+    assert.match(apps, /FABRIC_SALES_STATE/); assert.match(apps, /COMPLETE/);
     assert.match(apps, /status === 429 \|\| status === 503/); assert.match(apps, /Retry-After/);
     assert.match(apps, /muteHttpExceptions: true/);
     // The key never goes into the query: only the dataset parameters are encoded into it.
     const queryParts = apps.match(/const query = [\s\S]*?;\n/)[0];
     assert.doesNotMatch(queryParts, /key\b(?!s)/);
     for (const name of ["token", "api_key", "apikey", "access_token"]) assert.doesNotMatch(apps, new RegExp(`[?&]${name}=`));
+  });
+
+  // P12: the Apps Script example run against stubs (no network): every 92-day window from /status, every page, a 429 waited out,
+  // each row once, and a page with hasMore but no cursor fails loudly instead of looping or finishing.
+  test("documentation: the Apps Script example reads every window and page, and never reports a partial read as complete", () => {
+    const env = load();
+    const html = env.FabricApiDocs.html((v) => viewEscape(v ?? ""), "https://jarc.example.test");
+    const apps = unescape(html.match(/id="fabric-api-example-apps" tabindex="0"><code>([\s\S]*?)<\/code>/)[1]);
+    const run = (answer) => {
+      const props = { FABRIC_API_KEY: "placeholder", FABRIC_BASE_URL: "https://jarc.example.test/api/v1/external/fabric" }, rows = [], calls = [], logs = [], sleeps = [];
+      const sheet = { clear() { rows.length = 0; }, appendRow(r) { rows.push(r); }, getLastRow: () => rows.length, getRange: (r, c, n) => ({ getValues: () => rows.slice(0, n).map((x) => [x[0]]), setValues: (v) => rows.push(...v) }) };
+      const g = {
+        PropertiesService: { getScriptProperties: () => ({ getProperty: (k) => props[k] ?? null, setProperty: (k, v) => { props[k] = v; } }) },
+        SpreadsheetApp: { getActive: () => ({ getSheetByName: () => sheet, insertSheet: () => sheet }) },
+        UrlFetchApp: { fetch: (url) => { const u = new URL(url); calls.push(u); const [status, body, headers] = answer(u, calls.length); return { getResponseCode: () => status, getContentText: () => JSON.stringify(body), getHeaders: () => headers || {} }; } },
+        Utilities: { sleep: (ms) => sleeps.push(ms) }, Logger: { log: (m) => logs.push(m) }
+      };
+      new Function(...Object.keys(g), `${apps}\nreadFabricSales();`)(...Object.values(g));
+      return { rows, calls, logs, sleeps, props };
+    };
+    const status = [200, { datasets: { sales: { earliestDate: "2026-01-01T00:00:00.000Z", latestDate: "2026-06-30T00:00:00.000Z" } } }];
+    let refused = false;
+    const ok = run((u) => {
+      if (u.pathname.endsWith("/status")) return status;
+      if (!refused) { refused = true; return [429, { error: { code: "RATE_LIMITED", message: "x" } }, { "Retry-After": "3" }]; }
+      const from = u.searchParams.get("dateFrom"), cursor = u.searchParams.get("cursor");
+      if (!cursor) return [200, { items: [{ id: `${from}-1`, values: {} }, { id: "dup", values: {} }], pagination: { hasMore: true, nextCursor: `c-${from}` } }];
+      return [200, { items: [{ id: `${from}-2`, values: {} }], pagination: { hasMore: false, nextCursor: null } }];
+    });
+    const windows = ok.calls.filter((u) => u.pathname.endsWith("/sales/records") && !u.searchParams.get("cursor")).map((u) => `${u.searchParams.get("dateFrom")}..${u.searchParams.get("dateTo")}`);
+    assert.deepEqual([...new Set(windows)], ["2026-01-01..2026-04-02", "2026-04-03..2026-06-30"], "92-day windows covering the whole range, no default window");
+    assert.ok(ok.calls.every((u) => !u.pathname.endsWith("/records") || (u.searchParams.get("dateFrom") && u.searchParams.get("dateTo"))));
+    assert.deepEqual(ok.sleeps, [3000], "waits Retry-After, then the same page again");
+    assert.equal(ok.rows.filter((r) => r[0] === "dup").length, 1, "each row once");
+    assert.equal(ok.rows.length - 1, 5); assert.match(ok.logs.at(-1), /^COMPLETE/);
+    assert.throws(() => run((u) => (u.pathname.endsWith("/status") ? status : [200, { items: [], pagination: { hasMore: true, nextCursor: null } }])), /Incomplete/);
+  });
+
+  test("documentation: complete retrieval (export, full history, completeness) and the Customer Ledger scope", () => {
+    const env = load();
+    const html = unescape(env.FabricApiDocs.html((v) => viewEscape(v ?? ""), "https://jarc.example.test"));
+    for (const part of ["GET /{dataset}/export", "full history", '{"type":"end","complete":true}', "CURSOR_EXPIRED", "resumeFrom", "429 EXPORT_IN_PROGRESS", "one export at a time", "windowIsDefault", "pagination.complete", "fabric.customerLedger.read", "fabric.customerLedger.sensitive.read", "existing keys never gain it", "staff-receivables"]) assert.ok(html.includes(part), part);
+    const m = html.match(/id="fabric-api-example-m" tabindex="0"><code>([\s\S]*?)<\/code>/)[1];
+    assert.match(m, /fabric\/" & Dataset & "\/export"/); assert.doesNotMatch(m.replace(/^\/\/.*$/gm, ""), /dateFrom|limit = /, "the Power BI example reads the full history, not a window");
+    assert.match(m, /ManualStatusHandling = \{400, 429, 503\}/); assert.match(m, /CURSOR_EXPIRED/); assert.match(m, /Table\.Distinct/);
+    assert.doesNotMatch(html, /\/invoices|\/values\b/, "no example suggests token access to session-only routes");
   });
 });
 
