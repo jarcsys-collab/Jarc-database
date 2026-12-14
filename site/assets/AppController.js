@@ -1978,7 +1978,9 @@ class AppController {
     if(this.busy||auto&&(!this.model.failure||!this.signedIn)){ this.saveFeedback(); return; }
     if(pending)this.unconfirmedRetryAt=Date.now();
     if(auto)this.autoRetries=(this.autoRetries||0)+1;
-    const done=this.model.retryFailedSave(); this.update();
+    // The automatic retry fires 2–60 s after the connection returns, whatever the person is doing: an open cell editor, field or
+    // dialog is never redrawn under them (refreshWhenIdle draws once they leave it). A manual Retry is a click: drawn at once.
+    const done=this.model.retryFailedSave(); if(auto)this.refreshWhenIdle(); else this.update();
     if(pending?.create){
       if(!await done)return; // failed again: that failure is reported as usual
       this.reloadAfterUncertainCreate(pending);

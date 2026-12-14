@@ -139,6 +139,27 @@ describe("PE-1 / PE-2: unconfirmed saves and automatic reconnect (real app, head
     assert.equal((await record()).version, 2, "saved once");
   });
 
+  test("RC4 MINOR-2 an open cell editor survives the automatic retry: same editor, text and caret; the change is saved", async () => {
+    const board = await makeBoard("PE typing");
+    await openBoard("PE typing");
+    await b.evaluate("StorageService.CHECK_DELAYS = [500, 1000, 2000]");
+    await b.send("Network.enable");
+    await b.send("Network.emulateNetworkConditions", { offline: true, latency: 0, downloadThroughput: -1, uploadThroughput: -1 });
+    await editStatus("R-3", "Done");
+    assert.ok(await b.waitFor("document.querySelector('.save-state')?.dataset.state === 'offline'", 8000), "Offline shown");
+    // The person starts typing in another cell while the app is offline.
+    await b.evaluate(`document.querySelector(${JSON.stringify(cellSel("R-4", "notes") + " .cell-display")}).click()`); await sleep(150);
+    assert.ok(await b.evaluate("(() => { const i = document.querySelector('.cell-input'); if (!i) return false; i.focus(); i.value = 'Half-typed note'; i.setSelectionRange(4, 4); i.__mine = true; return true; })()"), "cell editor open");
+    await b.send("Network.emulateNetworkConditions", { offline: false, latency: 0, downloadThroughput: -1, uploadThroughput: -1 });
+    let saved = false;
+    for (let i = 0; i < 60 && !saved; i++) { saved = (await statusOf(board.id, "R-3")) === "Done"; if (!saved) await sleep(250); }
+    assert.ok(saved, "the automatic retry saved the offline change");
+    await sleep(500);
+    assert.deepEqual(await b.evaluate("[document.activeElement?.__mine === true, document.activeElement?.value, document.activeElement?.selectionStart]"), [true, "Half-typed note", 4], "editor, text and caret untouched");
+    await b.key("Escape"); await sleep(200);
+    assert.ok(await b.waitFor(`document.querySelector(${JSON.stringify(cellSel("R-3", "status"))})?.textContent.trim() === "Done"`, 6000), "the board shows it once the editor is closed");
+  });
+
   // Counts (and optionally answers) requests in the page: health checks, and PATCHes of a record.
   const countRequests = (patchAnswer = null) => b.evaluate(`(() => {
     window.__pings = 0; window.__patches = 0;
