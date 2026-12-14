@@ -17,7 +17,7 @@ const express = require("express");
 const { apiNotFound } = require("../middleware/errors");
 const { hex } = require("../api/serialize");
 const { FabricTokenService } = require("../services/api-token-service");
-const { readOnlyGuard, verifiedToken, withinTokenLimit, windowLimiter, FAILED_AUTH } = require("./external-api");
+const { readOnlyGuard, verifiedToken, withinTokenLimit, windowLimiter, FAILED_AUTH, bearerToken } = require("./external-api");
 
 const FABRIC_RATE = Object.freeze({ perWindow: 60, windowMs: 60 * 1000 });
 
@@ -38,10 +38,15 @@ function externalFabricRoutes({ tokens, fabricPermissions, fabricDataRouter, env
     const doc = await verifiedToken(req, res, { tokens, failures });
     if (!doc) return undefined;
     if (!withinTokenLimit(res, { limiter, tokens, doc })) return undefined;
-    const { datasets, sensitive, customerLedgerSensitive } = await fabric.authorize(doc);
+    const accessOf = ({ datasets, sensitive, customerLedgerSensitive }, d) => {
+      const allowed = sensitive === true;
+      return Object.freeze({ datasets, sensitive: allowed, cost: allowed, customerLedgerSensitive: customerLedgerSensitive === true && datasets.has("customerLedger"), via: "token", tokenId: hex(d._id) });
+    };
+    req.fabricAccess = accessOf(await fabric.authorize(doc), doc);
     await tokens.recordUse(doc);
-    const allowed = sensitive === true;
-    req.fabricAccess = Object.freeze({ datasets, sensitive: allowed, cost: allowed, customerLedgerSensitive: customerLedgerSensitive === true && datasets.has("customerLedger"), via: "token", tokenId: hex(doc._id) });
+    // P12 exports (fabric/export.js): the same checks again during a long response (token still valid, the owner's Fabric and
+    // ledger access now), without the rate limit or usage metadata. Throws 401/403 once access is gone.
+    req.fabricRecheck = async () => { const again = await tokens.verify(bearerToken(req)); return accessOf(await fabric.authorize(again), again); };
     return next();
   });
   router.use(fabricDataRouter);

@@ -190,6 +190,35 @@ describe("Board export limits", () => {
     assert.equal(seen.length, TOTAL);
   });
 
+  test("access is checked again during the export: a revoked token, or a board out of scope, ends it with access_revoked", async () => {
+    const service = app.dataLayer.services.apiTokens;
+    // A mount whose token service refuses from the second verify on (the request's own check passes; the export's re-check,
+    // after the first batch with recheckBatches 1, sees the token revoked).
+    const mount = async (tokens) => {
+      const a = express();
+      a.use("/ext", externalApiRoutes({ tokens, repos: app.dataLayer.repos, exportLimits: { recheckBatches: 1 }, exportSlots: new ExportSlots() }));
+      const s = await new Promise((resolve) => { const x = a.listen(0, "127.0.0.1", () => resolve(x)); });
+      return { base: `http://127.0.0.1:${s.address().port}/ext`, close: () => new Promise((r) => s.close(r)) };
+    };
+    let verifies = 0;
+    const revoking = Object.create(service, { verify: { value: async (t) => { verifies += 1; if (verifies > 1) { const { ApiError } = require("../src/middleware/errors"); throw new ApiError(401, "TOKEN_REVOKED", "This API token has been revoked."); } return service.verify(t); } } });
+    const m1 = await mount(revoking);
+    try {
+      const r = await exportOf(`/boards/${f.board.id}/records/export`, { base: m1.base });
+      const end = endOf(r);
+      assert.deepEqual([end.complete, end.reason, end.count], [false, "access_revoked", 500]);
+      assert.ok(end.cursor);
+    } finally { await m1.close(); }
+    // The board leaves the token's scope (authorize answers with no readable workspace for it).
+    let authorizes = 0;
+    const narrowing = Object.create(service, { authorize: { value: async (doc) => { authorizes += 1; const out = await service.authorize(doc); return authorizes > 1 ? { ...out, workspaceIds: [] } : out; } } });
+    const m2 = await mount(narrowing);
+    try { assert.equal(endOf(await exportOf(`/boards/${f.board.id}/records/export`, { base: m2.base })).reason, "access_revoked"); } finally { await m2.close(); }
+    // Unchanged access: complete.
+    const m3 = await mount(service);
+    try { assert.equal(endOf(await exportOf(`/boards/${f.board.id}/records/export`, { base: m3.base })).complete, true); } finally { await m3.close(); }
+  });
+
   test("one export per token (429 EXPORT_IN_PROGRESS + Retry-After), four in all", async () => {
     const tokenDoc = await app.dataLayer.services.apiTokens.verify(token);
     const release = side.slots.take(`token:${tokenDoc.publicId}`);

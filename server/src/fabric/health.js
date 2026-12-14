@@ -229,7 +229,9 @@ function detailedView(snap, { admin = false, datasets: granted = READER_DATASET_
     const known = requiredFor(name, true);
     datasets[name] = {
       label: DATASETS[name].label, state: oneOf(d.state, STATES), mode: oneOf(d.mode, MODES), reason: REASONS.includes(d.reason) ? d.reason : null,
-      estimate: num(d.estimate), scanMax: num(d.scanMax), lastVerifiedAt: isoText(d.lastVerifiedAt), latestDate: isoText(d.latestDate), earliestDate: isoText(d.earliestDate),
+      // No estimate for a dataset with a base filter (the customer ledger): collection metadata counts its excluded rows too
+      // (P12 review MINOR-5). It is still used internally for the small-mode limit.
+      estimate: DATASETS[name].baseFilter ? null : num(d.estimate), scanMax: num(d.scanMax), lastVerifiedAt: isoText(d.lastVerifiedAt), latestDate: isoText(d.latestDate), earliestDate: isoText(d.earliestDate),
       requiredIndexes: (Array.isArray(d.requiredIndexes) ? d.requiredIndexes : []).map((r) => {
         const k = known.find((x) => x.name === r?.name);
         if (!k) return null;

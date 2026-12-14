@@ -42,12 +42,13 @@ const idsOf = (docs) => docs.map((d) => d._id.toHexString()).sort();
 const servers = [];
 after(async () => { for (const s of servers) await new Promise((r) => s.close(r)); });
 // A Fabric stack on the stand-in and the shared router, with the caller's access injected as the session / token mounts do.
-async function stack({ sales = SALES, ledger = [], config = withConfig({}), access = SESSION, advanced = false, exportLimits = null, exportSlots = null, limiter = fabricLimiter({ perWindow: 100000 }) } = {}) {
+// recheck: what req.fabricRecheck answers during an export (a function; default: none set, as on a mount without it).
+async function stack({ sales = SALES, ledger = [], config = withConfig({}), access = SESSION, advanced = false, exportLimits = null, exportSlots = null, limiter = fabricLimiter({ perWindow: 100000 }), recheck = null } = {}) {
   const client = new FabricFakeClient({ docs: sales, indexes: DEFAULT_INDEXES, custLedger: { docs: ledger, indexes: LEDGER_INDEXES } });
   const fabric = createFabricData({ config, logger: { warn() {}, error() {} }, createClient: () => client, now: () => NOW });
   const app = express();
   let current = access;
-  app.use("/fabric", (req, res, next) => { req.fabricAccess = current; next(); }, fabricDataRouter({ service: fabric.service, logger: { error() {} }, advanced, limiter, exportLimits, exportSlots: exportSlots || new ExportSlots(FABRIC_EXPORT_CAPS) }));
+  app.use("/fabric", (req, res, next) => { req.fabricAccess = current; if (recheck) req.fabricRecheck = recheck; next(); }, fabricDataRouter({ service: fabric.service, logger: { error() {} }, advanced, limiter, exportLimits, exportSlots: exportSlots || new ExportSlots(FABRIC_EXPORT_CAPS) }));
   const server = await new Promise((resolve) => { const s = app.listen(0, "127.0.0.1", () => resolve(s)); });
   servers.push(server);
   return { url: `http://127.0.0.1:${server.address().port}/fabric`, client, fabric, setAccess: (a) => { current = a; } };
@@ -310,6 +311,98 @@ describe("Limits", () => {
     const r = await exportOf(`${s.url}/sales/export`);
     assert.equal(endOf(r).complete, true);
     assert.equal(counted, 1);
+  });
+});
+
+describe("Review fixes", () => {
+  test("MAJOR-1: undated rows of mixed types (numbers, strings, booleans, objects; over 200) are all exported, once", async () => {
+    const docs = [row({ invoice_date: D("2026-01-05"), invoice_id: "INV-D1", Company: "SYN-A" }), row({ invoice_date: D("2026-01-06"), invoice_id: "INV-D2", Company: "SYN-A" })];
+    for (let i = 0; i < 120; i += 1) docs.push(row({ invoice_date: 45000 + i, invoice_id: `INV-N${i}`, Company: "SYN-A" }));
+    for (let i = 0; i < 70; i += 1) docs.push(row({ invoice_date: `2026-02-${String(1 + (i % 28)).padStart(2, "0")}`, invoice_id: `INV-S${i}`, Company: "SYN-B" }));
+    for (let i = 0; i < 30; i += 1) docs.push(row({ invoice_date: i % 2 === 0, invoice_id: `INV-B${i}`, Company: "SYN-B" }));
+    for (let i = 0; i < 25; i += 1) docs.push(row({ invoice_date: { y: 2026, n: i }, invoice_id: `INV-O${i}`, Company: "SYN-B" }));
+    for (let i = 0; i < 6; i += 1) docs.push(row({ invoice_date: null, invoice_id: `INV-Z${i}`, Company: "SYN-B" }));
+    for (const access of [SESSION, TOKEN]) {
+      const s = await stack({ sales: docs, access, advanced: access === SESSION });
+      const r = await exportOf(`${s.url}/sales/export`);
+      assert.equal(endOf(r).complete, true, JSON.stringify(endOf(r)));
+      const got = records(r).map((x) => x.id);
+      assert.equal(new Set(got).size, got.length, "no duplicates");
+      assert.deepEqual([...got].sort(), idsOf(docs), `every row (${access.via})`);
+      const undated = r.lines.find((l) => l.type === "partition" && l.undated);
+      assert.equal(undated.count, docs.length - 2);
+      assert.ok(r.lines.filter((l) => l.type === "checkpoint" && l.resumeFrom === "undated" && l.cursor).length >= 1, "the undated partition pages");
+    }
+    // The review's case: a page boundary on a number, with strings after it (a typed $gte bound would skip every string).
+    const serials = [row({ invoice_date: D("2026-01-05"), invoice_id: "INV-D", Company: "SYN-A" })];
+    for (let i = 0; i < 250; i += 1) serials.push(row({ invoice_date: 45000 + i, invoice_id: `INV-X${i}`, Company: "SYN-A" }));
+    for (let i = 0; i < 50; i += 1) serials.push(row({ invoice_date: `31/01/2026 #${i}`, invoice_id: `INV-T${i}`, Company: "SYN-A" }));
+    const s2 = await stack({ sales: serials, access: TOKEN });
+    const r2 = await exportOf(`${s2.url}/sales/export`);
+    assert.equal(endOf(r2).complete, true);
+    assert.deepEqual(records(r2).map((x) => x.id).sort(), idsOf(serials));
+  });
+
+  test("MINOR-1: the date bounds are read fresh at export start", async () => {
+    const docs = SALES.slice(0, 50).map((d) => ({ ...d }));
+    const s = await stack({ sales: docs });
+    const first = await exportOf(`${s.url}/sales/export`);
+    assert.equal(endOf(first).count, 50);
+    const late = row({ invoice_date: D("2028-01-01"), invoice_id: "INV-LATE", Company: "SYN-A" });
+    s.client.store.docs.push(late); // a reload within the bounds' cache minute
+    const second = await exportOf(`${s.url}/sales/export`);
+    assert.equal(second.lines[0].dateTo, "2028-01-01");
+    assert.ok(records(second).some((x) => x.id === late._id.toHexString()));
+  });
+
+  test("MINOR-2: orderBy is refused before any work", async () => {
+    const s = await stack({ advanced: true });
+    const r = await exportOf(`${s.url}/sales/export?orderBy=Company:asc`);
+    assert.deepEqual([r.status, r.body.error.code], [400, "VALIDATION_ERROR"]);
+  });
+
+  test("MINOR-3: FABRIC_BUSY between batches is retried; past the retries the export ends complete:false", async () => {
+    const busy = () => Object.assign(new Error("pool"), { name: "MongoWaitQueueTimeoutError" });
+    const s = await stack({ exportLimits: { busyRetryMs: [1, 1, 1] } });
+    let injected = false;
+    const r = await exportOf(`${s.url}/sales/export`, { onLine: (l) => { if (l.type === "checkpoint" && l.cursor && !injected) { injected = true; s.client.failNext(busy()); s.client.failNext(busy()); } } });
+    assert.ok(injected);
+    assert.equal(endOf(r).complete, true);
+    assert.deepEqual(records(r).map((x) => x.id).sort(), idsOf(SALES));
+    const t = await stack({ exportLimits: { busyRetryMs: [1, 1] } });
+    const failed = await exportOf(`${t.url}/sales/export`, { onLine: (l) => { if (l.type === "start") for (let i = 0; i < 6; i += 1) t.client.failNext(busy()); } });
+    const end = endOf(failed);
+    assert.deepEqual([end.complete, end.reason, end.error.code], [false, "error", "FABRIC_BUSY"]);
+  });
+
+  test("MINOR-4: access is checked again during the export; a loss ends it with access_revoked", async () => {
+    // The first re-check (after the first batch, recheckBatches 1) sees the dataset withdrawn.
+    let checks = 0;
+    const s = await stack({ recheck: async () => { checks += 1; return { ...SESSION, datasets: new Set(["inventory"]) }; }, exportLimits: { recheckBatches: 1 } });
+    const r = await exportOf(`${s.url}/sales/export`);
+    const end = endOf(r);
+    assert.deepEqual([end.complete, end.reason, checks], [false, "access_revoked", 1]);
+    assert.ok(end.resumeFrom && end.count > 0 && end.count < SALES.length);
+    // A refused re-check (token revoked: 401) ends it the same way.
+    const t = await stack({ access: TOKEN, recheck: async () => { throw Object.assign(new Error("revoked"), { status: 401, code: "TOKEN_REVOKED" }); }, exportLimits: { recheckBatches: 1 } });
+    assert.equal(endOf(await exportOf(`${t.url}/sales/export`)).reason, "access_revoked");
+    // Sensitive fields requested while allowed, then no longer allowed.
+    const u = await stack({ access: { ...SESSION, sensitive: true }, recheck: async () => ({ ...SESSION, sensitive: false }), exportLimits: { recheckBatches: 1 } });
+    const w = await exportOf(`${u.url}/sales/export?fields=invoice_id,landed_cost`);
+    assert.equal(endOf(w).reason, "access_revoked");
+    // Access that holds: complete.
+    const ok = await stack({ recheck: async () => SESSION, exportLimits: { recheckBatches: 1 } });
+    assert.equal(endOf(await exportOf(`${ok.url}/sales/export`)).complete, true);
+  });
+
+  test("MINOR-5: /status leaves out the estimate for the customer ledger (it counts excluded rows); other datasets keep it", async () => {
+    const s = await stack({ ledger: ledgerRows(60) });
+    const status = await (await fetch(`${s.url}/status`)).json();
+    assert.equal(status.datasets.customerLedger.estimate, null);
+    assert.equal(typeof status.datasets.sales.estimate, "number");
+    const { detailedView } = require("../src/fabric/health");
+    const view = detailedView({ checkedAt: Date.now(), datasets: { sales: { state: "ok", mode: "indexed", estimate: 10, scanMax: 20000 }, customerLedger: { state: "small_mode", mode: "small", estimate: 77, scanMax: 20000 } } }, { datasets: ["sales", "customerLedger"] });
+    assert.deepEqual([view.datasets.sales.estimate, view.datasets.customerLedger.estimate], [10, null]);
   });
 });
 

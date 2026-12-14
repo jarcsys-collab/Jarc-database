@@ -171,7 +171,9 @@ class FabricService {
       const undated = mode === "unavailable" ? null : await source.hasUndated();
       return {
         available: mode !== "unavailable", reason: mode === "unavailable" ? "FABRIC_INDEX_REQUIRED" : null, label: ds.label, mode,
-        estimate: info.estimate, missingIndexes: info.missingIndexes, earliestDate: plain(bounds.earliestDate), latestDate: plain(bounds.latestDate),
+        // A dataset with a base filter (the customer ledger) reports no estimate: collection metadata counts the excluded rows
+        // too, and the difference to an export's count would reveal how many there are (P12 review MINOR-5).
+        estimate: ds.baseFilter ? null : info.estimate, missingIndexes: info.missingIndexes, earliestDate: plain(bounds.earliestDate), latestDate: plain(bounds.latestDate),
         undated, sorts: sortModes(ds, info), window: window(mode === "small")
       };
     } catch (error) {
@@ -306,7 +308,7 @@ class FabricService {
     // A company-bound sort led by the company key: that key is fixed by the company filter (and the signed cursor matches it).
     const pinned = sortDef.requiresCompany && keys[0][0] === ds.companyField ? 1 : 0;
     // Small-mode orderBy sorts in memory over any orderable keys (nullable, either direction): one $expr keyset, no index bound.
-    const keyset = query.orderBy && plan.mode !== "indexed" ? keysetExpr(keys, cursorValues) : afterInOrder(keys, cursorValues, pinned);
+    const keyset = query.orderBy && plan.mode !== "indexed" ? keysetExpr(keys, cursorValues) : afterInOrder(keys, cursorValues, pinned, { typedBound: !undated });
     const match = and(...base, ...others, search, compiled, keyset);
     const docs = await this.repository.records(ds, { match, keys, limit: query.limit, fields: query.fields, hint: plan.hint });
     if (!docs.length) { source.invalidate(); await source.plan(sortName); } // a dropped collection answers with nothing
