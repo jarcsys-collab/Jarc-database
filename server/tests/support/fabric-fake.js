@@ -228,6 +228,12 @@ const INVENTORY_INDEXES = Object.freeze([
   { v: 2, key: { Posting_Date: -1, Company: 1, Entry_No: 1, _id: 1 }, name: "fabric_inventory_date" },
   { v: 2, key: { Company: 1, Entry_No: 1, _id: 1 }, name: "fabric_inventory_entry" }
 ]);
+// FactDetailedCustLedgerEntry: production has only _id; LEDGER_INDEXES: the recommended ones (datasets.js).
+const LEDGER_INDEXES = Object.freeze([
+  ID_ONLY[0],
+  { v: 2, key: { Posting_Date: -1, Company: 1, Entry_No: 1, _id: 1 }, name: "fabric_custledger_date" },
+  { v: 2, key: { Company: 1, Entry_No: 1, _id: 1 }, name: "fabric_custledger_entry" }
+]);
 
 class FabricFakeCollection {
   // shared: { calls, pipelines, failures } for the whole client; store: this collection's { name, docs, indexes, missing }.
@@ -263,11 +269,13 @@ class FabricFakeCollection {
 // (default: read@<db> with read actions only). listCollections is counted (listCollectionsCalls) and always fails: nothing in
 // src/fabric may ever call it.
 class FabricFakeClient {
-  constructor({ docs = [], indexes = DEFAULT_INDEXES, connectError = null, authInfo = null, missing = false, inventory = {} } = {}) {
+  constructor({ docs = [], indexes = DEFAULT_INDEXES, connectError = null, authInfo = null, missing = false, inventory = {}, custLedger = {} } = {}) {
     this.shared = { calls: [], pipelines: [], failures: [] };
     this.store = { name: "FactSales", docs, indexes: indexes.map((i) => ({ ...i })), missing };
     this.inventory = { name: "FactInventory", docs: inventory.docs || [], indexes: (inventory.indexes || ID_ONLY).map((i) => ({ ...i })), missing: inventory.missing ?? missing };
-    this.stores = { FactSales: this.store, FactInventory: this.inventory };
+    // FactDetailedCustLedgerEntry (custLedger: { docs, indexes, missing }; default empty with only _id).
+    this.custLedger = { name: "FactDetailedCustLedgerEntry", docs: custLedger.docs || [], indexes: (custLedger.indexes || ID_ONLY).map((i) => ({ ...i })), missing: custLedger.missing ?? missing };
+    this.stores = { FactSales: this.store, FactInventory: this.inventory, FactDetailedCustLedgerEntry: this.custLedger };
     this.connectError = connectError;
     this.authInfo = authInfo;
     this.connectCalls = 0; this.closeCalls = 0; this.created = [];
@@ -353,6 +361,35 @@ function inventoryRows(n = 400, { days = 120, seed = 7 } = {}) {
   return rows;
 }
 
+// ---- Synthetic FactDetailedCustLedgerEntry rows (a customer-ledger look-alike; invented values; never real data) ----
+function ledRow(fields = {}) {
+  const { CUSTOMER_LEDGER_FIELDS } = require("../../src/fabric/datasets");
+  const doc = { _id: oid() };
+  for (const name of CUSTOMER_LEDGER_FIELDS) doc[name] = null;
+  return Object.assign(doc, fields);
+}
+// n entries over TESTCO1..TESTCO3, deterministic. Entry_No repeats across companies (the record key is Company + Entry_No);
+// every 7th row has BC's blank due date (0001-01-01); every 11th is Posting_Group "EMPLOYEE" (never returned); User_ID is
+// filled so that a sensitive-field leak would show.
+function ledgerRows(n = 300, { days = 120 } = {}) {
+  const companies = ["TESTCO1", "TESTCO2", "TESTCO3"];
+  const rows = [];
+  for (let i = 0; i < n; i += 1) {
+    const company = companies[i % 3], amount = ((i % 2 ? -1 : 1) * (100 + i * 1.25)).toFixed(2);
+    rows.push(ledRow({
+      Entry_No: 5000 + Math.floor(i / 3), Cust_Ledger_Entry_No: 900 + i, Company: company, Customer_No: `C${String(1 + (i % 9)).padStart(4, "0")}`,
+      Document_No: `DOCL-${String(i).padStart(5, "0")}`, Document_Type: ["Invoice", "Payment", "Credit Memo", " "][i % 4], Initial_Document_Type: "Invoice",
+      Entry_Type: i % 2 ? "Application" : "Initial Entry", Posting_Date: new Date(Date.UTC(2026, 0, 1) + (i % days) * 86400000),
+      Initial_Entry_Due_Date: i % 7 === 0 ? new Date("0001-01-01T00:00:00Z") : new Date(Date.UTC(2026, 5, 1 + (i % 20))),
+      Amount: dec(amount), Amount_LCY: dec(amount), Debit_Amount: dec(Number(amount) > 0 ? amount : "0"), Debit_Amount_LCY: dec(Number(amount) > 0 ? amount : "0"),
+      Credit_Amount: dec(Number(amount) < 0 ? amount.slice(1) : "0"), Credit_Amount_LCY: dec(Number(amount) < 0 ? amount.slice(1) : "0"),
+      Currency_Code: i % 5 ? "PHP" : "", Posting_Group: i % 11 === 0 ? "EMPLOYEE" : "DOMESTIC", Source_Code: "SALES", Initial_Entry_Global_Dim_1: "D1", Initial_Entry_Global_Dim_2: "D2",
+      Unapplied: i % 6 === 0, Unapplied_by_Entry_No: 0, User_ID: `TESTUSER${i % 4}`, Reason_Code: "", ETag: null, upstream_new_field: "never returned"
+    }));
+  }
+  return rows;
+}
+
 // The JARC app with Microsoft Entra sign-in (on JARC's own fake MongoDB) and an optional Fabric Data stack.
 // systemHealth: { viewerObjectIds } (SYSTEM_HEALTH_VIEWER_OIDS), optional.
 async function startFabricApp({ issuer, fabricData = null, accessPolicy, betaOpenEditing = false, apiTokens = null, siteDir, systemHealth = null } = {}) {
@@ -371,4 +408,4 @@ async function startFabricApp({ issuer, fabricData = null, accessPolicy, betaOpe
   return { url, app, logger, dataLayer, close: () => { app.locals.realtime?.closeAll(); return new Promise((resolve) => server.close(resolve)); } };
 }
 
-module.exports = { FabricFakeClient, row, invRow, inventoryRows, oid, startFabricApp, DEFAULT_INDEXES, INVENTORY_INDEXES, ID_ONLY, serverError, dec };
+module.exports = { FabricFakeClient, row, invRow, inventoryRows, ledRow, ledgerRows, oid, startFabricApp, DEFAULT_INDEXES, INVENTORY_INDEXES, LEDGER_INDEXES, ID_ONLY, serverError, dec };

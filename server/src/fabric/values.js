@@ -40,7 +40,7 @@
 // caller's sensitive flag (dataset authorisation is checked by the router before this runs). cacheMs: 0 turns it off.
 const { ApiError } = require("../middleware/errors");
 const { fabricError } = require("./errors");
-const { DATASET_NAMES, datasetNamed } = require("./datasets");
+const { DATASET_NAMES, datasetNamed, sensitiveFor } = require("./datasets");
 const filterModel = require("./filter-model");
 const { and, escapeRegex } = require("./repository");
 const { resolveWindow } = require("./validation");
@@ -55,7 +55,8 @@ const VALUE_LIMITS = Object.freeze({ defaultLimit: 100, maxLimit: 1000, maxQ: 10
 // q: "prefix" (anchored) for the identifier fields below, "contains" for names and categories. Both case-insensitive.
 const PREFIX_FIELDS = Object.freeze({
   sales: Object.freeze(["customer_id", "invoice_item_id", "Order_No"]),
-  inventory: Object.freeze(["Item_No", "Document_No", "Lot_No", "Serial_No", "Source_No"])
+  inventory: Object.freeze(["Item_No", "Document_No", "Lot_No", "Serial_No", "Source_No"]),
+  customerLedger: Object.freeze(["Document_No"])
 });
 const VALUE_FIELDS = Object.freeze(Object.fromEntries(DATASET_NAMES.map((name) => {
   const ds = datasetNamed(name);
@@ -187,7 +188,7 @@ class FabricValues {
     const ds = datasetNamed(name);
     const source = this.sources[name];
     if (!ds || !source) throw new Error("fabric values: no such dataset source.");
-    const sensitive = access?.sensitive === true;
+    const sensitive = sensitiveFor(access, ds);
     const query = this.parse(ds, rawQuery, sensitive); // 400s before any database call
     const plan = await source.plan(ds.defaultSort); // FABRIC_INDEX_REQUIRED before any query (small mode: fresh estimate)
     // Indexed mode (Sales): always inside a window of at most maxDays. Small mode: optional, unlimited.

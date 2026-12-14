@@ -870,7 +870,8 @@ class ApiTokenService {
 // For a session the identity is the session actor (verified at sign-in); for a token it is the OWNER as stored in the users
 // collection now (tenant + Entra object ID, as ownerActor uses), re-checked on every request.
 const FABRIC_SCOPES = Object.freeze({ sales: "fabric.sales.read", inventory: "fabric.inventory.read", sensitive: "fabric.sensitive.read" });
-// Dataset scope → dataset name.
+// Dataset scope → dataset name. Deliberately sales and inventory only: the customer ledger (datasets.js customerLedger, its own
+// reader list) has no token scope, so no Fabric token can ever read it (/external/fabric/customerLedger/* is 404).
 const FABRIC_DATASET_SCOPES = Object.freeze({ [FABRIC_SCOPES.sales]: "sales", [FABRIC_SCOPES.inventory]: "inventory" });
 const FABRIC_SCOPE_ORDER = Object.freeze([FABRIC_SCOPES.sales, FABRIC_SCOPES.inventory, FABRIC_SCOPES.sensitive]);
 // The datasets a list of scopes grants, in a fixed order; [] for anything that isn't an array.

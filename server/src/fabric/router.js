@@ -1,10 +1,13 @@
 // The Fabric Data routes, shared by the session API (/api/v1/fabric, access.js requireFabricDataRead) and the Fabric API tokens
 // (/api/v1/external/fabric). Who is asking is decided before this router: it only reads req.fabricAccess
-//   { datasets: Set (or array) of "sales" / "inventory", sensitive: boolean, via: "session" | "token", actorId | tokenId }
+//   { datasets: Set (or array) of "sales" / "inventory" / "customerLedger", sensitive: boolean, customerLedgerSensitive?: boolean,
+//     via: "session" | "token", actorId | tokenId }
 // (`cost` is accepted as the earlier name of `sensitive` when `sensitive` is absent) and never looks at sessions or tokens
 // itself. GET and HEAD only; nothing is cached.
 //   GET /status
 //   GET /:dataset/schema | /:dataset/records | /:dataset/records/:id    dataset ∈ datasets.js; unknown → 404, not granted → 403
+//                                                                       (404 instead for a dataset outside the "readers" audience:
+//                                                                       the customer ledger's existence isn't revealed)
 //   GET /invoices…                                                      only with invoiceViews (FABRIC_INVOICE_VIEWS), session only
 const express = require("express");
 const { sendError, ApiError } = require("../middleware/errors");
@@ -37,7 +40,8 @@ function accessOf(raw) {
   const sensitive = typeof raw?.sensitive === "boolean" ? raw.sensitive === true : raw?.cost === true;
   // via and the caller id bind cursors to the caller who received them (service.listRecords).
   const via = raw?.via === "session" || raw?.via === "token" ? raw.via : null;
-  return { datasets: new Set(DATASET_NAMES.filter((n) => list.includes(n))), sensitive, cost: sensitive, via, actorId: via === "session" ? String(raw.actorId) : undefined, tokenId: via === "token" ? String(raw.tokenId) : undefined };
+  // customerLedgerSensitive: the customer ledger's own sensitive flag (access.js); never implied by `sensitive`.
+  return { datasets: new Set(DATASET_NAMES.filter((n) => list.includes(n))), sensitive, cost: sensitive, customerLedgerSensitive: raw?.customerLedgerSensitive === true, via, actorId: via === "session" ? String(raw.actorId) : undefined, tokenId: via === "token" ? String(raw.tokenId) : undefined };
 }
 
 // invoiceViews: mount the v1 invoice endpoints (the session API only, and only with FABRIC_INVOICE_VIEWS=true).
@@ -76,7 +80,10 @@ function fabricDataRouter({ service, limiter = fabricLimiter(), perCallerInFligh
   const datasetOf = (req) => {
     const ds = datasetNamed(req.params.dataset);
     if (!ds) throw new ApiError(404, "NOT_FOUND", "Not found.");
-    if (!access(req).datasets.has(ds.name)) throw new ApiError(403, "INSUFFICIENT_SCOPE", "This access doesn't include this Fabric dataset.");
+    if (!access(req).datasets.has(ds.name)) {
+      if (ds.audience !== "readers") throw new ApiError(404, "NOT_FOUND", "Not found."); // the same answer as an unknown name
+      throw new ApiError(403, "INSUFFICIENT_SCOPE", "This access doesn't include this Fabric dataset.");
+    }
     return ds.name;
   };
 

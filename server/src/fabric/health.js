@@ -12,8 +12,11 @@
 // datasets.js): "[fabric] index health: sales index_missing (mode unavailable; missing fabric_invoice_date)".
 // Views: detailedView (Fabric readers) and generalView (everyone else who may see System Health: healthy | degraded |
 // unavailable only). Both are built field by field (allow-lists), so no record value, _id, host or driver text gets out.
+// Datasets outside the "readers" audience (the customer ledger) are checked server-side like the others, but detailedView shows a
+// dataset only to viewers granted it (`datasets`, default: the "readers" datasets), and generalView's overall status counts only
+// the "readers" datasets: the ledger's state (e.g. its missing index) never shows to, or turns red for, anyone not granted it.
 const { isFabricError, describe } = require("./errors");
-const { DATASETS, DATASET_NAMES } = require("./datasets");
+const { DATASETS, DATASET_NAMES, READER_DATASET_NAMES } = require("./datasets");
 const { RECOMMENDED } = require("./indexes");
 const { DatasetSource } = require("./source");
 
@@ -81,6 +84,7 @@ class FabricIndexHealth {
       this.background.lastRunAt = this.now();
       try {
         for (const name of DATASET_NAMES) {
+          if (!this.sources[name]) continue;
           this.sources[name].invalidate();
           if (name === "sales" && this.invoiceViews) this.indexes?.invalidate();
           await this.observe(name, { probe: false, dates: false });
@@ -100,7 +104,7 @@ class FabricIndexHealth {
   // ---- What System Health shows (≤ 60 s old; one dataset at a time)
   async snapshot() {
     const datasets = {};
-    for (const name of DATASET_NAMES) datasets[name] = await this.observe(name, { probe: true, dates: true });
+    for (const name of DATASET_NAMES) if (this.sources[name]) datasets[name] = await this.observe(name, { probe: true, dates: true });
     return { checkedAt: iso(this.now()), connection: this.connection?.state ?? null, background: { everyMinutes: Math.round(this.everyMs / 60000), running: this.started, lastRunAt: iso(this.background.lastRunAt), lastOkAt: iso(this.background.lastOkAt) }, datasets };
   }
 
@@ -185,26 +189,31 @@ class FabricIndexHealth {
   }
 }
 
-// healthy | degraded | unavailable, from a snapshot (or a part() failure).
-function overallStatus(snap) {
+// healthy | degraded | unavailable, from a snapshot (or a part() failure). names: only these datasets count (default: all in it).
+function overallStatus(snap, names = null) {
   if (!snap || snap.unavailable || !snap.datasets) return "unavailable";
-  const list = Object.values(snap.datasets);
+  const list = names ? names.filter((n) => Object.hasOwn(snap.datasets, n)).map((n) => snap.datasets[n]) : Object.values(snap.datasets);
   if (!list.length || list.every((d) => ["unavailable", "unsafe"].includes(d.state))) return "unavailable";
   const near = (d) => d.state === "small_mode" && typeof d.estimate === "number" && d.estimate >= NEAR_LIMIT * (d.scanMax || 20000);
   return list.every((d) => d.state === "ok" || (d.state === "small_mode" && !near(d))) ? "healthy" : "degraded";
 }
 
 // Everyone allowed to see System Health but not Fabric Data: the overall status and when it was checked. Nothing else.
+// Only the "readers" datasets count, so the customer ledger never changes it.
 function generalView(snap) {
-  return { detail: false, status: snap?.datasets || snap?.unavailable ? overallStatus(snap) : oneOf(snap?.status, OVERALL, "unavailable"), checkedAt: isoText(snap?.checkedAt) };
+  return { detail: false, status: snap?.datasets || snap?.unavailable ? overallStatus(snap, READER_DATASET_NAMES) : oneOf(snap?.status, OVERALL, "unavailable"), checkedAt: isoText(snap?.checkedAt) };
 }
 
 // Fabric readers: the detail, rebuilt field by field. Index names and keys are looked up again from datasets.js / RECOMMENDED
 // by name (never copied from the input). admin (JARC administrators) adds servedBy and the background check's times.
-function detailedView(snap, { admin = false } = {}) {
+// datasets: the dataset names this viewer is granted (access.js fabricDatasetsFor); others are left out entirely. Default: the
+// "readers" datasets only.
+function detailedView(snap, { admin = false, datasets: granted = READER_DATASET_NAMES } = {}) {
   if (!snap || snap.unavailable || !snap.datasets) return { detail: true, status: "unavailable", unavailable: true, checkedAt: null };
+  const allowed = new Set(Array.isArray(granted) || granted instanceof Set ? [...granted] : READER_DATASET_NAMES);
   const datasets = {};
   for (const name of DATASET_NAMES) {
+    if (!allowed.has(name)) continue;
     const d = snap.datasets[name];
     if (!d) continue;
     const known = requiredFor(name, true);

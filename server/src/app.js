@@ -47,7 +47,7 @@ const { externalFabricRoutes } = require("./routes/external-fabric");
 const { fabricApiTokenRoutes } = require("./routes/fabric-api-tokens");
 const { fabricSavedFilterRoutes } = require("./routes/fabric-saved-filters");
 const { validate: validateFabricFilter } = require("./fabric/filter-model");
-const { fabricDataRouter, requireFabricDataRead, canReadFabric, canReadFabricSensitive, canReadFabricCost, canManageFabricApi, canOverseeFabricApi, DATASET_NAMES } = require("./fabric");
+const { fabricDataRouter, requireFabricDataRead, canReadFabric, canReadFabricSensitive, canReadFabricCost, canManageFabricApi, canOverseeFabricApi, fabricDatasetsFor } = require("./fabric");
 const { normalizeMirrorColumns } = require("./config");
 const { version } = require("../package.json");
 
@@ -73,7 +73,8 @@ const BOARD_LINK_PATH = /^\/boards\/[^/]{1,200}\/?$/;
 // Fabric Data pages (only while JARC_FEATURE_FABRIC_DATA is on): the same page; the app shows the Fabric view.
 // /fabric/inventory, /fabric/sales, /fabric/api and /fabric/{inventory|sales}/records/{id}; the invoice pages only with
 // FABRIC_INVOICE_VIEWS.
-const FABRIC_LINK_PATH = /^\/fabric\/((inventory|sales)(\/records\/[^/]{1,64})?|api)\/?$/;
+// /fabric/customerLedger too: the page is the same for everyone; the app shows the tab only to people granted it (/features).
+const FABRIC_LINK_PATH = /^\/fabric\/((inventory|sales|customerLedger)(\/records\/[^/]{1,64})?|api)\/?$/;
 const FABRIC_INVOICE_LINK_PATH = /^\/fabric\/invoices(\/[^/]{1,400}\/[^/]{1,400})?\/?$/;
 // People directory (Employee Management) links: the screen itself asks the server what this person may see. …/records/{id}/access
 // is the profile's JARC access tab (P2; the page shows it only to Employee Management admins).
@@ -265,13 +266,14 @@ function createApp({ mirrorColumns: mirrorColumnsOption = null, testOnly = null,
     // Fabric Data (src/fabric): readers are FABRIC_DATA_READER_OIDS within this tenant only, never JARC.Admin, open access or
     // workspace roles. app.locals.fabric gives the Fabric API token routes the same service and permission checks.
     // /features fabricData: read, sensitive (cost: its alias for one release), apiAdmin, the datasets a reader may read and whether
-    // the invoice views are mounted.
+    // the invoice views are mounted. datasets: the granted set (access.js): sales and inventory for every reader, customerLedger
+    // only for FABRIC_CUSTOMER_LEDGER_READER_OIDS. sensitive is the sales/inventory flag (the ledger has its own, not shown here).
     const fabricAccessFor = fabric ? (actor) => {
       const read = canReadFabric(actor, fabric.config, auth.entra.tenantId);
       const sensitive = canReadFabricSensitive(actor, fabric.config, auth.entra.tenantId);
       const apiAdmin = canManageFabricApi(actor, fabric.config, auth.entra.tenantId);
       // apiOversight: manages every person's Fabric tokens (FABRIC_API_OVERSIGHT_OIDS); canGrantSensitive: may issue fabric.sensitive.read.
-      return { read, sensitive, cost: sensitive, apiAdmin, apiOversight: canOverseeFabricApi(actor, fabric.config, auth.entra.tenantId), canGrantSensitive: apiAdmin && sensitive, datasets: read ? [...DATASET_NAMES] : [], invoiceViews: read && fabric.config.invoiceViews === true };
+      return { read, sensitive, cost: sensitive, apiAdmin, apiOversight: canOverseeFabricApi(actor, fabric.config, auth.entra.tenantId), canGrantSensitive: apiAdmin && sensitive, datasets: read ? fabricDatasetsFor(actor, fabric.config, auth.entra.tenantId) : [], invoiceViews: read && fabric.config.invoiceViews === true };
     } : null;
     if (fabric) app.locals.fabric = Object.freeze({ service: fabric.service, config: fabric.config, tenantId: auth.entra.tenantId, router: fabricDataRouter, canReadFabric, canReadFabricSensitive, canReadFabricCost, canManageFabricApi, canOverseeFabricApi });
     // Fabric API tokens (only with both switches on): the same token system as the board API (secret, digest, expiry, revocation,
@@ -372,7 +374,7 @@ function createApp({ mirrorColumns: mirrorColumnsOption = null, testOnly = null,
     // administrators are readers too); everyone else who may see System Health gets the overall status only.
     const fabricHealth = fabric?.health || null;
     const canSeeFabricDetail = fabric ? (actor) => canReadFabric(actor, fabric.config, auth.entra.tenantId) || canManageFabricApi(actor, fabric.config, auth.entra.tenantId) : () => false;
-    api.use(identify, systemHealthRoutes({ dataLayer, access, environment, version, monitor, enabled, canManageDrive: googleDrive ? (actor) => actorCanManageDrive(actor, googleDrive.config, auth.entra.tenantId) : () => false, viewerObjectIds: healthViewers, tenantId: auth?.entra?.tenantId || null, fabricHealth, canSeeFabricDetail, adminPolicy: policy, adminObserver, superAdmin: accounts?.superAdmin || null, membersOnlyCheck: app.locals.membersOnlyCheck, recordLinks }));
+    api.use(identify, systemHealthRoutes({ dataLayer, access, environment, version, monitor, enabled, canManageDrive: googleDrive ? (actor) => actorCanManageDrive(actor, googleDrive.config, auth.entra.tenantId) : () => false, viewerObjectIds: healthViewers, tenantId: auth?.entra?.tenantId || null, fabricHealth, canSeeFabricDetail, fabricDatasetsFor: fabric ? (actor) => fabricDatasetsFor(actor, fabric.config, auth.entra.tenantId) : null, adminPolicy: policy, adminObserver, superAdmin: accounts?.superAdmin || null, membersOnlyCheck: app.locals.membersOnlyCheck, recordLinks }));
     const stream = new ActivityStream({ activities: dataLayer.repos.activities, logger, ...(live.pollMs ? { pollMs: live.pollMs } : {}), ...(live.overlapMs ? { overlapMs: live.overlapMs } : {}) });
     app.locals.realtime = stream;
     // Changes made through other server instances: their activity entries drop this instance's cached Quick counts of those boards

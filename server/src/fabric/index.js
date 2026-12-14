@@ -1,4 +1,5 @@
-// Fabric Data (read-only datasets from Microsoft Fabric's MongoDB: sales → FactSales, inventory → FactInventory): what app.js,
+// Fabric Data (read-only datasets from Microsoft Fabric's MongoDB: sales → FactSales, inventory → FactInventory, customerLedger →
+// FactDetailedCustLedgerEntry): what app.js,
 // server.js and the Fabric API token routes use. Required only by app.js / server.js and routes, never by src/domain/* or
 // src/workers/* (worker threads must stay light).
 const { FabricConnection } = require("./connection");
@@ -9,7 +10,7 @@ const { DatasetSource } = require("./source");
 const { FabricIndexHealth } = require("./health");
 const { DATASETS, DATASET_NAMES, datasetNamed } = require("./datasets");
 const { fabricDataRouter, fabricLimiter } = require("./router");
-const { canReadFabric, canReadFabricCost, canReadFabricSensitive, canManageFabricApi, canOverseeFabricApi, fabricIdentityAccess, requireFabricDataRead } = require("./access");
+const { canReadFabric, canReadFabricCost, canReadFabricSensitive, canManageFabricApi, canOverseeFabricApi, fabricIdentityAccess, fabricSessionGrants, fabricDatasetsFor, requireFabricDataRead } = require("./access");
 
 // The service stack for config.fabricData (enabled). Nothing connects until the first Fabric request.
 // createClient: tests only (a fake MongoClient factory).
@@ -41,4 +42,4 @@ function createFabricData({ config, logger = console, createClient, now } = {}) 
   return { config, connection, repository, indexes, sources, service, values, health, close: () => { health.stop(); return connection.close(); } };
 }
 
-module.exports = { createFabricData, FabricConnection, FabricIndexes, FabricRepository, FabricService, DatasetSource, DATASETS, DATASET_NAMES, datasetNamed, fabricDataRouter, fabricLimiter, canReadFabric, canReadFabricCost, canReadFabricSensitive, canManageFabricApi, canOverseeFabricApi, fabricIdentityAccess, requireFabricDataRead };
+module.exports = { createFabricData, FabricConnection, FabricIndexes, FabricRepository, FabricService, DatasetSource, DATASETS, DATASET_NAMES, datasetNamed, fabricDataRouter, fabricLimiter, canReadFabric, canReadFabricCost, canReadFabricSensitive, canManageFabricApi, canOverseeFabricApi, fabricIdentityAccess, fabricSessionGrants, fabricDatasetsFor, requireFabricDataRead };

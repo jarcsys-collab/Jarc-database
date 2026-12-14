@@ -55,8 +55,9 @@ class FabricApiPanel {
   // active key, as before).
   canRevoke(t) { return t?.status === "active" && (!this.ownershipKnown || this.oversight || this.mine(t)); }
   ownerHtml(t) { return this.mine(t) ? `<span class="fx-api__you">Created by you</span>` : this.esc(t.owner?.name || "A former user"); }
-  // The datasets a key may be given: those /features lists (both when it lists none).
-  get datasetScopes() { return FabricApiPanel.DATASET_SCOPES.filter(([ds]) => this.f.datasetAllowed ? this.f.datasetAllowed(ds) : true); }
+  // The datasets a key may be given: only sales and inventory (DATASET_SCOPES; the customer ledger has no key scope), and of
+  // those only what /features lists. Without the panel's check: sales and inventory, never anything else.
+  get datasetScopes() { return FabricApiPanel.DATASET_SCOPES.filter(([ds]) => (ds === "sales" || ds === "inventory") && (this.f.datasetAllowed ? this.f.datasetAllowed(ds) : true)); }
   esc(v) { return this.view.escape(v ?? ""); }
   api(method, path, body) { return this.adapter.request(method, `/fabric/api-tokens${path}`, body); }
   message(error) {

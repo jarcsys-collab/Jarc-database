@@ -23,7 +23,7 @@ const express = require("express");
 const { ApiError, sendError, apiNotFound } = require("../middleware/errors");
 const { allowOnly, requireBody } = require("../validation/common");
 const { searchLimiter } = require("./search");
-const { datasetNamed, permittedFields, typeOfField } = require("../fabric/datasets");
+const { datasetNamed, permittedFields, typeOfField, sensitiveFor } = require("../fabric/datasets");
 // B1: the operator catalog and validator (pure; no driver). Its validate is the default validateFilter, and its fieldKind
 // decides which fields are usable at all (sensitive, dotted and disabled fields have none).
 const filterModel = require("../fabric/filter-model");
@@ -270,7 +270,8 @@ function fabricSavedFilterRoutes({ repo, validateFilter = filterModel.validate, 
   if (!repo) throw new Error("fabricSavedFilterRoutes needs the saved filter repository.");
   const router = express.Router();
   const send = (res, status, body) => res.status(status).set("Cache-Control", "no-store").json(body);
-  const opts = (req) => ({ sensitive: req.fabricAccess.sensitive === true, validateFilter });
+  // The dataset's own sensitive flag (datasets.js sensitiveFor): the customer ledger has its own list.
+  const opts = (req) => ({ sensitive: sensitiveFor(req.fabricAccess, datasetNamed(req.params.dataset)), validateFilter });
 
   router.use((req, res, next) => {
     res.set("Cache-Control", "no-store");
@@ -284,7 +285,11 @@ function fabricSavedFilterRoutes({ repo, validateFilter = filterModel.validate, 
   const datasetOf = (req) => {
     const ds = datasetNamed(req.params.dataset);
     if (!ds) throw new ApiError(404, "NOT_FOUND", "Not found.");
-    if (!req.fabricAccess.datasets.has(ds.name)) throw new ApiError(403, "INSUFFICIENT_SCOPE", "This access doesn't include this Fabric dataset.");
+    if (!req.fabricAccess.datasets.has(ds.name)) {
+      // A dataset outside the "readers" audience (the customer ledger) is not revealed: the same 404 as an unknown name.
+      if (ds.audience !== "readers") throw new ApiError(404, "NOT_FOUND", "Not found.");
+      throw new ApiError(403, "INSUFFICIENT_SCOPE", "This access doesn't include this Fabric dataset.");
+    }
     return ds;
   };
   const idOf = (req) => { if (!ID.test(req.params.id)) throw new ApiError(404, "NOT_FOUND", "Saved filter not found."); return req.params.id; };
