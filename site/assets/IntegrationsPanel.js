@@ -60,7 +60,8 @@ class IntegrationsPanel {
   schedule() {
     clearTimeout(this.timer);
     const busy = (this.status?.imports || []).some((j) => ["queued", "running", "retry"].includes(j.status));
-    if (busy) this.timer = setTimeout(() => { if (this.c.model.screen === "integrations" && document.visibilityState === "visible") this.load(); }, 5000);
+    // FU-AUTH-POLL: none once the session ended (sign-in screen).
+    if (busy && this.c.signedIn !== false) this.timer = setTimeout(() => { if (this.c.model.screen === "integrations" && document.visibilityState === "visible") this.load(); }, 5000);
   }
 
   body() {
@@ -140,7 +141,7 @@ class IntegrationsPanel {
   midSchedule() {
     clearTimeout(this.midTimer);
     const active = this.midCheck?.status === "running" || (this.mid?.runs || []).some((r) => ["preparing", "running", "rolling-back"].includes(r.status) && !r.prepareInterrupted);
-    if (!active) return;
+    if (!active || this.c.signedIn === false) return; // FU-AUTH-POLL: none once the session ended
     this.midTimer = setTimeout(async () => {
       if (this.c.model.screen !== "integrations" || document.visibilityState !== "visible") return this.midSchedule();
       try {

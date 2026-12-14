@@ -133,7 +133,7 @@ class ConversionPanel {
   }
   labelOf(key) { return this.model.board?.columns?.find((c) => c.key === key)?.label || key; }
   follow(boardId, job, label) { this.track = { boardId, job, label }; this.render(); this.schedule(); }
-  schedule() { clearTimeout(this.timer); if (this.track && !ConversionPanel.TERMINAL.has(this.track.job.state)) this.timer = setTimeout(() => this.poll(), ConversionPanel.POLL_MS); }
+  schedule() { clearTimeout(this.timer); if (this.track && this.c.signedIn !== false && !ConversionPanel.TERMINAL.has(this.track.job.state)) this.timer = setTimeout(() => this.poll(), ConversionPanel.POLL_MS); }
   async poll() {
     const t = this.track; if (!t) return;
     try { t.job = (await this.req("GET", `/boards/${t.boardId}/conversions/${t.job.id}`)).conversion; }

@@ -58,6 +58,7 @@ class SystemHealthPanel {
   // While the page is open and visible it refreshes itself every 30 seconds.
   schedule() {
     clearTimeout(this.timer);
+    if (this.c.signedIn === false) return; // FU-AUTH-POLL: the session ended (sign-in screen): no more refreshes
     this.timer = setTimeout(() => { if (this.c.model.screen === "system-health" && document.visibilityState === "visible" && this.tab !== "activity") this.load(); else if (this.c.model.screen === "system-health") this.schedule(); }, 30000);
   }
 
