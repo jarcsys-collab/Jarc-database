@@ -339,6 +339,18 @@ describe("Rebuilt with new configuration over the same tokens", () => {
       assert.ok(read.body.items.every((r) => !JSON.stringify(r).includes("User_ID")), "User_ID stays hidden without the ledger sensitive scope");
       const sensitive = await call(first, ledgerOnly.secret, "/fabric/customerLedger/records?fields=User_ID");
       assert.equal(sensitive.status, 400, "User_ID can't be named without the ledger sensitive scope");
+      // Complete retrieval through the real app: full history, proven by the end line; old tokens can't export it either.
+      assert.equal((await call(first, old.secret, "/fabric/customerLedger/export")).status, 404);
+      const exp = await call(first, ledgerOnly.secret, "/fabric/customerLedger/export");
+      assert.equal(exp.status, 200, exp.text);
+      assert.match(exp.headers.get("content-type"), /application\/x-ndjson/);
+      const lines = exp.text.trim().split("\n").map((l) => JSON.parse(l));
+      const end = lines.at(-1), recs = lines.filter((l) => l.type === "record");
+      assert.deepEqual([end.type, end.complete], ["end", true]);
+      assert.equal(end.count, recs.length);
+      assert.equal(new Set(recs.map((l) => l.record.id)).size, recs.length, "no duplicates");
+      assert.equal(recs.length, custLedger.docs.filter((d) => d.Posting_Group !== "EMPLOYEE").length, "every non-employee row, all history");
+      assert.ok(recs.every((l) => !JSON.stringify(l.record).includes("User_ID") && l.record.values?.Posting_Group !== "EMPLOYEE"));
     } finally { await first.close(); }
 
     const offList = await boot({ fake: first.fake, env: ledgerEnv(oids(people.reader)), custLedger });

@@ -143,6 +143,9 @@ async function main() {
     app.locals.realtime?.closeAll(); // open live-update streams would otherwise keep the server from closing
     if (stopping) return;
     stopping = true;
+    // Open exports end with {"type":"end","complete":false,"reason":"shutdown",...} after their current batch (well inside
+    // Render's 60 s shutdown delay), so clients resume from the last checkpoint instead of losing rows silently.
+    require("./routes/board-export").stopAllExports("shutdown", { timeoutMs: 25000 });
     server.close(async () => {
       // Queued search-index updates get up to 5 seconds; whatever is left is picked up by the next start's catch up.
       await dataLayer?.searchIndex.stop({ timeoutMs: 5000 }).catch(() => {});

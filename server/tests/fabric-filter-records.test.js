@@ -330,7 +330,7 @@ describe("orderBy and keyset paging", () => {
     assert.equal(out.pagination.cursorTooLong, true);
   });
 
-  test("I1: 2,048-character cursors and cursorTooLong only on the session mount; the token mount keeps 512 and no flag", async () => {
+  test("I1: 2,048-character cursors on the session mount; the token mount keeps 512 and flags a page it can't continue (cursorTooLong, complete false)", async () => {
     const docs = [0, 1, 2].map((i) => invRow({ Entry_No: i, Company: "Synthetic Co A", Posting_Date: D("2026-11-01"), Item_No: "k".repeat(350) + i }));
     const s = stack({ inventory: docs });
     const TOKEN = Object.freeze({ datasets: new Set(DATASET_NAMES), sensitive: false, via: "token", tokenId: "t1" });
@@ -346,11 +346,12 @@ describe("orderBy and keyset paging", () => {
     const long = "A".repeat(600);
     assert.throws(() => recordsQuery(s.datasets?.inventory || require("../src/fabric/datasets").DATASETS.inventory, { cursor: long }), (e) => e.code === "VALIDATION_ERROR");
     assert.throws(() => decodeCursor(long, "records:inventory", {}, 3), (e) => e.code === "VALIDATION_ERROR");
-    // A token page whose keys don't fit in 512 stops after the page, as on efbfdf4: no cursor, no flag.
+    // A token page whose keys don't fit in 512 stops after the page (no cursor, as on efbfdf4), and now says so: cursorTooLong
+    // and complete false, so a client can never mistake it for the last page (P12 amendment A1).
     const big = [0, 1].map((i) => invRow({ Entry_No: i, Company: "C".repeat(380) + i, Posting_Date: D("2026-11-01") }));
     const t = stack({ inventory: big });
     const page = await t.service.listRecords("inventory", { limit: "1" }, TOKEN);
-    assert.deepEqual([page.pagination.hasMore, page.pagination.nextCursor, page.pagination.cursorTooLong], [true, null, undefined]);
+    assert.deepEqual([page.pagination.hasMore, page.pagination.nextCursor, page.pagination.cursorTooLong, page.pagination.complete], [true, null, true, false]);
     const sess = await t.service.listRecords("inventory", { limit: "1" }, ME, ADV);
     assert.equal(typeof sess.pagination.nextCursor, "string", "the session mount carries it (2,048)");
   });
