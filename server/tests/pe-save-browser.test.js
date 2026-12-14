@@ -1,0 +1,141 @@
+// PE-1 / PE-2 in the REAL app, in a headless browser (Chrome/Edge), through the Entra test server (fake MongoDB, synthetic data).
+//
+// PE-1. Add column on a slow server: the browser stops waiting (its timeout, shortened here) while the server still adds the column.
+//   - the server finished before the browser checked: the column is confirmed by reading the board and shown once ("added");
+//   - the server finishes later: the dialog says the outcome is unknown (never "Nothing was changed"), the board is read again
+//     before the dialog can be used again, and the server ends up with one column.
+// PE-2. The network drops while a cell is saved: "Offline" is shown; once the network is back the app checks the server by itself,
+//   comes back online and saves the change (with its version check) without any click.
+// Skipped when no Chrome or Edge is installed (set JARC_TEST_BROWSER to use a specific one).
+const { test, describe, before, after } = require("node:test");
+const assert = require("node:assert/strict");
+const path = require("path");
+const { spawn } = require("child_process");
+const { findBrowser, launch, sleep, freePort, waitForServer } = require("./support/headless-browser");
+
+const BROWSER = findBrowser();
+const OID = "0c0c0c0c-0000-4000-8000-0000000000c3";
+const COLUMNS = [
+  { key: "serial", label: "Item", type: "text", required: true },
+  { key: "status", label: "Status", type: "status", options: ["New", "Doing", "Done"] },
+  { key: "notes", label: "Notes", type: "text" }
+];
+const NOT_SAVED = /Nothing was changed|wasn't saved|was not saved/;
+
+describe("PE-1 / PE-2: unconfirmed saves and automatic reconnect (real app, headless browser)", { skip: BROWSER ? false : "no Chrome or Edge installed" }, () => {
+  let server, base, b, ws;
+  const signIn = () => b.evaluate(`(async () => {
+    const start = await (await fetch("/api/v1/auth/sign-in/start", { method: "POST" })).json();
+    const { token } = await (await fetch("/__test/id-token?oid=${OID}&name=Pat%20Lee&email=pat.pe@example.invalid&nonce=" + start.nonce)).json();
+    await fetch("/api/v1/auth/session", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ idToken: token }) });
+  })()`);
+  const api = (method, p, body) => b.evaluate(`(async () => { const { csrfToken } = await (await fetch("/api/v1/auth/session")).json(); const r = await fetch("/api/v1${p}", { method: "${method}", headers: { "Content-Type": "application/json", "X-CSRF-Token": csrfToken }${body ? `, body: ${JSON.stringify(JSON.stringify(body))}` : ""} }); return { status: r.status, body: r.status === 204 ? null : await r.json() }; })()`);
+  const click = (sel) => b.evaluate(`(() => { const el = document.querySelector(${JSON.stringify(sel)}); if (!el) return false; el.scrollIntoView({ block: "nearest", inline: "nearest" }); el.click(); return true; })()`);
+  const cellSel = (serial, key) => `tr:has([aria-label="Item: ${serial}"]) td[data-column-key="${key}"]`;
+  const pageText = () => b.evaluate("document.body.innerText");
+  async function makeBoard(name) {
+    const board = (await api("POST", `/workspaces/${ws.id}/boards`, { name, columns: COLUMNS })).body.board;
+    await api("POST", `/boards/${board.id}/records/batch`, { records: Array.from({ length: 6 }, (_, i) => ({ values: { serial: `R-${i}`, status: "New" } })) });
+    return board;
+  }
+  const openBoard = async (name) => {
+    await b.open(`${base}/`, { width: 1440, height: 900 });
+    assert.ok(await b.waitFor("!!document.querySelector('#sidebar .tree-item')", 15000), "app shown");
+    await b.evaluate(`[...document.querySelectorAll('#sidebar .tree-item')].find((el) => el.textContent.includes(${JSON.stringify(name)}))?.click()`);
+    assert.ok(await b.waitFor("!!document.querySelector('.editable-table tbody tr td.cell')", 15000), "board loaded");
+    await sleep(400);
+  };
+  // POST /boards/:id/columns reaches the server (after window.__release() when held), but its answer never reaches the app:
+  // the app's own timeout (1.5 s here) aborts first. window.__serverDone turns true once the server answered.
+  const slowColumns = ({ hold = false } = {}) => b.evaluate(`(() => {
+    jarcStorage.adapter.timeoutMs = 1500;
+    window.__serverDone = false; window.__held = false;
+    let release; const gate = ${hold ? "new Promise((r) => { release = r; })" : "Promise.resolve()"}; window.__release = () => release && release();
+    window.__realFetch = window.__realFetch || window.fetch;
+    window.fetch = (u, i) => {
+      const p = new URL(String(u), location.href).pathname;
+      if (!window.__held && i?.method === "POST" && /\\/boards\\/[^/]+\\/columns$/.test(p)) {
+        window.__held = true;
+        const { signal, ...rest } = i;
+        gate.then(() => window.__realFetch(u, rest)).then((r) => r.text()).then(() => { window.__serverDone = true; });
+        return new Promise((_, reject) => signal.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")), { once: true }));
+      }
+      return window.__realFetch(u, i);
+    };
+  })()`);
+  const restoreFetch = () => b.evaluate("if (window.__realFetch) window.fetch = window.__realFetch; jarcStorage.adapter.timeoutMs = 15000");
+  const addCheckboxColumn = async () => {
+    assert.ok(await click(".editable-table thead .add-column-button"), "+ button");
+    assert.ok(await b.waitFor("!!document.querySelector('#overlay-root .column-picker .column-picker-option')", 5000), "picker open");
+    await sleep(120);
+    assert.ok(await click('.column-picker-option[data-type="checkbox"]'), "checkbox type chosen");
+  };
+  const checkboxColumns = async (boardId) => (await api("GET", `/boards/${boardId}`)).body.board.columns.filter((c) => c.type === "checkbox");
+  const shownCheckboxHeaders = (ids) => b.evaluate(`${JSON.stringify(ids)}.map((k) => document.querySelectorAll('.editable-table thead th[data-column-key="' + k + '"]').length)`);
+
+  before(async () => {
+    const port = await freePort();
+    base = `http://localhost:${port}`;
+    server = spawn(process.execPath, [path.join(__dirname, "support", "entra-server.js"), String(port), "shared"], { stdio: "ignore" });
+    await waitForServer(base, { child: server });
+    b = await launch(BROWSER);
+    await b.open(`${base}/api/v1/health`, { width: 1440 }); await signIn();
+    ws = (await api("POST", "/workspaces", { name: "PE" })).body.workspace;
+  });
+  after(async () => { await b?.close(); server?.kill(); });
+
+  test("PE-1 add column, the server finished: confirmed from the board, reported as added, shown once — never 'Nothing was changed'", async () => {
+    const board = await makeBoard("PE slow add");
+    await openBoard("PE slow add");
+    await slowColumns();
+    await addCheckboxColumn();
+    assert.ok(await b.waitFor("window.__serverDone === true", 8000), "the server added it");
+    assert.ok(await b.waitFor("!document.querySelector('.column-picker') || !!document.querySelector('#overlay-root .dialog-error')", 8000), "the attempt ended");
+    await sleep(300);
+    assert.doesNotMatch(await pageText(), NOT_SAVED);
+    const cols = await checkboxColumns(board.id);
+    assert.equal(cols.length, 1, "one column on the server");
+    assert.equal(await b.evaluate("!!document.querySelector('#overlay-root .dialog-error')"), false, "no error: the column was confirmed");
+    assert.deepEqual(await shownCheckboxHeaders(cols.map((c) => c.key)), [1], "shown once");
+    await restoreFetch();
+  });
+
+  test("PE-1 add column, the server finishes later: 'couldn't confirm', the board is read again, one column in the end", async () => {
+    const board = await makeBoard("PE late add");
+    await openBoard("PE late add");
+    await slowColumns({ hold: true });
+    await addCheckboxColumn();
+    assert.ok(await b.waitFor("/couldn't confirm/i.test(document.querySelector('#overlay-root .dialog-error')?.textContent || '')", 8000), "the outcome is reported as unknown");
+    assert.doesNotMatch(await pageText(), NOT_SAVED);
+    assert.ok(await b.waitFor("/read the board again|can't reach the server/i.test(document.querySelector('#overlay-root .dialog-error')?.textContent || '')", 8000), "the server was checked before anything else");
+    await b.evaluate("window.__release()");
+    assert.ok(await b.waitFor("window.__serverDone === true", 8000), "the server added it");
+    const cols = await checkboxColumns(board.id);
+    assert.equal(cols.length, 1, "one column on the server");
+    await restoreFetch();
+    await b.key("Escape"); await sleep(200);
+    // The column the server added reaches the board (live update), once.
+    assert.ok(await b.waitFor(`document.querySelectorAll('.editable-table thead th[data-column-key="${cols[0].key}"]').length === 1`, 8000), "shown once");
+  });
+
+  test("PE-2 the network drops while a cell saves: Offline, then back by itself and the change is saved — no click", async () => {
+    const board = await makeBoard("PE offline");
+    await openBoard("PE offline");
+    await b.evaluate("StorageService.CHECK_DELAYS = [500, 1000, 2000]");
+    await b.send("Network.enable");
+    await b.send("Network.emulateNetworkConditions", { offline: true, latency: 0, downloadThroughput: -1, uploadThroughput: -1 });
+    await b.evaluate(`document.querySelector(${JSON.stringify(cellSel("R-2", "status") + " .cell-display")}).click()`); await sleep(200);
+    await b.evaluate(`document.querySelector('.cell-option[data-value="Done"]').click()`);
+    assert.ok(await b.waitFor("document.querySelector('.save-state')?.dataset.state === 'offline'", 8000), "Offline shown");
+    await sleep(1500);
+    assert.equal(await b.evaluate("document.querySelector('.save-state').dataset.state"), "offline", "stays offline while the network is down");
+    await b.send("Network.emulateNetworkConditions", { offline: false, latency: 0, downloadThroughput: -1, uploadThroughput: -1 });
+    assert.ok(await b.waitFor("!['offline', 'checking'].includes(document.querySelector('.save-state')?.dataset.state) && jarcStorage.connection === 'online'", 15000), "back online by itself");
+    const record = async () => (await api("GET", `/boards/${board.id}/records?limit=50`)).body.items.find((r) => r.values.serial === "R-2");
+    let saved = false;
+    for (let i = 0; i < 60 && !saved; i++) { saved = (await record())?.values.status === "Done"; if (!saved) await sleep(250); }
+    assert.ok(saved, "the change made while offline was saved without a click");
+    assert.ok(await b.waitFor(`document.querySelector(${JSON.stringify(cellSel("R-2", "status"))})?.textContent.trim() === "Done"`, 6000), "the board shows it");
+    assert.equal((await record()).version, 2, "saved once");
+  });
+});
