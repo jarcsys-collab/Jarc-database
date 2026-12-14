@@ -507,7 +507,8 @@ describe("MINOR-1: what was typed into an unconfirmed new record is kept in memo
     assert.equal(ctrl.unsavedCreates.length, 1);
     const [entry] = ctrl.unsavedCreates;
     assert.equal(entry.prefill.serial, "Typed name 7"); assert.equal(entry.prefill.note, "Typed note 7");
-    assert.deepEqual(entry.lines.filter((l) => ["Name", "Note"].includes(l.label)).map((l) => `${l.label}: ${l.value}`), ["Name: Typed name 7", "Note: Typed note 7"]);
+    // Arrays made in the vm sandbox have another realm's prototype: copied into this realm before deepEqual.
+    assert.deepEqual(Array.from(entry.lines).filter((l) => ["Name", "Note"].includes(l.label)).map((l) => `${l.label}: ${l.value}`), ["Name: Typed name 7", "Note: Typed note 7"]);
     assert.equal(String(entry.boardId), String(model.board.id), "Check board / Create again open this board");
     assert.equal(keep(), false, "not kept twice");
     // Retry: never sent again (B1 / m7), and the kept values stay.
@@ -529,7 +530,7 @@ describe("MINOR-1: what was typed into an unconfirmed new record is kept in memo
     assert.equal(ctrl.unsavedCreates.length, 0, "Forget");
     ctrl.unsavedCreates = [entry];
     AppController.prototype.stopReconnect.call(ctrl);
-    assert.equal(checksStopped, 1); assert.deepEqual(ctrl.unsavedCreates, [], "cleared on sign-out / Lock / session end");
+    assert.equal(checksStopped, 1); assert.deepEqual(Array.from(ctrl.unsavedCreates), [], "cleared on sign-out / Lock / session end");
     // Security review LOW: a rollback that arrives after the session ended (gate / Lock) keeps nothing.
     ctrl.signedIn = false;
     appError(isRecordsPost, 503, { forward: false });
@@ -537,7 +538,7 @@ describe("MINOR-1: what was typed into an unconfirmed new record is kept in memo
     await settle(model);
     assert.equal(storage.unconfirmed?.create, true);
     assert.equal(keep(), false, "nothing kept while signed out or locked");
-    assert.deepEqual(ctrl.unsavedCreates, [], "stays cleared");
+    assert.deepEqual(Array.from(ctrl.unsavedCreates), [], "stays cleared");
   });
 
   test("a CONFIRMED failure of an edit keeps nothing (only unconfirmed creates are kept)", async () => {
