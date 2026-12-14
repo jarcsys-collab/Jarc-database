@@ -358,7 +358,7 @@ describe("Fabric API Management: documentation", () => {
     assert.match(unauth, /No Authorization header/); assert.doesNotMatch(unauth, /valid/, "an invalid key is INVALID_TOKEN, not UNAUTHENTICATED");
     assert.match(html, /Retry-After/);
     // Every documented [status, code] is one the backend really sends.
-    const backend = ["routes/external-api.js", "routes/external-fabric.js", "services/api-token-service.js", "fabric/router.js", "fabric/errors.js", "fabric/validation.js", "middleware/errors.js"].map((f) => fs.readFileSync(path.join(SRC, f), "utf8")).join("\n");
+    const backend = ["routes/external-api.js", "routes/external-fabric.js", "services/api-token-service.js", "fabric/router.js", "fabric/errors.js", "fabric/validation.js", "middleware/errors.js", "fabric/export.js", "routes/board-export.js"].map((f) => fs.readFileSync(path.join(SRC, f), "utf8")).join("\n");
     const { STATUS } = { STATUS: Object.fromEntries([...fs.readFileSync(path.join(SRC, "fabric/errors.js"), "utf8").match(/const STATUS = Object\.freeze\(\{([^}]*)\}/)[1].matchAll(/(\w+): (\d{3})/g)].map((m) => [m[1], m[2]])) };
     for (const [status, codes] of env.FabricApiDocs.ERRORS) for (const code of codes) {
       const sent = STATUS[code] === status || new RegExp(`(ApiError|sendError)\\((res, )?${status}, "${code}"`).test(backend);
@@ -530,13 +530,14 @@ describe("Fabric API Management: connection details (per-dataset endpoints, Copy
       const g = {
         PropertiesService: { getScriptProperties: () => ({ getProperty: (k) => props[k] ?? null, setProperty: (k, v) => { props[k] = v; } }) },
         SpreadsheetApp: { getActive: () => ({ getSheetByName: () => sheet, insertSheet: () => sheet }) },
-        UrlFetchApp: { fetch: (url) => { const u = new URL(url); calls.push(u); const [status, body, headers] = answer(u, calls.length); return { getResponseCode: () => status, getContentText: () => JSON.stringify(body), getHeaders: () => headers || {} }; } },
+        UrlFetchApp: { fetch: (url) => { const u = new URL(url); calls.push(u); const [status, body, headers] = answer(u, calls.length); return { getResponseCode: () => status, getContentText: () => (typeof body === "string" ? body : JSON.stringify(body)), getHeaders: () => headers || {} }; } },
         Utilities: { sleep: (ms) => sleeps.push(ms) }, Logger: { log: (m) => logs.push(m) }
       };
       new Function(...Object.keys(g), `${apps}\nreadFabricSales();`)(...Object.values(g));
       return { rows, calls, logs, sleeps, props };
     };
-    const status = [200, { datasets: { sales: { earliestDate: "2026-01-01T00:00:00.000Z", latestDate: "2026-06-30T00:00:00.000Z" } } }];
+    const statusWith = (undated) => [200, { datasets: { sales: { earliestDate: "2026-01-01T00:00:00.000Z", latestDate: "2026-06-30T00:00:00.000Z", undated } } }];
+    const status = statusWith(false);
     let refused = false;
     const ok = run((u) => {
       if (u.pathname.endsWith("/status")) return status;
@@ -551,7 +552,23 @@ describe("Fabric API Management: connection details (per-dataset endpoints, Copy
     assert.deepEqual(ok.sleeps, [3000], "waits Retry-After, then the same page again");
     assert.equal(ok.rows.filter((r) => r[0] === "dup").length, 1, "each row once");
     assert.equal(ok.rows.length - 1, 5); assert.match(ok.logs.at(-1), /^COMPLETE/);
+    assert.ok(!ok.calls.some((u) => u.pathname.endsWith("/export")), "undated: false → no export call");
     assert.throws(() => run((u) => (u.pathname.endsWith("/status") ? status : [200, { items: [], pagination: { hasMore: true, nextCursor: null } }])), /Incomplete/);
+
+    // Rows without a date (P12 /status undated): true → read with /export?resumeFrom=undated (complete only with its end line);
+    // null → incomplete; an undated export without its complete end line → incomplete.
+    const nd = (lines) => lines.map((l) => JSON.stringify(l)).join("\n") + "\n";
+    const windowsThen = (undated, exportBody) => (u) => {
+      if (u.pathname.endsWith("/status")) return statusWith(undated);
+      if (u.pathname.endsWith("/sales/export")) { assert.equal(u.searchParams.get("resumeFrom"), "undated"); return [200, exportBody]; }
+      return [200, { items: [{ id: `${u.searchParams.get("dateFrom")}-1`, values: {} }], pagination: { hasMore: false, nextCursor: null } }];
+    };
+    const withUndated = run(windowsThen(true, nd([{ type: "start", undated: true, complete: false }, { type: "record", record: { id: "u1", values: {} } }, { type: "record", record: { id: "u2", values: {} } }, { type: "checkpoint", resumeFrom: "undated", cursor: null, count: 2 }, { type: "partition", dateFrom: null, dateTo: null, undated: true, count: 2 }, { type: "end", complete: true, count: 2 }])));
+    assert.deepEqual(withUndated.rows.slice(1).map((r) => r[0]), ["2026-01-01-1", "2026-04-03-1", "u1", "u2"], "the undated rows are added after the windows");
+    assert.match(withUndated.logs.at(-1), /^COMPLETE/);
+    assert.throws(() => run(windowsThen(null)), /undated is null/);
+    assert.throws(() => run(windowsThen(true, nd([{ type: "start", complete: false }, { type: "record", record: { id: "u1", values: {} } }]))), /did not end complete/);
+    assert.throws(() => run(windowsThen(true, nd([{ type: "end", complete: false, reason: "time_limit", resumeFrom: "undated", cursor: "x" }]))), /did not end complete/);
   });
 
   test("documentation: complete retrieval (export, full history, completeness) and the Customer Ledger scope", () => {

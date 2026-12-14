@@ -72,7 +72,7 @@ describe("Connect switched off: Column settings and API docs as on 3da5a98", () 
     const now = docsOf(current("ApiTokenDocs.js")), before = docsOf(baseDocs);
     // P12 (complete retrieval, 2026-12-14) deliberately rewrote the sections below (export endpoint, pagination.complete,
     // complete-read examples); none holds Connect text. Every other section must still be identical to the baseline.
-    const P12_CHANGED = new Set(["Endpoints", "Example request and response", "Pagination", "Integration examples"]);
+    const P12_CHANGED = new Set(["Endpoints", "Example request and response", "Pagination", "Common errors", "Integration examples"]);
     const sections = (html) => new Map(html.split("<h3>").map((s) => [s.slice(0, s.indexOf("</h3>")), s]));
     for (const options of [undefined, { connectOn: false }]) {
       const a = sections(now.html(esc, "https://jarc.example.test", options)), b = sections(before.html(esc, "https://jarc.example.test"));
