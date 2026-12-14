@@ -475,3 +475,71 @@ describe("Review m7: a CREATE answered by any 5xx, also the app's own JSON 503 /
     assert.equal(storage.unconfirmed, null, "confirmed: may be retried automatically as before");
   });
 });
+
+// MINOR-1: AppController's keep / clear methods, run on the real model (the class only, never started: no DOM needed).
+function controllerClass() {
+  const source = fs.readFileSync(path.resolve(__dirname, "..", "..", "site", "assets", "AppController.js"), "utf8");
+  const bootstrap = 'try { new AppController(document.querySelector("#app")); }';
+  const context = vm.createContext({ window: { addEventListener() {} }, console });
+  vm.runInContext(`${source.slice(0, source.indexOf(bootstrap))}\nthis.AppController = AppController;`, context, { filename: "AppController.js" });
+  return context.AppController;
+}
+
+describe("MINOR-1: what was typed into an unconfirmed new record is kept in memory for this session, never re-sent", () => {
+  let ws, AppController;
+  before(async () => { ws = (await call("POST", "/api/v1/workspaces", { name: "minor1" })).body.workspace.id; AppController = controllerClass(); });
+
+  test("kept after the failure, through Retry and a later save; never created again; not stored; cleared when the session ends", async () => {
+    const board = await makeBoard(ws, "Kept values");
+    const { model, storage, browser } = await tab();
+    await open(model, board, ws);
+    const before = (await serverRecords(board.id)).length;
+    let checksStopped = 0; storage.stopChecks = () => { checksStopped += 1; };
+    const ctrl = { model, saveFeedback() {} };
+    const keep = () => AppController.prototype.keepUnsavedCreates.call(ctrl);
+    // The server never made it, but answered with its own JSON 503: the outcome is unknown to the browser.
+    appError(isRecordsPost, 503, { forward: false });
+    model.upsert({ serial: "Typed name 7", note: "Typed note 7" });
+    await settle(model);
+    assert.equal(storage.unconfirmed?.create, true);
+    assert.equal(model.board.records.some((r) => r.serial === "Typed name 7"), false, "the board let go of it (rolled back)");
+    assert.equal(keep(), true, "kept when the save is rolled back (AppController.onRollback)");
+    assert.equal(ctrl.unsavedCreates.length, 1);
+    const [entry] = ctrl.unsavedCreates;
+    assert.equal(entry.prefill.serial, "Typed name 7"); assert.equal(entry.prefill.note, "Typed note 7");
+    assert.deepEqual(entry.lines.filter((l) => ["Name", "Note"].includes(l.label)).map((l) => `${l.label}: ${l.value}`), ["Name: Typed name 7", "Note: Typed note 7"]);
+    assert.equal(String(entry.boardId), String(model.board.id), "Check board / Create again open this board");
+    assert.equal(keep(), false, "not kept twice");
+    // Retry: never sent again (B1 / m7), and the kept values stay.
+    writes = [];
+    await model.retryFailedSave(); await settle(model);
+    assert.equal(writes.filter((w) => /^POST .*\/records(\/batch)?$/.test(w)).length, 0, "Retry sends no create");
+    assert.equal((await serverRecords(board.id)).length, before, "nothing created");
+    assert.equal(ctrl.unsavedCreates.length, 1, "still kept after Retry");
+    // A later, successful save supersedes the failure: the kept values don't depend on it.
+    model.updateCell(model.board.records[0].id, "note", "other edit"); await settle(model);
+    assert.equal(model.saveState, "saved"); assert.equal(model.failure, null);
+    assert.equal(ctrl.unsavedCreates.length, 1, "still kept after a later save");
+    // In memory only: nothing in this browser's storage, nothing on the server.
+    const stored = [...browser.window.localStorage.store.values(), ...browser.window.sessionStorage.store.values()].join("\n");
+    assert.doesNotMatch(stored, /Typed note 7/, "never written to browser storage");
+    assert.equal((await serverRecords(board.id)).some((r) => r.values.note === "Typed note 7"), false);
+    // Forget one; and the session ending (stopBackground → stopReconnect) clears them all.
+    AppController.prototype.dropUnsaved.call(ctrl, entry.id);
+    assert.equal(ctrl.unsavedCreates.length, 0, "Forget");
+    ctrl.unsavedCreates = [entry];
+    AppController.prototype.stopReconnect.call(ctrl);
+    assert.equal(checksStopped, 1); assert.deepEqual(ctrl.unsavedCreates, [], "cleared on sign-out / Lock / session end");
+  });
+
+  test("a CONFIRMED failure of an edit keeps nothing (only unconfirmed creates are kept)", async () => {
+    const board = await makeBoard(ws, "Nothing kept");
+    const { model } = await tab();
+    await open(model, board, ws);
+    const ctrl = { model, saveFeedback() {} };
+    appError(isRecordPatch, 503, { forward: false });
+    model.updateCell(model.board.records[0].id, "note", "x"); await settle(model);
+    assert.equal(AppController.prototype.keepUnsavedCreates.call(ctrl), false);
+    assert.equal(ctrl.unsavedCreates, undefined);
+  });
+});

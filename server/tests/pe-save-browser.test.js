@@ -160,6 +160,42 @@ describe("PE-1 / PE-2: unconfirmed saves and automatic reconnect (real app, head
     assert.ok(await b.waitFor(`document.querySelector(${JSON.stringify(cellSel("R-3", "status"))})?.textContent.trim() === "Done"`, 6000), "the board shows it once the editor is closed");
   });
 
+  test("MINOR-1 a new record the server didn't confirm: never re-sent; what was typed is kept, reviewable, and created again only by the person", async () => {
+    const board = await makeBoard("PE kept");
+    await openBoard("PE kept");
+    await b.evaluate("StorageService.CHECK_DELAYS = [300, 300]");
+    // Every record create is answered by the app's own JSON 503 (the server made nothing): the outcome is unknown to the app.
+    await b.evaluate(`(() => {
+      window.__creates = 0; window.__realFetch = window.__realFetch || window.fetch;
+      window.fetch = (u, i) => {
+        const p = new URL(String(u), location.href).pathname;
+        if (i?.method === "POST" && /\\/boards\\/[^/]+\\/records(\\/batch)?$/.test(p)) { window.__creates++; return Promise.resolve(new Response(JSON.stringify({ error: { code: "SERVICE_UNAVAILABLE", message: "x" } }), { status: 503, headers: { "Content-Type": "application/json" } })); }
+        return window.__realFetch(u, i);
+      };
+    })()`);
+    assert.ok(await click('.quick-add-row [data-action="inline-add"]'), "quick create");
+    assert.ok(await b.waitFor("!!document.querySelector('[data-action=draft-input]')", 3000));
+    await b.evaluate("(() => { const i = document.querySelector('[data-action=draft-input]'); i.value = 'Kept Customer 9'; i.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })); })()");
+    assert.ok(await b.waitFor("/kept in this tab/.test(document.querySelector('#toast-region')?.textContent || '')", 8000), "the failure notice says the values are kept");
+    await b.key("Escape"); await sleep(200);
+    assert.ok(await b.waitFor("document.querySelector('.save-state')?.dataset.state === 'unconfirmed'", 8000), "unconfirmed, Retry offered");
+    await click(".save-state"); // the manual Retry: checks the server, sends no create, reloads the board
+    assert.ok(await b.waitFor("document.querySelector('.save-state')?.dataset.state === 'kept'", 8000), "the save status offers Review");
+    assert.equal(await b.evaluate("window.__creates"), 1, "never sent again");
+    assert.equal((await api("GET", `/boards/${board.id}/records?limit=50`)).body.items.some((r) => r.values.serial === "Kept Customer 9"), false);
+    await click(".save-state");
+    assert.ok(await b.waitFor("/Kept Customer 9/.test(document.querySelector('#overlay-root .unsaved-creates')?.textContent || '')", 4000), "Review shows what was typed");
+    await b.evaluate("if (window.__realFetch) window.fetch = window.__realFetch");
+    await click('#overlay-root [data-action="unsaved-create"]');
+    assert.ok(await b.waitFor("document.querySelector('#overlay-root form[data-action=\"record-form\"]')?.elements.serial?.value === 'Kept Customer 9'", 4000), "a NEW record form, filled with the kept values");
+    assert.equal(await b.evaluate("window.__creates"), 1, "nothing is created until the person saves the form");
+    await b.evaluate("(() => { const f = document.querySelector('#overlay-root form[data-action=\"record-form\"]'); const s = [...f.querySelectorAll('button')].find((x) => x.type === 'submit'); f.requestSubmit(s || undefined); })()");
+    let found = [];
+    for (let i = 0; i < 40 && found.length === 0; i++) { found = (await api("GET", `/boards/${board.id}/records?limit=50`)).body.items.filter((r) => r.values.serial === "Kept Customer 9"); if (!found.length) await sleep(250); }
+    assert.equal(found.length, 1, "created once, by the person");
+    assert.ok(await b.waitFor("document.querySelector('.save-state')?.dataset.state !== 'kept'", 6000), "the kept values go once it is saved");
+  });
+
   // Counts (and optionally answers) requests in the page: health checks, and PATCHes of a record.
   const countRequests = (patchAnswer = null) => b.evaluate(`(() => {
     window.__pings = 0; window.__patches = 0;

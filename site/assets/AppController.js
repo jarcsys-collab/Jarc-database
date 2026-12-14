@@ -901,7 +901,8 @@ class AppController {
     // Choosing anything in the drawer (a screen, board, workspace, settings…) closes it first.
     if(this.navOpen&&target.closest("#sidebar")&&action!=="toggle-workspace-section")this.setNav(false,{restoreFocus:false});
     if(this.needsWorkspace(AppController.NO_WORKSPACE_ACTIONS.has(action)))return;
-    if(action==="retry-save"){this.retrySave();return;}
+    if(action==="retry-save"){if(target.dataset?.state==="kept"){this.showUnsavedCreates();return;}this.retrySave();return;}
+    if(typeof action==="string"&&action.startsWith("unsaved-")){this.unsavedAction(action,target.dataset.id);return;}
     if(action==="retry-board-load"){this.model.ensureBoardRecords(this.model.board?.id);this.update();return;}
     if(action==="load-more-records"){this.model.ensureBoardRecords(this.model.board?.id,{more:true});return;}
     if(action==="view-load-more"){this.model.loadServerPage(null);return;}
@@ -1506,7 +1507,7 @@ class AppController {
     if (action === "record-form" && data.id && event.target.dataset.conflicts && !event.target.dataset.conflictsSeen) { event.target.dataset.conflictsSeen="1"; this.view.formNotice(event.target, event.target.querySelector(".form-live-notice")?.innerHTML.replace("Saving will replace", "Save again to replace")||"A colleague changed this record. Save again to keep your values.","warning"); return; }
     if (action === "record-form") { const edit=Boolean(data.id); const fd=new FormData(event.target); this.model.board.columns.filter((column)=>this.model.isMultiColumn(column)&&event.target.querySelector(`[name="${CSS.escape(column.key)}"]`)).forEach((column)=>{data[column.key]=fd.getAll(column.key);}); this.model.board.columns.filter((column)=>column.type==="checkbox").forEach((column)=>{data[column.key]=Boolean(data[column.key]);});
       // Editing: send only what changed in this form, so fields a colleague updated meanwhile aren't overwritten.
-      if(edit&&event.target.dataset.initial){const initial=JSON.parse(event.target.dataset.initial),now=this.view.formValues(event.target);for(const key of Object.keys(initial))if(JSON.stringify(initial[key])===JSON.stringify(now[key]))delete data[key];} this.validationHint=this.typedValidationHint(data); this.runBusy(event.submitter,()=>{this.model.upsert(data);},()=>{this.view.closeOverlay();this.update();this.view.toast(edit?"Record updated":"Record added");}); }
+      if(edit&&event.target.dataset.initial){const initial=JSON.parse(event.target.dataset.initial),now=this.view.formValues(event.target);for(const key of Object.keys(initial))if(JSON.stringify(initial[key])===JSON.stringify(now[key]))delete data[key];} this.validationHint=this.typedValidationHint(data); const unsaved=event.target.dataset.unsaved; this.runBusy(event.submitter,()=>{this.model.upsert(data);},()=>{if(unsaved)this.dropUnsaved(unsaved);this.view.closeOverlay();this.update();this.view.toast(edit?"Record updated":"Record added");}); }
     if (action === "board-form") { this.runBusy(event.submitter,()=>{if(data.id){this.model.renameBoard(data.id,data.name);const b=this.model.workspace.boards.find(b=>b.id===data.id);b.description=data.description;this.model.save({op:"updateBoard",boardId:data.id});}else{this.model.currentWorkspaceId=data.workspace;this.model.createBoard(data.name,data.description,data.template);}},()=>{this.view.closeOverlay();this.update();this.view.toast(data.id?"Board renamed":"Board created");}); }
     if (action === "invite-form") { if(this.model.addMember(data)){this.view.closeOverlay();this.update();this.view.toast("Member added");}else this.view.showMessage("Member not added","Use a unique email address."); }
     if (action === "global-search-form") this.globalSearch(data.term);
@@ -1828,9 +1829,9 @@ class AppController {
     const uploading=this.activeUploads();
     // PE-1: "unconfirmed" — the last save was sent but never answered (it may have been saved); "checking" — Retry is checking the server.
     const unconfirmed=state==="error"&&Boolean(window.jarcStorage?.unconfirmed||this.model.storage?.unconfirmed);
-    const shown=this.retrying?"checking":offline||live==="offline"?"offline":this.conflictState?"conflict":state==="error"?(unconfirmed?"unconfirmed":"error"):state==="saving"?"saving":uploading?"uploading":live==="reconnecting"||live==="connecting"?"reconnecting":live==="polling"?"polling":live==="live"?"live":"saved";
-    const labels={checking:"Checking the connection…",unconfirmed:"Couldn't confirm the last save · Check",offline:"Offline — changes can't be saved",conflict:"Conflict — review the change",error:"Couldn't save · Retry",saving:"Saving…",uploading:`<span class="save-spinner" aria-hidden="true"></span> Uploading ${uploading} file${uploading===1?"":"s"}…`,reconnecting:"<i></i> Saved · Reconnecting…",polling:"<i></i> Saved · Checking for updates",live:"<i></i> Saved · Live",saved:`<i></i> ${server?"Saved":navigator.onLine?"Saved locally":"Offline · saved locally"}`};
-    const tips={checking:"Checking that the JARC server can be reached before anything is sent again.",unconfirmed:"The server didn't answer in time, so JARC can't tell whether your last change was saved. Click to check the server and try again safely.",offline:"No connection. Changes can't be saved until you're back online. JARC checks the connection by itself and carries on once the server answers.",conflict:"Someone else changed what you were editing.",error:"The last change wasn't saved. Click to try again.",saving:"Saving to JARC…",reconnecting:"Everything is saved. Reconnecting to live updates…",polling:"Everything is saved. Live updates are unavailable, so JARC checks for changes every 20 seconds.",live:"Everything is saved. Colleagues' changes appear automatically.",saved:server?"Everything is saved.":"Saved in this browser."};
+    const shown=this.retrying?"checking":offline||live==="offline"?"offline":this.conflictState?"conflict":state==="error"?(unconfirmed?"unconfirmed":"error"):state==="saving"?"saving":uploading?"uploading":this.unsavedCreates?.length?"kept":live==="reconnecting"||live==="connecting"?"reconnecting":live==="polling"?"polling":live==="live"?"live":"saved";
+    const labels={checking:"Checking the connection…",unconfirmed:"Couldn't confirm the last save · Check",kept:"<i></i> Unconfirmed new record · Review",offline:"Offline — changes can't be saved",conflict:"Conflict — review the change",error:"Couldn't save · Retry",saving:"Saving…",uploading:`<span class="save-spinner" aria-hidden="true"></span> Uploading ${uploading} file${uploading===1?"":"s"}…`,reconnecting:"<i></i> Saved · Reconnecting…",polling:"<i></i> Saved · Checking for updates",live:"<i></i> Saved · Live",saved:`<i></i> ${server?"Saved":navigator.onLine?"Saved locally":"Offline · saved locally"}`};
+    const tips={checking:"Checking that the JARC server can be reached before anything is sent again.",kept:"JARC couldn't confirm a new record and didn't send it again. What you typed is kept in this tab until you sign out. Click to copy it, check the board, or create it again.",unconfirmed:"The server didn't answer in time, so JARC can't tell whether your last change was saved. Click to check the server and try again safely.",offline:"No connection. Changes can't be saved until you're back online. JARC checks the connection by itself and carries on once the server answers.",conflict:"Someone else changed what you were editing.",error:"The last change wasn't saved. Click to try again.",saving:"Saving to JARC…",reconnecting:"Everything is saved. Reconnecting to live updates…",polling:"Everything is saved. Live updates are unavailable, so JARC checks for changes every 20 seconds.",live:"Everything is saved. Colleagues' changes appear automatically.",saved:server?"Everything is saved.":"Saved in this browser."};
     tips.uploading=`Uploading ${uploading} file${uploading===1?"":"s"}. Files appear for everyone once each upload finishes.`;
     if(button.dataset.state===shown&&button.dataset.rendered===String(uploading))return; // unchanged: no flicker
     button.dataset.state=shown;
@@ -1923,6 +1924,7 @@ class AppController {
   // An optimistic change failed to save: the model has already rolled back to the last saved state. Redraw, explain,
   // and offer a single user-triggered Retry when it can help. Busy (pessimistic) operations report in their dialog.
   onRollback(detail){
+    const kept=this.keepUnsavedCreates(); // MINOR-1: before anything else (a busy dialog or a later save must not lose them)
     if(this.busy||!this.ready)return;
     // A column change the server refused (PATCH columns, Undo of a type change…): nothing was changed and retrying
     // can't help, so the failed attempt is dropped and the same refusal dialog as Change type explains why.
@@ -1943,7 +1945,7 @@ class AppController {
     // Resource mode already loaded the server's latest copy after a conflict, so the message says so.
     let info=detail?.refreshed?StorageError.describeRefreshed(detail.code):StorageError.describe(detail?.code);
     // PE-1: sent but never answered — the server may have saved it. Never "wasn't saved"; Retry checks the server first.
-    if(!detail?.refreshed&&this.model.storage?.unconfirmed)info=StorageError.describeUnconfirmed(detail?.code);
+    if(!detail?.refreshed&&this.model.storage?.unconfirmed){ info=StorageError.describeUnconfirmed(detail?.code); if(kept)info={...info,message:`${info.message} What you typed in the new record is kept in this tab until you sign out: after Retry, click the save status to review it.`}; }
     // A Retry of such a change that the server then refused as changed: most likely the first attempt had gone through.
     else if(detail?.refreshed&&this.unconfirmedRetryAt&&Date.now()-this.unconfirmedRetryAt<60000)info={...info,message:"JARC loaded the latest version from the server. Your earlier change may already have been saved — check it before making it again."};
     this.unconfirmedRetryAt=0;
@@ -1994,10 +1996,56 @@ class AppController {
     if(pending.kind==="board"||pending.kind==="workspace"){ (this.remoteQueue||=[]).push({action:"workspace.updated",workspaceId:pending.workspaceId!=null?String(this.model.serverId?.(pending.workspaceId)??pending.workspaceId):null,boardId:null}); this.processRemote(); }
     else if(pending.boardId)this.revalidateBoard(pending.boardId);
   }
+  // MINOR-1: a new record whose create got no answer (or any 5xx) is never sent again (ResourceApiAdapter.uncertainIds), so the
+  // board lets go of it. What the person typed into it is kept here, IN MEMORY for this signed-in session only (never stored in the
+  // browser or on the server; cleared when the session ends: stopReconnect). The save status then offers Review: copy the values,
+  // check the board (read again from the server), or open a NEW record form filled with them, which the person saves themselves.
+  // Nothing is ever created again by itself. Taken from the failed state (model.failure) when the save is rolled back.
+  static UNSAVED_MAX = 20;
+  keepUnsavedCreates(){
+    const pending=this.model.storage?.unconfirmed, ids=this.model.storage?.adapter?.uncertainIds, text=this.model.failure?.text;
+    if(!pending?.create||pending.kind!=="record"||!ids?.size||!text)return false;
+    let data; try{ ({data}=JSON.parse(text)); }catch{ return false; }
+    const list=(this.unsavedCreates||=[]), have=new Set(list.map((x)=>x.id)), skip=new Set(["connect","mirror","files","formula"]);
+    let added=0;
+    for(const w of data?.workspaces||[])for(const b of w.boards||[])for(const r of b.records||[]){
+      const id=String(r.id); if(!ids.has(id)||have.has(id))continue;
+      const prefill={}, lines=[];
+      for(const c of b.columns||[]){
+        const v=r[c.key]; if(skip.has(c.type)||v==null||v===""||v===false||(Array.isArray(v)&&!v.length))continue;
+        prefill[c.key]=v; lines.push({label:c.label||c.key,value:Array.isArray(v)?v.join(", "):String(v)});
+      }
+      list.push({id,boardId:b.id,workspaceId:w.id,boardName:b.name||"",prefill,lines,at:Date.now()}); have.add(id); added++;
+    }
+    if(list.length>AppController.UNSAVED_MAX)list.splice(0,list.length-AppController.UNSAVED_MAX);
+    if(added)this.saveFeedback();
+    return added>0;
+  }
+  dropUnsaved(id){ this.unsavedCreates=(this.unsavedCreates||[]).filter((x)=>x.id!==String(id)); this.saveFeedback(); }
+  showUnsavedCreates(){
+    const list=this.unsavedCreates||[], v=this.view;
+    if(!list.length){ v.closeOverlay(); this.saveFeedback(); return; }
+    const button=(action,id,label,kind="secondary")=>`<button type="button" class="button ${kind} small" data-action="${action}" data-id="${v.attr(id)}">${label}</button>`;
+    v.overlay(`<div class="modal small-modal unsaved-creates" aria-label="New records JARC couldn't confirm"><div class="modal-head"><h2>New records JARC couldn't confirm</h2>${v.closeButton()}</div><p class="modal-intro">The server didn't confirm these, so JARC didn't send them again: they may or may not have been created. What you typed is kept in this tab until you sign out. Check the board first; if a record isn't there, create it again from these values.</p>${list.map((x)=>`<section class="unsaved-create" data-unsaved-id="${v.attr(x.id)}"><h3>${v.escape(x.boardName||"Board")}</h3><dl>${x.lines.map((l)=>`<dt>${v.escape(l.label)}</dt><dd>${v.escape(l.value)}</dd>`).join("")}</dl><div class="modal-actions">${button("unsaved-forget",x.id,"Forget")}${button("unsaved-copy",x.id,"Copy values")}${button("unsaved-check",x.id,"Check board")}${button("unsaved-create",x.id,"Create again…","primary")}</div></section>`).join("")}</div>`);
+  }
+  unsavedAction(action,id){
+    const entry=(this.unsavedCreates||[]).find((x)=>x.id===String(id)); if(!entry){ this.showUnsavedCreates(); return; }
+    if(action==="unsaved-copy"){ this.copyText(`${entry.boardName}\n${entry.lines.map((l)=>`${l.label}: ${l.value}`).join("\n")}`,"Values"); return; }
+    if(action==="unsaved-forget"){ this.dropUnsaved(id); this.showUnsavedCreates(); return; }
+    const board=this.model.workspaces.flatMap((w)=>w.boards||[]).find((b)=>String(b.id)===String(entry.boardId));
+    if(!board){ this.view.toast("That board isn't available any more. Copy the values to keep them."); return; }
+    this.view.closeOverlay(); this.model.openBoard(board.id,entry.workspaceId); this.update();
+    if(action==="unsaved-check"){ this.revalidateBoard(board.id); this.view.toast(`${board.name} is being read again from the server. Look for the record before creating it again.`); return; }
+    if(action!=="unsaved-create")return;
+    // A NEW record (no id): the person reviews the filled form and saves it themselves; the kept values go once it is saved.
+    this.view.showRecordForm(this.model,null,{prefill:entry.prefill});
+    const form=document.querySelector('#overlay-root form[data-action="record-form"]'); if(form)form.dataset.unsaved=entry.id;
+  }
   // PE-2 (M3): the connectivity checks run only while someone is signed in and the app isn't locked (StorageService.checkAllowed),
   // and pause while the tab is hidden. stopReconnect() stops them now (sign-out, lock, session ended: AppController.stopBackground);
   // resumeReconnect() starts them again if the app is still offline (back from the sign-in screen).
-  stopReconnect(){ this.model.storage?.stopChecks?.(); }
+  // MINOR-1: the session ended (stopBackground: sign-in gate, idle lock, Lock, Sign out): the kept values of unconfirmed new records go too.
+  stopReconnect(){ this.model.storage?.stopChecks?.(); if(this.unsavedCreates?.length){ this.unsavedCreates=[]; this.saveFeedback(); } }
   resumeReconnect(){ this.model.storage?.resumeChecks?.(); }
   // PE-2: back online (a check or another request succeeded): a save that failed because the server couldn't be reached is tried
   // again by itself, with the same safeguards as Retry. A refused save (validation, permission, conflict) is never retried by itself.
