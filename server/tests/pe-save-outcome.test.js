@@ -405,3 +405,73 @@ describe("Review M2: 502 / 504 / non-JSON 5xx on a write are unconfirmed; the ap
     assert.equal(model.board.records.length, before, "the board dropped its unconfirmed copy (the server's comes with the next read)");
   });
 });
+
+// The app's own JSON error (as server/src/middleware/errors.js sends it). forward: the request is done on the server first
+// (a database error after the write committed), else it never reaches the server.
+function appError(match, status, { forward = true } = {}) {
+  const done = deferred();
+  fault = (u, init) => {
+    if (!match(u, init)) return null;
+    fault = null;
+    const body = JSON.stringify({ error: { code: status === 503 ? "SERVICE_UNAVAILABLE" : "INTERNAL_ERROR", message: "x" } });
+    const reply = () => { done.release(); return new Response(body, { status, headers: { "Content-Type": "application/json" } }); };
+    return forward ? fetch(u, init).then((r) => r.text()).then(reply) : Promise.resolve(reply());
+  };
+  return done;
+}
+
+describe("Review m7: a CREATE answered by any 5xx, also the app's own JSON 503 / 500, is unconfirmed and never retried by itself", () => {
+  let ws;
+  before(async () => { ws = (await call("POST", "/api/v1/workspaces", { name: "m7" })).body.workspace.id; });
+
+  test("quick add answered by the app's JSON 503 after the database wrote it: unconfirmed create, no automatic retry, Retry sends nothing", async () => {
+    const board = await makeBoard(ws, "Json503");
+    const { model, storage } = await tab();
+    await open(model, board, ws);
+    const before = (await serverRecords(board.id)).length;
+    const done = appError(isRecordsPost, 503);
+    model.quickAdd();
+    await settle(model); await done.promise;
+    assert.equal(storage.unconfirmed?.create, true, "unconfirmed");
+    assert.equal(storage.unconfirmed?.noAuto, true, "never retried by itself (AppController.afterReconnect)");
+    writes = [];
+    await model.retryFailedSave(); await settle(model);
+    assert.equal(writes.filter((w) => /^POST .*\/records(\/batch)?$/.test(w)).length, 0, "not sent again");
+    assert.equal((await serverRecords(board.id)).length, before + 1);
+  });
+
+  test("new column answered by the app's JSON 500 after the server added it: the board shows it was done (reconciled, not re-sent)", async () => {
+    const board = await makeBoard(ws, "Json500 add");
+    const { model } = await tab();
+    await open(model, board, ws);
+    const done = appError(isColumnsPost, 500);
+    const outcome = await model.applyAfterSave(() => model.addColumn({ label: "Flag", type: "checkbox" }));
+    await done.promise;
+    assert.equal(outcome.ok, true, `confirmed from the board (got ${outcome.code})`);
+    assert.equal((await serverBoard(board.id)).columns.filter((c) => c.label === "Flag").length, 1);
+    assert.equal(modelColumns(model, "Flag").length, 1);
+  });
+
+  test("new column answered by the app's JSON 503 without being done: unconfirmed 'column', no automatic retry", async () => {
+    const board = await makeBoard(ws, "Json503 add");
+    const { model, storage } = await tab();
+    await open(model, board, ws);
+    appError(isColumnsPost, 503, { forward: false });
+    const outcome = await model.applyAfterSave(() => model.addColumn({ label: "Flag", type: "checkbox" }));
+    assert.equal(outcome.ok, false);
+    assert.equal(storage.unconfirmed?.kind, "column");
+    assert.equal(storage.unconfirmed?.noAuto, true);
+    assert.equal((await serverBoard(board.id)).columns.filter((c) => c.label === "Flag").length, 0);
+  });
+
+  test("a record edit answered by the app's JSON 503 stays a confirmed failure (its version protects a re-send)", async () => {
+    const board = await makeBoard(ws, "Json503 edit");
+    const { model, storage } = await tab();
+    await open(model, board, ws);
+    appError(isRecordPatch, 503, { forward: false });
+    model.updateCell(model.board.records[0].id, "note", "x");
+    await settle(model);
+    assert.equal(model.saveState, "error");
+    assert.equal(storage.unconfirmed, null, "confirmed: may be retried automatically as before");
+  });
+});

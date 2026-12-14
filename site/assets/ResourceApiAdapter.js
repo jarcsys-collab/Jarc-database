@@ -1141,7 +1141,7 @@ class ResourceApiAdapter {
     const body = { name: String(w.name || "").trim() || "Untitled workspace", description: w.description || "" };
     if (typeof w.icon === "string" && w.icon) body.icon = w.icon.trim().slice(0, 40); // icon:name, emoji or short text (server-validated)
     if (typeof w.color === "string" && /^#[0-9a-f]{3,8}$/i.test(w.color)) body.color = w.color;
-    const { workspace } = await this.request("POST", "/workspaces", body, { kind: "workspaces" }).catch((error) => { if (error?.unconfirmed) { this.uncertainIds.set(String(w.id), "workspace"); error.unconfirmedCreate = true; error.unconfirmedKind = "workspace"; } throw error; });
+    const { workspace } = await this.request("POST", "/workspaces", body, { kind: "workspaces" }).catch((error) => { if (ResourceApiAdapter.uncertainCreate(error)) { this.uncertainIds.set(String(w.id), "workspace"); error.unconfirmedCreate = true; error.unconfirmedKind = "workspace"; } throw error; });
     this.workspaces.set(workspace.id, this.workspaceFrom(workspace));
     this.alias(w.id, workspace.id, reconcile);
     w.id = workspace.id;
@@ -1204,7 +1204,7 @@ class ResourceApiAdapter {
       groups: ResourceApiAdapter.groupNames(b.groups).map((name) => ({ name })),
       savedViews: (b.savedViews || []).map((v) => ResourceApiAdapter.viewPayload(v))
     };
-    const { board } = await this.columnsRequest("POST", `/workspaces/${workspaceId}/boards`, body, { kind: "boards" }).catch((error) => { if (error?.unconfirmed) { this.uncertainIds.set(String(b.id), "board"); error.unconfirmedCreate = true; error.unconfirmedKind = "board"; } throw error; });
+    const { board } = await this.columnsRequest("POST", `/workspaces/${workspaceId}/boards`, body, { kind: "boards" }).catch((error) => { if (ResourceApiAdapter.uncertainCreate(error)) { this.uncertainIds.set(String(b.id), "board"); error.unconfirmedCreate = true; error.unconfirmedKind = "board"; } throw error; });
     this.boards.set(board.id, this.boardFrom(board, { load: { state: "full", cursor: null, activity: [], recordActivity: {} }, recordCount: 0 }));
     this.alias(b.id, board.id, reconcile);
     reconcile.replaceBoard(board.id, { publicId: board.publicId ?? null }); // its own number: a duplicate never keeps its source's
@@ -1274,8 +1274,11 @@ class ResourceApiAdapter {
     try { result = await this.columnsRequest(method, url, method === "DELETE" ? undefined : { expectedVersion: s.version, ...body }, { kind: "board", id: boardId }); }
     catch (error) {
       // PE-1: sent, but no answer (a slow server on a large board): the board is read to see whether the server did it.
+      // m7: a new column answered by any 5xx (also the app's own JSON 503 / 500) may have been saved too.
+      const adding = method === "POST" && path === "/columns";
+      if (adding) ResourceApiAdapter.uncertainCreate(error);
       const board = error?.unconfirmed ? await this.confirmSchema(boardId, s, method, path, body) : null;
-      if (!board) throw error;
+      if (!board) { if (adding && error?.unconfirmed) error.unconfirmedKind ||= "column"; throw error; }
       result = { board };
     }
     // Done on the server: if this save fails later, the board is still given this change (sync, ResourceReconcile.keepSchema).
@@ -1295,6 +1298,17 @@ class ResourceApiAdapter {
     }
     this.boards.set(boardId, this.boardFrom(result.board));
     return result;
+  }
+  // m7: a CREATE answered by any 5xx — also the app's own JSON 503 / 500, which can follow a database write that committed
+  // (db/errors.js: a network error or timeout after the write) — may have been saved: it is treated as unconfirmed like a timeout.
+  // Returns whether the error is (now) unconfirmed. Edits keep their classification (their versions protect a re-send).
+  static uncertainCreate(error) {
+    if (!error || typeof error !== "object") return false;
+    if (!error.unconfirmed && Number(error.cause?.status) >= 500) {
+      error.unconfirmed = true;
+      error.message = "The JARC server reported an error after receiving this, so JARC can't tell whether it was created.";
+    }
+    return Boolean(error.unconfirmed);
   }
   // PE-1: a column change sent without an answer. Returns the server's board when it shows that exactly this change was made (the
   // version moved on by one, and an added column is there / a deleted one gone / a converted one has its new type), else null
@@ -1604,7 +1618,7 @@ class ResourceApiAdapter {
           : await this.request("POST", `/boards/${boardId}/records/batch`, { records: body }, { kind: "boards" });
       } catch (error) {
         // PE-1: sent, but no answer: these records may exist on the server now. Never created again (syncRecords).
-        if (error?.unconfirmed) { for (const { row } of chunk) this.uncertainIds.set(String(row.id), boardId); error.unconfirmedCreate = true; error.unconfirmedKind ||= "record"; }
+        if (ResourceApiAdapter.uncertainCreate(error)) { for (const { row } of chunk) this.uncertainIds.set(String(row.id), boardId); error.unconfirmedCreate = true; error.unconfirmedKind ||= "record"; }
         throw error;
       }
       this.noteDropped(response);

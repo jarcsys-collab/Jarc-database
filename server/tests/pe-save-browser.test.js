@@ -156,6 +156,25 @@ describe("PE-1 / PE-2: unconfirmed saves and automatic reconnect (real app, head
   };
   const statusOf = async (boardId, serial) => (await api("GET", `/boards/${boardId}/records?limit=50`)).body.items.find((r) => r.values.serial === serial)?.values.status;
 
+  test("R1 an earlier failed edit waits for Retry: a timed-out add column the server finished says 'couldn't confirm', never 'Nothing was changed'", async () => {
+    const board = await makeBoard("PE pending");
+    await openBoard("PE pending");
+    // A confirmed failure stays pending (the app's own JSON 500: no automatic retry).
+    await countRequests({ status: 500, body: JSON.stringify({ error: { code: "INTERNAL_ERROR", message: "x" } }) });
+    await editStatus("R-5", "Done");
+    assert.ok(await b.waitFor("document.querySelector('.save-state')?.dataset.state === 'error'", 8000), "the edit failed and waits for Retry");
+    await restoreFetch();
+    await slowColumns({ hold: true });
+    await addCheckboxColumn();
+    assert.ok(await b.waitFor("/couldn't confirm/i.test(document.querySelector('#overlay-root .dialog-error')?.textContent || '')", 8000), "the outcome is reported as unknown");
+    assert.doesNotMatch(await b.evaluate("document.querySelector('#overlay-root .dialog-error')?.textContent || ''"), /Nothing was changed/);
+    await b.evaluate("window.__release()");
+    assert.ok(await b.waitFor("window.__serverDone === true", 8000), "the server added it");
+    assert.equal((await checkboxColumns(board.id)).length, 1, "one column on the server");
+    await restoreFetch();
+    await b.key("Escape"); await sleep(200);
+  });
+
   test("M1 a write that keeps failing (proxy 503 while the server looks healthy): at most 3 automatic retries, then a manual Retry", async () => {
     const board = await makeBoard("PE cap");
     await openBoard("PE cap");

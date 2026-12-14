@@ -1975,6 +1975,9 @@ class AppController {
     const pending=this.model.storage?.unconfirmed;
     if(pending&&!this.model.failure&&!this.model.pendingSaves){ this.model.storage.unconfirmed=null; this.reloadAfterUncertainCreate(pending); return; }
     if(this.model.saveState!=="error"||!this.model.failure)return;
+    // m7: a create (record, board, workspace, column) that got no answer or any 5xx may have been saved: never retried by itself.
+    // The server's copy is read again instead (once per failure); the manual Retry stays (it never re-sends such a create).
+    if(pending?.noAuto){ if(this.noAutoReconciled!==pending){ this.noAutoReconciled=pending; this.reloadAfterUncertainCreate(pending); } return; }
     const code=this.model.failure.code||this.model.saveError;
     if(![StorageError.CODES.OFFLINE,StorageError.CODES.SERVICE_UNAVAILABLE].includes(code))return;
     if((this.autoRetries||0)>=AppController.RETRY_AUTO_MAX)return;
@@ -2006,9 +2009,9 @@ class AppController {
     const startedAt=Date.now();
     try{ const outcome=await this.model.applyAfterSave(perform); ok=outcome.ok; skipped=outcome.skipped&&!outcome.ok;
       // PE-1: THIS change was sent and never answered. Not a CANCELLED one (never sent: an earlier save had failed), nor an older
-      // unconfirmed save's leftover.
+      // unconfirmed save's leftover. An earlier failed edit still waiting for Retry doesn't matter: this change was sent on its own.
       const u=this.model.storage?.unconfirmed;
-      if(!ok&&!skipped&&u&&u.at>=startedAt&&outcome.code!==StorageError.CODES.CANCELLED&&!this.model.failure)unknown=u;
+      if(!ok&&!skipped&&u&&u.at>=startedAt&&outcome.code!==StorageError.CODES.CANCELLED)unknown=u;
       if(!ok){ message=StorageError.describe(outcome.code).message;
         if(outcome.code===StorageError.CODES.CONVERSION_REFUSED)refusal=outcome.details||StorageError.conversionDetails(null);
         else if(outcome.code===StorageError.CODES.VALIDATION_ERROR)message=this.valueRefusalMessage(outcome.details)||hint||message; } }

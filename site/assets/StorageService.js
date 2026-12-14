@@ -478,7 +478,7 @@ class StorageService {
         const failure = StorageError.from(error);
         // PE-1: sent but not answered: kept until the server has been checked again (reconcileUnconfirmed). A confirmed failure
         // (the server answered, or the request was never sent) replaces it.
-        this.unconfirmed = failure.unconfirmed ? { op: change.op, boardId: change.boardId ?? null, workspaceId: change.workspaceId ?? null, context: error?.context || null, create: Boolean(error?.unconfirmedCreate), kind: error?.unconfirmedKind || null, at: Date.now() } : null;
+        this.unconfirmed = failure.unconfirmed ? { op: change.op, boardId: change.boardId ?? null, workspaceId: change.workspaceId ?? null, context: error?.context || null, create: Boolean(error?.unconfirmedCreate), kind: error?.unconfirmedKind || null, noAuto: Boolean(error?.unconfirmedCreate || error?.unconfirmedKind === "column"), at: Date.now() } : null;
         if (StorageError.describe(failure.code).offline) this.setConnection("offline");
         return { ok: false, code: failure.code, message: failure.message, reconcile: error?.reconcile || null, ...(failure.unconfirmed ? { unconfirmed: true } : {}), details: [StorageError.CODES.CONVERSION_REFUSED, StorageError.CODES.VALIDATION_ERROR].includes(failure.code) ? failure.details || null : null };
       }
