@@ -7,7 +7,7 @@
 // PE-2. The network drops while a cell is saved: "Offline" is shown; once the network is back the app checks the server by itself,
 //   comes back online and saves the change (with its version check) without any click.
 // Skipped when no Chrome or Edge is installed (set JARC_TEST_BROWSER to use a specific one).
-const { test, describe, before, after } = require("node:test");
+const { test, describe, before, after, afterEach } = require("node:test");
 const assert = require("node:assert/strict");
 const path = require("path");
 const { spawn } = require("child_process");
@@ -83,6 +83,13 @@ describe("PE-1 / PE-2: unconfirmed saves and automatic reconnect (real app, head
     ws = (await api("POST", "/workspaces", { name: "PE" })).body.workspace;
   });
   after(async () => { await b?.close(); server?.kill(); });
+  // After every test, passed or failed: the network is back and the page's fetch / held checks are restored, so one failure
+  // can't make the next tests fail ("Failed to fetch"). Network emulation outlives a page load; the stubs don't, but are reset too.
+  afterEach(async () => {
+    if (!b) return;
+    try { await b.send("Network.emulateNetworkConditions", { offline: false, latency: 0, downloadThroughput: -1, uploadThroughput: -1 }); } catch { /* never enabled */ }
+    try { await b.evaluate("(() => { window.__releasePings?.(); window.__release?.(); if (window.__realFetch) window.fetch = window.__realFetch; if (window.jarcStorage?.adapter) jarcStorage.adapter.timeoutMs = 15000; })()"); } catch { /* page gone */ }
+  });
 
   test("PE-1 add column, the server finished: confirmed from the board, reported as added, shown once — never 'Nothing was changed'", async () => {
     const board = await makeBoard("PE slow add");
@@ -147,10 +154,25 @@ describe("PE-1 / PE-2: unconfirmed saves and automatic reconnect (real app, head
     await b.send("Network.emulateNetworkConditions", { offline: true, latency: 0, downloadThroughput: -1, uploadThroughput: -1 });
     await editStatus("R-3", "Done");
     assert.ok(await b.waitFor("document.querySelector('.save-state')?.dataset.state === 'offline'", 8000), "Offline shown");
-    // The person starts typing in another cell while the app is offline.
-    await b.evaluate(`document.querySelector(${JSON.stringify(cellSel("R-4", "notes") + " .cell-display")}).click()`); await sleep(150);
-    assert.ok(await b.evaluate("(() => { const i = document.querySelector('.cell-input'); if (!i) return false; i.focus(); i.value = 'Half-typed note'; i.setSelectionRange(4, 4); i.__mine = true; return true; })()"), "cell editor open");
+    // While the app says Offline it opens no editor (AppController onClick: cell-open is refused offline, by design), so the
+    // person starts typing in the moment between "back online" and the automatic retry: the retry's own server check
+    // (StorageService.confirmReachable, a health ping sent while the app is already online) is held until they have typed.
+    await b.evaluate(`(() => {
+      let release; const gate = new Promise((r) => { release = r; }); window.__releasePings = () => release();
+      window.__realFetch = window.__realFetch || window.fetch;
+      window.fetch = (u, i) => {
+        const p = new URL(String(u), location.href).pathname;
+        if (p.endsWith("/health/ready") && jarcStorage.connection === "online") return gate.then(() => window.__realFetch(u, i));
+        return window.__realFetch(u, i);
+      };
+    })()`);
     await b.send("Network.emulateNetworkConditions", { offline: false, latency: 0, downloadThroughput: -1, uploadThroughput: -1 });
+    assert.ok(await b.waitFor("jarcStorage.connection === 'online' && document.querySelector('.save-state')?.dataset.state === 'checking'", 15000), "back online; the automatic retry is checking the server");
+    await b.evaluate(`document.querySelector(${JSON.stringify(cellSel("R-4", "notes") + " .cell-display")}).click()`);
+    assert.ok(await b.waitFor("!!document.querySelector('td.is-editing .cell-input')", 3000), "cell editor open");
+    assert.ok(await b.evaluate("(() => { const i = document.querySelector('td.is-editing .cell-input'); i.focus(); i.value = 'Half-typed note'; i.setSelectionRange(4, 4); i.__mine = true; return document.activeElement === i; })()"), "typing in it");
+    assert.notEqual(await statusOf(board.id, "R-3"), "Done", "the automatic retry hasn't sent anything yet");
+    await b.evaluate("window.__releasePings()");
     let saved = false;
     for (let i = 0; i < 60 && !saved; i++) { saved = (await statusOf(board.id, "R-3")) === "Done"; if (!saved) await sleep(250); }
     assert.ok(saved, "the automatic retry saved the offline change");
