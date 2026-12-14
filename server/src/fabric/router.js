@@ -8,12 +8,14 @@
 //   GET /:dataset/schema | /:dataset/records | /:dataset/records/:id    dataset ∈ datasets.js; unknown → 404, not granted → 403
 //                                                                       (404 instead for a dataset outside the "readers" audience:
 //                                                                       the customer ledger's existence isn't revealed)
-//   GET /invoices…                                                      only with invoiceViews (FABRIC_INVOICE_VIEWS), session only
+//   GET /:dataset/export                                                every row as NDJSON, full history by default (export.js)
+//   GET /invoices…                                                    only with invoiceViews (FABRIC_INVOICE_VIEWS), session only
 const express = require("express");
 const { sendError, ApiError } = require("../middleware/errors");
 const { isFabricError, describe, MESSAGES } = require("./errors");
 const { DATASET_NAMES, datasetNamed } = require("./datasets");
 const v = require("./validation");
+const { fabricExportHandler } = require("./export");
 
 const PER_WINDOW = 30, WINDOW_MS = 10 * 1000;
 
@@ -48,7 +50,7 @@ function accessOf(raw) {
 // advanced: the session API only (app.js). Adds filter= / orderBy= / searchField= to /:dataset/records, the capability metadata to
 // /:dataset/schema and GET /:dataset/values (values: a FabricValues from values.js). Without it (the Fabric API tokens) every one
 // of these stays an unknown parameter (400) or path (404), and the schema is unchanged.
-function fabricDataRouter({ service, limiter = fabricLimiter(), perCallerInFlight = PER_CALLER_IN_FLIGHT, logger = console, now = () => new Date(), invoiceViews = false, advanced = false, values = null }) {
+function fabricDataRouter({ service, limiter = fabricLimiter(), perCallerInFlight = PER_CALLER_IN_FLIGHT, logger = console, now = () => new Date(), invoiceViews = false, advanced = false, values = null, exportLimits = null, exportSlots = null }) {
   if (!service) throw new Error("fabricDataRouter needs the Fabric service.");
   const router = express.Router();
   const send = (res, body) => res.status(200).json(body);
@@ -117,6 +119,8 @@ function fabricDataRouter({ service, limiter = fabricLimiter(), perCallerInFligh
   const opts = advanced ? [{ advanced: true }] : [];
   router.get("/:dataset/schema", async (req, res) => { const name = datasetOf(req); v.noParams(req.query); send(res, service.schema(name, access(req), ...opts)); });
   router.get("/:dataset/records", async (req, res) => { const name = datasetOf(req); send(res, await service.listRecords(name, req.query, access(req), ...opts)); });
+  // Complete mode (P12): every row of the query, full history by default, as NDJSON (export.js). Counted once by the limits above.
+  router.get("/:dataset/export", fabricExportHandler({ service, datasetOf, accessOf: access, advanced, logger, limits: exportLimits || {}, ...(exportSlots ? { slots: exportSlots } : {}) }));
   if (advanced && values) router.get("/:dataset/values", async (req, res) => { const name = datasetOf(req); send(res, await values.list(name, req.query, access(req))); });
   router.get("/:dataset/records/:id", async (req, res) => {
     const name = datasetOf(req);

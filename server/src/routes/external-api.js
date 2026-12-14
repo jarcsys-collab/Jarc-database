@@ -11,6 +11,8 @@
 //   GET /external/boards/:boardId/columns/:columnId/values    ?limit&cursor&groupId&includeArchived&updatedSince
 //   GET /external/boards/:boardId/groups
 //   GET /external/boards/:boardId/records         the same, and &columns=a,b
+//   GET /external/boards/:boardId/records/export  EVERY record of that query as NDJSON (no limit; cursor= continues), see
+//                                                 routes/board-export.js. Paged responses carry pagination.complete.
 //   GET /external/boards/:boardId/records/:recordId/columns/:columnId
 //   GET /external/records/:recordId
 // A board's ID and a column's ID are identifiers, not secrets: knowing one grants nothing without a token that covers the board.
@@ -50,6 +52,7 @@ const { accessOf } = require("../services/api-token-service");
 const { RelatedService } = require("../services/related-service");
 const { runWithVia } = require("../monitoring/request-context");
 const { inFlightLimiter } = require("./in-flight");
+const { boardExportHandler } = require("./board-export");
 // The token's workspaces: its workspaceIds when it covers several, else its one workspaceId (services/api-token-service.js).
 const workspacesOf = (doc) => (Array.isArray(doc.workspaceIds) && doc.workspaceIds.length ? doc.workspaceIds : [doc.workspaceId]).filter(Boolean);
 
@@ -251,7 +254,7 @@ function withinTokenLimit(res, { limiter, tokens, doc, what = "requests" }) {
 //   services  the data layer's services: records (the write path) and idempotency (runCreate, read at request time)
 //   access    the app's Access; features.connectBoards and relations as for the session API (routes/resources.js)
 //   writeRunning  how many writes may run at once per key (default 2; excess → 429 at once)
-function externalApiRoutes({ tokens, repos, environment = "development", rate = RATE, failedAuth = FAILED_AUTH, failures = windowLimiter(failedAuth), write = null, services = null, access = null, features = { connectBoards: false }, relations = null, writeRunning = null }) {
+function externalApiRoutes({ tokens, repos, environment = "development", rate = RATE, failedAuth = FAILED_AUTH, failures = windowLimiter(failedAuth), write = null, services = null, access = null, features = { connectBoards: false }, relations = null, writeRunning = null, exportLimits = null, exportSlots = null }) {
   const router = express.Router();
   const limiter = windowLimiter(rate);
   const send = (res, body) => res.status(200).json(body);
@@ -401,7 +404,8 @@ function externalApiRoutes({ tokens, repos, environment = "development", rate = 
   const pageOf = async (board, query, columns) => {
     const { limit, byUpdated, updatedSince, after, filter } = query;
     const page = await repos.records.listForExternalApi(board._id, { limit, byUpdated, updatedSince, after, filter, projection: projectionFor(columns), maxTimeMS: QUERY_TIME_MS });
-    return { items: page.items, pagination: { limit, hasMore: page.hasMore, nextCursor: page.hasMore ? encodeCursor(board._id, page.items.at(-1), byUpdated) : null } };
+    // complete (additive, P12): true exactly when this is the last page of the query (no nextCursor).
+    return { items: page.items, pagination: { limit, hasMore: page.hasMore, nextCursor: page.hasMore ? encodeCursor(board._id, page.items.at(-1), byUpdated) : null, complete: !page.hasMore } };
   };
 
   router.get("/boards/:boardId/columns/:columnId", async (req, res) => {
@@ -418,6 +422,9 @@ function externalApiRoutes({ tokens, repos, environment = "development", rate = 
     send(res, { items: items.map((r) => cellToExternal(r, column, board, restricted)), pagination });
   });
 
+  // Complete mode (P12): every record of the query as NDJSON, in bounded batches (routes/board-export.js). The same scope,
+  // columns, restricted columns and record shape as /records below; counts once against this token's request limit.
+  router.get("/boards/:boardId/records/export", boardExportHandler({ repos, scopedBoard, boardParam, parseRecordQuery, parseColumns, restrictedFor, recordToExternal, encodeCursor, projectionFor, queryTimeMs: QUERY_TIME_MS, limits: exportLimits || {}, ...(exportSlots ? { slots: exportSlots } : {}) }));
   router.get("/boards/:boardId/records", async (req, res) => {
     const board = await scopedBoard(req, boardParam(req));
     const query = parseRecordQuery(req.query, board, ["columns"]);
