@@ -404,6 +404,17 @@ describe("Review fixes", () => {
     const view = detailedView({ checkedAt: Date.now(), datasets: { sales: { state: "ok", mode: "indexed", estimate: 10, scanMax: 20000 }, customerLedger: { state: "small_mode", mode: "small", estimate: 77, scanMax: 20000 } } }, { datasets: ["sales", "customerLedger"] });
     assert.deepEqual([view.datasets.sales.estimate, view.datasets.customerLedger.estimate], [10, null]);
   });
+
+  test("re-review MINOR-NEW-1: a failed undated check reports undated null, never a healthy dataset as unavailable", async () => {
+    const s = await stack();
+    const { fabricError } = require("../src/fabric/errors");
+    const source = s.fabric.service.source("sales");
+    assert.equal(s.fabric.service.source("sales"), source, "the service keeps one source per dataset");
+    source.hasUndated = async () => { throw fabricError("FABRIC_BUSY"); };
+    const status = await (await fetch(`${s.url}/status`)).json();
+    assert.deepEqual([status.datasets.sales.available, status.datasets.sales.undated], [true, null]);
+    assert.equal(status.datasets.inventory.undated === null || typeof status.datasets.inventory.undated === "boolean", true);
+  });
 });
 
 describe("Paged /records: additive pagination fields", () => {

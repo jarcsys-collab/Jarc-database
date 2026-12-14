@@ -168,7 +168,8 @@ class FabricService {
       const mode = DatasetSource.modeOf(info, ds);
       // undated (P12, additive): rows no date window reaches exist (true), don't (false) or can't be checked without a scan
       // (null). Window-by-window clients use it to know /export is needed for every row; one indexed count, limit 1.
-      const undated = mode === "unavailable" ? null : await source.hasUndated();
+      // A failed check (timeout, FABRIC_BUSY) never makes a healthy dataset look unavailable: it reports undated null (unknown).
+      const undated = mode === "unavailable" ? null : await source.hasUndated().catch((error) => { if (isFabricError(error)) return null; throw error; });
       return {
         available: mode !== "unavailable", reason: mode === "unavailable" ? "FABRIC_INDEX_REQUIRED" : null, label: ds.label, mode,
         // A dataset with a base filter (the customer ledger) reports no estimate: collection metadata counts the excluded rows
