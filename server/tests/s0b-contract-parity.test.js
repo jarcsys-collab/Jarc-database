@@ -60,6 +60,9 @@ const mask = (v, k = "") => {
 //      value and is never changed; JARC's screens take Mirror values from /related).
 //  I4  token API GET /me ("token me"): one additive field, token.access ("read" | "read_write", worked out from the scopes; 4b09d94,
 //      in production since 00a3352, documented in the API docs as "New field access"), right after scopes. Nothing else.
+//  I5  token API and API Explorer record / value pages (P12, contract A1): one additive key, pagination.complete, last in
+//      pagination and === !pagination.hasMore. Removed from THIS release's token/Explorer pages before comparing (only when the
+//      older page has no such key), and asserted on its own below. Nothing else in pagination may differ.
 //  (Only when something IS restricted or dropped, which this suite never has: restrictedColumns on record pages, droppedLinks on
 //  writes, restricted lists on records / cells, connectStatus on /features. Asserted absent here.)
 const MIRRORS = ["total"];
@@ -80,7 +83,17 @@ function intendedOld(name, r) {
     return x;
   });
 }
-function intendedNew(name, r) {
+// I5: this release's token/Explorer page without pagination.complete, when it is the LAST pagination key and the older page
+// (old) has none. Anything else stays as it is, so it shows up as a difference.
+const pageAdds = (name, r, old) => isTokenOrExplorer(name) && r?.body?.pagination && typeof r.body.pagination === "object"
+  && Object.keys(r.body.pagination).at(-1) === "complete" && !(old?.body?.pagination && "complete" in old.body.pagination);
+function withoutComplete(name, r, old) {
+  if (!pageAdds(name, r, old)) return r;
+  const { complete, ...pagination } = r.body.pagination;
+  return { ...r, body: { ...r.body, pagination } };
+}
+function intendedNew(name, r, old) {
+  r = withoutComplete(name, r, old);
   if (!/related/.test(name) || !r?.body) return r;
   const { unavailableReasons, partial, ...rest } = r.body;
   return { ...r, body: rest };
@@ -217,7 +230,7 @@ describe(`S0-B keeps the non-restricted contracts of ${PARITY_REF} (same databas
   test("reads: session API, token API and API Explorer are deep-equal on the same data", () => {
     const names = Object.keys(snaps.oldReads);
     assert.deepEqual(Object.keys(snaps.newReads).sort(), names.sort());
-    const diffs = names.filter((n) => JSON.stringify(intendedNew(n, snaps.newReads[n])) !== JSON.stringify(intendedOld(n, snaps.oldReads[n])));
+    const diffs = names.filter((n) => JSON.stringify(intendedNew(n, snaps.newReads[n], snaps.oldReads[n])) !== JSON.stringify(intendedOld(n, snaps.oldReads[n])));
     assert.deepEqual(diffs, [], diffs.map((n) => `${n}\n  S0-B: ${JSON.stringify(snaps.newReads[n]).slice(0, 600)}\n  ${PARITY_REF}: ${JSON.stringify(snaps.oldReads[n]).slice(0, 600)}`).join("\n"));
   });
 
@@ -226,6 +239,21 @@ describe(`S0-B keeps the non-restricted contracts of ${PARITY_REF} (same databas
     const diffs = names.filter((n) => JSON.stringify(intendedNew(n, snaps.newWrites[n])) !== JSON.stringify(intendedOld(n, snaps.oldWrites[n])));
     assert.deepEqual(diffs, [], diffs.map((n) => `${n}\n  S0-B: ${JSON.stringify(snaps.newWrites[n]).slice(0, 800)}\n  ${PARITY_REF}: ${JSON.stringify(snaps.oldWrites[n]).slice(0, 800)}`).join("\n"));
     for (const [n, r] of Object.entries(snaps.oldWrites)) assert.ok(r.status === 200 || r.status === 201, `${n} ${r.status}`);
+  });
+
+  test("I5: token/Explorer record and value pages add exactly pagination.complete (last key) = !hasMore; session pages unchanged", () => {
+    const paged = Object.keys(snaps.newReads).filter((n) => snaps.newReads[n]?.body?.pagination && typeof snaps.newReads[n].body.pagination === "object");
+    const withComplete = paged.filter((n) => "complete" in snaps.newReads[n].body.pagination);
+    // The token record and value pages are exercised (4 record pages + 5 value pages in this suite).
+    assert.ok(withComplete.filter((n) => n.startsWith("token ")).length >= 9, `token pages with complete: ${withComplete.join(", ")}`);
+    for (const n of withComplete) {
+      const now = snaps.newReads[n].body.pagination, older = snaps.oldReads[n]?.body?.pagination;
+      assert.ok(isTokenOrExplorer(n), `${n}: complete only on token/Explorer pages`);
+      assert.equal(now.complete, !now.hasMore, `${n}: complete === !hasMore`);
+      assert.equal(typeof now.hasMore, "boolean", n);
+      assert.ok(older && !("complete" in older), `${n}: ${PARITY_REF} had no pagination.complete`);
+      assert.deepEqual(Object.keys(now), [...Object.keys(older), "complete"], `${n}: no other pagination key added, removed or reordered`);
+    }
   });
 
   test("I4: the token API's GET /me adds exactly one field, access (\"read\" for this read-only key), after scopes", () => {
