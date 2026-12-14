@@ -202,6 +202,9 @@ class ResourceApiAdapter {
     this.records = new ResourceTrackedMap((r) => r.boardId, changed, (id) => this.recordAddedAt.set(String(id), ++this.recordSeq), (id) => { this.recordAddedAt.delete(String(id)); this.staleLoaded.delete(String(id)); });
     this.aliases = new Map();
     this.dirty = new Set();
+    // PE-1: new records whose create was sent but never answered (temporary ID → board): the server may have created them, so no
+    // later save (Retry) sends them again; the board lets go of them and shows the server's copy once it's read again.
+    this.uncertainIds = new Map();
   }
   // Taken with a save's state (StorageService.commit): records added after it were never in that state.
   recordMark() { return this.recordSeq || 0; }
@@ -334,6 +337,21 @@ class ResourceApiAdapter {
   static withoutSettings(body) {
     const strip = (c) => { if (!c || typeof c !== "object") return c; const { settings, ...rest } = c; return rest; };
     return { ...body, ...(Array.isArray(body.columns) ? { columns: body.columns.map(strip) } : {}), ...(body.column ? { column: strip(body.column) } : {}) };
+  }
+  // PE-2: the connectivity check (GET /api/v1/health/ready, see ApiAdapter.ping).
+  ping() { return this.http.ping(); }
+  // PE-1: before anything is tried again after an unconfirmed save, the server is reached and the board read again the way a live
+  // update reads it (fetchRemote → commitRemote): the copy here and the returned { reconcile, summary } get the server's current
+  // board and records, which the model takes with applyRemote. Call it only while no save is running (an answer read then could
+  // predate it). Resolves null when there is no board to read. Rejects while the server can't be reached.
+  // A new workspace or board that may have been created: the workspace lists are read again (they bring it if it exists).
+  async recheck(pending) {
+    await this.ping();
+    const events = [], id = pending?.boardId != null ? String(this.resolve(pending.boardId)) : null;
+    if (pending?.op === "createWorkspace" || pending?.op === "createBoard") events.push({ action: "workspace.updated", boardId: null, workspaceId: pending.workspaceId != null ? String(this.resolve(pending.workspaceId)) : null });
+    if (id && this.boards.has(id)) events.push({ action: "board.updated", boardId: id, workspaceId: null });
+    if (!events.length) return null;
+    return this.commitRemote(await this.fetchRemote(events));
   }
   // The app's own refreshes (feed, people, live updates): authenticated as usual, but not counted as activity.
   background(path, { signal = null } = {}) { return this.http.request("GET", path, undefined, signal ? { background: true, signal } : { background: true }); }
@@ -1115,7 +1133,7 @@ class ResourceApiAdapter {
     const body = { name: String(w.name || "").trim() || "Untitled workspace", description: w.description || "" };
     if (typeof w.icon === "string" && w.icon) body.icon = w.icon.trim().slice(0, 40); // icon:name, emoji or short text (server-validated)
     if (typeof w.color === "string" && /^#[0-9a-f]{3,8}$/i.test(w.color)) body.color = w.color;
-    const { workspace } = await this.request("POST", "/workspaces", body, { kind: "workspaces" });
+    const { workspace } = await this.request("POST", "/workspaces", body, { kind: "workspaces" }).catch((error) => { if (error?.unconfirmed) error.unconfirmedCreate = true; throw error; });
     this.workspaces.set(workspace.id, this.workspaceFrom(workspace));
     this.alias(w.id, workspace.id, reconcile);
     w.id = workspace.id;
@@ -1178,7 +1196,7 @@ class ResourceApiAdapter {
       groups: ResourceApiAdapter.groupNames(b.groups).map((name) => ({ name })),
       savedViews: (b.savedViews || []).map((v) => ResourceApiAdapter.viewPayload(v))
     };
-    const { board } = await this.columnsRequest("POST", `/workspaces/${workspaceId}/boards`, body, { kind: "boards" });
+    const { board } = await this.columnsRequest("POST", `/workspaces/${workspaceId}/boards`, body, { kind: "boards" }).catch((error) => { if (error?.unconfirmed) error.unconfirmedCreate = true; throw error; });
     this.boards.set(board.id, this.boardFrom(board, { load: { state: "full", cursor: null, activity: [], recordActivity: {} }, recordCount: 0 }));
     this.alias(b.id, board.id, reconcile);
     reconcile.replaceBoard(board.id, { publicId: board.publicId ?? null }); // its own number: a duplicate never keeps its source's
@@ -1244,7 +1262,14 @@ class ResourceApiAdapter {
     const s = this.boards.get(boardId);
     const sep = path.includes("?") ? "&" : "?";
     const url = method === "DELETE" ? `/boards/${boardId}${path}${sep}expectedVersion=${s.version}` : `/boards/${boardId}${path}`;
-    const result = await this.columnsRequest(method, url, method === "DELETE" ? undefined : { expectedVersion: s.version, ...body }, { kind: "board", id: boardId });
+    let result;
+    try { result = await this.columnsRequest(method, url, method === "DELETE" ? undefined : { expectedVersion: s.version, ...body }, { kind: "board", id: boardId }); }
+    catch (error) {
+      // PE-1: sent, but no answer (a slow server on a large board): the board is read to see whether the server did it.
+      const board = error?.unconfirmed ? await this.confirmSchema(boardId, s, method, path, body) : null;
+      if (!board) throw error;
+      result = { board };
+    }
     // Done on the server: if this save fails later, the board is still given this change (sync, ResourceReconcile.keepSchema).
     if (this.syncSchema) {
       const key = decodeURIComponent(path.split("?")[0].split("/")[2] || ""), nameOf = (gid) => s.groups.find((g) => String(g.id) === String(gid))?.name;
@@ -1262,6 +1287,20 @@ class ResourceApiAdapter {
     }
     this.boards.set(boardId, this.boardFrom(result.board));
     return result;
+  }
+  // PE-1: a column change sent without an answer. Returns the server's board when it shows that exactly this change was made (the
+  // version moved on by one, and an added column is there / a deleted one gone / a converted one has its new type), else null
+  // (not done yet, done along with someone else's change, or the board can't be read): the save then fails as unconfirmed, and a
+  // later attempt carries the old version, so the server refuses it (409) rather than doing it twice.
+  async confirmSchema(boardId, before, method, path, body) {
+    let board;
+    try { ({ board } = await this.request("GET", `/boards/${boardId}`)); } catch { return null; }
+    if (!board || !Array.isArray(board.columns) || board.version !== before.version + 1) return null;
+    const parts = path.split("?")[0].split("/"), key = decodeURIComponent(parts[2] || ""), column = board.columns.find((c) => c.key === (parts.length === 2 ? body?.column?.key : key));
+    if (method === "POST" && path === "/columns") return column ? board : null;
+    if (method === "DELETE" && parts[1] === "columns" && parts.length === 3) return column ? null : board;
+    if (method === "POST" && parts[1] === "columns" && parts[3] === "type") return column && column.type === body?.type && Boolean(column.multiple) === Boolean(body?.multiple) ? board : null;
+    return null;
   }
   // The re-read after the server rewrote a board's records (column / group change). Until it succeeds the board owes it (a
   // failed one is done again by the board's next save, syncBoard), so no save compares with or sends the old versions.
@@ -1462,6 +1501,9 @@ class ResourceApiAdapter {
       // A record the board showed that someone else deleted or moved meanwhile (found by a re-read, this save's or an earlier
       // one's, e.g. back in an undo step): not created again; the board lets go of it, as a live update would.
       if (!current && this.vanishedIds.has(key)) { reconcile.removeRecord(b.id, key); continue; }
+      // PE-1: a new record whose earlier create got no answer: possibly created already, so never sent again (no duplicate). The
+      // board lets go of it; the server's copy, if any, comes with the next read of the board (live update / re-check).
+      if (!current && this.uncertainIds.has(key)) { reconcile.removeRecord(b.id, key); continue; }
       if (!current) { creates.push({ row, ...full, position: positions.get(key) ?? 0 }); continue; }
       // A record the re-read kept at the board's version (someone else changed it too): nothing of this save's own column / group
       // rewrite is sent for it (the server already wrote those); the live update brings the record.
@@ -1547,9 +1589,16 @@ class ResourceApiAdapter {
     for (let i = 0; i < items.length; i += ResourceApiAdapter.BATCH_LIMIT) {
       const chunk = items.slice(i, i + ResourceApiAdapter.BATCH_LIMIT);
       const body = chunk.map(({ values, groupId, archived, pinned, position }) => ({ values, ...(groupId !== undefined ? { groupId } : {}), archived, pinned, position }));
-      const response = chunk.length === 1
-        ? await this.request("POST", `/boards/${boardId}/records`, body[0], { kind: "boards" })
-        : await this.request("POST", `/boards/${boardId}/records/batch`, { records: body }, { kind: "boards" });
+      let response;
+      try {
+        response = chunk.length === 1
+          ? await this.request("POST", `/boards/${boardId}/records`, body[0], { kind: "boards" })
+          : await this.request("POST", `/boards/${boardId}/records/batch`, { records: body }, { kind: "boards" });
+      } catch (error) {
+        // PE-1: sent, but no answer: these records may exist on the server now. Never created again (syncRecords).
+        if (error?.unconfirmed) { for (const { row } of chunk) this.uncertainIds.set(String(row.id), boardId); error.unconfirmedCreate = true; }
+        throw error;
+      }
       this.noteDropped(response);
       const created = chunk.length === 1 ? [response.record] : response.items;
       created.forEach((record, n) => { this.records.set(record.id, this.recordFrom(record)); this.keepRecordKnown(record.id); this.alias(chunk[n].row.id, record.id, reconcile); this.syncCreated?.push({ boardId, id: record.id, expectedVersion: record.version, from: chunk[n].row.id }); });

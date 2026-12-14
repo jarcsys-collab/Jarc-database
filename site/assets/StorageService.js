@@ -93,6 +93,13 @@ StorageError.describeRefreshed = (code) => ({
   message: code === StorageError.CODES.NOT_FOUND ? "This item was deleted by another user. The latest data has been loaded." : "This item was changed by another user. The latest version has been loaded.",
   retryable: false, offline: false
 });
+// PE-1: a write whose outcome is UNKNOWN (error.unconfirmed): it was sent, but no answer arrived (the browser's timeout, or the
+// connection broke after sending), so the server may have done it. Never "wasn't saved": JARC checks the server before any Retry.
+StorageError.describeUnconfirmed = (code) => ({
+  code,
+  message: "JARC couldn't confirm whether your change was saved: no answer came back from the server. Retry checks the server first, so nothing is saved twice.",
+  retryable: true, offline: code === StorageError.CODES.OFFLINE || code === StorageError.CODES.SERVICE_UNAVAILABLE, unconfirmed: true
+});
 StorageError.from = (error) => {
   if (error instanceof StorageError) return error;
   const quota = error?.name === "QuotaExceededError" || error?.name === "NS_ERROR_DOM_QUOTA_REACHED" || error?.code === 22 || error?.code === 1014 || /quota/i.test(String(error?.message));
@@ -200,6 +207,9 @@ class ApiAdapter {
   // The recovery screen's download/clear actions apply to browser storage only; server data is never cleared here.
   readRawAppState() { return null; }
   clearAppState() { throw new StorageError(StorageError.CODES.FORBIDDEN, "Server data can't be cleared from this screen."); }
+  // PE-2: the connectivity check (StorageService.checkConnection): the server's readiness (GET /api/v1/health/ready, public, no
+  // data). Resolves only when the server answered 200; a background request, so it never extends the session.
+  async ping() { await this.request("GET", "/health/ready", undefined, { background: true }); return true; }
 
   // One request with a timeout. Resolves with the parsed JSON body; rejects only with StorageError (safe messages,
   // the raw failure kept in `cause`). Nothing is ever retried automatically.
@@ -213,12 +223,19 @@ class ApiAdapter {
     return this.send(method, url, body, csrf, background, signal);
   }
 
+  // PE-1: a write (anything but GET / HEAD) that was sent but got no usable answer is marked error.unconfirmed = true: the browser's
+  // timeout, a connection that broke while the browser was online, or an OK answer whose body couldn't be read. The server may have
+  // done it. A write the browser provably couldn't send (it reported itself offline before sending) stays a confirmed OFFLINE.
   async send(method, url, body, csrf, background = false, signal = null) {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), this.timeoutMs);
     const cancelled = () => { const e = new Error("The request was cancelled."); e.name = "AbortError"; return e; };
     if (signal) { if (signal.aborted) { clearTimeout(timer); throw cancelled(); } signal.addEventListener("abort", () => controller.abort(), { once: true }); }
     const fail = (code, message, cause) => new StorageError(code, message || StorageError.describe(code).message, cause);
+    const write = !(method === "GET" || method === "HEAD");
+    const offlineBefore = typeof navigator !== "undefined" && navigator?.onLine === false;
+    const unknown = (error) => { if (write) error.unconfirmed = true; return error; };
+    const late = write ? "The JARC server took too long to respond, so JARC can't tell yet whether your change was saved." : "The JARC server took too long to respond. Try again in a moment.";
     try {
       let response;
       try {
@@ -228,8 +245,9 @@ class ApiAdapter {
         response = await this.fetch(url, { method, body, signal: controller.signal, credentials: "same-origin", cache: "no-store", headers });
       } catch (error) {
         if (signal?.aborted) throw cancelled();
-        if (controller.signal.aborted) throw fail(StorageError.CODES.SERVICE_UNAVAILABLE, "The JARC server took too long to respond. Try again in a moment.", error);
-        throw fail(StorageError.CODES.OFFLINE, "Can't reach the JARC server. Check your connection, then try again.", error);
+        if (controller.signal.aborted) throw unknown(fail(StorageError.CODES.SERVICE_UNAVAILABLE, late, error));
+        const offline = fail(StorageError.CODES.OFFLINE, "Can't reach the JARC server. Check your connection, then try again.", error);
+        throw offlineBefore ? offline : unknown(offline);
       }
       // The server's application version (X-JARC-Version): an outdated tab offers a reload (BuildCheck.js). Read only.
       try { window.JarcBuildCheck?.observe?.(response.headers?.get?.("X-JARC-Version") ?? null, response.ok); } catch { /* never affects the request */ }
@@ -276,8 +294,9 @@ class ApiAdapter {
       let parsed;
       try { parsed = await response.json(); }
       catch (error) {
-        if (controller.signal.aborted) throw fail(StorageError.CODES.SERVICE_UNAVAILABLE, "The JARC server took too long to respond. Try again in a moment.", error);
-        throw fail(StorageError.CODES.INTERNAL_ERROR, "The JARC server sent a response JARC can't use. Try again in a moment.", error);
+        // The server answered OK (a write was done), but its answer couldn't be read: the outcome here is unknown.
+        if (controller.signal.aborted) throw unknown(fail(StorageError.CODES.SERVICE_UNAVAILABLE, late, error));
+        throw unknown(fail(StorageError.CODES.INTERNAL_ERROR, "The JARC server sent a response JARC can't use. Try again in a moment.", error));
       }
       return parsed;
     } finally { clearTimeout(timer); }
@@ -292,11 +311,86 @@ class StorageService {
     this.queue = Promise.resolve(); // saves are written strictly in order
     this.generation = 0;            // bumped by a failed save; saves queued behind it are cancelled, not written
     this.connection = "online";     // "online" | "offline" — reported by adapters; the local adapter is always online
+    // PE-1: the last failed save whose outcome is unknown (sent, no answer): { op, boardId, context, create, at }, else null.
+    this.unconfirmed = null;
   }
   setConnection(state) {
     if (state === this.connection || !["online", "offline"].includes(state)) return;
     this.connection = state;
+    if (state === "offline") this.startChecks(); else this.stopChecks();
     window.dispatchEvent(new CustomEvent("jarc-connection", { detail: state }));
+  }
+
+  // ---- PE-2: getting back online by itself -----------------------------------------------------------------------
+  // While offline, the server is checked (adapter.ping: GET /api/v1/health/ready) after these delays (the last repeats), each
+  // ±20 %, so many tabs don't check together. Only a check that succeeds brings the app back online; the browser's "online" event
+  // only makes the next check happen now. No check while the browser reports itself offline, and none once online again.
+  static CHECK_DELAYS = [2000, 5000, 10000, 20000, 30000, 60000];
+  startChecks() {
+    if (this.checkTimer || typeof this.adapter.ping !== "function") return;
+    this.checkAttempt = 0;
+    if (!this.onlineListener && typeof window.addEventListener === "function") {
+      this.onlineListener = () => { if (this.connection === "offline") this.checkConnection(); };
+      window.addEventListener("online", this.onlineListener);
+    }
+    this.scheduleCheck();
+  }
+  stopChecks() { clearTimeout(this.checkTimer); this.checkTimer = null; this.checkAttempt = 0; }
+  scheduleCheck() {
+    clearTimeout(this.checkTimer);
+    const delays = StorageService.CHECK_DELAYS, base = delays[Math.min(this.checkAttempt || 0, delays.length - 1)];
+    this.checkTimer = setTimeout(() => { this.checkTimer = null; this.checkConnection(); }, Math.round(base * (0.8 + Math.random() * 0.4)));
+    this.checkTimer?.unref?.(); // Node tests only: a pending check never keeps the process alive
+  }
+  // Resolves true when the server answered (and the app is online again).
+  async checkConnection() {
+    if (this.connection !== "offline") return true;
+    if (this.checking) return this.checking;
+    clearTimeout(this.checkTimer); this.checkTimer = null;
+    this.checking = (async () => {
+      let ok = false;
+      if (!(typeof navigator !== "undefined" && navigator?.onLine === false)) { try { await this.adapter.ping(); ok = true; } catch { /* still unreachable */ } }
+      return ok;
+    })();
+    const ok = await this.checking;
+    this.checking = null;
+    if (this.connection !== "offline") return true;
+    if (ok) { this.setConnection("online"); return true; }
+    this.checkAttempt = (this.checkAttempt || 0) + 1;
+    this.scheduleCheck();
+    return false;
+  }
+
+  // One check now (Retry): resolves when the server answered (the app is online), rejects with a StorageError otherwise.
+  async confirmReachable() {
+    if (typeof this.adapter.ping !== "function") return true;
+    try { await this.adapter.ping(); }
+    catch (error) {
+      const failure = error instanceof StorageError ? error : StorageError.from(error);
+      if (StorageError.describe(failure.code).offline) this.setConnection("offline");
+      throw failure;
+    }
+    this.setConnection("online");
+    return true;
+  }
+
+  // ---- PE-1: a save whose outcome is unknown ------------------------------------------------------------------------
+  // Re-checks the server before anything is sent again: the adapter reads the board (and what was in flight) again. Resolves
+  // { pending, reconcile, summary } (commitRemote: the server's current board for model.applyRemote, or null), or null when nothing was unconfirmed.
+  // Rejects with a StorageError while the server still can't be reached (the pending outcome is kept).
+  async reconcileUnconfirmed() {
+    const pending = this.unconfirmed;
+    if (!pending) return null;
+    let out = null;
+    try { out = typeof this.adapter.recheck === "function" ? await this.adapter.recheck(pending) : null; }
+    catch (error) {
+      const failure = error instanceof StorageError ? error : StorageError.from(error);
+      if (StorageError.describe(failure.code).offline) this.setConnection("offline");
+      throw failure;
+    }
+    if (this.unconfirmed === pending) this.unconfirmed = null;
+    this.setConnection("online");
+    return { pending, reconcile: out?.reconcile || null, summary: out?.summary || null };
   }
 
   // ---- Application state -------------------------------------------------------------------------------------
@@ -359,13 +453,17 @@ class StorageService {
       if (generation !== this.generation) return { ok: false, code: StorageError.CODES.CANCELLED, message: "" };
       try {
         const outcome = resource ? await this.adapter.commitState(this.lastChangeFor(change), snapshot, { mark }) : await this.adapter.writeAppState(text);
+        this.unconfirmed = null;
         this.setConnection("online");
         return { ok: true, reconcile: outcome?.reconcile || null };
       } catch (error) {
         this.generation += 1;
         const failure = StorageError.from(error);
+        // PE-1: sent but not answered: kept until the server has been checked again (reconcileUnconfirmed). A confirmed failure
+        // (the server answered, or the request was never sent) replaces it.
+        this.unconfirmed = failure.unconfirmed ? { op: change.op, boardId: change.boardId ?? null, workspaceId: change.workspaceId ?? null, context: error?.context || null, create: Boolean(error?.unconfirmedCreate), at: Date.now() } : null;
         if (StorageError.describe(failure.code).offline) this.setConnection("offline");
-        return { ok: false, code: failure.code, message: failure.message, reconcile: error?.reconcile || null, details: [StorageError.CODES.CONVERSION_REFUSED, StorageError.CODES.VALIDATION_ERROR].includes(failure.code) ? failure.details || null : null };
+        return { ok: false, code: failure.code, message: failure.message, reconcile: error?.reconcile || null, ...(failure.unconfirmed ? { unconfirmed: true } : {}), details: [StorageError.CODES.CONVERSION_REFUSED, StorageError.CODES.VALIDATION_ERROR].includes(failure.code) ? failure.details || null : null };
       }
     };
     const result = this.queue.then(run);

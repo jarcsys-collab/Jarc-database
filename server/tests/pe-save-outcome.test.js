@@ -26,6 +26,8 @@ const fetchImpl = (u, init = {}) => {
   if (url.pathname.endsWith("/health/ready")) pings += 1;
   return fault?.(String(u), init) || fetch(u, init);
 };
+// Counts one tab's connectivity checks (other tabs of earlier tests may still be checking too).
+const countPings = (adapter) => { const c = { n: 0 }, ping = adapter.ping.bind(adapter); adapter.ping = () => { c.n += 1; return ping(); }; return c; };
 const deferred = () => { let release; const promise = new Promise((r) => { release = r; }); return { promise, release }; };
 const until = async (check, ms = 5000) => { const end = Date.now() + ms; while (Date.now() < end) { if (await check()) return true; await new Promise((r) => setTimeout(r, 10)); } return false; };
 const abortError = () => { const e = new Error("The operation was aborted."); e.name = "AbortError"; return e; };
@@ -152,18 +154,37 @@ describe("PE-1: structural saves (add column) that the server finishes after the
     const done = lateAnswer(isColumnsPost, { gate });
     const outcome = await model.applyAfterSave(() => model.addColumn({ label: "Qty", type: "number" }));
     assert.equal(outcome.ok, false);
-    assert.equal(outcome.unconfirmed, true, `the outcome says it is unconfirmed (got ${outcome.code})`);
-    assert.ok(storage.unconfirmed, "the outcome is kept as unconfirmed");
-    // The person clicks Add again before anything is known: same board version, so the server can't take it twice.
+    assert.ok(storage.unconfirmed, `the outcome is kept as unconfirmed (got ${outcome.code})`);
+    assert.equal(storage.unconfirmed.boardId, board.id);
     gate.release(); await done.promise;
-    const again = await model.applyAfterSave(() => model.addColumn({ label: "Qty", type: "number" }));
-    assert.equal(again.ok, false, "the second attempt is refused (board version)");
-    assert.equal((await serverBoard(board.id)).columns.filter((c) => c.label === "Qty").length, 1, "only one column on the server");
-    // Re-check: the board is read again and shows the column the server added.
+    // Re-check: the board is read again (as a live update reads it) and shows the column the server added, once.
     const checked = await storage.reconcileUnconfirmed();
-    if (checked?.reconcile) model.applyReconcile(checked.reconcile);
+    assert.ok(checked?.reconcile, "the board was read again");
+    model.applyRemote(checked.reconcile);
     assert.equal(modelColumns(model, "Qty").length, 1, "the column is shown once after the re-check");
     assert.equal(storage.unconfirmed, null, "nothing left unconfirmed");
+    assert.equal((await serverBoard(board.id)).columns.filter((c) => c.label === "Qty").length, 1, "one column on the server");
+    // The next cell edit saves (the records the column change rewrote were read again with the board).
+    const row = model.board.records[0];
+    model.updateCell(row.id, "note", "later");
+    await settle(model);
+    assert.equal(model.saveState, "saved", `cell edit saved (${model.saveError})`);
+  });
+
+  test("a second attempt made before anything is known can't add a duplicate (the board version refuses it)", async () => {
+    const board = await makeBoard(ws, "Twice");
+    const { model, storage } = await tab();
+    await open(model, board, ws);
+    const gate = deferred();
+    const done = lateAnswer(isColumnsPost, { gate });
+    await model.applyAfterSave(() => model.addColumn({ label: "Qty", type: "number" }));
+    assert.ok(storage.unconfirmed);
+    gate.release(); await done.promise;
+    const again = await model.applyAfterSave(() => model.addColumn({ label: "Qty", type: "number" }));
+    assert.equal(again.ok, false, "the second attempt is refused");
+    assert.equal(again.code, "CONFLICT");
+    assert.equal((await serverBoard(board.id)).columns.filter((c) => c.label === "Qty").length, 1, "only one column on the server");
+    assert.equal(modelColumns(model, "Qty").length, 1, "the refusal loaded the board: the column the server added is shown once");
   });
 });
 
@@ -212,8 +233,9 @@ describe("PE-2: back online by itself after a confirmed check", () => {
 
   test("after a network failure the app checks the server with backoff and goes back online once the check succeeds", async () => {
     const board = await makeBoard(ws, "Offline");
-    const { model, storage, window } = await tab({ timeoutMs: 2000 });
+    const { model, storage, window, adapter } = await tab({ timeoutMs: 2000 });
     window.StorageService.CHECK_DELAYS = [150, 300, 600, 1200];
+    const checks = countPings(adapter);
     await open(model, board, ws);
     let down = true;
     fault = () => (down ? Promise.reject(new TypeError("Failed to fetch")) : null);
@@ -221,15 +243,15 @@ describe("PE-2: back online by itself after a confirmed check", () => {
     model.updateCell(row.id, "note", "offline edit");
     await settle(model);
     assert.equal(storage.connection, "offline");
-    pings = 0;
+    checks.n = 0;
     await new Promise((r) => setTimeout(r, 1000));
     assert.equal(storage.connection, "offline", "still offline while the server can't be reached");
-    assert.ok(pings >= 2 && pings <= 4, `checks back off (${pings} in 1 s)`);
+    assert.ok(checks.n >= 2 && checks.n <= 4, `checks back off (${checks.n} in 1 s)`);
     down = false; fault = null;
     assert.ok(await until(() => storage.connection === "online", 4000), "back online after a successful check, without any click");
-    const checks = pings;
+    const seen = checks.n;
     await new Promise((r) => setTimeout(r, 700));
-    assert.equal(pings, checks, "no more checks once online");
+    assert.equal(checks.n, seen, "no more checks once online");
     // The failed edit is still there for Retry (never dropped), and saves with its version check.
     assert.ok(model.failure, "the unsaved edit is kept");
     await model.retryFailedSave(); await settle(model);
@@ -238,8 +260,9 @@ describe("PE-2: back online by itself after a confirmed check", () => {
 
   test("the browser's online event alone doesn't bring the app back: it only triggers a check, which must succeed", async () => {
     const board = await makeBoard(ws, "Online event");
-    const { model, storage, window } = await tab({ timeoutMs: 2000 });
+    const { model, storage, window, adapter } = await tab({ timeoutMs: 2000 });
     window.StorageService.CHECK_DELAYS = [60000];
+    const checks = countPings(adapter);
     const listeners = {};
     window.addEventListener = (type, fn) => { (listeners[type] ||= []).push(fn); };
     await open(model, board, ws);
@@ -249,10 +272,10 @@ describe("PE-2: back online by itself after a confirmed check", () => {
     model.updateCell(row.id, "note", "x");
     await settle(model);
     assert.equal(storage.connection, "offline");
-    pings = 0;
+    assert.equal(checks.n, 0, "no check yet (the first is a minute away here)");
     for (const fn of listeners.online || []) fn();
     await new Promise((r) => setTimeout(r, 200));
-    assert.ok(pings >= 1, "the online event made it check");
+    assert.ok(checks.n >= 1, "the online event made it check");
     assert.equal(storage.connection, "offline", "the check failed, so it stays offline");
     down = false; fault = null;
     for (const fn of listeners.online || []) fn();
