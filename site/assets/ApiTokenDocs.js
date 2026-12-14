@@ -1,6 +1,304 @@
 // Developer → Documentation. Text only: placeholders stand in for every secret, and the base URL is this server's own.
 // Every path and field here is checked against the real API by server/tests/api-tokens.test.js.
 const ApiTokenDocs = {
+  // Copy-ready integration examples for one board (placeholders for every secret). Each reads EVERY record and proves it:
+  // the export endpoint's last line {"type":"end","complete":true}, or a paged loop that ends only when nextCursor is null.
+  // Each retries 429/503 after Retry-After for the same page or checkpoint, continues after an interruption without
+  // duplicates (by record id), and fails loudly when completeness isn't proven. Tested: server/tests/api-docs-node-example.test.js.
+  examples(base, boardId = "BOARD_ID") {
+    const board = `${base}/api/v1/external/boards/${encodeURIComponent(boardId)}`, records = `${board}/records`;
+    const m = `// In Power BI or Excel: Get data → Blank query → Advanced editor.
+// Store the key in a parameter named JarcToken, and when asked for credentials choose Anonymous.
+// Reads EVERY record with the export endpoint (one JSON object per line). It loads a table only when the export
+// ends with {"type":"end","complete":true}; otherwise the refresh fails, so a partial table is never loaded.
+// An export the server stops early continues from its last checkpoint; 429 and 503 wait Retry-After, then retry.
+let
+    BoardUrl = "${board}",
+    Export = (cursor as nullable text, attempt as number) =>
+        let
+            Raw = Web.Contents(BoardUrl, [
+                RelativePath = "records/export",
+                Query = if cursor = null then [] else [cursor = cursor],
+                Headers = [Authorization = "Bearer " & JarcToken, Accept = "application/x-ndjson"],
+                Timeout = #duration(0, 0, 15, 0),
+                ManualStatusHandling = {429, 503},
+                IsRetry = attempt > 0
+            ]),
+            Status = Value.Metadata(Raw)[Response.Status],
+            Wait = Number.From(Record.FieldOrDefault(Value.Metadata(Raw)[Headers], "Retry-After", "60")),
+            Items = List.Transform(List.Select(Lines.FromBinary(Raw, null, null, TextEncoding.Utf8), each Text.Trim(_) <> ""), Json.Document),
+            Ends = List.Select(Items, each _[#"type"] = "end"),
+            Checkpoints = List.Select(Items, each _[#"type"] = "checkpoint"),
+            End = if List.IsEmpty(Ends) then null else List.Last(Ends),
+            Result = [
+                Records = List.Transform(List.Select(Items, each _[#"type"] = "record"), each _[record]),
+                Complete = End <> null and Record.FieldOrDefault(End, "complete") = true,
+                Cursor = if End <> null and Record.FieldOrDefault(End, "cursor") <> null then End[cursor]
+                         else if List.IsEmpty(Checkpoints) then cursor else List.Last(Checkpoints)[cursor]
+            ]
+        in
+            if Status = 429 or Status = 503 then
+                (if attempt >= 5 then error "JARC answered " & Text.From(Status) & " five times in a row. Try again later."
+                 else Function.InvokeAfter(() => @Export(cursor, attempt + 1), #duration(0, 0, 0, Wait)))
+            else Result,
+    Responses = List.Generate(
+        () => [Response = Export(null, 0), Round = 1],
+        each _ <> null,
+        each if _[Response][Complete] then null
+             else if _[Round] >= 50 then error "The JARC export did not complete after 50 continuations: not every record was read."
+             else [Response = Export(_[Response][Cursor], 0), Round = _[Round] + 1],
+        each _[Response]
+    ),
+    Checked = if List.Last(Responses)[Complete] then Responses else error "The JARC export is incomplete: not every record was read.",
+    Records = List.Combine(List.Transform(Checked, each _[Records])),
+    AsTable = Table.FromRecords(Records, {"id", "groupId", "createdAt", "updatedAt", "values"}, MissingField.UseNull),
+    Unique = Table.Distinct(AsTable, {"id"}),
+    Columns = Json.Document(Web.Contents(BoardUrl, [
+        RelativePath = "columns",
+        Headers = [Authorization = "Bearer " & JarcToken, Accept = "application/json"]
+    ]))[items],
+    Expanded = Table.ExpandRecordColumn(Unique, "values", List.Transform(Columns, each _[id]), List.Transform(Columns, each _[name]))
+in
+    Expanded`;
+    const automate = `{
+  "type": "Http",
+  "inputs": {
+    "method": "GET",
+    "uri": "${records}",
+    "queries": {
+      "limit": "500",
+      "cursor": "@{variables('cursor')}"
+    },
+    "headers": {
+      "Authorization": "Bearer @{parameters('JarcApiToken')}"
+    },
+    "retryPolicy": {
+      "type": "fixed",
+      "count": 5,
+      "interval": "PT1M"
+    }
+  }
+}`;
+    const n8n = `Method:  GET
+URL:     ${records}
+
+Authentication:  Generic Credential Type → Header Auth
+  Name:   Authorization
+  Value:  Bearer paste-your-key-here   (saved in n8n's encrypted credentials)
+
+Send Query Parameters:
+  limit = 500
+
+Options → Pagination:
+  Pagination Mode:   Update a Parameter in Each Request
+  Type: Query   Name: cursor
+  Value:             {{ $response.body.pagination.nextCursor }}
+  Pagination Complete When:  Other
+  Complete Expression:       {{ $response.body.pagination.nextCursor === null }}
+  Limit Pages Fetched:       off   (a page limit would stop early and look complete)
+  Interval Between Requests: 600 ms   (stays below 120 reads a minute)
+
+Settings → Retry On Fail: on, Max Tries 5, Wait Between Tries 5000 ms.
+  A refused page (429 or 503) fails the node; the retry reads again from the first page, so nothing is repeated.
+
+Then a Code node (Run Once for All Items) proves the read is complete and keeps each record once:
+  const pages = $input.all().map((item) => item.json);
+  const last = pages[pages.length - 1];
+  if (!last || last.pagination.nextCursor !== null || last.pagination.hasMore === true) throw new Error("JARC read incomplete: the last page says more records exist.");
+  const byId = new Map();
+  for (const page of pages) for (const record of page.items) byId.set(record.id, record);
+  return [...byId.values()].map((json) => ({ json }));`;
+    const apps = `// Google Apps Script. Store the key once: Project Settings → Script properties → JARC_API_TOKEN.
+// Apps Script stops a run after 6 minutes, so this reads page by page (500 records each), writes each page to the
+// sheet "JARC" and saves its place (the cursor) in script properties. Run it again, or give it a time-driven trigger,
+// until it logs COMPLETE: only then has every record been read. A page read twice is written once (by record id).
+const JARC_RECORDS_URL = "${records}";
+
+function readJarcBoard() {
+  const props = PropertiesService.getScriptProperties();
+  const token = props.getProperty("JARC_API_TOKEN");
+  const book = SpreadsheetApp.getActive();
+  const sheet = book.getSheetByName("JARC") || book.insertSheet("JARC");
+  if (props.getProperty("JARC_STATE") !== "RUNNING") {   // a new read: start again from the first page
+    sheet.clear();
+    sheet.appendRow(["id", "groupId", "updatedAt", "values"]);
+    props.setProperties({ JARC_STATE: "RUNNING", JARC_CURSOR: "" });
+  }
+  const seen = new Set(sheet.getRange(1, 1, sheet.getLastRow(), 1).getValues().map((row) => row[0]));
+  const startedAt = Date.now();
+  let cursor = props.getProperty("JARC_CURSOR") || "", retries = 0;
+  while (Date.now() - startedAt < 4.5 * 60 * 1000) {   // stop well before the 6-minute limit
+    const url = JARC_RECORDS_URL + "?limit=500" + (cursor ? "&cursor=" + encodeURIComponent(cursor) : "");
+    const response = UrlFetchApp.fetch(url, { headers: { Authorization: "Bearer " + token }, muteHttpExceptions: true });
+    const status = response.getResponseCode();
+    if ((status === 429 || status === 503) && retries < 5) {
+      const headers = response.getHeaders();
+      retries += 1;
+      Utilities.sleep(1000 * Math.min(Number(headers["Retry-After"] || headers["retry-after"]) || 60, 60));
+      continue;   // the SAME page again
+    }
+    const body = JSON.parse(response.getContentText());
+    if (status !== 200) throw new Error(status + " " + body.error.code + ": " + body.error.message);
+    retries = 0;
+    const rows = body.items.filter((r) => !seen.has(r.id)).map((r) => [r.id, r.groupId, r.updatedAt, JSON.stringify(r.values)]);
+    rows.forEach((row) => seen.add(row[0]));
+    if (rows.length) sheet.getRange(sheet.getLastRow() + 1, 1, rows.length, 4).setValues(rows);
+    if (body.pagination.nextCursor === null) {   // the last page: the read is complete
+      if (body.pagination.hasMore === true) throw new Error("Incomplete: more records exist but no cursor was returned.");
+      props.setProperties({ JARC_STATE: "COMPLETE", JARC_CURSOR: "" });
+      console.log("COMPLETE: " + (sheet.getLastRow() - 1) + " records");
+      return;
+    }
+    cursor = body.pagination.nextCursor;
+    props.setProperty("JARC_CURSOR", cursor);   // saved after the page is written: the next run continues here
+  }
+  console.log("PARTIAL: stopped before Apps Script's time limit. Run readJarcBoard again to continue.");
+}`;
+    const jsExport = `// Node.js 18+, on your server (never in a web page). Keep the key in an environment variable or secret store.
+// Reads EVERY record of one board with the export endpoint: one JSON object per line (NDJSON), streamed.
+// Complete ONLY when the last line is {"type":"end","complete":true}. If the server stops early (complete: false) or
+// the connection drops, it continues from the last checkpoint and keeps each record once (by id). 429 and 503 wait
+// Retry-After seconds, then ask again from the same checkpoint. Any other refusal is thrown.
+const EXPORT_URL = "${records}/export";
+const headers = { Authorization: \`Bearer \${process.env.JARC_API_TOKEN}\`, Accept: "application/x-ndjson" };
+const pause = (seconds) => new Promise((resolve) => setTimeout(resolve, seconds * 1000));
+
+// The response body, one parsed line at a time. A last line cut off by a dropped connection is ignored.
+async function* ndjson(body) {
+  const decoder = new TextDecoder();
+  let buffered = "";
+  for await (const chunk of body) {
+    buffered += decoder.decode(chunk, { stream: true });
+    for (let at = buffered.indexOf("\\n"); at >= 0; at = buffered.indexOf("\\n")) {
+      const line = buffered.slice(0, at).trim();
+      buffered = buffered.slice(at + 1);
+      if (line) yield JSON.parse(line);
+    }
+  }
+  const last = (buffered + decoder.decode()).trim();
+  let item = null;
+  try { item = last ? JSON.parse(last) : null; } catch { /* cut off: the checkpoint before it counts */ }
+  if (item) yield item;
+}
+
+async function exportAllRecords() {
+  const records = new Map();   // by record id: a continued export never duplicates a record
+  let cursor = null, failures = 0;
+  for (;;) {
+    const url = new URL(EXPORT_URL);
+    if (cursor) url.searchParams.set("cursor", cursor);
+    const from = cursor;
+    let end = null, wait = null;
+    try {
+      const response = await fetch(url, { headers });
+      if (response.status === 429 || response.status === 503) {
+        wait = Number(response.headers.get("retry-after")) || 60;
+      } else if (!response.ok) {
+        const body = await response.json().catch(() => ({}));
+        throw Object.assign(new Error(\`\${response.status} \${body.error?.code}: \${body.error?.message}\`), { final: true });
+      } else {
+        for await (const line of ndjson(response.body)) {
+          if (line.type === "record") records.set(line.record.id, line.record);
+          else if (line.type === "checkpoint") cursor = line.cursor;
+          else if (line.type === "end") end = line;
+        }
+      }
+    } catch (error) {
+      // fetch reports a failed or dropped connection as a TypeError (or an abort / time-out): continue below from the
+      // last checkpoint seen. Anything else (a refusal, a bug) is thrown: the same request again can't help.
+      const dropped = error instanceof TypeError || error.name === "AbortError" || error.name === "TimeoutError";
+      if (error.final || !dropped) throw error;
+    }
+    if (end?.complete === true) return [...records.values()];   // the only proof that every record was read
+    if (end?.cursor) cursor = end.cursor;                         // stopped early (time limit, restart): continue
+    failures = cursor !== from ? 0 : failures + 1;                // no new checkpoint: one more failed attempt
+    if (failures > 5) throw new Error(\`Export incomplete (\${end?.reason || (wait ? "busy" : "no end line")}): not every record was read.\`);
+    await pause(wait ?? 2 ** failures);
+  }
+}`;
+    const python = `# Python 3 with requests, on your server. Keep the key in an environment variable or secret store.
+# Reads EVERY record of one board with the export endpoint (NDJSON, read line by line as it arrives).
+# Complete ONLY when the last line is {"type": "end", "complete": true}; otherwise it continues from the last
+# checkpoint, keeping each record once (by id). 429 and 503 wait Retry-After seconds, then ask again.
+import json, os, time
+import requests
+
+EXPORT_URL = "${records}/export"
+HEADERS = {"Authorization": "Bearer " + os.environ["JARC_API_TOKEN"], "Accept": "application/x-ndjson"}
+
+def export_all_records():
+    records, cursor, failures = {}, None, 0  # records by id: a continued export never duplicates one
+    while True:
+        start, end, wait = cursor, None, None
+        try:
+            with requests.get(EXPORT_URL, headers=HEADERS, params={"cursor": cursor} if cursor else None,
+                              stream=True, timeout=(10, 300)) as response:
+                if response.status_code in (429, 503):
+                    wait = float(response.headers.get("Retry-After") or 60)
+                elif response.status_code != 200:
+                    raise RuntimeError(f"JARC answered {response.status_code}: {response.text[:300]}")
+                else:
+                    for line in response.iter_lines():
+                        if not line:
+                            continue
+                        item = json.loads(line)
+                        if item["type"] == "record":
+                            records[item["record"]["id"]] = item["record"]
+                        elif item["type"] == "checkpoint":
+                            cursor = item["cursor"]
+                        elif item["type"] == "end":
+                            end = item
+        except (requests.ConnectionError, requests.Timeout, requests.exceptions.ChunkedEncodingError, json.JSONDecodeError):
+            pass  # the connection dropped: continue from the last checkpoint
+        if end and end.get("complete") is True:
+            return list(records.values())  # the only proof that every record was read
+        if end and end.get("cursor"):
+            cursor = end["cursor"]  # stopped early (time limit, restart): continue
+        failures = 0 if cursor != start else failures + 1
+        if failures > 5:
+            raise RuntimeError("JARC export incomplete: not every record was read.")
+        time.sleep(wait if wait is not None else 2 ** failures)`;
+    const postman = `One Postman request shows ONE page (at most 500 records): it is not a complete read.
+To read every page, run the request in the Collection Runner with the script below; to save a whole board
+to a file, use the export endpoint instead (see cURL).
+
+1. Environments → add a variable JARC_API_TOKEN, type "secret", holding the key.
+   Collection → Variables → add jarcCursor with an empty value (empty = the first page).
+2. New request:  GET ${records}?limit=500&cursor={{jarcCursor}}
+3. Authorization tab → Type: Bearer Token → Token: {{JARC_API_TOKEN}}
+4. Scripts → Post-response (follows nextCursor; 429/503 wait Retry-After and ask for the SAME page again):
+
+const code = pm.response.code;
+const retries = Number(pm.collectionVariables.get("jarcRetries") || 0);
+if ((code === 429 || code === 503) && retries < 5) {
+  pm.collectionVariables.set("jarcRetries", retries + 1);
+  const wait = Number(pm.response.headers.get("Retry-After")) || 60;
+  setTimeout(() => pm.execution.setNextRequest(pm.info.requestName), wait * 1000);
+} else {
+  pm.collectionVariables.set("jarcRetries", 0);
+  pm.test("page read", () => pm.response.to.have.status(200));
+  const { pagination } = pm.response.json();
+  if (pagination.nextCursor) {
+    pm.collectionVariables.set("jarcCursor", pagination.nextCursor);
+    pm.execution.setNextRequest(pm.info.requestName);
+  } else {
+    pm.collectionVariables.set("jarcCursor", "");
+    pm.test("complete: the last page says no more records", () => pm.expect(pagination.hasMore).to.not.equal(true));
+  }
+}
+
+5. Don't export or share the environment with the secret in it.`;
+    const curlExport = `# Every record of one board, saved to board.ndjson (one JSON object per line):
+curl -sS -N -H "Authorization: Bearer $JARC_API_TOKEN" \\
+  "${records}/export" -o board.ndjson
+
+# Complete ONLY if the last line is the end line with "complete":true:
+tail -n 1 board.ndjson
+# Otherwise continue from the cursor of the last checkpoint (or of a complete:false end line), appending,
+# and keep each record id once when you load the file:
+#   curl -sS -N -H "Authorization: Bearer $JARC_API_TOKEN" "${records}/export?cursor=CURSOR" >> board.ndjson`;
+    return { m, automate, n8n, apps, jsExport, python, postman, curlExport };
+  },
   // connectOn: Connect is switched on (/features connectBoards); off: the text is exactly as before Connect.
   html(esc, base, { connectOn = false } = {}) {
     const api = `${base}/api/v1/external`;
@@ -8,15 +306,13 @@ const ApiTokenDocs = {
     const row = (cells) => `<tr>${cells.map((c, i) => `<td${i === 0 ? ' class="apitok-nowrap"' : ""}>${c}</td>`).join("")}</tr>`;
     const table = (head, rows) => `<div class="apitok-table-scroll" tabindex="0"><table class="apitok-doc-table"><thead><tr>${head.map((h) => `<th>${h}</th>`).join("")}</tr></thead><tbody>${rows.map(row).join("")}</tbody></table></div>`;
     const c = (t) => `<code>${esc(t)}</code>`;
-    const curl = `# Set the token in your shell first, so it isn't saved in your scripts:\n#   export JARC_API_TOKEN="paste-your-token-here"\ncurl -H "Authorization: Bearer $JARC_API_TOKEN" \\\n  "${api}/boards/BOARD_ID/records?limit=500"`;
+    const curl = `# Set the token in your shell first, so it isn't saved in your scripts:\n#   export JARC_API_TOKEN="paste-your-token-here"\n# This shows ONE page (at most 500 records). For every record, use the export endpoint (see Pagination)\n# or repeat the request with &cursor=<pagination.nextCursor> until nextCursor is null.\ncurl -H "Authorization: Bearer $JARC_API_TOKEN" \\\n  "${api}/boards/BOARD_ID/records?limit=500"`;
     // Node.js examples. server/tests/api-docs-node-example.test.js and api-tokens.test.js run them exactly as shown here.
-    const js = `// Run this on your server. Never put a token in a web page or public JavaScript.\nconst BASE = "${api}";\nconst headers = { Authorization: \`Bearer \${process.env.JARC_API_TOKEN}\` };\nconst pause = (seconds) => new Promise((resolve) => setTimeout(resolve, seconds * 1000));\n\nasync function allRecords(boardId) {\n  const records = [];\n  let cursor = null, retries = 0;\n  for (;;) {\n    const url = new URL(\`\${BASE}/boards/\${boardId}/records\`);\n    url.searchParams.set("limit", "500");\n    if (cursor) url.searchParams.set("cursor", cursor);\n    const response = await fetch(url, { headers });\n    if ((response.status === 429 || response.status === 503) && retries < 5) {\n      // Too many requests, or JARC is briefly unavailable: wait, then ask for the SAME page again.\n      retries += 1;\n      await pause(Number(response.headers.get("retry-after")) || 60);\n      continue;\n    }\n    const body = await response.json();\n    if (!response.ok) throw new Error(\`\${body.error.code}: \${body.error.message}\`);\n    retries = 0;\n    records.push(...body.items);\n    if (!body.pagination.nextCursor) return records;\n    cursor = body.pagination.nextCursor;\n  }\n}`;
+    const js = `// Run this on your server. Never put a token in a web page or public JavaScript.\nconst BASE = "${api}";\nconst headers = { Authorization: \`Bearer \${process.env.JARC_API_TOKEN}\` };\nconst pause = (seconds) => new Promise((resolve) => setTimeout(resolve, seconds * 1000));\n\n// Every page of one board, by following pagination.nextCursor until it is null. It returns only a complete list:\n// anything that stops the read early (an error, or 429/503 five times in a row) is thrown, never a partial list.\nasync function allRecords(boardId) {\n  const records = new Map();   // by record id: each record once\n  let cursor = null, retries = 0;\n  for (;;) {\n    const url = new URL(\`\${BASE}/boards/\${boardId}/records\`);\n    url.searchParams.set("limit", "500");\n    if (cursor) url.searchParams.set("cursor", cursor);\n    const response = await fetch(url, { headers });\n    if ((response.status === 429 || response.status === 503) && retries < 5) {\n      // Too many requests, or JARC is briefly unavailable: wait, then ask for the SAME page again.\n      retries += 1;\n      await pause(Number(response.headers.get("retry-after")) || 60);\n      continue;\n    }\n    const body = await response.json();\n    if (!response.ok) throw new Error(\`\${body.error.code}: \${body.error.message}\`);\n    retries = 0;\n    for (const record of body.items) records.set(record.id, record);\n    // Complete: the last page has no nextCursor and hasMore is false (pagination.complete is true).\n    if (!body.pagination.nextCursor) {\n      if (body.pagination.hasMore === true) throw new Error("Incomplete: more records exist but no cursor was returned.");\n      return [...records.values()];\n    }\n    cursor = body.pagination.nextCursor;\n  }\n}`;
     const jsWrite = `// Run this on your server, with a key that has "Read and write records" access.\n// Keep the key in an environment variable or secret manager: never in a web page, an app or source control.\nconst { randomUUID } = require("node:crypto");\nconst BASE = "${api}";\nconst KEY = process.env.JARC_API_TOKEN;\nconst pause = (seconds) => new Promise((resolve) => setTimeout(resolve, seconds * 1000));\n\n// One request, retried on a network error, 429, 503 or IDEMPOTENCY_IN_PROGRESS: the SAME method, body and\n// Idempotency-Key every time, so a retry can never create a second record. Never switch to a new key on\n// 409 IDEMPOTENCY_IN_PROGRESS or on a network error: the first attempt may have created the record already.\nasync function send(method, path, body, idempotencyKey) {\n  for (let attempt = 1; ; attempt++) {\n    let response;\n    try {\n      response = await fetch(BASE + path, {\n        method,\n        headers: {\n          Authorization: \`Bearer \${KEY}\`,\n          ...(body === undefined ? {} : { "Content-Type": "application/json" }),\n          ...(idempotencyKey ? { "Idempotency-Key": idempotencyKey } : {})\n        },\n        body: body === undefined ? undefined : JSON.stringify(body)\n      });\n    } catch (networkError) {\n      // The record may already exist: retry with the SAME key (JARC then returns it instead of creating another).\n      if (attempt >= 5) throw networkError;\n      await pause(2 ** attempt);\n      continue;\n    }\n    const data = await response.json().catch(() => ({}));\n    const code = data.error ? data.error.code : undefined;\n    const inProgress = code === "IDEMPOTENCY_IN_PROGRESS";\n    const retry = response.status === 429 || response.status === 503 || inProgress;\n    // IN_PROGRESS: the first attempt holds the key for up to 30 seconds, so keep waiting Retry-After with the SAME key.\n    if (retry && attempt < (inProgress ? 20 : 5)) {\n      await pause(Number(response.headers.get("retry-after")) || 2 ** attempt);\n      continue;\n    }\n    if (!response.ok) {\n      const error = new Error(\`\${response.status} \${code}: \${data.error ? data.error.message : ""}\`);\n      Object.assign(error, { status: response.status, code, details: data.error ? data.error.details : undefined });\n      throw error;\n    }\n    return data;\n  }\n}\n\n// Create. Make ONE attempt per new record, before the first try, and store it (the key AND its time) with your\n// own copy of the data, so a restarted process can retry that same create. firstUsedAt is set when the attempt is\n// made, never later than the key's first use, so the 24-hour check below errs on the safe side.\nfunction newCreateAttempt() {\n  return { idempotencyKey: randomUUID(), firstUsedAt: new Date() };\n}\n\n// JARC guarantees no second record for 24 hours from the key's first use. Retry only well inside that time.\nconst RETRY_WINDOW_MS = 23 * 60 * 60 * 1000;\n\nfunction reconciliationRequired(reason, attempt, cause) {\n  const error = new Error(\`Reconciliation required (\${reason}): find out what happened to the original create before sending another.\`);\n  Object.assign(error, { code: "RECONCILIATION_REQUIRED", reason, attempt, cause });\n  return error;\n}\n\n// Sends the create, or retries it with the SAME key and body. It never makes a new key and never creates again on\n// its own: if the key's first-use time is unknown or near 24 hours, it throws RECONCILIATION_REQUIRED instead.\n// Then reconcile (findByReference below, a person or your own system) before any other create.\n// attempt is REQUIRED: pass the stored one, so a retry can never silently get a new key.\nasync function createRecord(boardId, values, attempt) {\n  if (!attempt || typeof attempt.idempotencyKey !== "string") throw new TypeError("createRecord needs the attempt you stored: newCreateAttempt() for a new record, or the saved attempt for a retry.");\n  const first = attempt.firstUsedAt;\n  if (!(first instanceof Date) || Number.isNaN(first.getTime())) throw reconciliationRequired("first_use_unknown", attempt);\n  if (Date.now() - first.getTime() > RETRY_WINDOW_MS) throw reconciliationRequired("key_expired", attempt);\n  const { record } = await send("POST", \`/boards/\${boardId}/records\`, { values }, attempt.idempotencyKey);\n  return record;\n}\n\n// Reconcile: look for records that carry your own reference (an order number) in one of their columns. The\n// reference helps you FIND a record; JARC does not enforce that it is unique. The API can't search by value, so\n// this lists the records changed since just before the first try (archived ones too), page by page, and compares.\n// It never creates anything. Three outcomes:\n//   { outcome: "found", records }      one or more records carry the reference\n//   { outcome: "not_found" }           every page was read without an error and none carries it. A create still\n//                                      running could appear later: decide yourself, never create automatically.\n//   { outcome: "inconclusive", error } an error, a timeout or the page limit stopped it: stop and reconcile.\nasync function findByReference(boardId, columnId, reference, firstUsedAt, maxPages = 200) {\n  const known = firstUsedAt instanceof Date && !Number.isNaN(firstUsedAt.getTime());\n  // By last change, a record edited during the read can come again on a later page: keep its last copy, once.\n  const matches = new Map();\n  let cursor = null;\n  try {\n    for (let pageNumber = 1; pageNumber <= maxPages; pageNumber++) {\n      const query = new URLSearchParams({ columns: columnId, includeArchived: "true", limit: "500" });\n      if (known) query.set("updatedSince", new Date(firstUsedAt.getTime() - 60 * 1000).toISOString());\n      if (cursor) query.set("cursor", cursor);\n      const page = await send("GET", \`/boards/\${boardId}/records?\${query}\`);\n      for (const record of page.items) {\n        matches.delete(record.id);\n        if (record.values[columnId] === reference) matches.set(record.id, record);\n      }\n      if (!page.pagination.nextCursor) return matches.size ? { outcome: "found", records: [...matches.values()] } : { outcome: "not_found" };\n      cursor = page.pagination.nextCursor;\n    }\n    return { outcome: "inconclusive", error: new Error("Stopped at the page limit: not every record was read.") };\n  } catch (error) {\n    return { outcome: "inconclusive", error };\n  }\n}\n\n// Update: send the version you read. 409 VERSION_CONFLICT means someone changed the record first, and\n// 409 COLUMN_CHANGED that a column changed type while saving (nothing was written in either case):\n// read it again, decide whether your change still applies, and try again with the new version.\nasync function updateRecord(recordId, change) {\n  for (let attempt = 1; attempt <= 3; attempt++) {\n    const { record } = await send("GET", \`/records/\${recordId}\`);\n    const values = change(record);\n    try {\n      return (await send("PATCH", \`/records/\${recordId}\`, { expectedVersion: record.version, values })).record;\n    } catch (error) {\n      if (error.code !== "VERSION_CONFLICT" && error.code !== "COLUMN_CHANGED") throw error;\n    }\n  }\n  throw new Error("The record kept changing. Try again later.");\n}\n\n// Archive (the API never deletes): also with the version you read. Archived records are read with\n// includeArchived=true; 409 ALREADY_ARCHIVED means it is done already.\nasync function archiveRecord(recordId) {\n  for (let attempt = 1; attempt <= 3; attempt++) {\n    const { record } = await send("GET", \`/records/\${recordId}?includeArchived=true\`);\n    if (record.archived) return record;\n    try {\n      return (await send("POST", \`/records/\${recordId}/archive\`, { expectedVersion: record.version })).record;\n    } catch (error) {\n      if (error.code === "ALREADY_ARCHIVED") return { ...record, archived: true };\n      if (error.code !== "VERSION_CONFLICT") throw error;\n    }\n  }\n  throw new Error("The record kept changing. Try again later.");\n}\n\n// For example:\n//   const attempt = newCreateAttempt();   // store it with your data before the first try\n//   (createRecord requires the attempt; every retry passes the SAME stored attempt, never a new one)\n//   const created = await createRecord("BOARD_ID", { COLUMN_ID: "New item", ORDER_COLUMN_ID: "ORDER-1042" }, attempt);\n//   After RECONCILIATION_REQUIRED, or no answer at all:\n//   const result = await findByReference("BOARD_ID", "ORDER_COLUMN_ID", "ORDER-1042", attempt.firstUsedAt);\n//   Then a person or your own system decides. This code never creates again by itself, not even after "not_found".\n//   await updateRecord(created.id, () => ({ STATUS_COLUMN_ID: "Done" }));`;
-    const m = `// In Power BI: Get data → Blank query → Advanced editor.\n// Store the token in a parameter named JarcToken, and when asked for credentials choose Anonymous.\nlet\n    BaseUrl = "${base}",\n    BoardId = "BOARD_ID",\n    Call = (path as text, query as record) =>\n        Json.Document(Web.Contents(BaseUrl, [\n            RelativePath = "api/v1/external/" & path,\n            Query = query,\n            Headers = [Authorization = "Bearer " & JarcToken, Accept = "application/json"]\n        ])),\n    Columns = Call("boards/" & BoardId & "/columns", [])[items],\n    GetPage = (cursor as nullable text) =>\n        Call("boards/" & BoardId & "/records", [limit = "500"] & (if cursor = null then [] else [cursor = cursor])),\n    Pages = List.Generate(\n        () => GetPage(null),\n        (page) => page <> null,\n        (page) => if page[pagination][nextCursor] = null then null else GetPage(page[pagination][nextCursor])\n    ),\n    Records = List.Combine(List.Transform(Pages, each _[items])),\n    AsTable = Table.FromRecords(Records, {"id", "groupId", "createdAt", "updatedAt", "values"}, MissingField.UseNull),\n    Keys = List.Transform(Columns, each _[id]),\n    Labels = List.Transform(Columns, each _[name]),\n    Expanded = Table.ExpandRecordColumn(AsTable, "values", Keys, Labels)\nin\n    Expanded`;
-    const automate = `{\n  "type": "Http",\n  "inputs": {\n    "method": "GET",\n    "uri": "${api}/boards/BOARD_ID/records",\n    "queries": {\n      "limit": "500",\n      "cursor": "@{variables('cursor')}"\n    },\n    "headers": {\n      "Authorization": "Bearer @{parameters('JarcApiToken')}"\n    }\n  }\n}`;
-    const n8n = `Method:  GET\nURL:     ${api}/boards/BOARD_ID/records\n\nAuthentication:  Generic Credential Type → Header Auth\n  Name:   Authorization\n  Value:  Bearer paste-your-token-here   (saved in n8n's encrypted credentials)\n\nSend Query Parameters:\n  limit = 500\n\nOptions → Pagination:\n  Pagination Mode:   Update a Parameter in Each Request\n  Type: Query   Name: cursor\n  Value:             {{ $response.body.pagination.nextCursor }}\n  Pagination Complete When:  Other\n  Complete Expression:       {{ $response.body.pagination.nextCursor === null }}`;
-    const apps = `function readJarcBoard() {\n  const token = PropertiesService.getScriptProperties().getProperty("JARC_API_TOKEN");\n  const records = [];\n  let cursor = null;\n  do {\n    const url = "${api}/boards/BOARD_ID/records?limit=500" + (cursor ? "&cursor=" + encodeURIComponent(cursor) : "");\n    const response = UrlFetchApp.fetch(url, { headers: { Authorization: "Bearer " + token }, muteHttpExceptions: true });\n    const body = JSON.parse(response.getContentText());\n    if (response.getResponseCode() !== 200) throw new Error(body.error.code + ": " + body.error.message);\n    records.push(...body.items);\n    cursor = body.pagination.nextCursor;\n  } while (cursor);\n  return records;\n}`;
-    const postman = `1. Environments → add a variable JARC_API_TOKEN, type "secret", holding the key.\n2. New request:  GET ${api}/boards/BOARD_ID/records\n3. Authorization tab → Type: Bearer Token → Token: {{JARC_API_TOKEN}}\n4. Params: limit = 500\n   Next page: add cursor = the response's pagination.nextCursor\n5. Don't export or share the environment with the secret in it.`;
+    // Complete-read examples (Power Query, Power Automate, n8n, Apps Script, Node.js export, Python, Postman, cURL export),
+    // shared with Create API key → Connect an application (ApiKeyWizard.js) so both always show the same tested code.
+    const { m, automate, n8n, apps, postman, jsExport, python, curlExport } = ApiTokenDocs.examples(base);
     const example = `{\n  "items": [\n    {\n      "id": "665f0c2a9b1e8a0012ab34cd",\n      "workspaceId": "665f0c2a9b1e8a0012ab3400",\n      "boardId": "665f0c2a9b1e8a0012ab3411",\n      "groupId": "group-1",\n      "position": 1000,\n      "archived": false,\n      "values": { "serial": "Example item", "status": "Done", "amount": 125 },\n      "createdAt": "2026-01-15T09:30:00.000Z",\n      "updatedAt": "2026-02-01T14:05:12.000Z",\n      "version": 3\n    }\n  ],\n  "pagination": {\n    "limit": 100,\n    "hasMore": true,\n    "nextCursor": "eyJiIjoiNjY1ZjBjMmE5YjFl..."\n  }\n}`;
     const valuesExample = `{\n  "items": [\n    {\n      "boardId": "665f0c2a9b1e8a0012ab3411",\n      "columnId": "status",\n      "columnName": "Status",\n      "columnType": "status",\n      "recordId": "665f0c2a9b1e8a0012ab34cd",\n      "value": "Done",\n      "updatedAt": "2026-02-01T14:05:12.000Z"\n    }\n  ],\n  "pagination": { "limit": 100, "hasMore": false, "nextCursor": null }\n}`;
     const errors = `{\n  "error": {\n    "code": "TOKEN_EXPIRED",\n    "message": "This API token has expired. Create or rotate a token in JARC."\n  }\n}`;
@@ -70,6 +366,7 @@ const ApiTokenDocs = {
         [c("GET /boards/:boardId/columns/:columnId/values"), "A page of one column's values"],
         [c("GET /boards/:boardId/groups"), "Group ID, name, colour and order"],
         [c("GET /boards/:boardId/records"), "A page of records"],
+        [c("GET /boards/:boardId/records/export"), "Every record of the board in one streamed response (NDJSON), proven complete by its last line"],
         [c("GET /boards/:boardId/records/:recordId/columns/:columnId"), "One column's value on one record"],
         [c("GET /records/:recordId"), "One record"],
         [c("POST /boards/:boardId/records"), "Create one record (write keys only; needs an Idempotency-Key header)"],
@@ -95,6 +392,7 @@ const ApiTokenDocs = {
 
       <h3>Pagination</h3>
       <p>Records come in pages: 100 by default and at most 500 (${c("limit")}). While ${c("pagination.nextCursor")} isn't ${c("null")}, send it back as ${c("cursor")} with the same filters to get the next page.</p>
+      <p><strong>Complete or partial.</strong> Every page also has ${c("pagination.complete")}: ${c("true")} exactly when ${c("hasMore")} is ${c("false")}, on the last page, whose ${c("nextCursor")} is ${c("null")}. A page with ${c("hasMore: true")} but no ${c("nextCursor")} can't be continued: treat the read as incomplete. A read is complete only when you have followed ${c("nextCursor")} to that page. Anything that stops earlier (a limit on pages or loop rounds, a time-out, an error) leaves you with part of the board, so treat it as a failure, never as all the data. To read everything in one request, use the export endpoint below.</p>
       ${table(["Parameter", "Meaning"], [
         [c("limit"), "Records per page, 1 to 500"],
         [c("cursor"), "The ${nextCursor} of the previous page".replace("${nextCursor}", c("nextCursor"))],
@@ -106,6 +404,19 @@ const ApiTokenDocs = {
       <p>Without ${c("updatedSince")}, records come in a fixed order by ID, so a complete read returns each record once even while people are working on the board. A record added during the read appears on a later page.</p>
       <h4>Keeping a copy up to date</h4>
       <p>Save the time you start each sync and pass it as ${c("updatedSince")} next time. Records then come in order of their last change. One edited during the read can appear twice, so keep the last copy of each ${c("id")}. Records older than JARC's own change tracking may have no ${c("updatedAt")} and only appear in a complete read. Deleted records simply stop appearing, so run a complete read from time to time to remove them from your copy.</p>
+      <h4>Every record at once: the export endpoint</h4>
+      <p>${c("GET /boards/:boardId/records/export")} returns all of a board's records in one streamed response, with the same key, access, columns and values as ${c("/records")}. It takes ${c("columns")}, ${c("groupId")}, ${c("includeArchived")}, ${c("updatedSince")} and ${c("cursor")} (not ${c("limit")}). The answer is ${c("application/x-ndjson")}: one JSON object per line, read as it arrives.</p>
+      ${table(["Line", "Meaning"], [
+        [c('{"type":"start","boardId":"…","complete":false}'), "The export has started."],
+        [c('{"type":"record","record":{…}}'), `One record, exactly as in ${c("/records")} ${c("items")}.`],
+        [c('{"type":"checkpoint","cursor":"…","count":N}'), `After every batch: everything before it has been sent. Keep the last ${c("cursor")} you saw.`],
+        [c('{"type":"end","complete":true,"count":N}'), "The only proof that every record was sent."],
+        [c('{"type":"end","complete":false,"reason":"…","cursor":"…"}'), `The server stopped early (${c("time_limit")}, ${c("shutdown")} or ${c("error")}). Continue with ${c("?cursor=")} that cursor.`]
+      ])}
+      <ul><li>An export is complete <strong>only</strong> when its last line is ${c('{"type":"end","complete":true}')}. A response that ends without an end line (the connection dropped) is partial: request the export again with ${c("cursor")} set to the last checkpoint's cursor. Records already received may come again after a continuation, so keep each record ${c("id")} once.</li>
+      <li>One response runs for at most 10 minutes, then ends with ${c("complete: false")} and a cursor to continue from. Each key may run one export at a time (another answers ${c("429 EXPORT_IN_PROGRESS")} with ${c("Retry-After")}). An export counts as one request against the key's rate limit.</li>
+      <li>On ${c("429")} or ${c("503")}, wait ${c("Retry-After")} seconds and ask again from the same cursor.</li></ul>
+      ${code("curl-export", "cURL: save a whole board, then check the last line", curlExport)}
 
       <h3>Writing records</h3>
       <p>Only a key created with <strong>Read and write records</strong> access can write (its ${c("GET /me")} lists the scopes ${c('["read", "records.write"]')}; a Read only key lists ${c('["read"]')} and gets ${c("403 INSUFFICIENT_SCOPE")} on every write). It writes one record per request, only on the key's boards, and never more than its owner could do in JARC at that moment: the owner's current access to the board is checked on every request, together with the same validation, activity history and live updates as an edit in the app. Activity shows the owner as the person who made the change, <em>via API key</em> and the key's name.</p>
@@ -221,24 +532,32 @@ const ApiTokenDocs = {
       <li>Revoke any token you think has been exposed, and check “Last used” for tokens you don't recognise.</li></ul>
 
       <h3>Integration examples</h3>
-      <p>Replace ${c("BOARD_ID")} with an ID from ${c("GET /workspaces/:workspaceId/boards")}.</p>
+      <p>Replace ${c("BOARD_ID")} with an ID from ${c("GET /workspaces/:workspaceId/boards")}. Every example reads <strong>all</strong> of a board's records and checks that the read is complete: the export's last line is ${c('{"type":"end","complete":true}')}, or a paged loop reached the page whose ${c("nextCursor")} is ${c("null")}. Each waits ${c("Retry-After")} on ${c("429")} and ${c("503")} and asks again for the same page or checkpoint, continues after an interruption without duplicates (by record ${c("id")}), and fails loudly rather than returning part of the board as if it were all of it.</p>
       <h4>Power BI and Excel (Power Query M)</h4>
+      <p>Uses the export endpoint. A refresh loads the table only when the export is complete; if the connection drops, Power BI's refresh fails (it never loads a partial table): refresh again.</p>
       ${code("m", "Power Query M", m)}
       <h4>Power Automate (HTTP action)</h4>
-      <p>Initialise a string variable ${c("cursor")}, then repeat this action in a <em>Do until</em> loop. After each call, set ${c("cursor")} to ${c("body('HTTP')?['pagination']?['nextCursor']")}, and stop when it is ${c("null")}. An empty ${c("cursor")} asks for the first page. Keep the token in a secure environment variable or Azure Key Vault, and turn on Secure Inputs and Outputs for the action.</p>
+      <p>Initialise a string variable ${c("cursor")} (empty: the first page) and an array variable ${c("records")}. In a <em>Do until</em> loop, run this action, append ${c("body('HTTP')?['items']")} to ${c("records")}, then set ${c("cursor")} to ${c("@{coalesce(body('HTTP')?['pagination']?['nextCursor'], '')}")}. Loop until ${c("@empty(variables('cursor'))")}. <strong>Raise the loop's limits</strong> (Change limits: Count 5000, the most Power Automate allows, and Timeout PT12H): by default a Do until stops after 60 rounds (60 pages of 500 = 30,000 records) or 1 hour, <strong>without an error</strong>. Even 5000 rounds is 2,500,000 records at most; for larger boards use the export endpoint from a script instead. After the loop, add a Condition: unless ${c("body('HTTP')?['pagination']?['nextCursor']")} is ${c("null")} and ${c("body('HTTP')?['pagination']?['hasMore']")} is ${c("false")}, <em>Terminate</em> with status Failed, because the read is incomplete. The retry policy asks for the same page again after ${c("429")} or ${c("503")} (a minute is at least the read limit's ${c("Retry-After")}); a page is appended only once it has been read, so nothing is added twice. If a run fails part-way its list is partial: run it again (or save ${c("cursor")} after each page, for example in a Dataverse row, and start from it). Keep the key in a secure environment variable or Azure Key Vault, and turn on Secure Inputs and Outputs for the action.</p>
       ${code("automate", "Action definition", automate)}
       <h4>n8n (HTTP Request node)</h4>
+      <p>Follows ${c("nextCursor")} until it is ${c("null")}, then a Code node fails the workflow unless the last page had no ${c("nextCursor")}. n8n doesn't wait for ${c("Retry-After")}: the interval keeps the node below the read limit, and Retry On Fail reads again from the first page.</p>
       ${code("n8n", "Node settings", n8n)}
       <h4>Google Apps Script (UrlFetchApp)</h4>
-      <p>Store the key once under <em>Project Settings → Script properties</em> as ${c("JARC_API_TOKEN")}, never in the script itself.</p>
+      <p>Store the key once under <em>Project Settings → Script properties</em> as ${c("JARC_API_TOKEN")}, never in the script itself. Apps Script ends a run after 6 minutes and limits the size of one fetched response, so this reads 500-record pages, not the export, and saves its place in script properties: run it again (or on a time-driven trigger) until it logs ${c("COMPLETE")}.</p>
       ${code("apps", "Apps Script", apps)}
-      <h4>JavaScript fetch, from a secure backend</h4>
+      <h4>JavaScript fetch, from a secure backend (Node.js 18+): the export</h4>
+      <p>Streams the export line by line. It returns only after the end line with ${c("complete: true")}; after a dropped connection or a ${c("complete: false")} end line it continues from the last checkpoint, keeping each record once. For a very large board, write each record to your own store (by ${c("id")}) instead of keeping them all in memory.</p>
+      ${code("js-export", "Node.js", jsExport)}
+      <h4>JavaScript fetch, page by page</h4>
       <p>This reads every page of one board. On ${c("429")} or ${c("503")} it waits and asks for the same page again (up to 5 times in a row), so a busy moment never ends the read early or returns a partial list.</p>
       ${code("js", "Node.js", js)}
+      <h4>Python (requests), from a secure backend: the export</h4>
+      ${code("python", "Python", python)}
       <h4>Writing records safely, from a secure backend (Node.js 18+)</h4>
       <p>Creates with an ${c("Idempotency-Key")} made once, with the time it was made, and reused on every retry inside 24 hours; after that, or when that time is unknown, it stops with ${c("RECONCILIATION_REQUIRED")} and never creates again by itself. ${c("findByReference")} reports ${c("found")}, ${c("not_found")} (every page read) or ${c("inconclusive")}, and creates nothing. Updates and archives with ${c("expectedVersion")}, reading the record again after ${c("409 VERSION_CONFLICT")}.</p>
       ${code("js-write", "Node.js", jsWrite)}
       <h4>Postman</h4>
+      <p>A single Postman request shows one page only. The Collection Runner script below follows every page; Postman keeps no data, so to save a whole board use the export (cURL).</p>
       ${code("postman", "Request settings", postman)}
       <h4>cURL</h4>
       ${code("curl2", "cURL, for one board's columns", `curl -H "Authorization: Bearer $JARC_API_TOKEN" \\\n  "${api}/boards/BOARD_ID/columns"`)}

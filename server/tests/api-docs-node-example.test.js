@@ -88,6 +88,89 @@ describe("Documentation: Node.js read example", () => {
   });
 });
 
+describe("Documentation: Node.js read example, completeness", () => {
+  test("a last page with hasMore: true but no nextCursor is an error, never a complete list", async () => {
+    const timers = fakeTimers();
+    const { allRecords } = load("js", ["allRecords"], { fetch: async () => response(200, { items: [{ id: "a" }], pagination: { hasMore: true, nextCursor: null } }), setTimeout: timers.setTimeout });
+    await assert.rejects(allRecords(BOARD), /Incomplete/);
+  });
+});
+
+// The export example (P12 contract: NDJSON lines start / record / checkpoint / end). Bodies are streamed in chunks that split lines.
+describe("Documentation: Node.js export example", () => {
+  const enc = new TextEncoder();
+  const stream = (lines, { dropAfter = Infinity } = {}) => ({
+    async *[Symbol.asyncIterator]() {
+      const text = lines.map((l) => JSON.stringify(l) + "\n").join("");
+      for (let i = 0; i < text.length; i += 7) {
+        if (i >= dropAfter) throw Object.assign(new TypeError("terminated"), { code: "ECONNRESET" });
+        yield enc.encode(text.slice(i, i + 7));
+      }
+    }
+  });
+  const ndjson = (lines, opts) => ({ status: 200, ok: true, headers: { get: () => null }, body: stream(lines, opts), json: async () => { throw new Error("not JSON"); } });
+  const rec = (id) => ({ type: "record", record: { id, values: {} } });
+
+  test("continues after a time-limit end line, a dropped connection and a 429; each record once; returns only on end complete:true", async () => {
+    const timers = fakeTimers(), cursors = [];
+    const first = [{ type: "start", boardId: BOARD, complete: false }, rec("a"), rec("b"), { type: "checkpoint", cursor: "k1", count: 2 }, rec("c"), { type: "end", complete: false, reason: "time_limit", cursor: "k2" }];
+    const second = [{ type: "start", boardId: BOARD, complete: false }, rec("c"), rec("d"), { type: "checkpoint", cursor: "k3", count: 2 }, rec("e")];
+    const third = [{ type: "start", boardId: BOARD, complete: false }, rec("e"), rec("f"), { type: "checkpoint", cursor: "k4", count: 2 }, { type: "end", complete: true, count: 2 }];
+    const secondText = second.map((l) => JSON.stringify(l) + "\n").join("");
+    const answers = [ndjson(first), ndjson(second, { dropAfter: secondText.length - 10 }), response(429, { error: { code: "EXPORT_IN_PROGRESS", message: "x" } }, { "retry-after": "4" }), ndjson(third)];
+    const fetch = async (url, init) => {
+      const u = new URL(String(url));
+      assert.equal(u.pathname, "/api/v1/external/boards/BOARD_ID/records/export", "the page shows the BOARD_ID placeholder");
+      assert.equal(init.headers.Authorization, "Bearer placeholder-not-a-key");
+      cursors.push(u.searchParams.get("cursor"));
+      return answers.shift();
+    };
+    const { exportAllRecords } = load("js-export", ["exportAllRecords"], { fetch, setTimeout: timers.setTimeout });
+    const records = await exportAllRecords();
+    assert.deepEqual(records.map((r) => r.id), ["a", "b", "c", "d", "e", "f"], "every record, once");
+    assert.deepEqual(cursors, [null, "k2", "k3", "k3"], "continues from the end line's cursor, then the last checkpoint; a 429 repeats it");
+    assert.ok(timers.waits.includes(4000), "waits Retry-After");
+  });
+
+  test("never complete: it gives up loudly after repeated attempts without progress; a refusal is thrown at once", async () => {
+    const timers = fakeTimers();
+    const stuck = load("js-export", ["exportAllRecords"], { fetch: async () => ndjson([{ type: "start", complete: false }, rec("a")]), setTimeout: timers.setTimeout });
+    await assert.rejects(stuck.exportAllRecords(), /Export incomplete \(no end line\)/);
+    const denied = load("js-export", ["exportAllRecords"], { fetch: async () => response(404, { error: { code: "NOT_FOUND", message: "Board not found" } }), setTimeout: timers.setTimeout });
+    await assert.rejects(denied.exportAllRecords(), /404 NOT_FOUND: Board not found/);
+    const ended = load("js-export", ["exportAllRecords"], { fetch: async () => ndjson([{ type: "end", complete: false, reason: "error", cursor: null }]), setTimeout: timers.setTimeout });
+    await assert.rejects(ended.exportAllRecords(), /Export incomplete \(error\)/);
+  });
+});
+
+describe("Documentation: the other complete-read examples", () => {
+  test("Apps Script, n8n Code node and Postman script are valid JavaScript; each checks completeness and retries 429/503", () => {
+    const apps = renderedExample("apps");
+    assert.doesNotThrow(() => new Function(apps));
+    assert.match(apps, /JARC_CURSOR/); assert.match(apps, /status === 429 \|\| status === 503/); assert.match(apps, /hasMore === true/); assert.match(apps, /COMPLETE/);
+    const n8n = renderedExample("n8n");
+    assert.doesNotThrow(() => new Function("$input", n8n.slice(n8n.indexOf("  const pages")).replace(/^ {2}/gm, "")));
+    assert.match(n8n, /Limit Pages Fetched:\s+off/);
+    const postman = renderedExample("postman");
+    assert.match(postman, /ONE page/);
+    assert.doesNotThrow(() => new Function("pm", postman.slice(postman.indexOf("const code"), postman.indexOf("\n5. "))));
+    const m = renderedExample("m");
+    for (const part of ["records/export", "Lines.FromBinary", "Json.Document", "Timeout = #duration", "ManualStatusHandling = {429, 503}", "Retry-After", "Table.Distinct", "error \"The JARC export is incomplete"]) assert.ok(m.includes(part), part);
+    assert.match(renderedExample("automate"), /"retryPolicy"/);
+    assert.match(renderedExample("curl-export"), /records\/export[\s\S]*tail -n 1/);
+    assert.match(renderedExample("python"), /iter_lines\(\)[\s\S]*end\.get\("complete"\) is True/);
+  });
+
+  test("Create API key → Connect an application shows the same complete-read examples", () => {
+    const source = fs.readFileSync(path.resolve(__dirname, "..", "..", "site", "assets", "ApiTokenDocs.js"), "utf8");
+    const sandbox = { window: {} };
+    vm.runInNewContext(source, sandbox);
+    const ex = sandbox.window.ApiTokenDocs.examples(BASE, BOARD);
+    assert.ok(ex.jsExport.includes(`${API}/boards/${BOARD}/records/export`));
+    assert.ok(ex.m.includes(`${API}/boards/${BOARD}`));
+  });
+});
+
 describe("Documentation: Node.js write example", () => {
   const names = ["createRecord", "updateRecord", "archiveRecord", "findByReference", "newCreateAttempt"];
   const record = (over = {}) => ({ id: RECORD, boardId: BOARD, archived: false, version: 3, values: { status: "Working on it" }, ...over });

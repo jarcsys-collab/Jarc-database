@@ -301,14 +301,19 @@ class FabricApiPanel {
       "Paging:",
       `  limit: 1 to ${L.pageMax} rows per page (${L.pageDefault} by default). Use limit=${L.pageMax}.`,
       "  Leave cursor out of the first request. While pagination.hasMore is true, repeat the same request with cursor=<pagination.nextCursor>.",
-      "  A refused cursor (400 VALIDATION_ERROR, for example after a server restart): start again from the first page.", "",
+      "  A refused cursor (400 VALIDATION_ERROR, for example after a server restart): start again from the first page.",
+      "  Complete only when a page says hasMore: false (pagination.complete: true). hasMore: true without a nextCursor can't be continued: treat it as incomplete.", "",
+      "All data (the full history, not the default window):",
+      `  GET ${base}/{dataset}/export with no dateFrom/dateTo streams every row as NDJSON (one JSON object per line).`,
+      "  Complete ONLY when the last line is {\"type\":\"end\",\"complete\":true}. Otherwise continue with cursor=<last checkpoint's cursor>,",
+      "  or resumeFrom=<its resumeFrom> after 400 CURSOR_EXPIRED, and keep each row id once. One export per key at a time (429 EXPORT_IN_PROGRESS).", "",
       "Dates:",
       `  dateFrom and dateTo: YYYY-MM-DD, UTC days, both inclusive, at most ${L.maxDays} days per request. Read longer periods in slices.`,
-      `  Sales is always windowed: without dates the server uses the ${L.defaultDays} days ending at the newest data (see the response's window).`,
+      `  Sales is always windowed: without dates the server uses the ${L.defaultDays} days ending at the newest data (see the response's window; pagination.windowIsDefault is true). That is NOT all the data.`,
       "  Inventory: the same, except that while GET /status reports it as small, leaving the dates out returns every row.",
       "  Inventory sort=entryNo needs company (company=~ for none) and refuses dateFrom and dateTo.", "",
       "Other parameters: q, sort, dir (asc or desc), fields (a comma list from the schema) and the schema's filters. Anything else answers 400 VALIDATION_ERROR.",
-      "Response: { dataset, mode, fields, items: [{ id, values }], pagination: { limit, hasMore, nextCursor }, window, sort }", "",
+      "Response: { dataset, mode, fields, items: [{ id, values }], pagination: { limit, hasMore, nextCursor, complete, window, windowIsDefault }, window, sort }", "",
       "Rate limits (per key):",
       `  ${L.perMinute} requests per minute unless an administrator set another limit (X-RateLimit-Limit, X-RateLimit-Remaining and X-RateLimit-Reset say), at most ${L.burst} requests in ${L.burstSeconds} seconds, and ${L.inFlight} requests at the same time.`,
       "  On 429 RATE_LIMITED or 503 FABRIC_BUSY, wait the Retry-After seconds, then retry. Fetch pages one after another.");
@@ -321,7 +326,7 @@ class FabricApiPanel {
       <dl class="fx-api-conn__list"><div class="fx-api-conn__row"><dt>Base URL <small>(prefix)</small></dt><dd><code>${this.esc(base)}</code>${this.copyButton(base, "Base URL")}</dd></div><div class="fx-api-conn__row"><dt>Header</dt><dd><code>Authorization: Bearer &lt;your API key&gt;</code>${this.copyButton("Authorization: Bearer <your API key>", "Header")}</dd></div></dl>
       <p class="fx-api-conn__prefix" role="note">The base URL is a prefix, not callable by itself (it answers 404): add ${c("/{dataset}/records")} or ${c("/{dataset}/schema")}, as in the endpoints below.</p>
       ${cards ? `<ul class="fx-api-conn__datasets">${cards}</ul>` : `<p class="fx-api-conn__prefix">This key has no dataset scope.</p>`}
-      <ul class="fx-api-conn__rules"><li>${c("GET")} only, with the key in the ${c("Authorization")} header. A key in the URL is refused (${c("400 TOKEN_IN_QUERY")}).</li><li>Up to ${L.pageMax} rows per page (${c(`limit=${L.pageMax}`)}). While ${c("pagination.hasMore")} is true, send ${c("pagination.nextCursor")} back as ${c("cursor")}.</li><li>${c("dateFrom")} and ${c("dateTo")}: ${c("YYYY-MM-DD")}, UTC days, at most ${L.maxDays} days. Sales is always windowed (the ${L.defaultDays} days up to the newest data by default).</li><li>${L.perMinute} requests per minute per key by default, ${L.burst} in ${L.burstSeconds} seconds, ${L.inFlight} at once. On ${c("429")} or ${c("503")}, wait the ${c("Retry-After")} seconds.</li></ul></section>`;
+      <ul class="fx-api-conn__rules"><li>${c("GET")} only, with the key in the ${c("Authorization")} header. A key in the URL is refused (${c("400 TOKEN_IN_QUERY")}).</li><li>Up to ${L.pageMax} rows per page (${c(`limit=${L.pageMax}`)}). While ${c("pagination.hasMore")} is true, send ${c("pagination.nextCursor")} back as ${c("cursor")}; complete only when ${c("hasMore")} is false.</li><li>For <strong>all</strong> data (the full history, not the default window), use ${c("GET /{dataset}/export")} with no dates: complete only when its last line is ${c('{"type":"end","complete":true}')}. One export per key at a time.</li><li>${c("dateFrom")} and ${c("dateTo")}: ${c("YYYY-MM-DD")}, UTC days, at most ${L.maxDays} days. Sales is always windowed (the ${L.defaultDays} days up to the newest data by default).</li><li>${L.perMinute} requests per minute per key by default, ${L.burst} in ${L.burstSeconds} seconds, ${L.inFlight} at once. On ${c("429")} or ${c("503")}, wait the ${c("Retry-After")} seconds.</li></ul></section>`;
   }
   // An existing key: what it can read and where, never its secret.
   showDetails(t) {
