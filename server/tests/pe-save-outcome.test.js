@@ -281,4 +281,127 @@ describe("PE-2: back online by itself after a confirmed check", () => {
     for (const fn of listeners.online || []) fn();
     assert.ok(await until(() => storage.connection === "online", 2000), "the next check succeeded");
   });
+
+  test("M3: no check while the app says it may not (signed out / locked); resumeChecks starts again once it may", async () => {
+    const board = await makeBoard(ws, "Gate");
+    const { model, storage, window, adapter } = await tab({ timeoutMs: 2000 });
+    window.StorageService.CHECK_DELAYS = [100, 100];
+    const checks = countPings(adapter);
+    let allowed = true;
+    storage.checkAllowed = () => allowed;
+    await open(model, board, ws);
+    let down = true;
+    fault = () => (down ? Promise.reject(new TypeError("Failed to fetch")) : null);
+    allowed = false; // e.g. the idle lock came on
+    model.updateCell(model.board.records[0].id, "note", "locked");
+    await settle(model);
+    assert.equal(storage.connection, "offline");
+    down = false; fault = null;
+    await new Promise((r) => setTimeout(r, 600));
+    assert.equal(checks.n, 0, "no check while not allowed");
+    assert.equal(storage.connection, "offline", "stays offline: nothing confirmed it");
+    allowed = true;
+    storage.resumeChecks();
+    assert.ok(await until(() => storage.connection === "online", 2000), "back online once allowed again");
+  });
+});
+
+// The request reaches the server and is done there, but the proxy answers with an error page instead of the app's answer.
+function gatewayAnswer(match, status) {
+  const done = deferred();
+  fault = (u, init) => {
+    if (!match(u, init)) return null;
+    fault = null;
+    return fetch(u, init).then((r) => r.text()).then(() => { done.release(); return new Response("<html>Bad gateway</html>", { status, headers: { "Content-Type": "text/html" } }); });
+  };
+  return done;
+}
+const isBoardsPost = (u, init) => init?.method === "POST" && /\/workspaces\/[^/]+\/boards$/.test(new URL(u).pathname);
+const isWorkspacesPost = (u, init) => init?.method === "POST" && /\/workspaces$/.test(new URL(u).pathname);
+
+describe("Review B1: an unconfirmed board or workspace create is never sent again (Retry or automatic retry)", () => {
+  let ws;
+  before(async () => { ws = (await call("POST", "/api/v1/workspaces", { name: "B1" })).body.workspace.id; });
+  const boardsIn = async (id) => (await call("GET", `/api/v1/workspaces/${id}/boards`)).body.items;
+
+  test("duplicate board times out after the server made it: Retry sends no second board; re-reading the workspace shows it once", async () => {
+    const board = await makeBoard(ws, "Source");
+    const { model, storage, adapter } = await tab();
+    await open(model, board, ws);
+    const before = (await boardsIn(ws)).length;
+    const done = lateAnswer(isBoardsPost);
+    model.duplicateBoard(board.id);
+    await settle(model); await done.promise;
+    assert.equal(model.saveState, "error");
+    assert.equal((await boardsIn(ws)).length, before + 1, "the server made the copy");
+    assert.equal(storage.unconfirmed?.create, true);
+    assert.equal(storage.unconfirmed?.kind, "board");
+    writes = [];
+    await model.retryFailedSave(); await settle(model);
+    assert.equal(writes.filter((w) => /^POST .*\/workspaces\/[^/]+\/boards$/.test(w)).length, 0, "no second board create");
+    assert.equal(writes.filter((w) => /^POST .*\/records(\/batch)?$/.test(w)).length, 0, "no records copied again");
+    assert.equal((await boardsIn(ws)).length, before + 1, "still one copy on the server");
+    const copies = () => model.workspaces.find((w) => String(w.id) === String(ws)).boards.filter((b) => b.name === "Source copy");
+    assert.equal(copies().length, 0, "the unconfirmed copy left the board list");
+    // The reconcile (AppController.reloadAfterUncertainCreate reads the workspace lists the same way): the server's copy, once.
+    model.applyRemote(adapter.commitRemote(await adapter.fetchRemote([{ action: "workspace.updated", workspaceId: ws, boardId: null }])).reconcile);
+    assert.equal(copies().length, 1, "the server's copy is shown once");
+  });
+
+  test("new workspace answered by a 502 after the server made it: unconfirmed, and Retry sends no second workspace", async () => {
+    const { model, storage } = await tab();
+    const count = async () => (await call("GET", "/api/v1/workspaces")).body.items.filter((w) => w.name === "Gateway WS").length;
+    const done = gatewayAnswer(isWorkspacesPost, 502);
+    model.createWorkspace({ name: "Gateway WS" });
+    await settle(model); await done.promise;
+    assert.equal(model.saveState, "error");
+    assert.equal(await count(), 1, "the server made it");
+    assert.equal(storage.unconfirmed?.kind, "workspace", "a 502 on a write is unconfirmed");
+    writes = [];
+    await model.retryFailedSave(); await settle(model);
+    assert.equal(writes.filter((w) => /^POST .*\/workspaces$/.test(w)).length, 0, "no second workspace create");
+    assert.equal(await count(), 1);
+  });
+});
+
+describe("Review M2: 502 / 504 / non-JSON 5xx on a write are unconfirmed; the app's own JSON 503 stays confirmed", () => {
+  function storageWindow() {
+    const window = { location: { search: "" }, addEventListener() {}, dispatchEvent() {} };
+    const context = vm.createContext({ window, navigator: { onLine: true }, console, URLSearchParams, AbortController, setTimeout, clearTimeout, Response, CustomEvent: class CustomEvent { constructor(t, i) { this.type = t; this.detail = i?.detail; } } });
+    vm.runInContext(fs.readFileSync(path.resolve(__dirname, "..", "..", "site", "assets", "StorageService.js"), "utf8"), context);
+    return window;
+  }
+  const answer = (status, body, type) => async () => new Response(body, { status, headers: { "Content-Type": type } });
+  const outcome = (window, method, fetchImpl) => new window.ApiAdapter({ baseUrl: "http://127.0.0.1:9", fetch: fetchImpl }).request(method, "/x", method === "GET" ? undefined : "{}").then(() => null, (e) => e);
+
+  test("classification by status and body", async () => {
+    const window = storageWindow();
+    const html = (s) => answer(s, "<html>proxy</html>", "text/html");
+    for (const s of [502, 504]) {
+      const e = await outcome(window, "POST", html(s));
+      assert.equal(e.code, "SERVICE_UNAVAILABLE"); assert.equal(e.unconfirmed, true, `${s} on a write`); assert.doesNotMatch(e.message, NOT_SAVED);
+    }
+    assert.equal((await outcome(window, "PATCH", answer(504, JSON.stringify({ error: { code: "SERVICE_UNAVAILABLE" } }), "application/json"))).unconfirmed, true, "504 even with a JSON body");
+    assert.equal((await outcome(window, "POST", html(503))).unconfirmed, true, "a 503 without the app's JSON error");
+    assert.equal((await outcome(window, "POST", html(500))).unconfirmed, true, "a 500 without the app's JSON error");
+    const own = await outcome(window, "POST", answer(503, JSON.stringify({ error: { code: "SERVICE_UNAVAILABLE", message: "x" } }), "application/json"));
+    assert.equal(own.code, "SERVICE_UNAVAILABLE"); assert.notEqual(own.unconfirmed, true, "the app's own 503 is confirmed");
+    assert.notEqual((await outcome(window, "POST", answer(500, JSON.stringify({ error: { code: "INTERNAL_ERROR" } }), "application/json"))).unconfirmed, true, "the app's own 500 is confirmed");
+    assert.notEqual((await outcome(window, "GET", html(502))).unconfirmed, true, "reads are never unconfirmed");
+  });
+
+  test("a quick add answered by a 504 after the server created it: Retry creates no second record", async () => {
+    const ws = (await call("POST", "/api/v1/workspaces", { name: "M2" })).body.workspace.id;
+    const board = await makeBoard(ws, "Gateway");
+    const { model, storage } = await tab();
+    await open(model, board, ws);
+    const before = (await serverRecords(board.id)).length;
+    const done = gatewayAnswer(isRecordsPost, 504);
+    model.quickAdd();
+    await settle(model); await done.promise;
+    assert.equal(storage.unconfirmed?.kind, "record");
+    await model.retryFailedSave(); await settle(model);
+    assert.equal((await serverRecords(board.id)).length, before + 1, "one new record on the server");
+    assert.equal(model.board.records.length, before, "the board dropped its unconfirmed copy (the server's comes with the next read)");
+  });
 });

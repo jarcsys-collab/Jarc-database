@@ -1097,6 +1097,14 @@ class ResourceApiAdapter {
     // and was refused with a false "wasn't saved" error.
     if ((change.ops || [change.op]).every((op) => ResourceApiAdapter.USER_ONLY_OPS.includes(op))) return;
     const target = this.resolveTarget(data.workspaces);
+    // PE-1: a new workspace or board whose create got no answer may exist on the server: never created again (no duplicate, also
+    // not by Retry or the automatic retry). It leaves the state, with everything in it; the server's copy, if any, comes with the
+    // next read of the workspace lists (AppController.retrySave).
+    for (let i = target.length - 1; i >= 0; i--) {
+      const w = target[i];
+      if (!this.workspaces.has(String(w.id)) && this.uncertainIds.has(String(w.id))) { reconcile.removeWorkspace(w.id); target.splice(i, 1); continue; }
+      w.boards = (w.boards || []).filter((b) => { const drop = !this.boards.has(String(b.id)) && this.uncertainIds.has(String(b.id)); if (drop) reconcile.removeBoard(b.id); return !drop; });
+    }
     const allowed = (kind) => ResourceApiAdapter.DELETE_OPS[kind].includes(change.op);
     const targetBoardIds = new Set(target.flatMap((w) => (w.boards || []).map((b) => String(b.id))));
     const goneWorkspaces = [...this.workspaces.keys()].filter((id) => !target.some((w) => String(w.id) === id));
@@ -1133,7 +1141,7 @@ class ResourceApiAdapter {
     const body = { name: String(w.name || "").trim() || "Untitled workspace", description: w.description || "" };
     if (typeof w.icon === "string" && w.icon) body.icon = w.icon.trim().slice(0, 40); // icon:name, emoji or short text (server-validated)
     if (typeof w.color === "string" && /^#[0-9a-f]{3,8}$/i.test(w.color)) body.color = w.color;
-    const { workspace } = await this.request("POST", "/workspaces", body, { kind: "workspaces" }).catch((error) => { if (error?.unconfirmed) error.unconfirmedCreate = true; throw error; });
+    const { workspace } = await this.request("POST", "/workspaces", body, { kind: "workspaces" }).catch((error) => { if (error?.unconfirmed) { this.uncertainIds.set(String(w.id), "workspace"); error.unconfirmedCreate = true; error.unconfirmedKind = "workspace"; } throw error; });
     this.workspaces.set(workspace.id, this.workspaceFrom(workspace));
     this.alias(w.id, workspace.id, reconcile);
     w.id = workspace.id;
@@ -1196,7 +1204,7 @@ class ResourceApiAdapter {
       groups: ResourceApiAdapter.groupNames(b.groups).map((name) => ({ name })),
       savedViews: (b.savedViews || []).map((v) => ResourceApiAdapter.viewPayload(v))
     };
-    const { board } = await this.columnsRequest("POST", `/workspaces/${workspaceId}/boards`, body, { kind: "boards" }).catch((error) => { if (error?.unconfirmed) error.unconfirmedCreate = true; throw error; });
+    const { board } = await this.columnsRequest("POST", `/workspaces/${workspaceId}/boards`, body, { kind: "boards" }).catch((error) => { if (error?.unconfirmed) { this.uncertainIds.set(String(b.id), "board"); error.unconfirmedCreate = true; error.unconfirmedKind = "board"; } throw error; });
     this.boards.set(board.id, this.boardFrom(board, { load: { state: "full", cursor: null, activity: [], recordActivity: {} }, recordCount: 0 }));
     this.alias(b.id, board.id, reconcile);
     reconcile.replaceBoard(board.id, { publicId: board.publicId ?? null }); // its own number: a duplicate never keeps its source's
@@ -1596,7 +1604,7 @@ class ResourceApiAdapter {
           : await this.request("POST", `/boards/${boardId}/records/batch`, { records: body }, { kind: "boards" });
       } catch (error) {
         // PE-1: sent, but no answer: these records may exist on the server now. Never created again (syncRecords).
-        if (error?.unconfirmed) { for (const { row } of chunk) this.uncertainIds.set(String(row.id), boardId); error.unconfirmedCreate = true; }
+        if (error?.unconfirmed) { for (const { row } of chunk) this.uncertainIds.set(String(row.id), boardId); error.unconfirmedCreate = true; error.unconfirmedKind ||= "record"; }
         throw error;
       }
       this.noteDropped(response);

@@ -68,7 +68,7 @@ class AppController {
     // (dataSaves) from the start, so a check made before live updates connect is protected too.
     this.model.refreshFailed = new Set(); // boards showing their saved copy whose check failed (server IDs): Retry is offered
     window.addEventListener("jarc-related", (event) => this.patchRelationCells(event.detail?.boardId));
-    window.addEventListener("jarc-board-revalidate", (event) => this.revalidateBoard(event.detail?.boardId, { copy: true }));window.addEventListener("jarc-account-pending",()=>{if(this.entra)this.showEntraGate("pending");});window.addEventListener("jarc-board-status",()=>this.refreshWhenIdle());window.addEventListener("jarc-server-view",(e)=>this.renderServerView(e.detail?.groups||null));this.root.addEventListener("scroll",()=>this.scheduleVirtual(),true);window.addEventListener("jarc-ids-changed",()=>{this.patchRecordIds();this.refreshWhenIdle();});window.addEventListener("jarc-rollback",(event)=>this.onRollback(event.detail));window.addEventListener("jarc-connection",(event)=>{this.saveFeedback();if(event.detail==="online")this.afterReconnect();});window.addEventListener("online",()=>this.saveFeedback());window.addEventListener("offline",()=>this.saveFeedback());
+    window.addEventListener("jarc-board-revalidate", (event) => this.revalidateBoard(event.detail?.boardId, { copy: true }));window.addEventListener("jarc-account-pending",()=>{if(this.entra)this.showEntraGate("pending");});window.addEventListener("jarc-board-status",()=>this.refreshWhenIdle());window.addEventListener("jarc-server-view",(e)=>this.renderServerView(e.detail?.groups||null));this.root.addEventListener("scroll",()=>this.scheduleVirtual(),true);window.addEventListener("jarc-ids-changed",()=>{this.patchRecordIds();this.refreshWhenIdle();});window.addEventListener("jarc-rollback",(event)=>this.onRollback(event.detail));window.addEventListener("jarc-connection",(event)=>{this.saveFeedback();if(event.detail==="online")this.afterReconnect();});window.addEventListener("jarc-save",(event)=>{if(event.detail==="saved")this.autoRetries=0;});if(this.model.storage)this.model.storage.checkAllowed=()=>this.signedIn;window.addEventListener("online",()=>this.saveFeedback());window.addEventListener("offline",()=>this.saveFeedback());
     matchMedia('(prefers-color-scheme: dark)').addEventListener('change',()=>this.view.applyDisplay(this.model));
     // Printing a long board prints all of its records in this view (search, filters and collapsed groups as on screen),
     // not only the rows drawn near the viewport: the board is drawn in full for the print, then as before.
@@ -1796,7 +1796,6 @@ class AppController {
     const offline=window.jarcStorage?.connection==="offline"; document.body.classList.toggle("storage-offline",offline);
     const live=this.liveState, server=["api","resource"].includes(this.model.storage.adapter.mode);
     const uploading=this.activeUploads();
-    if(state!=="error")this.autoRetries=0; // PE-2: automatic retries count again after any save went through
     // PE-1: "unconfirmed" — the last save was sent but never answered (it may have been saved); "checking" — Retry is checking the server.
     const unconfirmed=state==="error"&&Boolean(window.jarcStorage?.unconfirmed||this.model.storage?.unconfirmed);
     const shown=this.retrying?"checking":offline||live==="offline"?"offline":this.conflictState?"conflict":state==="error"?(unconfirmed?"unconfirmed":"error"):state==="saving"?"saving":uploading?"uploading":live==="reconnecting"||live==="connecting"?"reconnecting":live==="polling"?"polling":live==="live"?"live":"saved";
@@ -1935,31 +1934,46 @@ class AppController {
   // made is refused and the latest copy is loaded; new records whose create got no answer are never sent again (the adapter drops
   // them) and the board is read again, which brings them if the server made them. auto: the app retries by itself after it came
   // back online (at most RETRY_AUTO_MAX times in a row; the Retry button stays).
+  // The counter of automatic retries goes back to 0 only when a save is CONFIRMED (jarc-save "saved"), never when one starts.
+  // Records, boards and workspaces whose create got no answer are never sent again by any retry (ResourceApiAdapter.uncertainIds).
   static RETRY_AUTO_MAX = 3;
   async retrySave({ auto = false } = {}){
     if(this.busy||this.retrying)return;
+    if(auto&&!this.signedIn)return; // PE-2 (M3): nothing is sent by itself while signed out or locked
     const storage=this.model.storage, pending=storage?.unconfirmed||null;
     this.retrying=true; this.saveFeedback();
     try{ await storage?.confirmReachable?.(); }
     catch{ this.retrying=false; this.saveFeedback(); if(!auto){ document.querySelectorAll('.toast[data-kind="save-error"]').forEach((t)=>t.remove()); const t=this.view.toast("JARC still can't reach the server. Your change is kept and is tried again once the connection is back.",false); if(t)t.dataset.kind="save-error"; } return; }
     this.retrying=false;
-    if(this.busy||auto&&!this.model.failure){ this.saveFeedback(); return; }
+    if(this.busy||auto&&(!this.model.failure||!this.signedIn)){ this.saveFeedback(); return; }
     if(pending)this.unconfirmedRetryAt=Date.now();
     if(auto)this.autoRetries=(this.autoRetries||0)+1;
     const done=this.model.retryFailedSave(); this.update();
     if(pending?.create){
       if(!await done)return; // failed again: that failure is reported as usual
-      if(pending.boardId)this.revalidateBoard(pending.boardId);
-      const t=this.view.toast("JARC couldn't confirm whether the new record was saved, so it wasn't sent again. The board is being reloaded: if the record isn't there, add it again.",false); if(t)t.dataset.kind="save-error";
+      this.reloadAfterUncertainCreate(pending);
+      const what={board:"new board",workspace:"new workspace"}[pending.kind]||"new record";
+      const where=pending.kind==="board"||pending.kind==="workspace"?"Your workspaces are being reloaded":"The board is being reloaded";
+      const t=this.view.toast(`JARC couldn't confirm whether the ${what} was created, so it wasn't sent again. ${where}: check whether it's there before creating it again.`,false); if(t)t.dataset.kind="save-error";
     }
   }
+  // A create that may have happened: the server's lists are read again through the live-update queue (they bring it if it exists).
+  reloadAfterUncertainCreate(pending){
+    if(pending.kind==="board"||pending.kind==="workspace"){ (this.remoteQueue||=[]).push({action:"workspace.updated",workspaceId:pending.workspaceId!=null?String(this.model.serverId?.(pending.workspaceId)??pending.workspaceId):null,boardId:null}); this.processRemote(); }
+    else if(pending.boardId)this.revalidateBoard(pending.boardId);
+  }
+  // PE-2 (M3): the connectivity checks run only while someone is signed in and the app isn't locked (StorageService.checkAllowed),
+  // and pause while the tab is hidden. stopReconnect() stops them now (sign-out, lock, session ended: AppController.stopBackground);
+  // resumeReconnect() starts them again if the app is still offline (back from the sign-in screen).
+  stopReconnect(){ this.model.storage?.stopChecks?.(); }
+  resumeReconnect(){ this.model.storage?.resumeChecks?.(); }
   // PE-2: back online (a check or another request succeeded): a save that failed because the server couldn't be reached is tried
   // again by itself, with the same safeguards as Retry. A refused save (validation, permission, conflict) is never retried by itself.
   afterReconnect(){
-    if(!this.ready||this.busy||this.retrying)return;
+    if(!this.ready||this.busy||this.retrying||!this.signedIn)return;
     // A structural change left unconfirmed while the server couldn't be checked (checkUnconfirmed): the board is read again now.
     const pending=this.model.storage?.unconfirmed;
-    if(pending&&!this.model.failure&&!this.model.pendingSaves){ this.model.storage.unconfirmed=null; if(pending.boardId)this.revalidateBoard(pending.boardId); return; }
+    if(pending&&!this.model.failure&&!this.model.pendingSaves){ this.model.storage.unconfirmed=null; this.reloadAfterUncertainCreate(pending); return; }
     if(this.model.saveState!=="error"||!this.model.failure)return;
     const code=this.model.failure.code||this.model.saveError;
     if(![StorageError.CODES.OFFLINE,StorageError.CODES.SERVICE_UNAVAILABLE].includes(code))return;
@@ -1989,8 +2003,12 @@ class AppController {
     if(this.busy)return false;
     this.busy=true; this.view.clearDialogError(); this.view.setBusy(button,true);
     let ok=false,skipped=false,message="",refusal=null,unknown=null;
+    const startedAt=Date.now();
     try{ const outcome=await this.model.applyAfterSave(perform); ok=outcome.ok; skipped=outcome.skipped&&!outcome.ok;
-      if(!ok&&!skipped)unknown=this.model.storage?.unconfirmed||null; // PE-1: sent, never answered
+      // PE-1: THIS change was sent and never answered. Not a CANCELLED one (never sent: an earlier save had failed), nor an older
+      // unconfirmed save's leftover.
+      const u=this.model.storage?.unconfirmed;
+      if(!ok&&!skipped&&u&&u.at>=startedAt&&outcome.code!==StorageError.CODES.CANCELLED&&!this.model.failure)unknown=u;
       if(!ok){ message=StorageError.describe(outcome.code).message;
         if(outcome.code===StorageError.CODES.CONVERSION_REFUSED)refusal=outcome.details||StorageError.conversionDetails(null);
         else if(outcome.code===StorageError.CODES.VALIDATION_ERROR)message=this.valueRefusalMessage(outcome.details)||hint||message; } }

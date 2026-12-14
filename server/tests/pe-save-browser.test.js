@@ -138,4 +138,84 @@ describe("PE-1 / PE-2: unconfirmed saves and automatic reconnect (real app, head
     assert.ok(await b.waitFor(`document.querySelector(${JSON.stringify(cellSel("R-2", "status"))})?.textContent.trim() === "Done"`, 6000), "the board shows it");
     assert.equal((await record()).version, 2, "saved once");
   });
+
+  // Counts (and optionally answers) requests in the page: health checks, and PATCHes of a record.
+  const countRequests = (patchAnswer = null) => b.evaluate(`(() => {
+    window.__pings = 0; window.__patches = 0;
+    window.__realFetch = window.__realFetch || window.fetch;
+    window.fetch = (u, i) => {
+      const p = new URL(String(u), location.href).pathname;
+      if (p.endsWith("/health/ready")) window.__pings++;
+      if (i?.method === "PATCH" && /\\/records\\/[^/]+$/.test(p)) { window.__patches++; ${patchAnswer ? `return Promise.resolve(new Response(${JSON.stringify(patchAnswer.body)}, { status: ${patchAnswer.status}, headers: { "Content-Type": "text/html" } }));` : ""} }
+      return window.__realFetch(u, i);
+    };
+  })()`);
+  const editStatus = async (serial, value) => {
+    await b.evaluate(`document.querySelector(${JSON.stringify(cellSel(serial, "status") + " .cell-display")}).click()`); await sleep(200);
+    await b.evaluate(`document.querySelector('.cell-option[data-value="${value}"]').click()`);
+  };
+  const statusOf = async (boardId, serial) => (await api("GET", `/boards/${boardId}/records?limit=50`)).body.items.find((r) => r.values.serial === serial)?.values.status;
+
+  test("M1 a write that keeps failing (proxy 503 while the server looks healthy): at most 3 automatic retries, then a manual Retry", async () => {
+    const board = await makeBoard("PE cap");
+    await openBoard("PE cap");
+    await b.evaluate("StorageService.CHECK_DELAYS = [300, 300]");
+    await countRequests({ status: 503, body: "<html>Service Unavailable</html>" });
+    await editStatus("R-1", "Done");
+    assert.ok(await b.waitFor("window.__patches >= 4", 15000), "the automatic retries ran");
+    await sleep(4000);
+    assert.equal(await b.evaluate("window.__patches"), 4, "the first attempt + 3 automatic retries, then it stops");
+    assert.equal(await b.evaluate("jarcStorage.connection"), "online");
+    assert.ok(["unconfirmed", "error"].includes(await b.evaluate("document.querySelector('.save-state').dataset.state")), "Retry is offered");
+    assert.notEqual(await statusOf(board.id, "R-1"), "Done", "nothing reached the server");
+    await restoreFetch();
+    await click(".save-state"); // the manual Retry
+    let saved = false;
+    for (let i = 0; i < 40 && !saved; i++) { saved = (await statusOf(board.id, "R-1")) === "Done"; if (!saved) await sleep(250); }
+    assert.ok(saved, "the manual Retry saved it");
+  });
+
+  test("M3 hidden tab: no checks while hidden; visible again → a check, back online, the change is saved", async () => {
+    const board = await makeBoard("PE hidden");
+    await openBoard("PE hidden");
+    await b.evaluate("StorageService.CHECK_DELAYS = [300, 300]");
+    await countRequests();
+    await b.send("Network.enable");
+    await b.send("Network.emulateNetworkConditions", { offline: true, latency: 0, downloadThroughput: -1, uploadThroughput: -1 });
+    await editStatus("R-3", "Doing");
+    assert.ok(await b.waitFor("jarcStorage.connection === 'offline'", 8000), "offline");
+    await b.evaluate("Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => 'hidden' }); document.dispatchEvent(new Event('visibilitychange'))");
+    await b.send("Network.emulateNetworkConditions", { offline: false, latency: 0, downloadThroughput: -1, uploadThroughput: -1 });
+    await b.evaluate("window.__pings = 0");
+    await sleep(2000);
+    assert.equal(await b.evaluate("window.__pings"), 0, "no checks while hidden");
+    assert.equal(await b.evaluate("jarcStorage.connection"), "offline");
+    await b.evaluate("delete document.visibilityState; document.dispatchEvent(new Event('visibilitychange'))");
+    assert.ok(await b.waitFor("jarcStorage.connection === 'online'", 8000), "back online after the check on becoming visible");
+    let saved = false;
+    for (let i = 0; i < 40 && !saved; i++) { saved = (await statusOf(board.id, "R-3")) === "Doing"; if (!saved) await sleep(250); }
+    assert.ok(saved, "the change was saved automatically");
+    await restoreFetch();
+  });
+
+  test("M3 signed out / locked (sign-in gate): no checks and no automatic retry while the gate is shown", async () => {
+    const board = await makeBoard("PE gate");
+    await openBoard("PE gate");
+    await b.evaluate("StorageService.CHECK_DELAYS = [300, 300]");
+    await countRequests();
+    await b.send("Network.enable");
+    await b.send("Network.emulateNetworkConditions", { offline: true, latency: 0, downloadThroughput: -1, uploadThroughput: -1 });
+    await editStatus("R-4", "Done");
+    assert.ok(await b.waitFor("jarcStorage.connection === 'offline'", 8000), "offline");
+    await b.evaluate("window.dispatchEvent(new CustomEvent('jarc-session-expired'))");
+    assert.ok(await b.waitFor("!!document.querySelector('.entra-login')", 8000), "sign-in gate shown");
+    const patches = await b.evaluate("window.__patches");
+    await b.send("Network.emulateNetworkConditions", { offline: false, latency: 0, downloadThroughput: -1, uploadThroughput: -1 });
+    await b.evaluate("window.__pings = 0; window.dispatchEvent(new Event('online'))");
+    await sleep(2500);
+    assert.equal(await b.evaluate("window.__pings"), 0, "no connectivity checks behind the gate");
+    assert.equal(await b.evaluate("window.__patches"), patches, "nothing sent by itself behind the gate");
+    assert.notEqual(await statusOf(board.id, "R-4"), "Done");
+    await restoreFetch();
+  });
 });

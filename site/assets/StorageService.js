@@ -97,7 +97,7 @@ StorageError.describeRefreshed = (code) => ({
 // connection broke after sending), so the server may have done it. Never "wasn't saved": JARC checks the server before any Retry.
 StorageError.describeUnconfirmed = (code) => ({
   code,
-  message: "JARC couldn't confirm whether your change was saved: no answer came back from the server. Retry checks the server first, so nothing is saved twice.",
+  message: "JARC couldn't confirm whether your change was saved: no proper answer came back from the server. Retry checks the server first and never creates anything a second time.",
   retryable: true, offline: code === StorageError.CODES.OFFLINE || code === StorageError.CODES.SERVICE_UNAVAILABLE, unconfirmed: true
 });
 StorageError.from = (error) => {
@@ -286,6 +286,13 @@ class ApiAdapter {
           error = fail(StorageError.CODES.UNAUTHENTICATED, null, { status: response.status });
           window.dispatchEvent?.(new CustomEvent("jarc-session-expired"));
         } else error = fail(ApiAdapter.codeForStatus(response.status), null, { status: response.status, serverCode });
+        // PE-1 (M2): a gateway answer (502 / 504), or any 5xx without the app's own JSON error, may come from the proxy after the
+        // app already committed the write (the instance died or was replaced before answering): the outcome is unknown. The app's
+        // own 5xx with its JSON error code (e.g. 503 SERVICE_UNAVAILABLE, database down) stays a confirmed failure.
+        if (write && (response.status === 502 || response.status === 504 || (response.status >= 500 && !serverCode))) {
+          error.unconfirmed = true;
+          error.message = "The JARC server didn't answer properly, so JARC can't tell yet whether your change was saved.";
+        }
         // The server's X-Request-Id for this failure: a reference an administrator can find on System Health and in the log.
         const requestId = response.headers?.get?.("x-request-id");
         if (requestId && /^[A-Za-z0-9._-]{8,64}$/.test(requestId)) error.requestId = requestId;
@@ -325,6 +332,8 @@ class StorageService {
   // While offline, the server is checked (adapter.ping: GET /api/v1/health/ready) after these delays (the last repeats), each
   // ±20 %, so many tabs don't check together. Only a check that succeeds brings the app back online; the browser's "online" event
   // only makes the next check happen now. No check while the browser reports itself offline, and none once online again.
+  // Paused (no timer, no request) while the tab is hidden, or while checkAllowed() says no (the app sets it: signed in and not
+  // locked); it resumes with a check when the tab is visible again, on the browser's "online" event, or on resumeChecks().
   static CHECK_DELAYS = [2000, 5000, 10000, 20000, 30000, 60000];
   startChecks() {
     if (this.checkTimer || typeof this.adapter.ping !== "function") return;
@@ -332,10 +341,17 @@ class StorageService {
     if (!this.onlineListener && typeof window.addEventListener === "function") {
       this.onlineListener = () => { if (this.connection === "offline") this.checkConnection(); };
       window.addEventListener("online", this.onlineListener);
+      if (typeof document !== "undefined" && typeof document.addEventListener === "function") document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible" && this.connection === "offline") this.checkConnection(); });
     }
-    this.scheduleCheck();
+    if (!this.checksPaused()) this.scheduleCheck();
   }
   stopChecks() { clearTimeout(this.checkTimer); this.checkTimer = null; this.checkAttempt = 0; }
+  // Starts the checks again if the app is still offline (after signing in again, for example). They pause by themselves otherwise.
+  resumeChecks() { if (this.connection === "offline" && !this.checkTimer && !this.checksPaused()) this.checkConnection(); }
+  checksPaused() {
+    if (typeof document !== "undefined" && document?.visibilityState === "hidden") return true;
+    try { return typeof this.checkAllowed === "function" && !this.checkAllowed(); } catch { return true; }
+  }
   scheduleCheck() {
     clearTimeout(this.checkTimer);
     const delays = StorageService.CHECK_DELAYS, base = delays[Math.min(this.checkAttempt || 0, delays.length - 1)];
@@ -347,6 +363,7 @@ class StorageService {
     if (this.connection !== "offline") return true;
     if (this.checking) return this.checking;
     clearTimeout(this.checkTimer); this.checkTimer = null;
+    if (this.checksPaused()) return false; // hidden tab, signed out or locked: no request; resumed later (see startChecks)
     this.checking = (async () => {
       let ok = false;
       if (!(typeof navigator !== "undefined" && navigator?.onLine === false)) { try { await this.adapter.ping(); ok = true; } catch { /* still unreachable */ } }
@@ -357,7 +374,7 @@ class StorageService {
     if (this.connection !== "offline") return true;
     if (ok) { this.setConnection("online"); return true; }
     this.checkAttempt = (this.checkAttempt || 0) + 1;
-    this.scheduleCheck();
+    if (!this.checksPaused()) this.scheduleCheck();
     return false;
   }
 
@@ -461,7 +478,7 @@ class StorageService {
         const failure = StorageError.from(error);
         // PE-1: sent but not answered: kept until the server has been checked again (reconcileUnconfirmed). A confirmed failure
         // (the server answered, or the request was never sent) replaces it.
-        this.unconfirmed = failure.unconfirmed ? { op: change.op, boardId: change.boardId ?? null, workspaceId: change.workspaceId ?? null, context: error?.context || null, create: Boolean(error?.unconfirmedCreate), at: Date.now() } : null;
+        this.unconfirmed = failure.unconfirmed ? { op: change.op, boardId: change.boardId ?? null, workspaceId: change.workspaceId ?? null, context: error?.context || null, create: Boolean(error?.unconfirmedCreate), kind: error?.unconfirmedKind || null, at: Date.now() } : null;
         if (StorageError.describe(failure.code).offline) this.setConnection("offline");
         return { ok: false, code: failure.code, message: failure.message, reconcile: error?.reconcile || null, ...(failure.unconfirmed ? { unconfirmed: true } : {}), details: [StorageError.CODES.CONVERSION_REFUSED, StorageError.CODES.VALIDATION_ERROR].includes(failure.code) ? failure.details || null : null };
       }
