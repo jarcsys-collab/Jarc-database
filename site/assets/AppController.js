@@ -181,6 +181,7 @@ class AppController {
     this.backgroundWanted = true;
     if (!this.signedIn) return; // the temporary sign-in's screen is showing: starts once someone signs in (syncBackground)
     this.backgroundOn = true;
+    this.resumeReconnect(); // PE-2: the offline checks start again if the app is still offline
     this.loadPeople(); this.loadFeed(); this.startLive(); this.startBoardRefresh();
     if (!this.feedTimer && this.model.storage.adapter.loadActivityFeed) this.feedTimer = setInterval(() => { if (this.ready && this.signedIn && document.visibilityState === "visible") this.loadFeed(); }, 60000);
     if (this.conversionPanel?.track) this.conversionPanel.schedule(); // a conversion followed before the lock
@@ -191,6 +192,7 @@ class AppController {
   stopBackground() {
     this.imports?.ensureTracker(); // stops the import-progress tracker (it runs only while signed in)
     clearTimeout(this.conversionPanel?.timer); clearTimeout(this.integrations?.timer); clearTimeout(this.integrations?.midTimer); clearTimeout(this.health?.timer);
+    this.stopReconnect(); // PE-2's offline checks (only clears their timer: safe to repeat, never drops a pending save)
     if (!this.backgroundOn) return; // the feed, live updates and board refresh were never started (or already stopped)
     this.backgroundOn = false;
     clearInterval(this.feedTimer); this.feedTimer = null; clearTimeout(this.feedTimerSoon);
