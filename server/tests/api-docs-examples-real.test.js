@@ -4,6 +4,10 @@
 // records (also with a 1 ms time limit, so it must continue from cursors), the Fabric export Node.js example over a sales dataset
 // spanning about two years (many 92-day partitions) plus rows without a date, and the Python examples of both when Python with
 // requests is installed (skipped otherwise). Every result: the expected number of records, no duplicates.
+// P12 docs (export first): the PRIMARY examples (the first ones the pages and Connect an application show) are the export
+// scripts; the Node.js and Python ones also run as real scripts (a child process, exactly as copied), exit 0 with the records
+// as JSON on stdout, and against a server whose stream is cut off before the final {"type":"end","complete":true} line they
+// exit NON-ZERO after a bounded number of attempts, never with a partial result.
 const { test, describe, before, after } = require("node:test");
 const assert = require("node:assert/strict");
 const crypto = require("crypto");
@@ -43,7 +47,7 @@ function salesDocs() {
 }
 const SALES = salesDocs();
 
-let issuer, people, env, boardToken, fabricToken, boardId, side, sideServer;
+let issuer, people, env, boardToken, fabricToken, boardId, side, sideServer, cutter;
 
 // The code of one example as the page renders it (HTML escaping undone).
 function rendered(source, render, prefix, id) {
@@ -65,24 +69,58 @@ function runNode(code, fn, envVars, requests = []) {
   const counted = (url, init) => { requests.push(new URL(String(url))); return fetch(url, init); };
   return new Function("process", "fetch", "URL", "setTimeout", `${code}\nreturn ${fn}();`)({ env: envVars }, counted, URL, fast);
 }
-// Runs a Python example (stdin), printing the ids it returns. null when Python with requests isn't installed.
 const PYTHON = (() => { const r = spawnSync("python", ["-c", "import requests"], { encoding: "utf8" }); return r.status === 0 ? "python" : null; })();
-// Asynchronous on purpose: the app under test runs in THIS process, so a synchronous child would stop it from answering.
-function runPython(code, fn, envVars) {
-  const driver = `${code}\nimport json as _json\nprint(_json.dumps([item["id"] for item in ${fn}()]))\n`;
+const SH = spawnSync("sh", ["-c", "exit 0"]).status === 0;
+// Runs an example as a script, exactly as copied (its own "As a script" part): { status, out, err }. Asynchronous on purpose:
+// the app under test runs in THIS process, so a synchronous child would stop it from answering.
+const SCRIPTS = fs.mkdtempSync(path.join(os.tmpdir(), "jarc-doc-examples-"));
+let scriptCount = 0;
+function runScript(command, extension, code, envVars) {
+  const file = path.join(SCRIPTS, `example-${(scriptCount += 1)}${extension}`);
+  fs.writeFileSync(file, code);
   return new Promise((resolve, reject) => {
-    const child = spawn(PYTHON, ["-"], { cwd: os.tmpdir(), env: { ...process.env, ...envVars } });
+    const child = spawn(command, [file], { cwd: SCRIPTS, env: { ...process.env, ...envVars } });
     let out = "", err = "";
-    const timer = setTimeout(() => { child.kill(); reject(new Error(`python timed out: ${err}`)); }, 120000);
+    const timer = setTimeout(() => { child.kill(); reject(new Error(`${command} timed out: ${err}`)); }, 120000);
     child.stdout.on("data", (d) => { out += d; });
     child.stderr.on("data", (d) => { err += d; });
-    child.on("close", (status) => {
-      clearTimeout(timer);
-      if (status !== 0) return reject(new Error(`python exited ${status}: ${err}`));
-      resolve(JSON.parse(out.trim().split("\n").at(-1)));
-    });
-    child.stdin.end(driver);
+    child.on("close", (status) => { clearTimeout(timer); resolve({ status, out, err }); });
   });
+}
+// A successful script run: exit code 0, the records (JSON) on stdout, COMPLETE on stderr.
+async function scriptRecords(command, extension, code, envVars) {
+  const r = await runScript(command, extension, code, envVars);
+  assert.equal(r.status, 0, `${command} exited ${r.status}: ${r.err}`);
+  assert.match(r.err, /COMPLETE: \d+ /);
+  return JSON.parse(r.out);
+}
+const runPython = (code, envVars) => scriptRecords(PYTHON, ".py", code, envVars);
+
+// A server whose export responses are always cut off: a start line, records, a checkpoint (always the same position) and half a
+// line, never an end line. requests: how many export requests it answered.
+function truncatingServer() {
+  const app = express(), state = { requests: 0 };
+  const cut = (lines) => (req, res) => {
+    state.requests += 1;
+    res.status(200).set("Content-Type", "application/x-ndjson");
+    res.write(lines.map((l) => `${JSON.stringify(l)}\n`).join(""));
+    res.end('{"type":"record","record":{"id":"cut-o');
+  };
+  const rec = (id) => ({ type: "record", record: { id, values: {} } });
+  app.get("/api/v1/external/boards/:boardId/records/export", cut([{ type: "start", boardId: "BOARD", complete: false }, rec("r1"), rec("r2"), { type: "checkpoint", cursor: "k1", count: 2 }, rec("r3")]));
+  app.get("/api/v1/external/fabric/sales/export", cut([{ type: "start", dataset: "sales", fullHistory: true, complete: false }, rec("f1"), rec("f2"), { type: "checkpoint", resumeFrom: "2024-01-01", cursor: "k1", count: 2 }, rec("f3")]));
+  return new Promise((resolve) => { const s = app.listen(0, "127.0.0.1", () => resolve({ state, url: `http://127.0.0.1:${s.address().port}`, close: () => new Promise((r) => s.close(r)) })); });
+}
+// A cut-off stream must end in a failure: a non-zero exit code, FAILED and "no end line" on stderr, no records on stdout, and a
+// bounded number of attempts (the first, one more after the checkpoint, then at most two retries without progress).
+async function assertFailsWithoutEndLine(command, extension, code, envVars, cutter) {
+  const before = cutter.state.requests;
+  const r = await runScript(command, extension, code, envVars);
+  assert.notEqual(r.status, 0, `${command} must exit non-zero without the final complete line (stderr: ${r.err})`);
+  assert.match(r.err, /FAILED: .*incomplete \(no end line\)/);
+  assert.equal(r.out.trim(), "", "nothing on stdout: no partial result is ever passed on");
+  const attempts = cutter.state.requests - before;
+  assert.ok(attempts >= 2 && attempts <= 4, `bounded retries from the last checkpoint (${attempts} requests)`);
 }
 const assertAll = (items, expected, label) => {
   const ids = items.map((x) => (typeof x === "string" ? x : x.id));
@@ -137,8 +175,52 @@ before(async () => {
   side.use("/api/v1/external", externalApiRoutes({ tokens: dataLayer.services.apiTokens, repos: dataLayer.repos, exportLimits: { maxMs: 1 }, exportSlots: new ExportSlots({ perCaller: 1, global: 4 }) }));
   sideServer = await new Promise((resolve) => { const s = side.listen(0, "127.0.0.1", () => resolve(s)); });
   side.url = `http://127.0.0.1:${sideServer.address().port}`;
+  cutter = await truncatingServer();
 });
-after(async () => { await new Promise((r) => sideServer.close(r)); await env.close(); });
+after(async () => { await cutter.close(); await new Promise((r) => sideServer.close(r)); await env.close(); });
+
+describe("The primary examples are the export ones", () => {
+  test("Developer → Documentation: the export section and examples come before the paged ones, which are labelled Advanced", () => {
+    const sandbox = { window: {} };
+    vm.runInNewContext(fs.readFileSync(path.join(ASSETS, "ApiTokenDocs.js"), "utf8"), sandbox);
+    const html = sandbox.window.ApiTokenDocs.html(esc, "https://jarc.example.test");
+    const at = (s) => { const i = html.indexOf(s); assert.ok(i >= 0, s); return i; };
+    assert.ok(at("<h3>Reading all records (primary)</h3>") < at("<h3>Advanced: page through /records (Pagination)</h3>"));
+    assert.ok(at('id="apitok-example-curl-export"') < at("<h3>Advanced: page through /records"));
+    assert.ok(at("<h4>Primary: Node.js 18+") < at("<h4>Primary: Python") && at("<h4>Primary: Python") < at("<h4>Primary: Power BI") && at("<h4>Primary: Power BI") < at("<h4>Advanced: JavaScript fetch"));
+    for (const h of ["Power Automate", "n8n", "Google Apps Script", "Postman"]) assert.match(html, new RegExp(`<h4>Advanced: ${h}`), h);
+    // The export section separates total data from the limits, with the server's own numbers.
+    const { PAGE, RATE } = require("../src/routes/external-api");
+    const { EXPORT_DEFAULTS } = require("../src/routes/board-export");
+    const limits = html.slice(at("<h4>Total data and limits</h4>"), at("<h3>Example request and response</h3>"));
+    assert.ok(limits.includes(`${PAGE.defaultLimit} records by default, at most ${PAGE.maxLimit}`));
+    assert.ok(limits.includes(`${RATE.perWindow} requests a minute per key`) && RATE.windowMs === 60000);
+    assert.equal(EXPORT_DEFAULTS.perCaller, 1); assert.ok(limits.includes("One export at a time per key") && limits.includes("429 EXPORT_IN_PROGRESS"));
+    assert.ok(limits.includes(`at most ${EXPORT_DEFAULTS.maxMs / 60000} minutes`) && limits.includes(esc('"complete":false,"reason":"time_limit"')));
+    // Nothing paged or windowed is called all data / complete history.
+    assert.doesNotMatch(html, /reads <strong>all<\/strong> of a board's records and checks|Every example reads <strong>all<\/strong>/);
+  });
+
+  test("Fabric documentation: the export section, limits and examples come first; window examples are Advanced", () => {
+    const s = { window: {} };
+    vm.runInNewContext(fs.readFileSync(path.join(ASSETS, "FabricApiDocs.js"), "utf8") + "\nwindow.FabricApiDocs = FabricApiDocs;", s);
+    const html = s.window.FabricApiDocs.html(esc, "https://jarc.example.test");
+    const at = (s) => { const i = html.indexOf(s); assert.ok(i >= 0, s); return i; };
+    assert.ok(at('id="fabric-api-example-python"') < at('id="fabric-api-example-automate"') && at('id="fabric-api-example-js"') < at('id="fabric-api-example-automate"'));
+    assert.ok(at("<h3>Complete export (primary)</h3>") < at("<h3>Total data and limits</h3>"));
+    const { LIMITS } = require("../src/fabric/validation");
+    const { FABRIC_RATE } = require("../src/routes/external-fabric");
+    const { FABRIC_EXPORT_CAPS } = require("../src/fabric/export");
+    const { EXPORT_DEFAULTS } = require("../src/routes/board-export");
+    const limits = html.slice(at("<h3>Total data and limits</h3>"), at("<h3>Rate limits</h3>"));
+    assert.ok(limits.includes(`${LIMITS.recordPageDefault} rows by default, at most ${LIMITS.recordPageMax}`) && limits.includes(`at most ${LIMITS.maxDays} days per request`));
+    assert.ok(limits.includes(`${FABRIC_RATE.perWindow} requests per minute per key`));
+    assert.equal(FABRIC_EXPORT_CAPS.perCaller, 1); assert.ok(limits.includes(`at most ${FABRIC_EXPORT_CAPS.global} at once on the server`));
+    assert.ok(limits.includes(`at most ${EXPORT_DEFAULTS.maxMs / 60000} minutes`) && limits.includes("future-dated rows included") && limits.includes("rows without a date"));
+    for (const id of ["automate", "n8n", "apps"]) assert.match(html, new RegExp(`<span>Advanced: [^<]*</span><button[^>]*data-example="${id}"`), id);
+    for (const id of ["python", "js", "m"]) assert.match(html, new RegExp(`<span>Primary: [^<]*</span><button[^>]*data-example="${id}"`), id);
+  });
+});
 
 describe("Board export examples against the real app", async () => {
   let expected;
@@ -167,9 +249,32 @@ describe("Board export examples against the real app", async () => {
     assert.ok(requests.length >= 2 && requests.slice(1).every((u) => u.searchParams.get("cursor")), "a time-limited response was continued with the cursor it ended with");
   });
 
-  test("Python export example (requests): every record, also continued", { skip: !PYTHON && "Python with requests is not installed" }, async () => {
-    assertAll(await runPython(boardExamples(env.url, boardId).python, "export_all_records", { JARC_API_TOKEN: boardToken }), expected, "Python export");
-    assertAll(await runPython(boardExamples(side.url, boardId).python, "export_all_records", { JARC_API_TOKEN: boardToken }), expected, "Python export, continued");
+  test("Python export example (requests), run as a script: every record, also continued; exit code 0", { skip: !PYTHON && "Python with requests is not installed" }, async () => {
+    assertAll(await runPython(boardExamples(env.url, boardId).python, { JARC_API_TOKEN: boardToken }), expected, "Python export");
+    assertAll(await runPython(boardExamples(side.url, boardId).python, { JARC_API_TOKEN: boardToken }), expected, "Python export, continued");
+  });
+
+  test("Node.js export example, run as a script (node file.js): every record on stdout, exit code 0", async () => {
+    const records = await scriptRecords(process.execPath, ".js", boardExamples(side.url, boardId).jsExport, { JARC_API_TOKEN: boardToken });
+    assertAll(records, expected, "Node.js export script, continued");
+  });
+
+  test("Node.js export example: a stream cut off before the end line is a FAILURE (thrown in-process, exit code 1 as a script)", async () => {
+    await assert.rejects(runNode(boardExamples(cutter.url, boardId).jsExport, "exportAllRecords", { JARC_API_TOKEN: "placeholder-not-a-key" }), /Export incomplete \(no end line\)/);
+    await assertFailsWithoutEndLine(process.execPath, ".js", boardExamples(cutter.url, boardId).jsExport, { JARC_API_TOKEN: "placeholder-not-a-key" }, cutter);
+  });
+
+  test("Python export example: a stream cut off before the end line exits non-zero", { skip: !PYTHON && "Python with requests is not installed" }, async () => {
+    await assertFailsWithoutEndLine(PYTHON, ".py", boardExamples(cutter.url, boardId).python, { JARC_API_TOKEN: "placeholder-not-a-key" }, cutter);
+  });
+
+  test("the cURL export example's check fails without the final complete line", { skip: !SH && "no POSIX shell (sh) installed" }, () => {
+    const check = boardExamples(env.url, boardId).curlExport.split("\n").filter((l) => /^tail|^\s+\|\|/.test(l)).join("\n");
+    assert.match(check, /grep -q/);
+    const run = (lines) => { fs.writeFileSync(path.join(SCRIPTS, "board.ndjson"), lines); return spawnSync("sh", ["-c", check], { cwd: SCRIPTS, encoding: "utf8" }); };
+    assert.equal(run(`${JSON.stringify({ type: "start" })}\n${JSON.stringify({ type: "end", complete: true, count: 0 })}\n`).status, 0, "complete");
+    assert.notEqual(run(`${JSON.stringify({ type: "start" })}\n${JSON.stringify({ type: "record", record: { id: "x" } })}\n`).status, 0, "no end line");
+    assert.notEqual(run(`${JSON.stringify({ type: "end", complete: false, reason: "time_limit", cursor: "k" })}\n`).status, 0, "complete:false");
   });
 });
 
@@ -187,7 +292,16 @@ describe("Fabric export examples against the real app", async () => {
     assertAll(rows, expected, "Fabric Node.js export");
   });
 
-  test("Python export example (requests): the full history, every row once", { skip: !PYTHON && "Python with requests is not installed" }, async () => {
-    assertAll(await runPython(fabricExample(env.url, "python"), "export_all_rows", { FABRIC_API_KEY: fabricToken }), expected, "Fabric Python export");
+  test("Python export example (requests), run as a script: the full history, every row once; exit code 0", { skip: !PYTHON && "Python with requests is not installed" }, async () => {
+    assertAll(await runPython(fabricExample(env.url, "python"), { FABRIC_API_KEY: fabricToken }), expected, "Fabric Python export");
+  });
+
+  test("Node.js export example: a stream cut off before the end line is a FAILURE (thrown in-process, exit code 1 as a script)", async () => {
+    await assert.rejects(runNode(fabricExample(cutter.url, "js"), "exportAllRows", { FABRIC_API_KEY: "placeholder-not-a-key" }), /Fabric export incomplete \(no end line\)/);
+    await assertFailsWithoutEndLine(process.execPath, ".js", fabricExample(cutter.url, "js"), { FABRIC_API_KEY: "placeholder-not-a-key" }, cutter);
+  });
+
+  test("Python export example: a stream cut off before the end line exits non-zero", { skip: !PYTHON && "Python with requests is not installed" }, async () => {
+    await assertFailsWithoutEndLine(PYTHON, ".py", fabricExample(cutter.url, "python"), { FABRIC_API_KEY: "placeholder-not-a-key" }, cutter);
   });
 });

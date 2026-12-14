@@ -18,7 +18,8 @@
   if (!P) return;
   const STEPS = [["details", "Details"], ["boards", "Boards"], ["review", "Review"], ["created", "Created"]];
   const PAGE = 200; // boards drawn per workspace before "Show more"
-  const EXAMPLES = [["powerbi", "Power BI / Power Query"], ["automate", "Power Automate HTTP"], ["n8n", "n8n HTTP Request"], ["apps", "Google Apps Script"], ["fetch", "JavaScript fetch"], ["postman", "Postman"], ["curl", "cURL"]];
+  // Primary first (the export: every record, complete only with the final end line), then the Advanced paged ones.
+  const EXAMPLES = [["fetch", "Primary: Node.js export"], ["python", "Primary: Python export"], ["powerbi", "Primary: Power BI / Power Query export"], ["curl", "Primary: cURL export"], ["automate", "Advanced: Power Automate HTTP (pages through /records)"], ["n8n", "Advanced: n8n HTTP Request (pages through /records)"], ["apps", "Advanced: Google Apps Script (pages through /records)"], ["postman", "Advanced: Postman (one page of /records)"]];
 
   P.WRITE_REASONS = Object.freeze({ WRITE_DISABLED: "write access is switched off on this server, so new keys can only read.", API_KEY_CREATION_NOT_PERMITTED: "your account isn't permitted to create API keys. Ask the JARC Super Admin to allow it in Account Management." });
   // Up to 10 board names, then "and n more" (names are escaped by the caller).
@@ -390,52 +391,59 @@
       for (const s of P.shownSpaces(t)) { const inSpace = boards.filter((b) => b.workspaceId === s.id); if (inSpace.length) groups.push({ workspace: s, boards: inSpace }); }
       return groups;
     },
-    boardUrls(id) { return { board: this.endpoint(this.boardPath(id)), records: this.endpoint(this.boardPath(id, "/records")) }; },
+    boardUrls(id) { return { board: this.endpoint(this.boardPath(id)), records: this.endpoint(this.boardPath(id, "/records")), export: this.endpoint(this.boardPath(id, "/records/export")) }; },
     // Shown as "GET <url>" (or POST for a write key's create); Copy copies the address alone.
     endpointRow(label, url, verb = "GET") { return `<div class="apitok-copy-row apikey-endpoint"><dt>${this.esc(label)}</dt><dd><code><span class="apikey-verb">${verb}</span> ${this.esc(url)}</code>${this.copyButton(url, label)}</dd></div>`; },
     // Plain text for "Copy all endpoints": names, IDs and addresses. Never the secret.
     endpointsText(t) {
       if (!t) return "";
       const write = P.accessOf(t) === "read_write";
-      const lines = [`JARC API key: ${t.name} (${t.prefix}…, ${P.accessLabel(t).toLowerCase()})`, `Base URL: ${this.endpoint("")}`, "Header: Authorization: Bearer YOUR_JARC_API_TOKEN", ""];
+      const lines = [`JARC API key: ${t.name} (${t.prefix}…, ${P.accessLabel(t).toLowerCase()})`, `Base URL: ${this.endpoint("")}`, "Header: Authorization: Bearer YOUR_JARC_API_TOKEN", "",
+        "Primary: Export = every record of the board (NDJSON), no dates, no page size. Complete ONLY when the last line is",
+        "  {\"type\":\"end\",\"complete\":true}; an end line with \"complete\":false (10-minute response limit) means continue with cursor=;",
+        "  no end line means incomplete. One export per key at a time (429 EXPORT_IN_PROGRESS: wait Retry-After). Keep each record id once.",
+        "Advanced: Records = one page (100 by default, at most 500 with limit=); follow pagination.nextCursor. A last page only finishes that query.", ""];
       if (write) lines.push("Writes: Content-Type: application/json. Create needs an Idempotency-Key header; update and archive need expectedVersion.", `  Update:  PATCH ${this.endpoint("/records/RECORD_ID")}`, `  Archive: POST ${this.endpoint("/records/RECORD_ID/archive")}`, "");
       for (const g of this.groupsOf(t)) {
         lines.push(`${g.workspace.name}`);
-        for (const b of g.boards) { const u = this.boardUrls(b.id); lines.push(`  ${b.name} (${b.id})`, `    Board:   GET ${u.board}`, `    Records: GET ${u.records}`); if (write) lines.push(`    Create:  POST ${u.records}`); }
+        for (const b of g.boards) { const u = this.boardUrls(b.id); lines.push(`  ${b.name} (${b.id})`, `    Board:   GET ${u.board}`, `    Export:  GET ${u.export}`, `    Records: GET ${u.records}`); if (write) lines.push(`    Create:  POST ${u.records}`); }
         lines.push("");
       }
       return lines.join("\n").trimEnd();
     },
     connectionHtml(t) {
       const groups = this.groupsOf(t), first = groups[0]?.boards[0]?.id || "BOARD_ID", write = P.accessOf(t) === "read_write";
-      const board = (b) => { const u = this.boardUrls(b.id); return `<li class="apikey-conn-board"><div class="apikey-conn-name"><strong>${this.esc(b.name)}</strong><span><code>${this.esc(b.id)}</code>${this.copyButton(b.id, "Board ID", "Copy ID")}</span></div><dl class="apitok-copy-list">${this.endpointRow("Board endpoint", u.board)}${this.endpointRow("Records endpoint", u.records)}${write ? this.endpointRow("Create a record", u.records, "POST") : ""}</dl></li>`; };
+      const board = (b) => { const u = this.boardUrls(b.id); return `<li class="apikey-conn-board"><div class="apikey-conn-name"><strong>${this.esc(b.name)}</strong><span><code>${this.esc(b.id)}</code>${this.copyButton(b.id, "Board ID", "Copy ID")}</span></div><dl class="apitok-copy-list">${this.endpointRow("Board endpoint", u.board)}${this.endpointRow("Export endpoint (primary: every record)", u.export)}${this.endpointRow("Records endpoint (advanced: one page)", u.records)}${write ? this.endpointRow("Create a record", u.records, "POST") : ""}</dl></li>`; };
       const writeNote = write ? `<p class="account-note">This key can also write records. Create with <code>POST</code> on a board's records endpoint and an <code>Idempotency-Key</code> header; update with <code>PATCH /records/RECORD_ID</code> and archive with <code>POST /records/RECORD_ID/archive</code>, both with the <code>expectedVersion</code> you read. Developer → Documentation has examples. It never deletes records or changes columns.</p>` : "";
       return `<section class="apikey-conn" aria-labelledby="apikey-conn-title"><div class="apikey-section-head"><h3 id="apikey-conn-title">Authorized boards and endpoints</h3><button type="button" class="button secondary small" data-action="apitok-copy-all" data-copy="${this.esc(this.endpointsText(t))}">Copy all endpoints</button></div>
         <dl class="apitok-copy-list">${this.copyRow("Base URL", this.endpoint(""), "Base URL")}${this.copyRow("Header", "Authorization: Bearer YOUR_JARC_API_TOKEN", "Header")}</dl>
         ${groups.length ? groups.map((g) => `<div class="apikey-conn-ws"><h4>${this.esc(g.workspace.name)} <small>${g.boards.length} board${g.boards.length === 1 ? "" : "s"}</small></h4><ul class="apikey-conn-list">${g.boards.map((b) => board(b)).join("")}</ul></div>`).join("") : ""}
-        <p class="account-note">The <strong>board endpoint</strong> returns the board with its columns and groups; the <strong>records endpoint</strong> returns its records, 100 per page (up to 500 with <code>?limit=500</code>), with <code>pagination.nextCursor</code> for the next page; a read is complete only on the page where <code>nextCursor</code> is <code>null</code> (<code>pagination.complete: true</code>). <code>GET …/records/export</code> returns every record in one streamed response (NDJSON), complete only when its last line is <code>{"type":"end","complete":true}</code>; each key runs one export at a time. Each board is read separately: there is no single request for several boards.</p>${writeNote}</section>
+        <p class="account-note"><strong>Primary:</strong> the <strong>export endpoint</strong> (<code>GET …/records/export</code>) returns every record of the board in one streamed response (NDJSON), with no dates and no page size. It is complete <strong>only</strong> when its last line is <code>{"type":"end","complete":true}</code>: a response without that line is incomplete. A response stops after 10 minutes with <code>"complete":false</code> and a <code>cursor</code>: continue from it. Each key runs one export at a time (another gets <code>429 EXPORT_IN_PROGRESS</code>: wait <code>Retry-After</code>).</p>
+        <p class="account-note"><strong>Advanced:</strong> the <strong>records endpoint</strong> returns one page, 100 records by default (up to 500 with <code>?limit=500</code>), with <code>pagination.nextCursor</code> for the next page. <code>pagination.complete: true</code> on the last page means only that this query is finished, not that you hold all the data. The <strong>board endpoint</strong> returns the board with its columns and groups. Each board is read separately: there is no single request for several boards.</p>${writeNote}</section>
         <section class="apikey-connect" aria-labelledby="apikey-connect-title"><h3 id="apikey-connect-title">Connect an application</h3>
-        <ol class="apikey-howto"><li>Store the API key in the application's secure credentials, never in the address or a shared file.</li><li>Send it with every request as <code>Authorization: Bearer YOUR_JARC_API_TOKEN</code>.</li><li>Read every record: use the export endpoint and check for the complete end line, or follow <code>nextCursor</code> until it is <code>null</code>. Wait <code>Retry-After</code> on <code>429</code> or <code>503</code>, and never treat a read that stopped early as all the data. Each example below does this.</li></ol>
+        <ol class="apikey-howto"><li>Store the API key in the application's secure credentials, never in the address or a shared file.</li><li>Send it with every request as <code>Authorization: Bearer YOUR_JARC_API_TOKEN</code>.</li><li>Read every record with the export endpoint (the Primary examples). Treat a missing <code>{"type":"end","complete":true}</code> line as a failure, follow <code>"complete":false</code> end lines to their cursor, keep each record id once, and wait <code>Retry-After</code> on <code>429</code> or <code>503</code>. Page through <code>/records</code> (the Advanced examples) only when your tool can't read a streamed response.</li></ol>
         <label class="apikey-example-pick">Example<select data-action="apitok-conn-example" data-board="${this.esc(first)}">${EXAMPLES.map(([id, label]) => `<option value="${id}">${this.esc(label)}</option>`).join("")}</select></label>
-        <div id="apikey-example">${this.exampleHtml("powerbi", first)}</div></section>`;
+        <div id="apikey-example">${this.exampleHtml(EXAMPLES[0][0], first)}</div></section>`;
     },
     showExample(kind) {
       const pick = document.querySelector('#overlay-root [data-action="apitok-conn-example"]'), box = document.querySelector("#apikey-example");
       if (box) box.innerHTML = this.exampleHtml(kind, pick?.dataset.board || "BOARD_ID");
     },
     // Copy-ready examples with a placeholder in place of the secret. They come from ApiTokenDocs.examples (loaded before this
-    // file), the same tested code as Developer → Documentation: every one reads ALL records and proves the read is complete.
+    // file), the same tested code as Developer → Documentation: the Primary ones read every record with the export and fail
+    // without its final complete end line; the Advanced ones page through /records and fail unless the paged query finished.
     exampleHtml(kind, boardId) {
       const base = this.endpoint("");
       const label = EXAMPLES.find(([id]) => id === kind)?.[1] || "Example";
       const ex = window.ApiTokenDocs.examples(window.location.origin, boardId);
-      const automateHow = `Power Automate: a "Do until" loop around this HTTP action reads every page (500 records each).\n  1. Initialize variable cursor (String, empty = the first page) and records (Array).\n  2. Do until @empty(variables('cursor')), with Change limits → Count 5000 and Timeout PT12H.\n     The defaults (60 rounds = 30,000 records, or 1 hour) stop the loop early WITHOUT an error.\n  3. Inside: this HTTP action; Append to array records: body('HTTP')?['items'];\n     Set variable cursor: @{coalesce(body('HTTP')?['pagination']?['nextCursor'], '')}\n  4. After the loop, a Condition: unless body('HTTP')?['pagination']?['hasMore'] is false, Terminate as Failed (incomplete).\n  The retry policy asks for the SAME page again after 429 or 503. Keep the key in a secure environment variable or\n  Azure Key Vault, and turn on Secure Inputs and Outputs. For very large boards, use the export endpoint from a script.\n\n`;
+      const automateHow = `ADVANCED: pages through /records. A finished loop means this paged query is finished; for every record, prefer\nthe export endpoint from a script (the Primary examples).\nPower Automate: a "Do until" loop around this HTTP action reads every page (500 records each).\n  1. Initialize variable cursor (String, empty = the first page) and records (Array).\n  2. Do until @empty(variables('cursor')), with Change limits → Count 5000 and Timeout PT12H.\n     The defaults (60 rounds = 30,000 records, or 1 hour) stop the loop early WITHOUT an error.\n  3. Inside: this HTTP action; Append to array records: body('HTTP')?['items'];\n     Set variable cursor: @{coalesce(body('HTTP')?['pagination']?['nextCursor'], '')}\n  4. After the loop, a Condition: unless body('HTTP')?['pagination']?['hasMore'] is false, Terminate as Failed (incomplete).\n  The retry policy asks for the SAME page again after 429 or 503. Keep the key in a secure environment variable or\n  Azure Key Vault, and turn on Secure Inputs and Outputs. For very large boards, use the export endpoint from a script.\n\n`;
       const text = ({
         powerbi: ex.m,
         automate: automateHow + ex.automate,
         n8n: ex.n8n,
         apps: ex.apps,
         fetch: ex.jsExport,
+        python: ex.python,
         postman: `${ex.postman}\n\nBase URL for other requests: ${base}`,
         curl: ex.curlExport
       })[kind] || "";

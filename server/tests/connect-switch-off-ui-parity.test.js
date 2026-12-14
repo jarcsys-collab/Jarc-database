@@ -72,13 +72,19 @@ describe("Connect switched off: Column settings and API docs as on 3da5a98", () 
     const now = docsOf(current("ApiTokenDocs.js")), before = docsOf(baseDocs);
     // P12 (complete retrieval, 2026-12-14) deliberately rewrote the sections below (export endpoint, pagination.complete,
     // complete-read examples); none holds Connect text. Every other section must still be identical to the baseline.
+    // P12 docs (export first, 2026-12-14): "Pagination" became "Advanced: page through /records (Pagination)" and a new
+    // "Reading all records (primary)" section follows Endpoints; neither holds Connect text.
     const P12_CHANGED = new Set(["Endpoints", "Example request and response", "Pagination", "Common errors", "Integration examples"]);
+    const P12_RENAMED = new Map([["Advanced: page through /records (Pagination)", "Pagination"]]);
+    const P12_ADDED = new Set(["Reading all records (primary)"]);
     const sections = (html) => new Map(html.split("<h3>").map((s) => [s.slice(0, s.indexOf("</h3>")), s]));
     for (const options of [undefined, { connectOn: false }]) {
       const a = sections(now.html(esc, "https://jarc.example.test", options)), b = sections(before.html(esc, "https://jarc.example.test"));
-      assert.deepEqual([...a.keys()], [...b.keys()], "the same sections, in the same order");
+      const keys = [...a.keys()].filter((k) => !P12_ADDED.has(k)).map((k) => P12_RENAMED.get(k) || k);
+      assert.deepEqual(keys, [...b.keys()], "the same sections, in the same order (besides the P12 additions)");
       for (const [title, text] of b) if (!P12_CHANGED.has(title)) assert.equal(a.get(title), text, title);
     }
+    for (const added of P12_ADDED) assert.doesNotMatch(sections(now.html(esc, "https://jarc.example.test")).get(added), /Connect|Mirror/, added);
     assert.doesNotMatch(now.html(esc, "https://jarc.example.test"), /never tells a deleted board from one this key can't read/);
     assert.match(now.html(esc, "https://jarc.example.test", { connectOn: true }), /never tells a deleted board from one this key can't read/);
     assert.match(current("ApiTokensPanel.js"), /ApiTokenDocs\.html\(\(v\) => this\.esc\(v\), window\.location\.origin, \{ connectOn: this\.c\.model\.features\?\.connectBoards === true \}\)/);

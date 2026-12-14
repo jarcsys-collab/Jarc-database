@@ -279,7 +279,7 @@ class FabricApiPanel {
   static LIMITS = Object.freeze({ pageMax: 200, pageDefault: 100, maxDays: 92, defaultDays: 30, perMinute: 60, burst: 30, burstSeconds: 10, inFlight: 3 });
   base() { return `${window.location.origin}/api/v1/external/fabric`; }
   datasetsOf(t) { const scopes = Array.isArray(t?.scopes) ? t.scopes : []; return FabricApiPanel.DATASET_SCOPES.filter(([, scope]) => scopes.includes(scope)); }
-  urlsOf(ds) { return { schema: `${this.base()}/${ds}/schema`, records: `${this.base()}/${ds}/records` }; }
+  urlsOf(ds) { return { schema: `${this.base()}/${ds}/schema`, records: `${this.base()}/${ds}/records`, export: `${this.base()}/${ds}/export` }; }
   copyButton(value, label, text = "Copy") { return `<button type="button" class="fx-btn fx-btn--sm" data-action="fabric-api-copy-value" data-copy="${this.esc(value)}" data-label="${this.esc(label)}" aria-label="Copy ${this.esc(label)}">${icon("copy")}<span>${this.esc(text)}</span></button>`; }
   // "GET <url>" with Copy (the address alone), like the board keys' endpoint rows.
   endpointRow(label, url, copyLabel) { return `<div class="fx-api-conn__row"><dt>${this.esc(label)}</dt><dd><code><span class="fx-api-conn__verb">GET</span> ${this.esc(url)}</code>${this.copyButton(url, copyLabel)}</dd></div>`; }
@@ -291,22 +291,24 @@ class FabricApiPanel {
       "Method: GET (read-only)",
       "Header: Authorization: Bearer <your API key>",
       "Never put the key in the URL: it is refused with 400 TOKEN_IN_QUERY. Keep it in a secret store or a secure property.", "",
-      "Base URL (a prefix, not callable by itself: add /{dataset}/schema or /{dataset}/records):", `  ${base}`, "",
+      "Base URL (a prefix, not callable by itself: add /{dataset}/export, /{dataset}/schema or /{dataset}/records):", `  ${base}`, "",
       "Authorized datasets:"];
-    for (const [ds, scope, label] of datasets) { const u = this.urlsOf(ds); lines.push(`  ${label} (dataset ID: ${ds}, scope ${scope})`, `    Schema:  GET ${u.schema}`, `    Records: GET ${u.records}`); }
+    for (const [ds, scope, label] of datasets) { const u = this.urlsOf(ds); lines.push(`  ${label} (dataset ID: ${ds}, scope ${scope})`, `    Schema:  GET ${u.schema}`, `    Export:  GET ${u.export}   (primary: every row, the full history)`, `    Records: GET ${u.records}   (advanced: one page)`); }
     if (!datasets.length) lines.push("  None: this key has no dataset scope.");
     if (datasets.some(([ds]) => ds === "customerLedger")) lines.push(`  Customer Ledger sensitive fields: ${t.scopes.includes(FabricApiPanel.LEDGER_SENSITIVE_SCOPE) ? "included (fabric.customerLedger.sensitive.read), while the key's owner may still see them" : "not included"}`);
     lines.push(`  Sensitive fields: ${sensitive ? "included (fabric.sensitive.read), while the key's owner may still see them" : "not included"}`,
       `  Status of the key's datasets: GET ${base}/status`, "",
-      "Paging:",
+      "Primary: all data (the full history, not the default window):",
+      `  GET ${base}/{dataset}/export with no dateFrom/dateTo streams every row the key may read as NDJSON (one JSON object per line):`,
+      "  earliest to latest date, future-dated rows included, then the rows without a date. No page size, no date limit.",
+      "  Complete ONLY when the last line is {\"type\":\"end\",\"complete\":true}. No end line = incomplete (a failure, never success).",
+      "  A response stops after 10 minutes with \"complete\":false: continue with cursor=<its cursor>, or resumeFrom=<its resumeFrom>",
+      "  after 400 CURSOR_EXPIRED, and keep each row id once. One export per key at a time (429 EXPORT_IN_PROGRESS: wait Retry-After).", "",
+      "Advanced: paging through /records (one window at a time; a last page finishes only that query, never the full history):",
       `  limit: 1 to ${L.pageMax} rows per page (${L.pageDefault} by default). Use limit=${L.pageMax}.`,
       "  Leave cursor out of the first request. While pagination.hasMore is true, repeat the same request with cursor=<pagination.nextCursor>.",
       "  A refused cursor (400 VALIDATION_ERROR, for example after a server restart): start again from the first page.",
-      "  Complete only when a page says hasMore: false (pagination.complete: true). hasMore: true without a nextCursor can't be continued: treat it as incomplete.", "",
-      "All data (the full history, not the default window):",
-      `  GET ${base}/{dataset}/export with no dateFrom/dateTo streams every row as NDJSON (one JSON object per line).`,
-      "  Complete ONLY when the last line is {\"type\":\"end\",\"complete\":true}. Otherwise continue with cursor=<last checkpoint's cursor>,",
-      "  or resumeFrom=<its resumeFrom> after 400 CURSOR_EXPIRED, and keep each row id once. One export per key at a time (429 EXPORT_IN_PROGRESS).", "",
+      "  That query is finished only when a page says hasMore: false (pagination.complete: true). hasMore: true without a nextCursor can't be continued: treat it as incomplete.", "",
       "Dates:",
       `  dateFrom and dateTo: YYYY-MM-DD, UTC days, both inclusive, at most ${L.maxDays} days per request. Read longer periods in slices.`,
       `  Sales is always windowed: without dates the server uses the ${L.defaultDays} days ending at the newest data (see the response's window; pagination.windowIsDefault is true). That is NOT all the data.`,
@@ -321,12 +323,12 @@ class FabricApiPanel {
   }
   connectionHtml(t) {
     const L = FabricApiPanel.LIMITS, base = this.base(), datasets = this.datasetsOf(t), c = (x) => `<code>${this.esc(x)}</code>`;
-    const cards = datasets.map(([ds, scope, label]) => { const u = this.urlsOf(ds); return `<li class="fx-api-conn__ds"><div class="fx-api-conn__name"><strong>${this.esc(label)}</strong><span>Dataset ID ${c(ds)}${this.copyButton(ds, `${label} dataset ID`, "Copy ID")}</span></div><dl class="fx-api-conn__list">${this.endpointRow("Schema endpoint", u.schema, `${label} schema endpoint`)}${this.endpointRow("Records endpoint", u.records, `${label} records endpoint`)}</dl></li>`; }).join("");
+    const cards = datasets.map(([ds, scope, label]) => { const u = this.urlsOf(ds); return `<li class="fx-api-conn__ds"><div class="fx-api-conn__name"><strong>${this.esc(label)}</strong><span>Dataset ID ${c(ds)}${this.copyButton(ds, `${label} dataset ID`, "Copy ID")}</span></div><dl class="fx-api-conn__list">${this.endpointRow("Schema endpoint", u.schema, `${label} schema endpoint`)}${this.endpointRow("Export endpoint (primary: every row)", u.export, `${label} export endpoint`)}${this.endpointRow("Records endpoint (advanced: one page)", u.records, `${label} records endpoint`)}</dl></li>`; }).join("");
     return `<section class="fx-api-conn" aria-labelledby="fabric-api-conn-title"><div class="fx-api-conn__head"><h3 id="fabric-api-conn-title">Authorized datasets and endpoints</h3><button type="button" class="fx-btn fx-btn--sm" data-action="fabric-api-copy-conn" data-copy="${this.esc(this.connectionText(t))}">${icon("copy")}<span>Copy connection details</span></button></div>
       <dl class="fx-api-conn__list"><div class="fx-api-conn__row"><dt>Base URL <small>(prefix)</small></dt><dd><code>${this.esc(base)}</code>${this.copyButton(base, "Base URL")}</dd></div><div class="fx-api-conn__row"><dt>Header</dt><dd><code>Authorization: Bearer &lt;your API key&gt;</code>${this.copyButton("Authorization: Bearer <your API key>", "Header")}</dd></div></dl>
-      <p class="fx-api-conn__prefix" role="note">The base URL is a prefix, not callable by itself (it answers 404): add ${c("/{dataset}/records")} or ${c("/{dataset}/schema")}, as in the endpoints below.</p>
+      <p class="fx-api-conn__prefix" role="note">The base URL is a prefix, not callable by itself (it answers 404): add ${c("/{dataset}/export")}, ${c("/{dataset}/records")} or ${c("/{dataset}/schema")}, as in the endpoints below.</p>
       ${cards ? `<ul class="fx-api-conn__datasets">${cards}</ul>` : `<p class="fx-api-conn__prefix">This key has no dataset scope.</p>`}
-      <ul class="fx-api-conn__rules"><li>${c("GET")} only, with the key in the ${c("Authorization")} header. A key in the URL is refused (${c("400 TOKEN_IN_QUERY")}).</li><li>Up to ${L.pageMax} rows per page (${c(`limit=${L.pageMax}`)}). While ${c("pagination.hasMore")} is true, send ${c("pagination.nextCursor")} back as ${c("cursor")}; complete only when ${c("hasMore")} is false.</li><li>For <strong>all</strong> data (the full history, not the default window), use ${c("GET /{dataset}/export")} with no dates: complete only when its last line is ${c('{"type":"end","complete":true}')}. One export per key at a time.</li><li>${c("dateFrom")} and ${c("dateTo")}: ${c("YYYY-MM-DD")}, UTC days, at most ${L.maxDays} days. Sales is always windowed (the ${L.defaultDays} days up to the newest data by default).</li><li>${L.perMinute} requests per minute per key by default, ${L.burst} in ${L.burstSeconds} seconds, ${L.inFlight} at once. On ${c("429")} or ${c("503")}, wait the ${c("Retry-After")} seconds.</li></ul></section>`;
+      <ul class="fx-api-conn__rules"><li>${c("GET")} only, with the key in the ${c("Authorization")} header. A key in the URL is refused (${c("400 TOKEN_IN_QUERY")}).</li><li><strong>Primary:</strong> for <strong>all</strong> data (the full history, not the default window), use ${c("GET /{dataset}/export")} with no dates. It is complete only when its last line is ${c('{"type":"end","complete":true}')}; without that line it is incomplete. A response stops after 10 minutes with ${c('"complete":false')} and a cursor: continue from it. One export per key at a time.</li><li><strong>Advanced:</strong> ${c("/records")} gives up to ${L.pageMax} rows per page (${c(`limit=${L.pageMax}`)}). While ${c("pagination.hasMore")} is true, send ${c("pagination.nextCursor")} back as ${c("cursor")}; ${c("hasMore: false")} finishes only that query (that window).</li><li>${c("dateFrom")} and ${c("dateTo")}: ${c("YYYY-MM-DD")}, UTC days, at most ${L.maxDays} days. Sales is always windowed (the ${L.defaultDays} days up to the newest data by default).</li><li>${L.perMinute} requests per minute per key by default, ${L.burst} in ${L.burstSeconds} seconds, ${L.inFlight} at once. On ${c("429")} or ${c("503")}, wait the ${c("Retry-After")} seconds.</li></ul></section>`;
   }
   // An existing key: what it can read and where, never its secret.
   showDetails(t) {
