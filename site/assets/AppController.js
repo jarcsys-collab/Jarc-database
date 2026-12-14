@@ -404,7 +404,8 @@ class AppController {
   // started meanwhile — fetch again later; otherwise update the cached server copy and the model in one step.
   async processRemote() {
     if (this.remoteBusy || !this.remoteQueue?.length) return;
-    const saving = () => this.model.pendingSaves > 0 || this.busy;
+    if (!this.signedIn) return; // FU-AUTH-POLL: the session ended: nothing is fetched (the queue waits for a sign-in)
+    const saving =() => this.model.pendingSaves > 0 || this.busy;
     if (saving()) { clearTimeout(this.remoteTimer); this.remoteTimer = setTimeout(() => this.processRemote(), 300); return; }
     this.remoteBusy = true;
     // dataSaves: saves that change shared data (BoardModel.save) — a per-user save (selection, last view) never makes an answer stale.
@@ -427,7 +428,8 @@ class AppController {
     } catch { this.remoteQueue.unshift(...events); this.needsResync = true; this.revalidateFailed(events); } // e.g. offline: retried when live again
     finally {
       this.remoteBusy = false;
-      if (this.remoteQueue.length) { clearTimeout(this.remoteTimer); this.remoteTimer = setTimeout(() => this.processRemote(), 300); }
+      // FU-AUTH-POLL: never re-armed once the session ended (a 401 here would otherwise repeat every 300 ms behind the gate).
+      if (this.remoteQueue.length && this.signedIn) { clearTimeout(this.remoteTimer); this.remoteTimer = setTimeout(() => this.processRemote(), 300); }
     }
   }
   // ---- A board's saved copy (BoardCache) and keeping the open board current ------------------------------------------
