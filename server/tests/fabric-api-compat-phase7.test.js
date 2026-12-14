@@ -1,21 +1,46 @@
-// Phase 7 API compatibility: a differential harness. Two complete JARC apps run in this one process — the BASELINE (production
-// efbfdf4, a separate clean worktree; set FABRIC_COMPAT_BASELINE to its server/ folder) and the CANDIDATE (this worktree) —
-// each with its own modules, its own fake JARC MongoDB and its own Fabric fake (tests/support/fabric-fake.js) holding the SAME
+// Fabric API compatibility gate (phase 7, then P12): a differential harness. Two complete JARC apps run in this one process — the
+// BASELINE (a separate clean worktree at a known production commit; set FABRIC_COMPAT_BASELINE to its server/ folder) and the
+// CANDIDATE (this worktree) — each with its own modules, its own fake JARC MongoDB and its own Fabric fake (tests/support/fabric-fake.js) holding the SAME
 // synthetic rows (same _ids). The same request corpus is replayed against both, in the same order, and every response is
 // compared: status, error code, the headers that matter (content-type, cache-control, allow, www-authenticate, X-RateLimit-*,
 // retry-after; and the set of header names) and the JSON body. Only time-dependent values are normalized: nextCursor strings
 // (opaque; each app's cursors are paged within that same app instead), JARC ids/timestamps on the JARC board API sample, and
-// X-RateLimit-Reset (±2 s).
+// X-RateLimit-Reset (±2 s). Both apps issue their keys with the SAME expiresAt values (EXPIRES / EXPIRED_AT), so expiry
+// timestamps compare exactly instead of differing by the milliseconds between the two issuing runs.
 //
-// Every difference is classified. Expected differences are the documented phase 7 changes (B1-backend-report.md):
+// Baselines (KNOWN_BASELINES): the baseline worktree must be at exactly one of these commits, with no changes under server/src or
+// server/tests/support; FABRIC_COMPAT_BASELINE_COMMIT, when set, must name that same commit.
+//   efbfdf4  the phase 7 baseline: the phase 7 changes below AND the P12 changes are expected
+//   bcadd10  production since 2026-12-11 (R2): ONLY the P12 changes are expected (phase 7 is already in this baseline, so a
+//            phase 7-style difference is unexpected)
+//
+// P12 changes (CONTRACT.md A1/A2/A8). Each is accepted only as kind "added" at exactly these paths, and its value is checked:
+//   - $.pagination.complete         Fabric records pages (token and session mounts) and board API record/value pages:
+//                                   complete === !hasMore (never "nextCursor is null")
+//   - $.pagination.window           Fabric records: { dateFrom, dateTo } equal to the response's applied top-level window, or
+//                                   null when there is no window (window.all, or a sort without a date window)
+//   - $.pagination.windowIsDefault  Fabric records: === window.defaulted (false when there is no window)
+//   - $.pagination.cursorTooLong    true, only where the BASELINE page had hasMore: true and nextCursor: null (and the candidate
+//                                   page too): the 512-character external cursor limit is now flagged on the token mount (A1)
+//   - $.datasets.<name>.undated     GET /fabric/status (both mounts), for a dataset the baseline lists: true, false or null
+//   - ledger scopes, session token management only (GET /fabric/api-tokens): $.issuable = { sensitive, customerLedger,
+//                                   customerLedgerSensitive } booleans (customerLedgerSensitive implies customerLedger), and
+//                                   $.tokens[i].customerLedgerSensitive === that token's scopes include
+//                                   fabric.customerLedger.sensitive.read
+// Existing keys never gain the customer ledger: /fabric/customerLedger/* is compared like any other path (the same 404 in both).
+//   - /fabric/<dataset>/export      (a new route) only for a dataset the key can't read: both apps 404 NOT_FOUND; the message
+//                                   changes from the baseline's "no such endpoint" to the data router's "Not found." (as /records)
+// Successful exports (NDJSON) are not in this corpus: the route doesn't exist on either baseline; their own tests cover them.
+//
+// Phase 7 changes (B1-backend-report.md), expected only against the efbfdf4 baseline:
 //   - session mount only: the advanced schema keys, appliedFilter/orderBy/searchField on records, GET /:dataset/values and
 //     /fabric/saved-filters;
 //   - SESSION cursors are bound to the caller and the access level (a session cursor replayed by another person, or carried
 //     between the session and the token API, is 400).
 // The external token API's cursors are exactly as on efbfdf4 (12-api-compatibility.md E1–E3, fixed after 10-security-review I1):
 // the same binding (a cursor replayed by another key or access level still pages), the 512-character limit (long keys stop
-// after the page) and no pagination.cursorTooLong. Those cases are compared like any other and must not differ.
-// Anything else fails the test. Synthetic identities and data only; nothing connects to a real database, server/.env is never read.
+// after the page). Apart from the P12 additions above, those cases are compared like any other and must not differ.
+// Anything else fails the test; with FABRIC_COMPAT_REPORT set, every difference (classified or not) is written there as JSON. Synthetic identities and data only; nothing connects to a real database, server/.env is never read.
 const { test, describe, before, after } = require("node:test");
 const assert = require("node:assert/strict");
 const crypto = require("crypto");
@@ -25,7 +50,7 @@ const { execFileSync } = require("child_process");
 const { SessionClient } = require("./helpers");
 const { createTokenIssuer } = require("./support/entra-tokens");
 
-// FABRIC_COMPAT_BASELINE: the server folder of a worktree at the baseline commit (for example efbfdf4). Skipped without it.
+// FABRIC_COMPAT_BASELINE: the server folder of a worktree at a KNOWN_BASELINES commit (efbfdf4 or bcadd10). Skipped without it.
 // The directory source collection, built from parts so its name never appears literally in this public repository. It must be
 // refused as a Fabric dataset (any case), like any other collection that isn't on the dataset allow-list.
 const SOURCE_COLLECTION = ["Entra", "User"].join("");
@@ -33,9 +58,19 @@ const ROOTS = { base: process.env.FABRIC_COMPAT_BASELINE || "", cand: path.resol
 const SKIP = ROOTS.base && fs.existsSync(path.join(ROOTS.base, "src", "app.js")) ? false
   : `set FABRIC_COMPAT_BASELINE to a baseline worktree's server folder${ROOTS.base ? ` (not found: ${ROOTS.base})` : ""}`;
 const REPORT = process.env.FABRIC_COMPAT_REPORT || null; // optional: write the full comparison as JSON here
+// The baseline commits this harness knows, and which documented changes each one expects (see the header).
+const KNOWN_BASELINES = Object.freeze({ efbfdf4: Object.freeze({ phase7: true }), bcadd10: Object.freeze({ phase7: false }) });
+const BASELINE_COMMIT_WANTED = process.env.FABRIC_COMPAT_BASELINE_COMMIT || null;
+// The baseline worktree's full commit, read once (null while skipped), and its KNOWN_BASELINES name (its full SHA starts with it).
+const BASE_SHA = SKIP ? null : execFileSync("git", ["-C", path.resolve(ROOTS.base, ".."), "rev-parse", "HEAD"]).toString().trim();
+const BASE_COMMIT = BASE_SHA ? Object.keys(KNOWN_BASELINES).find((k) => BASE_SHA.startsWith(k)) || BASE_SHA.slice(0, 7) : null;
+const BASELINE = (BASE_COMMIT && KNOWN_BASELINES[BASE_COMMIT]) || { phase7: false };
 
 const KEY = crypto.randomBytes(32);
 const inDays = (n) => new Date(Date.now() + n * 86400000).toISOString();
+// One expiry for every key in BOTH apps (and one past expiry for the expired key), so expiry timestamps compare exactly.
+const EXPIRES = inDays(30), EXPIRED_AT = new Date(Date.now() - 1000);
+const LEDGER_SENSITIVE_SCOPE = "fabric.customerLedger.sensitive.read";
 const SALES = "fabric.sales.read", INVENTORY = "fabric.inventory.read", SENSITIVE = "fabric.sensitive.read";
 const SCOPE_SETS = { S: [SALES], I: [INVENTORY], SI: [SALES, INVENTORY], SX: [SALES, SENSITIVE], IX: [INVENTORY, SENSITIVE], SIX: [SALES, INVENTORY, SENSITIVE], SIX2: [SALES, INVENTORY, SENSITIVE], REV: [SALES, INVENTORY], EXP: [SALES, INVENTORY] };
 // The external data router allows 30 requests per 10 s per key (fabricLimiter defaults; not configurable on that mount), so each
@@ -224,6 +259,65 @@ function expectedReason(spec, d, b, c) {
   // A body that only differs by the additive keys has a different length/etag: those headers are ignored already.
   return null;
 }
+// Phase 7 reasons only against the phase 7 baseline (efbfdf4); P12 reasons against every baseline. null = unexpected.
+const classify = (spec, d, b, c) => p12Reason(spec, d, b, c) || (BASELINE.phase7 ? expectedReason(spec, d, b, c) : null);
+
+// ---- Expected P12 differences (CONTRACT.md A1/A2/A8): each only as kind "added" at exactly its path, with its value checked.
+const P12 = "P12 additive: ";
+const ownKey = (o, k) => o !== null && typeof o === "object" && !Array.isArray(o) && Object.hasOwn(o, k);
+function p12Reason(spec, d, b, c) {
+  // The new /:dataset/export route: a dataset a key can't read (the ledger without its scope) is the data router's own 404
+  // ("Not found.", as /records answers it) instead of the baseline's "no such endpoint" 404. Same status and code; nothing else.
+  if (/^\/fabric\/[^/?]+\/export$/.test(spec.path) && d.kind === "changed" && d.path === "$.error.message" && b?.status === 404 && c?.status === 404
+    && b.body?.error?.code === "NOT_FOUND" && c.body?.error?.code === "NOT_FOUND" && d.cand === "Not found.") return `${P12}new /export route: the data router's 404`;
+  if (d.kind !== "added" || b?.status !== 200 || c?.status !== 200) return null;
+  const bp = b.body?.pagination, cp = c.body?.pagination;
+  if (/^\$\.pagination\.[A-Za-z]+$/.test(d.path) && ownKey(bp, "hasMore") && ownKey(cp, "hasMore") && bp.hasMore === cp.hasMore) {
+    const key = d.path.slice("$.pagination.".length);
+    if (ownKey(bp, key)) return null;
+    // A1: complete === !hasMore, on every paged response (Fabric records, both mounts; board API pages).
+    if (key === "complete") return d.cand === !cp.hasMore ? `${P12}pagination.complete = !hasMore` : null;
+    // A1: cursorTooLong only where the baseline page already had hasMore with no cursor (and the candidate page too).
+    if (key === "cursorTooLong") return d.cand === true && bp.hasMore === true && bp.nextCursor === null && cp.nextCursor === null ? `${P12}pagination.cursorTooLong where hasMore && !nextCursor` : null;
+    // A2: the applied window and whether it was the default (Fabric records only: they carry the top-level window).
+    const w = c.body?.window;
+    if (!ownKey(w, "defaulted")) return null;
+    if (key === "window") {
+      const applied = w.dateFrom && w.dateTo && !w.all ? { dateFrom: w.dateFrom, dateTo: w.dateTo } : null;
+      return JSON.stringify(d.cand) === JSON.stringify(applied) ? `${P12}pagination.window = the applied window` : null;
+    }
+    if (key === "windowIsDefault") return d.cand === (w.defaulted === true) ? `${P12}pagination.windowIsDefault = window.defaulted` : null;
+    return null;
+  }
+  // A5: GET /fabric/status, per dataset: undated = true | false | null (whether rows without a usable date exist; null unknown).
+  if (spec.path === "/fabric/status" && /^\$\.datasets\.(sales|inventory|customerLedger)\.undated$/.test(d.path)) {
+    const name = d.path.split(".")[2];
+    return ownKey(b.body?.datasets, name) && [true, false, null].includes(d.cand) ? `${P12}status datasets.<name>.undated` : null;
+  }
+  // A8: the ledger scopes in the session token management list (GET /fabric/api-tokens).
+  if (spec.via === "jarc-session" && spec.path === "/fabric/api-tokens") {
+    if (d.path === "$.issuable") {
+      const v = d.cand, keys = v && typeof v === "object" ? Object.keys(v) : [];
+      const ok = JSON.stringify(keys) === JSON.stringify(["sensitive", "customerLedger", "customerLedgerSensitive"]) && keys.every((k) => typeof v[k] === "boolean") && (!v.customerLedgerSensitive || v.customerLedger);
+      return ok ? `${P12}ledger scopes: issuable flags` : null;
+    }
+    const t = /^\$\.tokens\[(\d+)\]\.customerLedgerSensitive$/.exec(d.path);
+    if (t) {
+      const token = c.body?.tokens?.[Number(t[1])];
+      return Array.isArray(token?.scopes) && d.cand === token.scopes.includes(LEDGER_SENSITIVE_SCOPE) ? `${P12}ledger scopes: token customerLedgerSensitive` : null;
+    }
+  }
+  return null;
+}
+// One page of a chain (chain() below) as the baseline would show it: the candidate's P12 additions checked and removed. A page
+// whose additions break the P12 rules keeps them, so the comparison with the baseline page fails.
+function p12Page(basePage, candPage) {
+  if (!basePage || !candPage || candPage.status !== 200) return candPage;
+  const out = { ...candPage };
+  if (out.complete === !out.hasMore && basePage.complete === null) out.complete = null;
+  if (out.cursorTooLong === true && basePage.cursorTooLong === null && basePage.hasMore === true && basePage.hasCursor === false && out.hasMore === true && out.hasCursor === false) out.cursorTooLong = null;
+  return out;
+}
 
 const results = [];
 async function replay(apps, spec) {
@@ -234,9 +328,10 @@ async function replay(apps, spec) {
   if ((b.body?.error?.code ?? null) !== (c.body?.error?.code ?? null)) diffs.push({ path: "error.code", kind: "changed", base: b.body?.error?.code ?? null, cand: c.body?.error?.code ?? null });
   diffs.push(...headerDiffs(b.headers, c.headers));
   diffs.push(...diff(normalize(b.body, spec), normalize(c.body, spec)));
-  const classified = diffs.map((d) => ({ ...d, expected: expectedReason(spec, d, b, c) }));
-  // status/error.code/header diffs of an expected-status case (cross-caller, new route) are part of that same expectation.
-  for (const d of classified) if (!d.expected && (d.path === "status" || d.path === "error.code" || d.path.startsWith("header:") || d.path.startsWith("$"))) {
+  const classified = diffs.map((d) => ({ ...d, expected: classify(spec, d, b, c) }));
+  // status/error.code/header diffs of an expected-status case (cross-caller, new route) are part of that same expectation
+  // (phase 7 baseline only).
+  if (BASELINE.phase7) for (const d of classified) if (!d.expected && (d.path === "status" || d.path === "error.code" || d.path.startsWith("header:") || d.path.startsWith("$"))) {
     if (spec.tag === "session-cross-caller" && b.status === 200 && c.status === 400) d.expected = "session cursor now bound to the caller and access level (B1: binding a/who)";
     if (spec.tag === "new-route" && spec.via === "session") d.expected = "session-only new route (values / saved filters)";
   }
@@ -255,7 +350,7 @@ async function chain(app, spec, maxPages = 10) {
     const r = await send(app, { ...spec, path: cursor ? `${spec.path}${sep}cursor=${cursor}` : spec.path });
     if (r.status !== 200) { pages.push({ status: r.status, code: r.body?.error?.code }); break; }
     for (const it of r.body.items) { if (seen.has(it.id)) overlap = true; seen.add(it.id); }
-    pages.push({ status: 200, ids: r.body.items.map((i) => i.id), hasMore: r.body.pagination.hasMore, cursorTooLong: r.body.pagination.cursorTooLong ?? null, hasCursor: typeof r.body.pagination.nextCursor === "string" });
+    pages.push({ status: 200, ids: r.body.items.map((i) => i.id), hasMore: r.body.pagination.hasMore, cursorTooLong: r.body.pagination.cursorTooLong ?? null, complete: r.body.pagination.complete ?? null, hasCursor: typeof r.body.pagination.nextCursor === "string" });
     cursor = r.body.pagination.nextCursor;
     if (!cursor) break;
   }
@@ -265,7 +360,7 @@ async function chain(app, spec, maxPages = 10) {
 let issuer, people, apps;
 const unexpected = () => results.flatMap((r) => r.diffs.filter((d) => !d.expected).map((d) => ({ ...r.spec, base: r.base, cand: r.cand, ...d })));
 
-describe("Phase 7 differential API compatibility (baseline efbfdf4 vs candidate)", { skip: SKIP }, () => {
+describe(`Fabric API differential compatibility (baseline ${BASE_COMMIT || "not set"} vs candidate)`, { skip: SKIP }, () => {
   before(async () => {
     issuer = await createTokenIssuer();
     people = {
@@ -282,22 +377,22 @@ describe("Phase 7 differential API compatibility (baseline efbfdf4 vs candidate)
       for (const [label, scopes] of Object.entries(SCOPE_SETS)) {
         for (let i = 0; i < (POOLS[label] || 1); i += 1) {
           const by = KEY_ISSUERS[Math.floor(issued++ / 18)];
-          const res = await app.clients[by].request("POST", "/api/v1/fabric/api-tokens", { name: `Compat ${label} ${i}`, scopes, expiresAt: inDays(30) });
+          const res = await app.clients[by].request("POST", "/api/v1/fabric/api-tokens", { name: `Compat ${label} ${i}`, scopes, expiresAt: EXPIRES });
           assert.equal(res.status, 201, `${app.root} ${label} ${res.text}`);
           if (POOLED.includes(label)) (app.secrets[label] ||= []).push(res.body.secret); else app.secrets[label] = res.body.secret;
           if (i === 0) app.ids[label] = res.body.token.id;
         }
       }
-      const sensOnly = await app.clients.k4.request("POST", "/api/v1/fabric/api-tokens", { name: "Compat X only", scopes: [SENSITIVE], expiresAt: inDays(30) });
+      const sensOnly = await app.clients.k4.request("POST", "/api/v1/fabric/api-tokens", { name: "Compat X only", scopes: [SENSITIVE], expiresAt: EXPIRES });
       app.sensitiveOnlyIssue = [sensOnly.status, sensOnly.body?.error?.code ?? null];
       assert.equal((await app.clients.owner.request("POST", `/api/v1/fabric/api-tokens/${app.ids.REV}/revoke`)).status, 200);
-      await app.db.collection(app.m.bootstrap.COLLECTIONS.apiTokens).updateOne({ _id: app.m.ObjectId.createFromHexString(app.ids.EXP) }, { $set: { expiresAt: new Date(Date.now() - 1000) } });
+      await app.db.collection(app.m.bootstrap.COLLECTIONS.apiTokens).updateOne({ _id: app.m.ObjectId.createFromHexString(app.ids.EXP) }, { $set: { expiresAt: EXPIRED_AT } });
       // A JARC board with one record and a board API key.
       const ws = await app.clients.boardAdmin.request("POST", "/api/v1/workspaces", { name: "Synthetic" });
       const board = await app.clients.boardAdmin.request("POST", `/api/v1/workspaces/${ws.body.workspace.id}/boards`, { name: "Alpha", columns: [{ key: "serial", label: "Item", type: "text" }] });
       const rec = await app.clients.boardAdmin.request("POST", `/api/v1/boards/${board.body.board.id}/records`, { values: { serial: "Synthetic serial" } });
       assert.ok([200, 201].includes(rec.status), rec.text);
-      const bk = await app.clients.boardAdmin.request("POST", "/api/v1/me/api-tokens", { name: "Board BI", workspaceId: ws.body.workspace.id, boardIds: [board.body.board.id], scopes: ["read"], expiresAt: inDays(30) });
+      const bk = await app.clients.boardAdmin.request("POST", "/api/v1/me/api-tokens", { name: "Board BI", workspaceId: ws.body.workspace.id, boardIds: [board.body.board.id], scopes: ["read"], expiresAt: EXPIRES });
       assert.equal(bk.status, 201, bk.text);
       app.secrets.BOARD = bk.body.secret;
       app.board = { ws: ws.body.workspace.id, id: board.body.board.id, record: (rec.body.record || rec.body).id };
@@ -309,9 +404,12 @@ describe("Phase 7 differential API compatibility (baseline efbfdf4 vs candidate)
     await apps?.base?.close(); await apps?.cand?.close();
   });
 
-  test("the baseline worktree is production efbfdf4 with no source changes", () => {
+  test("the baseline worktree is a known production commit (efbfdf4 or bcadd10) with no source changes", () => {
     const root = path.resolve(ROOTS.base, "..");
-    assert.equal(execFileSync("git", ["-C", root, "rev-parse", "--short", "HEAD"]).toString().trim(), "efbfdf4");
+    const sha = execFileSync("git", ["-C", root, "rev-parse", "HEAD"]).toString().trim();
+    assert.equal(sha, BASE_SHA, "the baseline worktree didn't move during the run");
+    assert.ok(Object.hasOwn(KNOWN_BASELINES, BASE_COMMIT) && sha.startsWith(BASE_COMMIT), `baseline ${sha.slice(0, 7)} is not one of ${Object.keys(KNOWN_BASELINES).join(", ")}`);
+    if (BASELINE_COMMIT_WANTED) assert.ok(sha.startsWith(BASELINE_COMMIT_WANTED) && BASELINE_COMMIT_WANTED.length >= 7, `FABRIC_COMPAT_BASELINE_COMMIT=${BASELINE_COMMIT_WANTED} but the baseline worktree is at ${sha.slice(0, 7)}`);
     assert.equal(execFileSync("git", ["-C", root, "status", "--porcelain", "--", "server/src", "server/tests/support"]).toString().trim(), "");
   });
 
@@ -351,6 +449,8 @@ describe("Phase 7 differential API compatibility (baseline efbfdf4 vs candidate)
       "/fabric/sales/records/0000000000000000ffffffff", "/fabric/sales/records/not-an-id", `/fabric/sales/records/${apps.base.docIds[1]}?fields=invoice_id`,
       `/fabric/${SOURCE_COLLECTION}/records`, `/fabric/${SOURCE_COLLECTION}/schema`, `/fabric/${SOURCE_COLLECTION.toLowerCase()}/records`, "/fabric/DirectorySnapshot/records", "/fabric/nothing/records", "/fabric/sales", "/fabric", "/fabric/", "/fabric/invoices", "/fabric/invoices/ALPHA/1001",
       "/fabric/sales/records/x/y", "/fabric/api-tokens", "/fabric/saved-filters",
+      // P12: an existing key (no ledger scope) never reaches the customer ledger: the same 404 as before, records and export alike
+      "/fabric/customerLedger/schema", "/fabric/customerLedger/records", `/fabric/customerLedger/records/${apps.base.docIds[1]}`, "/fabric/customerLedger/export",
       // the phase 7 parameters and routes must not exist on the external API
       `/fabric/sales/records?filter=${encodeURIComponent(JSON.stringify({ v: 1, op: "and", items: [{ field: "Company", op: "eq", value: "ALPHA" }] }))}`, "/fabric/sales/records?filter=x",
       "/fabric/sales/records?orderBy=invoice_date:desc", "/fabric/sales/records?orderBy=Company", "/fabric/sales/records?searchField=invoice_id&q=INV", "/fabric/sales/records?searchField=invoice_id",
@@ -398,16 +498,20 @@ describe("Phase 7 differential API compatibility (baseline efbfdf4 vs candidate)
       const b = await chain(apps.base, s), c = await chain(apps.cand, s);
       chainResults.push({ path: spec.path, who: spec.who, base: b, cand: c });
       assert.equal(b.overlap, false, `base overlap ${spec.path}`); assert.equal(c.overlap, false, `cand overlap ${spec.path}`);
-      // Every chain, long keys included, pages exactly as on efbfdf4 (E2/E3).
-      assert.deepEqual(c, b, `same pages ${spec.path}`);
+      // Every chain, long keys included, pages exactly as on the baseline (E2/E3), apart from the checked P12 additions
+      // (complete = !hasMore on every candidate page; cursorTooLong only where the baseline page had hasMore and no cursor).
+      for (const page of c.pages) if (page.status === 200) assert.equal(page.complete, !page.hasMore, `complete = !hasMore ${spec.path}`);
+      assert.deepEqual({ ...c, pages: c.pages.map((p, i) => p12Page(b.pages[i], p)) }, b, `same pages ${spec.path}`);
     }
     results.push({ spec: { via: "ext", tag: "chains" }, chains: chainResults, diffs: [] });
-    // Long keys: both stop after page 1 (no cursor fits in 512) and neither says cursorTooLong.
+    // Long keys: both stop after page 1 (no cursor fits in 512). The baseline never says cursorTooLong; the candidate says
+    // cursorTooLong: true exactly when that page has more rows but no cursor (A1), and then complete: false.
     const l350 = chainResults[6], l450 = chainResults[7];
-    for (const k of ["base", "cand"]) {
-      assert.deepEqual([l350[k].total, l350[k].pages[0].hasMore, l350[k].pages[0].hasCursor, l350[k].pages[0].cursorTooLong], [1, true, false, null], k);
-      assert.deepEqual([l450[k].total, l450[k].pages[0].hasCursor, l450[k].pages[0].cursorTooLong], [1, false, null], k);
-    }
+    assert.deepEqual([l350.base.total, l350.base.pages[0].hasMore, l350.base.pages[0].hasCursor, l350.base.pages[0].cursorTooLong], [1, true, false, null], "base");
+    assert.deepEqual([l450.base.total, l450.base.pages[0].hasCursor, l450.base.pages[0].cursorTooLong], [1, false, null], "base");
+    assert.deepEqual([l350.cand.total, l350.cand.pages[0].hasMore, l350.cand.pages[0].hasCursor, l350.cand.pages[0].cursorTooLong, l350.cand.pages[0].complete], [1, true, false, true, false], "cand");
+    const p450 = l450.cand.pages[0];
+    assert.deepEqual([l450.cand.total, p450.hasCursor, p450.cursorTooLong, p450.complete], [1, false, p450.hasMore ? true : null, !p450.hasMore], "cand");
     await replay(apps, { via: "ext", who: "SIX", path: "/fabric/sales/records?limit=1&dateFrom=2026-02-02&dateTo=2026-02-02", tag: "long-key-350" });
     await replay(apps, { via: "ext", who: "SIX", path: "/fabric/sales/records?limit=1&dateFrom=2026-02-03&dateTo=2026-02-03", tag: "long-key-450" });
 
@@ -433,8 +537,8 @@ describe("Phase 7 differential API compatibility (baseline efbfdf4 vs candidate)
       if (b.status !== c.status) d.push({ path: "status", kind: "changed", base: b.status, cand: c.status });
       if ((b.body?.error?.code ?? null) !== (c.body?.error?.code ?? null)) d.push({ path: "error.code", kind: "changed", base: b.body?.error?.code ?? null, cand: c.body?.error?.code ?? null });
       d.push(...headerDiffs(b.headers, c.headers), ...diff(normalize(b.body, spec), normalize(c.body, spec)));
-      const reason = spec.tag === "session-cross-caller" && b.status === 200 && c.status === 400 ? "session cursor now bound to the caller and access level (B1: binding a/who)" : spec.tag === "new-route" ? "session-only" : null;
-      results.push({ spec: { via: spec.via, who: spec.who, method: "GET", path: spec.path.replace("CURSOR", "<own cursor>"), tag: spec.tag || null }, base: b.status, cand: c.status, code: [b.body?.error?.code ?? null, c.body?.error?.code ?? null], diffs: d.map((x) => ({ ...x, expected: reason || expectedReason(spec, x, b, c) })) });
+      const reason = !BASELINE.phase7 ? null : spec.tag === "session-cross-caller" && b.status === 200 && c.status === 400 ? "session cursor now bound to the caller and access level (B1: binding a/who)" : spec.tag === "new-route" ? "session-only" : null;
+      results.push({ spec: { via: spec.via, who: spec.who, method: "GET", path: spec.path.replace("CURSOR", "<own cursor>"), tag: spec.tag || null }, base: b.status, cand: c.status, code: [b.body?.error?.code ?? null, c.body?.error?.code ?? null], diffs: d.map((x) => ({ ...x, expected: reason || classify(spec, x, b, c) })) });
     };
     await perApp({ via: "ext", who: "SIX", idx: K, path: `${first}&cursor=CURSOR` }, (x) => x.six);
     await perApp({ via: "ext", who: "SIX", idx: K, path: "/fabric/sales/records?limit=25&dateFrom=2026-03-01&dateTo=2026-05-31&cursor=CURSOR" }, (x) => x.six);
@@ -487,7 +591,7 @@ describe("Phase 7 differential API compatibility (baseline efbfdf4 vs candidate)
       const d = [];
       if (rb.status !== rc.status) d.push({ path: "status", kind: "changed", base: rb.status, cand: rc.status });
       d.push(...headerDiffs(rb.headers, rc.headers), ...diff(normalize(rb.body, spec), normalize(rc.body, spec)));
-      results.push({ spec: { via: "ext-board", who: "BOARD", method: opts.method || "GET", path: spec.path, tag: null }, base: rb.status, cand: rc.status, code: [rb.body?.error?.code ?? null, rc.body?.error?.code ?? null], diffs: d.map((x) => ({ ...x, expected: null })) });
+      results.push({ spec: { via: "ext-board", who: "BOARD", method: opts.method || "GET", path: spec.path, tag: null }, base: rb.status, cand: rc.status, code: [rb.body?.error?.code ?? null, rc.body?.error?.code ?? null], diffs: d.map((x) => ({ ...x, expected: p12Reason(spec, x, rb, rc) })) });
     };
     await pair(() => "/me");
     await pair(() => "/workspaces");
@@ -505,7 +609,7 @@ describe("Phase 7 differential API compatibility (baseline efbfdf4 vs candidate)
       const d = [];
       if (rb.status !== rc.status) d.push({ path: "status", kind: "changed", base: rb.status, cand: rc.status });
       d.push(...headerDiffs(rb.headers, rc.headers), ...diff(normalize(rb.body, spec), normalize(rc.body, spec)));
-      results.push({ spec: { via: "jarc-session", who, method: "GET", path: p, tag: null }, base: rb.status, cand: rc.status, code: [null, null], diffs: d.map((x) => ({ ...x, expected: null })) });
+      results.push({ spec: { via: "jarc-session", who, method: "GET", path: p, tag: null }, base: rb.status, cand: rc.status, code: [null, null], diffs: d.map((x) => ({ ...x, expected: p12Reason(spec, x, rb, rc) })) });
     };
     await sess("boardAdmin", "/me");
     await sess("boardAdmin", "/workspaces");
@@ -514,16 +618,20 @@ describe("Phase 7 differential API compatibility (baseline efbfdf4 vs candidate)
     await sess("readerPlain", "/fabric/api-tokens");
   });
 
-  test("every difference is one of the documented phase 7 changes", () => {
+  test("every difference is one of the documented changes for this baseline (phase 7 for efbfdf4, P12 always)", () => {
     const bad = unexpected();
     assert.ok(results.length > 400, `corpus size ${results.length}`);
     assert.deepEqual(bad.slice(0, 15), [], `${bad.length} unexpected differences`);
-    // The additive session schema keys, exactly.
-    assert.deepEqual([...schemaAdded.top].sort(), ["dateWindow", "filterModel", "orderBy", "searchFields"]);
-    assert.deepEqual([...schemaAdded.field].sort(), ["kind", "label", "operators", "orderable", "requiresDateWindow", "valueSource"]);
+    // The additive session schema keys, exactly: phase 7's against efbfdf4; none against a baseline that already has them.
+    assert.deepEqual([...schemaAdded.top].sort(), BASELINE.phase7 ? ["dateWindow", "filterModel", "orderBy", "searchFields"] : []);
+    assert.deepEqual([...schemaAdded.field].sort(), BASELINE.phase7 ? ["kind", "label", "operators", "orderable", "requiresDateWindow", "valueSource"] : []);
     // The external schema and records bodies never gained a key.
     for (const r of results) if (r.spec.via === "ext") for (const d of r.diffs) assert.ok(d.expected, JSON.stringify({ ...r.spec, d }));
-    // External API (I1, E1–E3): no difference at all, except a session cursor carried onto a key.
-    for (const r of results) if (r.spec.via === "ext" && r.spec.tag !== "session-cross-caller") assert.deepEqual(r.diffs, [], JSON.stringify(r.spec));
+    // External API (I1, E1–E3): no difference except the checked P12 additions (and, against efbfdf4, a session cursor carried
+    // onto a key). Every P12 difference is an added key, never a removed or changed one.
+    for (const r of results) if (r.spec.via === "ext" && r.spec.tag !== "session-cross-caller") {
+      for (const d of r.diffs) assert.ok((d.kind === "added" || /^\/fabric\/[^/?]+\/export$/.test(r.spec.path)) && String(d.expected).startsWith(P12), JSON.stringify({ ...r.spec, d }));
+    }
+    if (!BASELINE.phase7) for (const r of results) for (const d of r.diffs) assert.ok(String(d.expected).startsWith(P12), `only P12 changes against ${BASE_COMMIT}: ${JSON.stringify({ ...r.spec, d })}`);
   });
 });
