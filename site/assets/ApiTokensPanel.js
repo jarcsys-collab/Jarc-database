@@ -428,7 +428,8 @@ class ApiTokensPanel {
     const found = this.locate(boardId);
     if (!found) return;
     const { workspace, board } = found;
-    const rows = [["Board", ""], ["Records", "/records"], ["Columns", "/columns"], ["Groups", "/groups"]].map(([label, rest]) => this.copyRow(`${label} endpoint`, this.endpoint(this.boardPath(board.id, rest)), "Endpoint")).join("");
+    // The export (every record) comes before the paged records endpoint, which is labelled Advanced.
+    const rows = [["Board endpoint", ""], ["Export endpoint (primary: every record)", "/records/export"], ["Records endpoint (Advanced: one page)", "/records"], ["Columns endpoint", "/columns"], ["Groups endpoint", "/groups"]].map(([label, rest]) => this.copyRow(label, this.endpoint(this.boardPath(board.id, rest)), "Endpoint")).join("");
     this.view.overlay(`<div class="modal apitok-modal apitok-info apitok-board-info" role="dialog" aria-modal="true" aria-labelledby="apitok-info-title"><div class="modal-head"><div><div class="eyebrow">API Information</div><h2 id="apitok-info-title">${this.esc(board.name)}</h2></div>${this.view.closeButton()}</div>
       <dl class="apitok-copy-list">${this.plainRow("Board name", board.name)}${this.plainRow("Workspace", workspace.name)}${this.copyRow("Board API ID", board.id, "Board ID")}${rows}</dl>
       ${this.tokenNote()}
@@ -443,8 +444,8 @@ class ApiTokensPanel {
     const column_ = encodeURIComponent(column.key);
     this.view.overlay(`<div class="modal apitok-modal apitok-info" role="dialog" aria-modal="true" aria-labelledby="apitok-info-title"><div class="modal-head"><div><div class="eyebrow">API Information</div><h2 id="apitok-info-title">${this.esc(column.label)}</h2></div>${this.view.closeButton()}</div>
       <dl class="apitok-copy-list">${this.plainRow("Column name", column.label)}${this.plainRow("Column type", this.typeLabel(column.type))}${this.copyRow("Column API ID", column.key, "Column ID")}${this.plainRow("Board name", board.name)}${this.copyRow("Board API ID", board.id, "Board ID")}
-      ${this.copyRow("Column endpoint", this.endpoint(this.boardPath(board.id, `/columns/${column_}`)), "Column endpoint")}${this.copyRow("Values endpoint", this.endpoint(this.boardPath(board.id, `/columns/${column_}/values`)), "Endpoint")}${this.copyRow("Records with this column", this.endpoint(this.boardPath(board.id, `/records?columns=${column_}`)), "Records endpoint")}</dl>
-      <p class="account-note">For several columns at once, list their IDs: <code>/records?columns=COLUMN_ID_1,COLUMN_ID_2</code>, or pick them in the API Explorer.</p>
+      ${this.copyRow("Column endpoint", this.endpoint(this.boardPath(board.id, `/columns/${column_}`)), "Column endpoint")}${this.copyRow("Values endpoint", this.endpoint(this.boardPath(board.id, `/columns/${column_}/values`)), "Endpoint")}${this.copyRow("Export with this column (primary: every record)", this.endpoint(this.boardPath(board.id, `/records/export?columns=${column_}`)), "Export endpoint")}${this.copyRow("Records with this column (Advanced: one page)", this.endpoint(this.boardPath(board.id, `/records?columns=${column_}`)), "Records endpoint")}</dl>
+      <p class="account-note">For several columns at once, list their IDs: <code>/records/export?columns=COLUMN_ID_1,COLUMN_ID_2</code> (every record; or the same on the paged <code>/records</code>, Advanced), or pick them in the API Explorer.</p>
       ${this.tokenNote()}
       <div class="modal-actions">${this.copyButton(column.key, "Column ID", "Copy Column ID")}${this.admin() ? `<button type="button" class="button primary" data-action="apitok-open-explorer" data-workspace="${this.esc(workspaceId)}" data-board="${this.esc(board.id)}" data-column="${this.esc(column.key)}">Open in API Explorer</button>` : ""}</div></div>`, "apitok-overlay");
   }
@@ -518,7 +519,7 @@ class ApiTokensPanel {
   directoryDetailHtml(board) {
     if (!board) return "";
     const rows = this.directoryRowsHtml(board);
-    return `<div class="apitok-dir-head"><div><h3>${this.esc(board.name)}</h3><dl class="apitok-copy-list">${this.copyRow("Board API ID", board.id, "Board ID")}${this.copyRow("Board endpoint", this.endpoint(this.boardPath(board.id)), "Endpoint")}${this.copyRow("Records endpoint", this.endpoint(this.boardPath(board.id, "/records")), "Endpoint")}</dl></div>${this.admin() ? `<button type="button" class="button secondary" data-action="apitok-open-explorer" data-workspace="${this.esc(this.dir.workspaceId)}" data-board="${this.esc(board.id)}">Open in API Explorer</button>` : ""}</div>
+    return `<div class="apitok-dir-head"><div><h3>${this.esc(board.name)}</h3><dl class="apitok-copy-list">${this.copyRow("Board API ID", board.id, "Board ID")}${this.copyRow("Board endpoint", this.endpoint(this.boardPath(board.id)), "Endpoint")}${this.copyRow("Export endpoint (primary: every record)", this.endpoint(this.boardPath(board.id, "/records/export")), "Endpoint")}${this.copyRow("Records endpoint (Advanced: one page)", this.endpoint(this.boardPath(board.id, "/records")), "Endpoint")}</dl></div>${this.admin() ? `<button type="button" class="button secondary" data-action="apitok-open-explorer" data-workspace="${this.esc(this.dir.workspaceId)}" data-board="${this.esc(board.id)}">Open in API Explorer</button>` : ""}</div>
       <label class="apitok-dir-search">Search columns<input type="search" data-action="apitok-dir-column-search" value="${this.esc(this.dir.columnQuery)}" placeholder="Column name or ID" autocomplete="off"></label>
       <div class="apitok-table-scroll" tabindex="0"><table class="apitok-doc-table apitok-dir-columns"><thead><tr><th>Board</th><th>Column</th><th>Column type</th><th>Column API ID</th><th>API endpoint</th><th><span class="sr-only">Copy</span></th></tr></thead><tbody id="apitok-dir-rows">${rows}</tbody></table></div>`;
   }

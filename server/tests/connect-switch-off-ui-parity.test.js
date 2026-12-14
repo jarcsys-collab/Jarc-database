@@ -74,7 +74,8 @@ describe("Connect switched off: Column settings and API docs as on 3da5a98", () 
     // complete-read examples); none holds Connect text. Every other section must still be identical to the baseline.
     // P12 docs (export first, 2026-12-14): "Pagination" became "Advanced: page through /records (Pagination)" and a new
     // "Reading all records (primary)" section follows Endpoints; neither holds Connect text.
-    const P12_CHANGED = new Set(["Endpoints", "Example request and response", "Pagination", "Common errors", "Integration examples"]);
+    // "One key for several boards and workspaces": its example address became the export (no /records URL before the export).
+    const P12_CHANGED = new Set(["One key for several boards and workspaces", "Endpoints", "Example request and response", "Pagination", "Common errors", "Integration examples"]);
     const P12_RENAMED = new Map([["Advanced: page through /records (Pagination)", "Pagination"]]);
     const P12_ADDED = new Set(["Reading all records (primary)"]);
     const sections = (html) => new Map(html.split("<h3>").map((s) => [s.slice(0, s.indexOf("</h3>")), s]));

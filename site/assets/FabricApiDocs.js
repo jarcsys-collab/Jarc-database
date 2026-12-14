@@ -404,7 +404,7 @@ if (typeof module !== "undefined" && require.main === module) {
     return `<article class="fx-api-docs apitok-docs fabric-docs">
       <section class="fx-api-docs__section"><h3>Getting started</h3>
       <p>The Fabric API lets Power BI, Power Automate, n8n and your own scripts read the <strong>Sales</strong>, <strong>Inventory</strong> and <strong>Customer Ledger</strong> datasets a key was given. It is <strong>read-only</strong>: there is nothing it can create, change or delete.</p>
-      <dl class="fx-api-docs__facts"><div><dt>Base URL (prefix)</dt><dd>${c(base)}: not callable by itself (it answers 404). Add ${c("/{dataset}/schema")}, ${c("/{dataset}/records")} or ${c("/{dataset}/export")}, for example ${c(`${base}/sales/records`)}.</dd></div><div><dt>Authentication</dt><dd>${c("Authorization: Bearer <FABRIC_API_KEY>")}</dd></div><div><dt>Format</dt><dd>JSON over HTTPS, GET only (the export: NDJSON)</dd></div><div><dt>Datasets</dt><dd>${c("sales")}, ${c("inventory")}, ${c("customerLedger")}</dd></div></dl>
+      <dl class="fx-api-docs__facts"><div><dt>Base URL (prefix)</dt><dd>${c(base)}: not callable by itself (it answers 404). Add ${c("/{dataset}/export")} (primary: every row, the full history), for example ${c(`${base}/sales/export`)}; also ${c("/{dataset}/schema")}, and ${c("/{dataset}/records")} (Advanced: one page).</dd></div><div><dt>Authentication</dt><dd>${c("Authorization: Bearer <FABRIC_API_KEY>")}</dd></div><div><dt>Format</dt><dd>JSON over HTTPS, GET only (the export: NDJSON)</dd></div><div><dt>Datasets</dt><dd>${c("sales")}, ${c("inventory")}, ${c("customerLedger")}</dd></div></dl>
       <p>Send the key only in the ${c("Authorization")} header: a key in the URL is refused (${c("400 TOKEN_IN_QUERY")}). Fabric keys can't read boards, and board keys can't read Fabric Data. A key stops working as soon as its owner loses Fabric Data access.</p></section>
 
       <section class="fx-api-docs__section"><h3>Scopes</h3>
@@ -434,23 +434,6 @@ if (typeof module !== "undefined" && require.main === module) {
         [c("GET /{dataset}/records/{id}"), `One record with every field the key may read.`]
       ])}</section>
 
-      <section class="fx-api-docs__section"><h3>Responses</h3>
-      ${table("Response shapes", ["Request", "Shape"], [
-        [c("/records"), `${c("items[]")} of ${c("{ id, values }")} (${c("values")} holds the requested fields by API name); ${c("pagination")} ${c("{ limit, hasMore, nextCursor, complete, window: { dateFrom, dateTo }, windowIsDefault }")} (${c("complete")} is ${c("!hasMore")}: true only on the last page of this query; ${c("windowIsDefault")} is true when you sent no dates, so the page covers only the default 30-day window, not all data); ${c("window")} ${c("{ field, dateFrom, dateTo, defaulted }")} (${c("defaulted")} is true when the server chose the window; without a date window ${c("dateFrom")}/${c("dateTo")} are null and ${c("all")} is true); also ${c("dataset")}, ${c("fields")} and ${c("sort")}.`],
-        [c("/records/{id}"), `${c("{ record: { id, key, fields: [{ name, value, type }] } }")}`]
-      ])}
-      ${code("page", "GET /sales/records (placeholder names and values)", page)}
-      ${code("record", "GET /sales/records/{id} (placeholder names and values)", record)}
-      ${code("schema", "GET /inventory/schema (shape, placeholder names)", schema)}</section>
-
-      <section class="fx-api-docs__section"><h3>Identifiers and paging (Advanced: page through /records)</h3>
-      <ul><li>For every row, use the export (primary, below). Page through ${c("/records")} only when your tool can't read a streamed response. Paging uses an opaque ${c("pagination.nextCursor")}. Leave ${c("cursor")} out of the first request, then send ${c("nextCursor")} back unchanged as ${c("cursor")} with the same filters while ${c("pagination.hasMore")} is true. When it is false, ${c("nextCursor")} is null and ${c("pagination.complete")} is true.</li>
-      <li><strong>Finished or partial.</strong> A paged read is finished only for its window and filters, and only once a page says ${c("hasMore: false")}: ${c("pagination.complete: true")} means that query is finished, never that you hold the full history. A page with ${c("hasMore: true")} but no ${c("nextCursor")} can't be continued: treat the read as incomplete and fail, never as done. Without ${c("dateFrom")}/${c("dateTo")}, ${c("/records")} reads only the default window (${c("pagination.windowIsDefault: true")}), never all the data. For every row, use the export endpoint. Explicit windows from ${c("/status")}'s ${c("earliestDate")} to its ${c("latestDate")} never include rows without a date (those are only in the export).</li>
-      <li>A cursor is tied to its list and filters, and stops being valid when the server restarts: a refused cursor answers ${c("400 VALIDATION_ERROR")}; start again from the first page.</li>
-      <li>Record IDs aren't permanent: they change when the data is reloaded upstream. Don't store them; a stale ID answers ${c("404 FABRIC_RECORD_NOT_FOUND")}. Use the dataset's ${c("recordKey")} fields to identify a row in your own system.</li>
-      <li>One Sales request covers at most 92 days: read longer periods in 92-day slices.</li>
-      <li>Exact decimals can be strings (for example ${c('"10.00"')}); dates are ISO 8601 strings in UTC.</li></ul></section>
-
       <section class="fx-api-docs__section"><h3>Complete export (primary)</h3>
       <p><strong>To get a dataset's data, use the export with no dates:</strong> ${c("GET /{dataset}/export")} (${c("sales")}, ${c("inventory")} or ${c("customerLedger")}). It streams every row the key may read, with the same fields and restricted-field rules as ${c("/records")}, as ${c("application/x-ndjson")}: one JSON object per line. Without dates it reads the full history in consecutive partitions of at most 92 days, then the rows without a date.</p>
       ${table("Export lines", ["Line", "Meaning"], [
@@ -476,6 +459,24 @@ if (typeof module !== "undefined" && require.main === module) {
         ["Response duration", `One export response runs for at most 10 minutes, then ends with ${c('{"type":"end","complete":false,"reason":"time_limit","resumeFrom":"…","cursor":"…"}')}.`, `Continue with ${c("cursor")} (or ${c("resumeFrom")} after ${c("400 CURSOR_EXPIRED")}), until an end line says ${c('"complete":true')}.`]
       ])}
       <p>A ${c("/records")} page with ${c("pagination.complete: true")}, or an export limited by ${c("dateFrom")}/${c("dateTo")} or a filter, only means <em>that query</em> (that window) is finished: it is not the full history.</p></section>
+
+      <section class="fx-api-docs__section"><h3>Responses</h3>
+      <p>The export's ${c("record")} lines carry rows in the ${c("{ id, values }")} shape of ${c("/records")} ${c("items")}, below.</p>
+      ${table("Response shapes", ["Request", "Shape"], [
+        [c("/records"), `Advanced: ${c("items[]")} of ${c("{ id, values }")} (${c("values")} holds the requested fields by API name); ${c("pagination")} ${c("{ limit, hasMore, nextCursor, complete, window: { dateFrom, dateTo }, windowIsDefault }")} (${c("complete")} is ${c("!hasMore")}: true only on the last page of this query; ${c("windowIsDefault")} is true when you sent no dates, so the page covers only the default 30-day window, not all data); ${c("window")} ${c("{ field, dateFrom, dateTo, defaulted }")} (${c("defaulted")} is true when the server chose the window; without a date window ${c("dateFrom")}/${c("dateTo")} are null and ${c("all")} is true); also ${c("dataset")}, ${c("fields")} and ${c("sort")}.`],
+        [c("/records/{id}"), `${c("{ record: { id, key, fields: [{ name, value, type }] } }")}`]
+      ])}
+      ${code("page", "Advanced: GET /sales/records, one page (placeholder names and values)", page)}
+      ${code("record", "GET /sales/records/{id} (placeholder names and values)", record)}
+      ${code("schema", "GET /inventory/schema (shape, placeholder names)", schema)}</section>
+
+      <section class="fx-api-docs__section"><h3>Identifiers and paging (Advanced: page through /records)</h3>
+      <ul><li>For every row, use the export (<em>Complete export</em>, above). Page through ${c("/records")} only when your tool can't read a streamed response. Paging uses an opaque ${c("pagination.nextCursor")}. Leave ${c("cursor")} out of the first request, then send ${c("nextCursor")} back unchanged as ${c("cursor")} with the same filters while ${c("pagination.hasMore")} is true. When it is false, ${c("nextCursor")} is null and ${c("pagination.complete")} is true.</li>
+      <li><strong>Finished or partial.</strong> A paged read is finished only for its window and filters, and only once a page says ${c("hasMore: false")}: ${c("pagination.complete: true")} means that query is finished, never that you hold the full history. A page with ${c("hasMore: true")} but no ${c("nextCursor")} can't be continued: treat the read as incomplete and fail, never as done. Without ${c("dateFrom")}/${c("dateTo")}, ${c("/records")} reads only the default window (${c("pagination.windowIsDefault: true")}), never all the data. For every row, use the export endpoint. Explicit windows from ${c("/status")}'s ${c("earliestDate")} to its ${c("latestDate")} never include rows without a date (those are only in the export).</li>
+      <li>A cursor is tied to its list and filters, and stops being valid when the server restarts: a refused cursor answers ${c("400 VALIDATION_ERROR")}; start again from the first page.</li>
+      <li>Record IDs aren't permanent: they change when the data is reloaded upstream. Don't store them; a stale ID answers ${c("404 FABRIC_RECORD_NOT_FOUND")}. Use the dataset's ${c("recordKey")} fields to identify a row in your own system.</li>
+      <li>One Sales request covers at most 92 days: read longer periods in 92-day slices.</li>
+      <li>Exact decimals can be strings (for example ${c('"10.00"')}); dates are ISO 8601 strings in UTC.</li></ul></section>
 
       <section class="fx-api-docs__section"><h3>Rate limits</h3>
       <p>Each key may make 60 requests per minute unless your administrator set another limit: the ${c("X-RateLimit-Limit")}, ${c("X-RateLimit-Remaining")} and ${c("X-RateLimit-Reset")} headers say how many. Short bursts are limited as well, and a key may run only a few requests at the same time. A ${c("429 RATE_LIMITED")} or ${c("503 FABRIC_BUSY")} answer has a ${c("Retry-After")} header: wait that many seconds. Fetch pages one after another rather than in parallel. Each key may run one export at a time (${c("429 EXPORT_IN_PROGRESS")}).</p></section>

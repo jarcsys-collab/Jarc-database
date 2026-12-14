@@ -318,7 +318,8 @@ describe("API Tokens and the profile menu (real app)", { skip: BROWSER ? false :
       assert.ok(await wait("!!document.querySelector('.apitok-board-info')", 3000), "board API Information opens");
       const boardInfo = await text(".apitok-board-info");
       for (const part of ["Board name", "Synthetic Board", "Workspace", "Synthetic Ops", "Board API ID", boardId, `/api/v1/external/boards/${boardId}`, `/boards/${boardId}/records`, `/boards/${boardId}/columns`, `/boards/${boardId}/groups`, "YOUR_JARC_API_TOKEN", "Copy Board ID", "Open in API Explorer"]) assert.ok(boardInfo.includes(part), part);
-      assert.doesNotMatch(await b.evaluate(`document.querySelector(".apitok-board-info").innerHTML`), /jarc_[0-9a-f]{24}_/);
+      // P12 docs: the export endpoint (primary) comes before the paged records endpoint (Advanced).
+      assert.ok(boardInfo.indexOf("Export endpoint (primary: every record)") >= 0 && boardInfo.indexOf("Export endpoint (primary: every record)") < boardInfo.indexOf("Records endpoint (Advanced: one page)"));      assert.doesNotMatch(await b.evaluate(`document.querySelector(".apitok-board-info").innerHTML`), /jarc_[0-9a-f]{24}_/);
       assert.ok(await noSidewaysScroll());
       await click(`.apitok-board-info [data-copy="${base}/api/v1/external/boards/${boardId}/records"]`);
       assert.ok(await wait("window.__copied.length === 2", 3000));
@@ -346,6 +347,8 @@ describe("API Tokens and the profile menu (real app)", { skip: BROWSER ? false :
       assert.ok(await wait("!!document.querySelector('.apitok-info')", 3000), "API Information opens");
       const info = await text(".apitok-info");
       for (const part of ["Board name", "Synthetic Board", "Board API ID", boardId, "Column name", "Column API ID", "serial", "Column type", "Column endpoint", `/api/v1/external/boards/${boardId}/columns/serial`, `/api/v1/external/boards/${boardId}/columns/serial/values`, "Records with this column", `/boards/${boardId}/records?columns=serial`, "COLUMN_ID_1,COLUMN_ID_2", "YOUR_JARC_API_TOKEN", "Copy Column ID", "Open in API Explorer"]) assert.ok(info.includes(part), part);
+      assert.ok(info.indexOf(`/boards/${boardId}/records/export?columns=serial`) >= 0 && info.indexOf(`/boards/${boardId}/records/export?columns=serial`) < info.indexOf(`/boards/${boardId}/records?columns=serial`), "the export comes first");
+      assert.match(info, /Records with this column \(Advanced: one page\)/);
       assert.doesNotMatch(await b.evaluate(`document.querySelector(".apitok-info").innerHTML`), /jarc_[0-9a-f]{24}_/);
       assert.ok(await noSidewaysScroll());
       await click('.apitok-info [data-label="Endpoint"]');
@@ -471,6 +474,7 @@ describe("API Tokens and the profile menu (real app)", { skip: BROWSER ? false :
       const detail = await text(".apitok-dir-detail");
       const values = `${base}/api/v1/external/boards/${boardId}/columns/serial/values`;
       for (const part of ["Board", "Column", "Column type", "Column API ID", "API endpoint", boardId, "serial", "…/columns/serial/values", `${base}/api/v1/external/boards/${boardId}/records`]) assert.ok(detail.includes(part), part);
+      assert.ok(detail.indexOf("Export endpoint (primary: every record)") >= 0 && detail.indexOf(`${base}/api/v1/external/boards/${boardId}/records/export`) < detail.indexOf("Records endpoint (Advanced: one page)"), "directory: the export row before the Advanced records row");
       assert.ok(await has(`#apitok-dir-rows [data-copy="${values}"]`), "Copy URL copies the full address");
       directoryIds = JSON.parse(await b.evaluate(`JSON.stringify([...document.querySelectorAll('#apitok-dir-rows td[data-label="Column API ID"]')].map((x) => x.textContent))`));
       assert.deepEqual(directoryIds.slice(0, 3), ["serial", "email", "status"], "the stored column keys, in board order");

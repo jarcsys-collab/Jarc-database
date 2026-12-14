@@ -186,6 +186,11 @@ describe("The primary examples are the export ones", () => {
     const html = sandbox.window.ApiTokenDocs.html(esc, "https://jarc.example.test");
     const at = (s) => { const i = html.indexOf(s); assert.ok(i >= 0, s); return i; };
     assert.ok(at("<h3>Reading all records (primary)</h3>") < at("<h3>Advanced: page through /records (Pagination)</h3>"));
+    assert.ok(at("Reading all records (primary)") < html.search(/<h3>[^<]*Advanced/), "the primary section before any Advanced section");
+    // No paged /records address is shown before the export (single-record /records/RECORD_ID addresses aren't paged).
+    const firstPaged = html.search(/\/boards\/[^\s"<]*\/records(?![\w/])/), firstExport = html.search(/\/boards\/[^\s"<]*\/records\/export/);
+    assert.ok(firstExport >= 0 && firstExport < firstPaged, "the export address comes before any paged /records address");
+    assert.ok(at("GET /boards/:boardId/records/export</code>: there is no single request") > 0, "One key for several boards: the export address");
     assert.ok(at('id="apitok-example-curl-export"') < at("<h3>Advanced: page through /records"));
     assert.ok(at("<h4>Primary: Node.js 18+") < at("<h4>Primary: Python") && at("<h4>Primary: Python") < at("<h4>Primary: Power BI") && at("<h4>Primary: Power BI") < at("<h4>Advanced: JavaScript fetch"));
     for (const h of ["Power Automate", "n8n", "Google Apps Script", "Postman"]) assert.match(html, new RegExp(`<h4>Advanced: ${h}`), h);
@@ -214,6 +219,10 @@ describe("The primary examples are the export ones", () => {
     const at = (s) => { const i = html.indexOf(s); assert.ok(i >= 0, s); return i; };
     assert.ok(at('id="fabric-api-example-python"') < at('id="fabric-api-example-automate"') && at('id="fabric-api-example-js"') < at('id="fabric-api-example-automate"'));
     assert.ok(at("<h3>Complete export (primary)</h3>") < at("<h3>Total data and limits</h3>"));
+    // The primary material comes before the Advanced paging (and the /records response shapes); then the rate limits.
+    assert.ok(at("<h3>Total data and limits</h3>") < at("<h3>Responses</h3>") && at("<h3>Responses</h3>") < at("<h3>Identifiers and paging (Advanced") && at("<h3>Identifiers and paging (Advanced") < at("<h3>Rate limits</h3>"));
+    assert.ok(at("<h3>Complete export (primary)</h3>") < html.search(/<h3>[^<]*Advanced/), "Complete export (primary) before any Advanced section");
+    assert.ok(at("https://jarc.example.test/api/v1/external/fabric/sales/export") < html.search(/\/(\{dataset\}|sales|inventory|customerLedger)\/records/), "Getting started shows the export first");
     const { LIMITS } = require("../src/fabric/validation");
     const { FABRIC_RATE } = require("../src/routes/external-fabric");
     const { FABRIC_EXPORT_CAPS } = require("../src/fabric/export");
