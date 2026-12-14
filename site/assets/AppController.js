@@ -395,6 +395,11 @@ class AppController {
     if (!form?.contains(typing) && typing?.matches?.("#app input:not([type=search]):not([type=checkbox]):not([type=radio]), #app textarea") && typing.value !== typing.defaultValue) out.push("Text you're typing hasn't been saved");
     return out;
   }
+  // PE-3: a change that couldn't be saved (waiting for Retry) is kept only in this page (BoardModel.failure, never stored).
+  // Microsoft sign-in and sign-out reload or leave the page, so Lock and Sign out ask first. The temporary (dev) sign-in
+  // doesn't reload: the change stays there, so nothing is asked. Nothing is stored and no session is extended.
+  static FAILED_EDIT_NOTE = "A change couldn't be saved yet, and it is kept only in this page.";
+  failedEditAtRisk() { return Boolean(this.entra && (this.model.failure || this.model.saveState === "error")); }
   // The open record form (the side editor) holds edits not saved yet. Asked by unsavedWork and by the Command Center, which
   // would replace the form (CommandCenter.open).
   hasUnsavedRecordEdits() {
@@ -900,7 +905,7 @@ class AppController {
     // Choosing anything in the drawer (a screen, board, workspace, settings…) closes it first.
     if(this.navOpen&&target.closest("#sidebar")&&action!=="toggle-workspace-section")this.setNav(false,{restoreFocus:false});
     if(this.needsWorkspace(AppController.NO_WORKSPACE_ACTIONS.has(action)))return;
-    if(action==="retry-save"){this.retrySave();return;}
+    if(action==="retry-save"){if(target.closest("#overlay-root"))this.view.closeOverlay();this.retrySave();return;}
     if(action==="retry-board-load"){this.model.ensureBoardRecords(this.model.board?.id);this.update();return;}
     if(action==="load-more-records"){this.model.ensureBoardRecords(this.model.board?.id,{more:true});return;}
     if(action==="view-load-more"){this.model.loadServerPage(null);return;}
@@ -1142,8 +1147,10 @@ class AppController {
     if (action === "theme") { this.model.updateSetting("theme",target.dataset.theme); this.model.updateSetting("palette","default"); this.appearance?.save(); this.view.applyDisplay(this.model); this.view.showSettings(this.model); this.markPanel("settings"); }
     if (action === "invite") this.view.showInvite();
     if (action === "profile-menu") this.togglePanel("profile",()=>this.view.showProfileMenu(this.model,this.auth));
+    // PE-3: a change that couldn't be saved lives only in this page, and Microsoft sign-in reloads it: Lock and Sign out ask first.
+    if (action === "lock-session" && this.failedEditAtRisk() && target.dataset.payload !== "anyway") { this.view.showConfirm("Lock with a change not saved?",AppController.FAILED_EDIT_NOTE+" Signing in again reloads the page, so it will be lost. Retry now to save it, or lock anyway.","lock-session","anyway","Lock anyway",{action:"retry-save",label:"Retry now"}); return; }
     if (action === "lock-session") { this.command?.reset(); this.clearModuleReturn(); this.auth.lock(); this.update(); }
-    if (action === "request-logout") this.view.showConfirm("Sign out of Jarc?",this.entra?"The copies of boards saved in this browser for faster opening are deleted when you sign out.":"Your local board data will remain on this browser.","confirm-logout");
+    if (action === "request-logout") { const risk=this.failedEditAtRisk(); this.view.showConfirm("Sign out of Jarc?",(risk?AppController.FAILED_EDIT_NOTE+" Signing out discards it. Retry now to save it, or sign out anyway. ":"")+(this.entra?"The copies of boards saved in this browser for faster opening are deleted when you sign out.":"Your local board data will remain on this browser."),"confirm-logout","",risk?"Sign out anyway":"Confirm",risk?{action:"retry-save",label:"Retry now"}:null); }
     if (action === "retry-board-refresh") { const id=this.model.board?.id; if(id)this.revalidateBoard(id,{copy:true}); this.update(); return; }
     if (action === "confirm-logout") { this.command?.reset(); this.clearModuleReturn(); this.auth.logout(); this.update(); }
     if (action === "profile-settings") this.view.showProfileSettings(this.model);
