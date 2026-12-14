@@ -494,7 +494,9 @@ describe("MINOR-1: what was typed into an unconfirmed new record is kept in memo
     const { model, storage, browser } = await tab();
     await open(model, board, ws);
     const before = (await serverRecords(board.id)).length;
-    let checksStopped = 0; storage.stopChecks = () => { checksStopped += 1; };
+    // Counts stopChecks calls and still stops the timer. StorageService calls it too, each time the connection goes back online
+    // (setConnection, StorageService.js:327), so only the call stopReconnect makes is measured below.
+    let checksStopped = 0; const stopChecks = storage.stopChecks.bind(storage); storage.stopChecks = () => { checksStopped += 1; stopChecks(); };
     const ctrl = { model, signedIn: true, saveFeedback() {} };
     const keep = () => AppController.prototype.keepUnsavedCreates.call(ctrl);
     // The server never made it, but answered with its own JSON 503: the outcome is unknown to the browser.
@@ -529,8 +531,9 @@ describe("MINOR-1: what was typed into an unconfirmed new record is kept in memo
     AppController.prototype.dropUnsaved.call(ctrl, entry.id);
     assert.equal(ctrl.unsavedCreates.length, 0, "Forget");
     ctrl.unsavedCreates = [entry];
+    const stoppedBefore = checksStopped;
     AppController.prototype.stopReconnect.call(ctrl);
-    assert.equal(checksStopped, 1); assert.deepEqual(Array.from(ctrl.unsavedCreates), [], "cleared on sign-out / Lock / session end");
+    assert.equal(checksStopped, stoppedBefore + 1, "stopReconnect stops the checks"); assert.deepEqual(Array.from(ctrl.unsavedCreates), [], "cleared on sign-out / Lock / session end");
     // Security review LOW: a rollback that arrives after the session ended (gate / Lock) keeps nothing.
     ctrl.signedIn = false;
     appError(isRecordsPost, 503, { forward: false });
