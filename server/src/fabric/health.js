@@ -15,6 +15,7 @@
 // Datasets outside the "readers" audience (the customer ledger) are checked server-side like the others, but detailedView shows a
 // dataset only to viewers granted it (`datasets`, default: the "readers" datasets), and generalView's overall status counts only
 // the "readers" datasets: the ledger's state (e.g. its missing index) never shows to, or turns red for, anyone not granted it.
+// While its reader list is empty, its state changes are not logged either (nobodyGranted).
 const { isFabricError, describe } = require("./errors");
 const { DATASETS, DATASET_NAMES, READER_DATASET_NAMES } = require("./datasets");
 const { RECOMMENDED } = require("./indexes");
@@ -176,6 +177,14 @@ class FabricIndexHealth {
     }
   }
 
+  // A "customerLedgerReaders" dataset while FABRIC_CUSTOMER_LEDGER_READER_OIDS is configured empty (nobody granted): its state is
+  // kept (and shown to nobody, detailedView), but its transitions are not logged, so an index nobody needs yet never warns.
+  // A config without the list (older configs, tests) logs as before.
+  nobodyGranted(name) {
+    const list = this.config?.customerLedgerReaderObjectIds;
+    return DATASETS[name]?.audience === "customerLedgerReaders" && Array.isArray(list) && list.length === 0;
+  }
+
   // One warn line per change between "working" (ok, small_mode) and anything else, or between two problem states; also on
   // the first observation after start when it isn't working (a restart during an outage still warns once). Constants only.
   transition(name, mem, state, mode, required) {
@@ -184,6 +193,7 @@ class FabricIndexHealth {
     mem.state = state; mem.since = this.now();
     const working = (s) => s === "ok" || s === "small_mode";
     if (working(state) && (previous === undefined || working(previous))) return;
+    if (this.nobodyGranted(name)) return; // review NIT 2: a dataset nobody may read (empty ledger list) is still checked, but never logged
     const missing = required.filter((r) => r.present === false).map((r) => r.name);
     this.logger.warn?.(`[fabric] index health: ${name} ${state} (mode ${mode}${missing.length ? `; missing ${missing.join(", ")}` : ""})${previous ? ` after ${previous}` : ""}`);
   }

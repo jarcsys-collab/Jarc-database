@@ -102,6 +102,20 @@ class DatasetSource {
     return this.boundsLoading;
   }
 
+  // The rows no date window can ever match: the date field null, missing, of another type, or a date before MIN_DATE (the
+  // complement of the window queries' { $gte: MIN_DATE } type bracket). On the date index this is an index-bounded range (the
+  // complement of [MIN_DATE, latest date]), so it reads only the undated keys. The base filter is added by the repository.
+  static undatedMatch(dataset) { return { [dataset.dateField]: { $not: { $gte: MIN_DATE } } }; }
+
+  // Whether at least one row the dataset serves (base filter applied) is undated: true | false; null when it can't be checked
+  // without a scan (no date index and not small). One count, limit 1, hinted with the date index (or unindexed in small mode).
+  async hasUndated() {
+    const info = await this.info();
+    const hint = info.hints[this.dataset.defaultSort];
+    if (!hint && !(info.small && await this.stillSmall())) return null;
+    return (await this.repository.countMatching(this.dataset, DatasetSource.undatedMatch(this.dataset), { hint: hint || null, limit: 1 })) > 0;
+  }
+
   // Index health (health.js), read-only, never a query: when info() last succeeded (ms, or null) and the index names it saw.
   get cachedAt() { return this.cached ? this.cached.at : null; }
   get indexNames() { return this.cached ? [...this.cached.names] : null; }

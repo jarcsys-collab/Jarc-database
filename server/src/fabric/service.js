@@ -6,7 +6,7 @@
 // ObjectIds hex; no driver type reaches JSON.
 const { FIELD_NAMES, COST_FIELD, DOTTED_FIELD, KEY_FIELDS, HEADER_FIELDS, isRestricted } = require("./fields");
 const { DATASET_NAMES, datasetNamed, permittedFields, typeOfField, sensitiveFor } = require("./datasets");
-const { DatasetSource } = require("./source");
+const { DatasetSource, MIN_DATE } = require("./source");
 const { and, afterInOrder, sortKeys, prefix, contains, valueOf } = require("./repository");
 const { fabricError, isFabricError } = require("./errors");
 const { encodeCursor, decodeCursor, decodeTimedCursor, recordsQuery, resolveWindow, LIMITS, CURSOR_MAX, SESSION_CURSOR_MAX } = require("./validation");
@@ -239,7 +239,11 @@ class FabricService {
     // A sort not led by the date (noDateWindow) never has a window: its company bounds the index walk instead.
     const optional = Boolean(sortDef.noDateWindow || (ds.windowOptionalWhenSmall && plan.mode === "small"));
     const needsLatest = !query.to && !(optional && !query.from);
-    const latest = needsLatest ? (await source.bounds()).latestDate : null;
+    let latest = needsLatest ? (await source.bounds()).latestDate : null;
+    // A dataset with future-dated outliers (datasets.js defaultWindowEndsByToday: the customer ledger): with no dates given, the
+    // default window ends at the latest date or today (UTC), whichever is earlier. With dateFrom alone the latest date is kept,
+    // so an explicit future dateFrom still reaches the outliers (as does any explicit dateTo).
+    if (ds.defaultWindowEndsByToday === true && !query.from && !query.to && latest instanceof Date && latest > now) latest = now;
     const window = sortDef.noDateWindow ? null : resolveWindow(query, { latest, now, maxDays: optional ? null : ds.maxDays, optional });
     // Session API (advanced): bound to everything that shaped the list: window, filters, search, order, the filter model, the
     // access level and the caller. External token API: exactly the efbfdf4 binding (window, filters, search, sort, direction)
@@ -333,6 +337,30 @@ class FabricService {
       },
       access: datasetAccess(access, ds)
     };
+  }
+
+  // The dataset's full authorized date span, for whole-history readers (the export): the earliest and latest value of its date
+  // field over the rows every caller may see (the dataset's base filter applied, e.g. the ledger's EMPLOYEE rows excluded),
+  // future-dated rows included, and whether undated rows (null, missing or non-date date field: DatasetSource.undatedMatch, the
+  // rows no window matches) exist. Dataset authorisation is the caller's job (as for listRecords); no row value is returned.
+  // → { dataset, field, mode: "indexed" | "small", earliestDate: Date | null, latestDate: Date | null,
+  //     dateFrom: "YYYY-MM-DD" | null, dateTo: "YYYY-MM-DD" | null (UTC days of those dates, inclusive), undated: boolean }
+  // Both dates null = no dated rows. Throws FABRIC_INDEX_REQUIRED (no date index and not small), and FABRIC_UNAVAILABLE when the
+  // dates couldn't be read (bounds() returns null on a timeout) although dated rows exist: never an empty span by mistake.
+  // The dates are bounds()'s, cached up to 60 s (an upstream reload within that minute can move them).
+  async dateBounds(name) {
+    const ds = datasetNamed(name), source = this.source(name);
+    const plan = await source.plan(ds.defaultSort);
+    const { earliestDate, latestDate } = await source.bounds();
+    if (!earliestDate || !latestDate) {
+      const dated = await this.repository.countMatching(ds, { [ds.dateField]: { $gte: MIN_DATE } }, { hint: plan.hint, limit: 1 });
+      if (dated > 0) throw fabricError("FABRIC_UNAVAILABLE");
+    }
+    const undated = await source.hasUndated();
+    if (undated === null) throw fabricError("FABRIC_INDEX_REQUIRED", { missingIndexes: [] });
+    const day = (d) => (d ? d.toISOString().slice(0, 10) : null);
+    const both = Boolean(earliestDate && latestDate);
+    return { dataset: ds.name, field: ds.dateField, mode: plan.mode, earliestDate: both ? earliestDate : null, latestDate: both ? latestDate : null, dateFrom: both ? day(earliestDate) : null, dateTo: both ? day(latestDate) : null, undated };
   }
 
   // ---- Invoice views (FABRIC_INVOICE_VIEWS) ----
