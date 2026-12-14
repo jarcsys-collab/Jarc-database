@@ -478,8 +478,12 @@ describe("Conflicts, failures and Retry", () => {
     app.fake.failNext({ collection: "records", op: "insertMany", error: new MongoNetworkError("reset (fake)") });
     model.quickAdd(); await settle(model);
     assert.equal(model.saveState, "error");
+    // PE review m7: the app's JSON 503 on a create can follow a committed write (db/errors.js), so the create is unconfirmed and
+    // Retry never sends it again (the app reloads the board and asks the person to check). Here the insert really failed: none.
+    assert.equal(model.storage.unconfirmed?.create, true);
     model.retryFailedSave(); await settle(model);
-    assert.equal((await serverRecords(board.id)).length, 1);
+    assert.equal((await serverRecords(board.id)).length, 0, "not created twice — and not re-sent at all");
+    assert.equal(model.rows.length, 0, "the board doesn't keep a copy that was never confirmed");
   });
 });
 
