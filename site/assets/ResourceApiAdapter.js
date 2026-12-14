@@ -317,8 +317,10 @@ class ResourceApiAdapter {
   async writeAppState() { throw new Error("ResourceApiAdapter saves through commitState()."); }
 
   // One request. Failures are StorageErrors (safe messages); `context` tells conflict recovery what to reload.
+  // MINOR-4: while an AUTOMATIC save retry is committed (commitState, change.auto), its requests are marked background: the server
+  // still authenticates them (and refuses them once the session has expired) but doesn't count them as activity.
   async request(method, path, body, context = null) {
-    try { return await this.http.request(method, path, body === undefined ? undefined : JSON.stringify(body)); }
+    try { return await this.http.request(method, path, body === undefined ? undefined : JSON.stringify(body), this.autoCommit ? { background: true } : undefined); }
     catch (error) { if (context && error && typeof error === "object") error.context = context; throw error; }
   }
   // A write that may carry column display settings (G3). After a rollback to a release without them, a page loaded before
@@ -1031,6 +1033,7 @@ class ResourceApiAdapter {
   // mark: recordMark() when this state was taken (StorageService.commit); without it every record here is compared (as before).
   async commitState(change, { data, user }, { mark } = {}) {
     const reconcile = new ResourceReconcile();
+    this.autoCommit = change?.auto === true; // MINOR-4: an automatic retry is not activity (see request); saves run one at a time
     try {
       await this.sync(change, data, reconcile, mark);
       return { reconcile };
@@ -1040,6 +1043,7 @@ class ResourceApiAdapter {
       failure.reconcile = reconcile;
       throw failure;
     } finally {
+      this.autoCommit = false;
       this.saveUserState(user || {}, data || {});
     }
   }
