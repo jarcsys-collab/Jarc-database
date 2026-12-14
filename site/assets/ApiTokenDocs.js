@@ -520,6 +520,7 @@ tail -n 1 board.ndjson
         ["413", c("PAYLOAD_TOO_LARGE"), "The body is over 32 KB. Send fewer or shorter values."],
         ["415", c("UNSUPPORTED_MEDIA_TYPE"), "Send Content-Type: application/json."],
         ["429", c("RATE_LIMITED"), "Wait for the time in Retry-After (a minute when it is missing)."],
+        ["429", c("EXPORT_IN_PROGRESS"), "This key is already running an export (one at a time per key), or the server is running as many as it allows. Wait for the time in Retry-After, then start or continue the export."],
         ["503", c("SERVICE_UNAVAILABLE"), "Try again shortly."]
       ])}
 
