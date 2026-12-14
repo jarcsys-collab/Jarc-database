@@ -166,15 +166,18 @@ class FabricService {
       const info = await source.info();
       const bounds = await source.bounds();
       const mode = DatasetSource.modeOf(info, ds);
+      // undated (P12, additive): rows no date window reaches exist (true), don't (false) or can't be checked without a scan
+      // (null). Window-by-window clients use it to know /export is needed for every row; one indexed count, limit 1.
+      const undated = mode === "unavailable" ? null : await source.hasUndated();
       return {
         available: mode !== "unavailable", reason: mode === "unavailable" ? "FABRIC_INDEX_REQUIRED" : null, label: ds.label, mode,
         estimate: info.estimate, missingIndexes: info.missingIndexes, earliestDate: plain(bounds.earliestDate), latestDate: plain(bounds.latestDate),
-        sorts: sortModes(ds, info), window: window(mode === "small")
+        undated, sorts: sortModes(ds, info), window: window(mode === "small")
       };
     } catch (error) {
       if (!isFabricError(error)) throw error;
       const reason = ["FABRIC_SOURCE_MISSING", "FABRIC_UNSAFE_CREDENTIALS"].includes(error.code) ? error.code : "FABRIC_UNAVAILABLE";
-      return { available: false, reason, label: ds.label, mode: "unavailable", estimate: null, missingIndexes: [], earliestDate: null, latestDate: null, sorts: sortModes(ds, null), window: window(false) };
+      return { available: false, reason, label: ds.label, mode: "unavailable", estimate: null, missingIndexes: [], earliestDate: null, latestDate: null, undated: null, sorts: sortModes(ds, null), window: window(false) };
     }
   }
 

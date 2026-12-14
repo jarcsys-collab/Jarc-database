@@ -339,6 +339,8 @@ describe("Rebuilt with new configuration over the same tokens", () => {
       assert.ok(read.body.items.every((r) => !JSON.stringify(r).includes("User_ID")), "User_ID stays hidden without the ledger sensitive scope");
       const sensitive = await call(first, ledgerOnly.secret, "/fabric/customerLedger/records?fields=User_ID");
       assert.equal(sensitive.status, 400, "User_ID can't be named without the ledger sensitive scope");
+      const status = await call(first, ledgerOnly.secret, "/fabric/status");
+      assert.equal(status.body.datasets.customerLedger.undated, false, "/status says whether rows no date window reaches exist");
       // Complete retrieval through the real app: full history, proven by the end line; old tokens can't export it either.
       assert.equal((await call(first, old.secret, "/fabric/customerLedger/export")).status, 404);
       const exp = await call(first, ledgerOnly.secret, "/fabric/customerLedger/export");
