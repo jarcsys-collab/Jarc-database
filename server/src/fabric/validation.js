@@ -240,4 +240,69 @@ function lineId(text) {
 }
 const noParams = (query) => params(query, []);
 
-module.exports = { invoiceListQuery, invoicePath, invoiceLinesQuery, lineId, recordsQuery, resolveWindow, recordId, noParams, encodeCursor, decodeCursor, decodeTimedCursor, dateWindow, LIMITS, CURSOR_MAX, SESSION_CURSOR_MAX };
+// ---- Export (GET /:dataset/export, export.js) ----
+// The export's own parameters: dateFrom / dateTo (optional, any span: the export partitions it), resumeFrom (a partition start,
+// YYYY-MM-DD, or "undated") and cursor (an export checkpoint cursor). limit, sort and dir are refused: an export returns every row
+// in the date index's order. Everything else is returned as `rest`, for service.listRecords to validate exactly as /records does.
+// An export cursor wraps one signed records cursor (encodeCursor above, so it dies with the process) together with the window of
+// the partition it belongs to (its signature covers that window, so a changed window is refused).
+const EXPORT_CURSOR_MAX = 3200;
+const UNDATED = "undated";
+function exportQuery(query) {
+  const rest = {};
+  let from = null, to = null, resumeFrom = null, cursor = null;
+  for (const key of Object.keys(query || {})) {
+    const value = query[key];
+    if (typeof value !== "string") fail(`${key} must be given once.`);
+    if (key === "limit" || key === "sort" || key === "dir") fail(`${key} isn't accepted here: an export returns every record in date order. Continue an interrupted export with resumeFrom= (or cursor=).`);
+    else if (key === "dateFrom") from = utcDay(value, "dateFrom");
+    else if (key === "dateTo") to = utcDay(value, "dateTo");
+    else if (key === "resumeFrom") resumeFrom = value === UNDATED ? UNDATED : dayText(utcDay(value, "resumeFrom"));
+    else if (key === "cursor") cursor = decodeExportCursor(value);
+    else rest[key] = value;
+  }
+  if (from && to && from > to) fail("dateFrom must be on or before dateTo.");
+  if (cursor) {
+    const start = cursor.window ? cursor.window[0] : UNDATED;
+    if (resumeFrom && resumeFrom !== start) fail("cursor and resumeFrom name different partitions: send the pair from the same checkpoint, or resumeFrom alone.");
+    resumeFrom = start;
+  }
+  if (resumeFrom && resumeFrom !== UNDATED && ((from && resumeFrom < dayText(from)) || (to && resumeFrom > dayText(to)))) fail("resumeFrom must lie within dateFrom..dateTo.");
+  if (resumeFrom === UNDATED && (from || to)) fail("resumeFrom=undated is only part of a full-history export (without dateFrom and dateTo).");
+  return { from: from && dayText(from), to: to && dayText(to), resumeFrom, cursor, rest };
+}
+// window: [dateFrom, dateTo] of the partition, or null for the undated partition. inner: the records cursor.
+function encodeExportCursor(window, inner) {
+  return Buffer.from(JSON.stringify({ p: window ? [window.dateFrom, window.dateTo] : UNDATED, c: inner })).toString("base64url");
+}
+function decodeExportCursor(text) {
+  const invalid = () => fail("cursor is not valid.");
+  if (!text.length || text.length > EXPORT_CURSOR_MAX || !/^[A-Za-z0-9_-]+$/.test(text)) invalid();
+  let data;
+  try { data = JSON.parse(Buffer.from(text, "base64url").toString("utf8")); } catch { invalid(); }
+  if (!data || typeof data !== "object" || Array.isArray(data) || Object.keys(data).length !== 2 || typeof data.c !== "string" || !data.c.length || data.c.length > SESSION_CURSOR_MAX || !/^[A-Za-z0-9_-]+$/.test(data.c)) invalid();
+  if (data.p === UNDATED) return { window: null, inner: data.c };
+  if (!Array.isArray(data.p) || data.p.length !== 2 || data.p.some((d) => typeof d !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(d))) invalid();
+  try { utcDay(data.p[0], "cursor"); utcDay(data.p[1], "cursor"); } catch { invalid(); }
+  if (data.p[0] > data.p[1]) invalid();
+  return { window: data.p, inner: data.c };
+}
+// Consecutive windows of at most maxDays from fromDay to toDay (YYYY-MM-DD, inclusive), oldest first.
+function partitionsOf(fromDay, toDay, maxDays = LIMITS.maxDays) {
+  const out = [];
+  if (!fromDay || !toDay || fromDay > toDay) return out;
+  const end = new Date(`${toDay}T00:00:00.000Z`).getTime();
+  for (let t = new Date(`${fromDay}T00:00:00.000Z`).getTime(); t <= end; t += maxDays * DAY_MS) {
+    out.push({ dateFrom: dayText(new Date(t)), dateTo: dayText(new Date(Math.min(end, t + (maxDays - 1) * DAY_MS))) });
+  }
+  return out;
+}
+// A window split in two halves (each at least one day), or null for a single day.
+function halves(window) {
+  const a = new Date(`${window.dateFrom}T00:00:00.000Z`).getTime(), b = new Date(`${window.dateTo}T00:00:00.000Z`).getTime();
+  if (a >= b) return null;
+  const mid = a + Math.floor((b - a) / DAY_MS / 2) * DAY_MS;
+  return [{ dateFrom: window.dateFrom, dateTo: dayText(new Date(mid)) }, { dateFrom: dayText(new Date(mid + DAY_MS)), dateTo: window.dateTo }];
+}
+
+module.exports = { invoiceListQuery, invoicePath, invoiceLinesQuery, lineId, recordsQuery, resolveWindow, recordId, noParams, encodeCursor, decodeCursor, decodeTimedCursor, dateWindow, LIMITS, CURSOR_MAX, SESSION_CURSOR_MAX, exportQuery, encodeExportCursor, decodeExportCursor, partitionsOf, halves, UNDATED, dayText };

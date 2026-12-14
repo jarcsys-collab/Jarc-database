@@ -221,11 +221,14 @@ class FabricService {
   // GET /:dataset/records: one page in a sort's order (keyset cursor). No totals: they would need a scan.
   // advanced (session API only): filter= (the v1 model), orderBy= and searchField= (validation.recordsQuery). The date window
   // stays its own top-level conjunct: nothing in the filter, at any depth, can replace or widen it.
-  async listRecords(name, rawQuery, access, { advanced = false } = {}) {
+  // undated (internal, the export's last partition, export.js; never a request parameter): instead of a date window, only the
+  // rows whose date field no window can match (DatasetSource.undatedMatch), in the date sort; the cursor binds w: "undated".
+  async listRecords(name, rawQuery, access, { advanced = false, undated = false } = {}) {
     const ds = datasetNamed(name), source = this.source(name);
     const sensitive = sensitiveFor(access, ds);
     const now = this.now();
     const query = recordsQuery(ds, rawQuery, { sensitive, advanced, now }); // 400s before any database call
+    if (undated && (query.from || query.to || query.orderBy || ds.sorts[query.sort].noDateWindow)) throw new Error("fabric service: undated reads use the date sort and no window.");
     // orderBy: walks the index it is a prefix of when there is one; otherwise only small mode may sort by it (in memory).
     const indexMatch = query.orderBy ? orderByIndexMatch(ds, query.orderBy) : null;
     const sortName = query.orderBy ? indexMatch?.sort || ds.defaultSort : query.sort;
@@ -238,22 +241,23 @@ class FabricService {
     else throw new ApiError(400, "VALIDATION_ERROR", "This order needs an index: sort by the date (then company and number) instead.", { path: "orderBy", reason: "orderBy" });
     // A sort not led by the date (noDateWindow) never has a window: its company bounds the index walk instead.
     const optional = Boolean(sortDef.noDateWindow || (ds.windowOptionalWhenSmall && plan.mode === "small"));
-    const needsLatest = !query.to && !(optional && !query.from);
+    const needsLatest = !undated && !query.to && !(optional && !query.from);
     let latest = needsLatest ? (await source.bounds()).latestDate : null;
     // A dataset with future-dated outliers (datasets.js defaultWindowEndsByToday: the customer ledger): with no dates given, the
     // default window ends at the latest date or today (UTC), whichever is earlier. With dateFrom alone the latest date is kept,
     // so an explicit future dateFrom still reaches the outliers (as does any explicit dateTo).
     if (ds.defaultWindowEndsByToday === true && !query.from && !query.to && latest instanceof Date && latest > now) latest = now;
-    const window = sortDef.noDateWindow ? null : resolveWindow(query, { latest, now, maxDays: optional ? null : ds.maxDays, optional });
+    const window = sortDef.noDateWindow || undated ? null : resolveWindow(query, { latest, now, maxDays: optional ? null : ds.maxDays, optional });
     // Session API (advanced): bound to everything that shaped the list: window, filters, search, order, the filter model, the
     // access level and the caller. External token API: exactly the efbfdf4 binding (window, filters, search, sort, direction)
     // and the 512-character limit, so its cursors behave as before (12-api-compatibility.md E1/E2; filter=, orderBy= and
     // searchField= are refused there anyway).
+    const w = undated ? "undated" : window ? [window.dateFrom, window.dateTo] : null;
     const binding = advanced ? {
-      w: window ? [window.dateFrom, window.dateTo] : null, f: query.filters.map((f) => [f.name, f.value]), q: query.q, sf: query.searchField?.[0] ?? null,
+      w, f: query.filters.map((f) => [f.name, f.value]), q: query.q, sf: query.searchField?.[0] ?? null,
       s: query.orderBy ? null : query.sort, ob: query.orderBy ? keys : null, d: query.orderBy ? null : query.dir,
       fm: query.filter ? filterHash(query.filter) : null, a: sensitive, who: callerOf(access)
-    } : { w: window ? [window.dateFrom, window.dateTo] : null, f: query.filters.map((f) => [f.name, f.value]), q: query.q, s: query.sort, d: query.dir };
+    } : { w, f: query.filters.map((f) => [f.name, f.value]), q: query.q, s: query.sort, d: query.dir };
     const cursorMax = advanced ? SESSION_CURSOR_MAX : CURSOR_MAX;
     const route = `records:${ds.name}`;
     // Session cursors are timed (their signed issued-at t = when the range was last counted); external cursors stay efbfdf4's.
@@ -267,13 +271,14 @@ class FabricService {
 
     const base = [];
     if (window) base.push({ [ds.dateField]: { $gte: window.from, $lt: window.toExcl } });
+    if (undated) base.push(DatasetSource.undatedMatch(ds));
     const company = query.filters.find((f) => f.name === "company");
     if (company) base.push({ [company.field]: company.value });
     const others = query.filters.filter((f) => f.name !== "company").map((f) => ({ [f.field]: f.value }));
     const searchOver = query.searchField ? [query.searchField] : ds.searchFields;
     const search = query.q ? { $or: searchOver.map(([f, kind]) => (kind === "prefix" ? prefix(f, query.q, false) : contains(f, query.q))) } : null;
     const compiled = query.filter ? compileFilter(ds, query.filter, { now }) : null;
-    if (compiled && boundedProblem(ds, query.filter, { mode: plan.mode, hasWindow: Boolean(window), indexKeys: keys.map(([f]) => f).filter((f) => f !== "_id"), extraBound: Boolean(company) })) {
+    if (compiled && boundedProblem(ds, query.filter, { mode: plan.mode, hasWindow: Boolean(window || undated), indexKeys: keys.map(([f]) => f).filter((f) => f !== "_id"), extraBound: Boolean(company) })) {
       throw new ApiError(400, "VALIDATION_ERROR", "Add a date range or an exact company to use this filter.", { path: "$", reason: "bounded" });
     }
 
@@ -289,7 +294,7 @@ class FabricService {
       const max = this.config.maxWindowRows;
       const info = await source.info();
       if (plan.mode === "indexed" || info.estimate > max) {
-        const counted = await this.windowRows(ds, plan, window, company, and(...base), max, nowMs);
+        const counted = await this.windowRows(ds, plan, undated ? { dateFrom: "undated", dateTo: "undated" } : window, company, and(...base), max, nowMs);
         if (counted.rows > max) throw fabricError("FABRIC_RANGE_TOO_LARGE", { rows: counted.rows, max });
         countedAt = counted.at;
       }
@@ -309,8 +314,10 @@ class FabricService {
     const out = {
       dataset: ds.name, mode: plan.mode, fields: query.fields,
       items: shown.map((doc) => ({ id: plain(doc._id), values: Object.fromEntries(query.fields.map((f) => [f, outValue(ds, f, valueOf(doc, f))])) })),
-      pagination: { limit: query.limit, hasMore: more, nextCursor, ...(advanced && more && !nextCursor ? { cursorTooLong: true } : {}) },
-      window: window ? { field: ds.dateField, dateFrom: window.dateFrom, dateTo: window.dateTo, defaulted: window.defaulted } : { field: ds.dateField, dateFrom: null, dateTo: null, defaulted: false, all: true },
+      // complete / window / windowIsDefault (additive, P12): complete is true exactly on the last page OF THIS WINDOW; with
+      // windowIsDefault true the caller gave no dates and only the default window was read (not all data: use /export).
+      pagination: { limit: query.limit, hasMore: more, nextCursor, ...(more && !nextCursor ? { cursorTooLong: true } : {}), complete: !more, window: window ? { dateFrom: window.dateFrom, dateTo: window.dateTo } : null, windowIsDefault: Boolean(window?.defaulted) },
+      window: window ? { field: ds.dateField, dateFrom: window.dateFrom, dateTo: window.dateTo, defaulted: window.defaulted } : undated ? { field: ds.dateField, dateFrom: null, dateTo: null, defaulted: false, undated: true } : { field: ds.dateField, dateFrom: null, dateTo: null, defaulted: false, all: true },
       sort: query.orderBy ? { name: null, dir: keys[0][1] === 1 ? "asc" : "desc" } : { name: query.sort, dir: query.dir === 1 ? "asc" : "desc" },
       access: datasetAccess(access, ds)
     };
@@ -452,5 +459,8 @@ class FabricService {
     return { items: shown.map(map), pagination: { limit: query.limit, hasMore: more, nextCursor: more && last ? encodeCursor(route, query.binding, keyOf(last)) : null }, access: accessOut(access) };
   }
 }
+
+// The internal listRecords options the export relies on (export.js checks this before reading the undated partition).
+FabricService.EXPORT_OPTIONS = Object.freeze(["undated"]);
 
 module.exports = { FabricService, plain, typeOf };
