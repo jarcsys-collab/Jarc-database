@@ -1075,7 +1075,8 @@ class FabricTokenService {
   // ---- Using a token (after tokens.verify and the rate limit): the scope, then the OWNER's Fabric access right now.
   // → { datasets, sensitive, customerLedgerSensitive }: datasets = a Set of the token's datasets its owner may read now ("sales",
   // "inventory", and "customerLedger" only while the owner is a ledger reader: otherwise it is dropped, so ledger paths answer 404
-  // and the other datasets keep working); sensitive = fabric.sensitive.read AND the owner is a sensitive reader now (sales and
+  // and the other datasets keep working; a token left with no dataset at all, i.e. a ledger-only token, is refused with 403
+  // TOKEN_ACCESS_REVOKED, contract A8); sensitive = fabric.sensitive.read AND the owner is a sensitive reader now (sales and
   // inventory fields only); customerLedgerSensitive = the ledger is granted AND fabric.customerLedger.sensitive.read AND the owner
   // is on the ledger sensitive list now (ledger fields only). A token with no dataset scope (a board token, or anything else) is
   // refused; the data router refuses a dataset that isn't in the set.
@@ -1087,6 +1088,7 @@ class FabricTokenService {
     if (!access.read) { this.tokens.auditOnce(doc, "token.use_refused", "owner lost access"); throw new ApiError(403, "TOKEN_ACCESS_REVOKED", "The person who created this API token can no longer read Fabric data."); }
     const granted = grantedDatasetsOf(doc.scopes, access);
     if (granted.length < datasets.length) this.tokens.auditOnce(doc, "token.use_refused", "owner lost customer ledger access");
+    if (!granted.length) throw new ApiError(403, "TOKEN_ACCESS_REVOKED", "The person who created this API token can no longer read the Fabric data it was given.");
     const customerLedgerSensitive = granted.includes("customerLedger") && doc.scopes.includes(FABRIC_SCOPES.customerLedgerSensitive) && access.customerLedgerSensitive === true;
     return { datasets: new Set(granted), sensitive: doc.scopes.includes(FABRIC_SCOPES.sensitive) && access.sensitive === true, customerLedgerSensitive };
   }

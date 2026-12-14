@@ -75,7 +75,10 @@ describe("Scopes (service)", () => {
         const named = ["sales", "inventory", "customerLedger"].filter((ds) => chosen.includes(FABRIC_SCOPES[ds]));
         let out;
         try { out = await fabric.authorize({ _id: "t", publicId: "p", product: "fabric", ownerUserId: "u", scopes: chosen }); } catch (error) {
-          assert.equal(named.length, 0, label); assert.equal(error.code, "INSUFFICIENT_SCOPE", label); continue;
+          // No dataset scope: INSUFFICIENT_SCOPE. Only the ledger, and the owner off its list: TOKEN_ACCESS_REVOKED (A8).
+          if (named.length === 0) assert.equal(error.code, "INSUFFICIENT_SCOPE", label);
+          else { assert.deepEqual(named, ["customerLedger"], label); assert.equal(owner.customerLedger, false, label); assert.equal(error.code, "TOKEN_ACCESS_REVOKED", label); assert.equal(error.status, 403, label); }
+          continue;
         }
         const ledger = chosen.includes(LEDGER) && owner.customerLedger;
         assert.equal(out.datasets.has("customerLedger"), ledger, label);
@@ -241,7 +244,7 @@ describe("Using ledger tokens", () => {
     }
     const status = await call(made.secret, "/fabric/status");
     assert.equal(status.status, 200);
-    assert.deepEqual(status.body.access.datasets, ["sales", "inventory"]);
+    assert.deepEqual(status.body.access, { datasets: ["sales", "inventory"], sensitive: true }, "unchanged shape for tokens without ledger scopes");
     assert.equal(status.text.includes("customerLedger"), false);
     assert.equal((await call(made.secret, "/fabric/sales/records")).status, 200);
   });
@@ -280,19 +283,24 @@ describe("Using ledger tokens", () => {
     }
   });
 
-  test("every request re-checks the owner: off the ledger list the ledger is dropped (404), the rest keeps working; back on, it returns", async () => {
+  test("every request re-checks the owner: off the ledger list the ledger is dropped (404), the rest keeps working; a ledger-only token is 403 TOKEN_ACCESS_REVOKED; back on, it returns", async () => {
     const mixed = (await issue(people.ledgerOnly, [SALES, LEDGER], "Synthetic Mixed")).body;
     const only = (await issue(people.ledgerOnly, [LEDGER], "Synthetic Ledger only")).body;
     assert.equal((await call(mixed.secret, "/fabric/customerLedger/records")).status, 200);
     revokeFrom("ledgerReaders", people.ledgerOnly);
     try {
       for (const p of LEDGER_PATHS()) {
-        for (const secret of [mixed.secret, only.secret]) assert.deepEqual([(await call(secret, p)).status], [404], p);
+        const res = await call(mixed.secret, p);
+        assert.deepEqual([res.status, code(res)], [404, "NOT_FOUND"], p);
+      }
+      for (const p of [...LEDGER_PATHS(), "/fabric/status"]) {
+        const res = await call(only.secret, p);
+        assert.deepEqual([res.status, code(res)], [403, "TOKEN_ACCESS_REVOKED"], p);
       }
       assert.equal((await call(mixed.secret, "/fabric/sales/records")).status, 200, "sales keeps working");
-      const status = await call(only.secret, "/fabric/status");
+      const status = await call(mixed.secret, "/fabric/status");
       assert.equal(status.status, 200);
-      assert.deepEqual(status.body.access.datasets, []);
+      assert.deepEqual(status.body.access, { datasets: ["sales"], sensitive: false });
       // The listing: the mixed token is still active (sales), the ledger-only one has no access now.
       const list = (await app.as(people.ledgerOnly, "GET", "/api/v1/fabric/api-tokens")).body;
       assert.equal(list.tokens.find((t) => t.id === mixed.token.id).status, "active");
