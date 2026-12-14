@@ -614,12 +614,16 @@ class BoardModel {
   }
   // User-triggered Retry: re-applies everything that failed to save (including later changes made before the failure
   // was reported) and saves once more. Without a pending failure it simply saves the current state.
-  retryFailedSave() {
+  // auto: the app's own retry after reconnecting (AppController.afterReconnect), sent as background (MINOR-4: it never extends the
+  // idle session); a manual Retry is always auto: false, even after a failed automatic one.
+  retryFailedSave({ auto = false } = {}) {
     const failure = this.failure;
-    if (!failure) return this.save({ op: "saveState", reason: "retry" });
+    const marked = auto === true ? { auto: true } : {};
+    if (!failure) return this.save({ op: "saveState", reason: "retry", ...marked });
     this.failure = null;
     this.adoptState(failure.text); this.history = failure.history.slice();
-    return this.save({ ...failure.change, retry: true });
+    const { auto: previous, ...change } = failure.change; // a failed automatic retry's mark never carries over to the next attempt
+    return this.save({ ...change, retry: true, ...marked });
   }
   // Used after a pessimistic (busy-button) operation fails: the dialog reports it and the user retries from there.
   discardFailedSave() { this.failure = null; this.saveState = "saved"; this.saveError = ""; window.dispatchEvent(new CustomEvent("jarc-save", {detail:"saved"})); }
