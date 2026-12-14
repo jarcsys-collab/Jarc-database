@@ -26,7 +26,7 @@
 const WINDOW_MINUTES = 60;
 const RECENT_MINUTES = 30;
 const CLASSES = Object.freeze(["read", "write", "external", "transfer"]);
-const EXCLUSIONS = Object.freeze(["events", "health", "version", "systemHealth", "cspReport", "options", "otherMethod"]);
+const EXCLUSIONS = Object.freeze(["events", "health", "version", "systemHealth", "cspReport", "options", "otherMethod", "export"]);
 const GROWTH = 1.05; // bucket i holds (GROWTH^(i-1), GROWTH^i] ms; bucket 0 holds ≤ 1 ms
 const TOP_MS = 120000; // the last bounded bucket reaches 2 min; anything slower goes to the overflow bucket (reported as the max)
 const LOG_GROWTH = Math.log(GROWTH);
@@ -48,6 +48,8 @@ function classify(method, path) {
   if (p === "/version") return "x:version";
   if (p === "/admin/system-health") return "x:systemHealth";
   if (p === "/csp-report" || p.startsWith("/csp-report/")) return "x:cspReport";
+  // P12 complete-retrieval exports stream for up to 10 minutes by design: left out of the latency figures.
+  if (/^\/(external\/)?fabric\/[^/]+\/export$/.test(p) || /^\/external\/boards\/[^/]+\/records\/export$/.test(p)) return "x:export";
   const read = READ.has(method), write = WRITE.has(method);
   if (!read && !write) return "x:otherMethod";
   if (p === "/external" || p.startsWith("/external/")) return "external";

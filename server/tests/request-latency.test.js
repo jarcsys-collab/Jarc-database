@@ -44,7 +44,7 @@ describe("classification and exclusions", () => {
       assert.equal(res.listenerCount("finish") + res.listenerCount("close"), 0, "no listener for an excluded request");
     }
     const s = l.snapshot();
-    assert.deepEqual(s.excludedSinceStart, { events: 1, health: 2, version: 1, systemHealth: 1, cspReport: 1, options: 1, otherMethod: 0 });
+    assert.deepEqual(s.excludedSinceStart, { events: 1, health: 2, version: 1, systemHealth: 1, cspReport: 1, options: 1, otherMethod: 0, export: 0 });
     assert.equal(s.minutes.length, 0);
     for (const k of CLASSES) assert.equal(s.window[k].count, 0);
   });
@@ -199,7 +199,7 @@ describe("nothing identifying is stored", () => {
       if (v instanceof Uint32Array) return;
       if (typeof v === "string") seen.push(`${where}=${v}`);
       else if (Array.isArray(v)) v.forEach((x, i) => walk(x, `${where}[${i}]`));
-      else if (v && typeof v === "object") for (const [k, x] of Object.entries(v)) { assert.match(k, /^(start|cells|hist|count|sumMs|maxMs|status4xx|status5xx|aborted|events|health|version|systemHealth|cspReport|options|otherMethod)$/, `key ${k}`); walk(x, `${where}.${k}`); }
+      else if (v && typeof v === "object") for (const [k, x] of Object.entries(v)) { assert.match(k, /^(start|cells|hist|count|sumMs|maxMs|status4xx|status5xx|aborted|events|health|version|systemHealth|cspReport|options|otherMethod|export)$/, `key ${k}`); walk(x, `${where}.${k}`); }
     };
     walk(l.slots, "slots"); walk(l.excluded, "excluded");
     assert.deepEqual(seen, [], "no strings stored");
