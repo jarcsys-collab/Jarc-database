@@ -160,6 +160,10 @@ const DATASETS = freezeDeep(Object.assign(Object.create(null), {
       entryNo: { name: "fabric_custledger_entry", keys: { Company: 1, Entry_No: 1, _id: 1 } }
     },
     maxDays: 92, windowOptionalWhenSmall: true,
+    // Posting_Date has future-dated outliers (years ahead; 01-DISCOVERY.md): the DEFAULT window (no dateFrom / dateTo given)
+    // ends at the latest date or today (UTC), whichever is earlier, so the first view is the recent ledger rather than only the
+    // outliers. Explicit dates still reach every future-dated row (service.js listRecords). Sales and inventory don't set it.
+    defaultWindowEndsByToday: true,
     // Business Central writes 0001-01-01 for "no due date": returned as null.
     blankDateFields: ["Initial_Entry_Due_Date"],
     filtering: {
