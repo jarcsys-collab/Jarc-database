@@ -19,7 +19,7 @@ const { createEntraVerifier } = require("../src/auth/entra-token");
 const { SessionClient, entraEnv } = require("./helpers");
 const { createTokenIssuer } = require("./support/entra-tokens");
 const { FakeMongoClient } = require("./support/fake-mongo");
-const { FabricFakeClient, row, inventoryRows, dec } = require("./support/fabric-fake");
+const { FabricFakeClient, row, inventoryRows, ledgerRows, dec } = require("./support/fabric-fake");
 
 const KEY = crypto.randomBytes(32);
 const Q = "dateFrom=2026-03-01&dateTo=2026-03-31";
@@ -48,7 +48,7 @@ const fabricEnv = (overrides = {}) => entraEnv({
 const flags = (read, sensitive, apiAdmin, apiTokens = true, apiOversight = false) => ({ read, sensitive, cost: sensitive, apiAdmin, apiOversight, canGrantSensitive: apiAdmin && sensitive, datasets: read ? BOTH : [], invoiceViews: read, apiTokens });
 
 // The real app over a (shareable) fake JARC database, so an app can be rebuilt with new configuration over the same tokens.
-async function boot({ fake = new FakeMongoClient(), env = fabricEnv(), apiTokens = true } = {}) {
+async function boot({ fake = new FakeMongoClient(), env = fabricEnv(), apiTokens = true, custLedger = undefined } = {}) {
   const connection = new MongoConnection({ uri: "mongodb://fake.invalid", dbName: "jarc_database", createClient: () => fake });
   await connection.connect();
   await ensureDatabase(connection.db);
@@ -56,7 +56,7 @@ async function boot({ fake = new FakeMongoClient(), env = fabricEnv(), apiTokens
   const dataLayer = createDataLayer({ connection, logger, fileStore: new MemoryFileStore(), environment: "test" });
   const verify = createEntraVerifier({ ...issuer.config, keySet: issuer.keySet });
   const config = loadConfig(env).fabricData;
-  const fabricClient = new FabricFakeClient({ docs: docs(), inventory: { docs: inventoryRows(250) } });
+  const fabricClient = new FabricFakeClient({ docs: docs(), inventory: { docs: inventoryRows(250) }, ...(custLedger ? { custLedger } : {}) });
   const stack = config.enabled ? createFabricData({ config, logger: { warn() {}, error() {} }, createClient: () => fabricClient }) : null;
   const app = createApp({
     repository: new MemoryStateRepository(), environment: "test", logger, dataLayer,
@@ -315,6 +315,41 @@ describe("Fabric Data on, API tokens on (development_shared + beta open editing)
 });
 
 describe("Rebuilt with new configuration over the same tokens", () => {
+  test("5c. Customer Ledger through the real app.js wiring: only ledger readers issue fabric.customerLedger.read; old tokens get 404; owner off the list → ledger dropped / ledger-only 403", async () => {
+    const LEDGER_SCOPE = "fabric.customerLedger.read";
+    const ledgerEnv = (list) => fabricEnv({ FABRIC_CUSTOMER_LEDGER_READER_OIDS: list });
+    const custLedger = { docs: ledgerRows(120) };
+    const first = await boot({ env: ledgerEnv(oids(people.fabAdmin, people.reader)), custLedger });
+    let old, ledgerOnly, mixed;
+    try {
+      old = (await issueFabric(first, people.fabAdmin, { scopes: [SALES, INVENTORY, SENSITIVE] })).body;
+      const refused = await issueFabric(first, people.fabAdminNoCost, { scopes: [LEDGER_SCOPE] });
+      assert.deepEqual([refused.status, code(refused)], [403, "FABRIC_CUSTOMER_LEDGER_ACCESS_REQUIRED"], "an API admin who isn't a ledger reader can't issue it");
+      const made = await issueFabric(first, people.fabAdmin, { scopes: [LEDGER_SCOPE] });
+      assert.equal(made.status, 201, made.text);
+      ledgerOnly = made.body;
+      mixed = (await issueFabric(first, people.fabAdmin, { scopes: [SALES, LEDGER_SCOPE] })).body;
+      for (const path of ["/fabric/customerLedger/records", "/fabric/customerLedger/schema"]) {
+        const res = await call(first, old.secret, path);
+        assert.equal(res.status, 404, `an existing token never gains the ledger: ${path}`);
+      }
+      const read = await call(first, ledgerOnly.secret, "/fabric/customerLedger/records");
+      assert.equal(read.status, 200, read.text);
+      assert.ok(read.body.items.length > 0);
+      assert.ok(read.body.items.every((r) => !JSON.stringify(r).includes("User_ID")), "User_ID stays hidden without the ledger sensitive scope");
+      const sensitive = await call(first, ledgerOnly.secret, "/fabric/customerLedger/records?fields=User_ID");
+      assert.equal(sensitive.status, 400, "User_ID can't be named without the ledger sensitive scope");
+    } finally { await first.close(); }
+
+    const offList = await boot({ fake: first.fake, env: ledgerEnv(oids(people.reader)), custLedger });
+    try {
+      const res = await call(offList, ledgerOnly.secret, "/fabric/status");
+      assert.deepEqual([res.status, code(res)], [403, "TOKEN_ACCESS_REVOKED"]);
+      assert.equal((await call(offList, mixed.secret, "/fabric/customerLedger/records")).status, 404, "the ledger is dropped");
+      assert.equal((await call(offList, mixed.secret, "/fabric/sales/records")).status, 200, "other datasets keep working");
+    } finally { await offList.close(); }
+  });
+
   test("5b. owner removed from readers → 403 TOKEN_ACCESS_REVOKED; owner lost sensitive access → sensitive fields drop", async () => {
     const first = await boot();
     let made, costly;
