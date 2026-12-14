@@ -349,10 +349,13 @@ function loadObjectIdList(env, name, max) {
 //                                  FABRIC_API_ADMIN_OIDS). Empty or unset: nobody. Matched within ENTRA_TENANT_ID.
 //   FABRIC_CUSTOMER_LEDGER_READER_OIDS   who may read the customer ledger (at most 50, each must be in FABRIC_DATA_READER_OIDS).
 //                                  Being a Fabric reader is NOT enough: sales and inventory go to every reader, the ledger only
-//                                  to this list. Empty or unset: nobody (fails closed). Never granted to Fabric API tokens.
+//                                  to this list. Empty or unset: nobody (fails closed). A Fabric API token reads it only with
+//                                  the explicit scope fabric.customerLedger.read, issued only by someone on this list and used
+//                                  only while its owner still is (api-token-service.js FabricTokenService).
 //   FABRIC_CUSTOMER_LEDGER_SENSITIVE_OIDS   who sees the ledger's sensitive fields (datasets.js customerLedger.sensitive; at
 //                                  most 50, each must be in FABRIC_CUSTOMER_LEDGER_READER_OIDS). FABRIC_DATA_COST_READER_OIDS does
-//                                  NOT grant them. Empty or unset: nobody.
+//                                  NOT grant them. Empty or unset: nobody. Tokens: only with fabric.customerLedger.sensitive.read
+//                                  (never fabric.sensitive.read), from and while the owner is on this list.
 //   FABRIC_API_RATE_PER_MINUTE (1–600, 60), FABRIC_QUERY_TIME_MS (1000–30000, 8000), FABRIC_POOL_SIZE (1–10, 5),
 //   FABRIC_MAX_WINDOW_ROWS (1000–200000, 50000): the most source rows one invoice list may group or one search may cover.
 //   FABRIC_UNINDEXED_SCAN_MAX (0–50000, 20000): a dataset with at most this many documents (estimatedDocumentCount) may be

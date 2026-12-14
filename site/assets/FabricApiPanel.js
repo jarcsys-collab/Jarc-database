@@ -10,16 +10,23 @@ class FabricApiPanel {
   static STATUS = { active: ["Active", "ok"], expired: ["Expired", "muted"], revoked: ["Revoked", "muted"], no_access: ["No access", "danger"] };
   static EVENTS = { "token.created": "Created", "token.revoked": "Revoked", "token.auth_failed": "Wrong secret", "token.use_refused": "Request refused", "token.rate_limited": "Rate limited", "token.access_revoked": "Owner lost access" };
   static FAILURES = new Set(["token.auth_failed", "token.use_refused", "token.rate_limited", "token.access_revoked"]);
-  // Dataset scopes (at least one per key) and the sensitive-fields scope (only with a dataset scope, only from sensitive readers).
-  static DATASET_SCOPES = [["sales", "fabric.sales.read", "Sales"], ["inventory", "fabric.inventory.read", "Inventory"]];
+  // Dataset scopes (at least one per key) and the sensitive-fields scope (only with Sales or Inventory, only from sensitive
+  // readers). The Customer Ledger has its own scope (only from ledger readers) and its own sensitive scope (only with the ledger,
+  // only from ledger-sensitive readers); neither sensitive scope ever covers the other's fields.
+  static DATASET_SCOPES = [["sales", "fabric.sales.read", "Sales"], ["inventory", "fabric.inventory.read", "Inventory"], ["customerLedger", "fabric.customerLedger.read", "Customer Ledger"]];
+  static DEFAULT_DATASETS = ["sales", "inventory"];
   static SENSITIVE_SCOPE = "fabric.sensitive.read";
-  static SCOPES = { "fabric.sales.read": "Sales", "fabric.inventory.read": "Inventory", "fabric.sensitive.read": "Sensitive fields" };
+  static LEDGER_SENSITIVE_SCOPE = "fabric.customerLedger.sensitive.read";
+  static SCOPES = { "fabric.sales.read": "Sales", "fabric.inventory.read": "Inventory", "fabric.sensitive.read": "Sensitive fields", "fabric.customerLedger.read": "Customer Ledger", "fabric.customerLedger.sensitive.read": "Customer Ledger sensitive fields" };
+  static SENSITIVE_SCOPES = new Set(["fabric.sensitive.read", "fabric.customerLedger.sensitive.read"]);
   static CODES = {
     FABRIC_API_ADMIN_REQUIRED: "Only Fabric API administrators can manage Fabric API keys.",
     FABRIC_DATA_FORBIDDEN: "You don't have access to Fabric Data.",
     TOKEN_LIMIT_REACHED: "You've reached the limit of active keys. Revoke one you no longer need.",
     TOKEN_NOT_ACTIVE: "This key has already ended.",
     FABRIC_SENSITIVE_ACCESS_REQUIRED: "You can't grant sensitive fields: only Fabric API administrators who may see them can.",
+    FABRIC_CUSTOMER_LEDGER_ACCESS_REQUIRED: "You can't grant the Customer Ledger: only Fabric API administrators who may read it can.",
+    FABRIC_CUSTOMER_LEDGER_SENSITIVE_ACCESS_REQUIRED: "You can't grant the Customer Ledger's sensitive fields: only Fabric API administrators who may see them can.",
     INSUFFICIENT_SCOPE: "You can't grant sensitive fields: only Fabric API administrators who may see them can.",
     VALIDATION_ERROR: "Check the name, the expiry date and the datasets (choose at least one), then try again.",
     RATE_LIMITED: "Too many requests in a short time. Wait a few seconds, then try again."
@@ -29,16 +36,18 @@ class FabricApiPanel {
   constructor(fabric) { this.f = fabric; this.forget(); }
   // Also on sign-out / session end: an open one-time-key dialog loses its value. (`secret` stays null: kept for older callers.)
   forget() {
-    this.tab = "tokens"; this.items = null; this.events = null; this.listScope = ""; this.loading = false; this.error = ""; this.activityLoading = false; this.activityError = ""; this.pending = null; this.secret = null; this.seq = (this.seq || 0) + 1;
+    this.tab = "tokens"; this.items = null; this.events = null; this.listScope = ""; this.issuable = null; this.loading = false; this.error = ""; this.activityLoading = false; this.activityError = ""; this.pending = null; this.secret = null; this.seq = (this.seq || 0) + 1;
     const input = typeof document !== "undefined" ? document.querySelector?.("#fabric-api-secret") : null;
     if (input) { input.value = ""; input.setAttribute?.("value", ""); }
   }
   get c() { return this.f.c; }
   get view() { return this.c.view; }
   get adapter() { return this.f.adapter; }
-  // features.fabricData.canGrantSensitive when the server sends it; otherwise sensitive (cost: its older name, kept by the server
-  // for one release). The server refuses the scope anyway (403 FABRIC_SENSITIVE_ACCESS_REQUIRED).
+  // The list response's issuable.sensitive once loaded; else features.fabricData.canGrantSensitive when the server sends it;
+  // otherwise sensitive (cost: its older name, kept by the server for one release). The server refuses the scope anyway
+  // (403 FABRIC_SENSITIVE_ACCESS_REQUIRED).
   get canGrantSensitive() {
+    if (typeof this.issuable?.sensitive === "boolean") return this.issuable.sensitive;
     const f = this.f.features;
     if (!f) return false;
     if (typeof f.canGrantSensitive === "boolean") return f.canGrantSensitive;
@@ -55,9 +64,26 @@ class FabricApiPanel {
   // active key, as before).
   canRevoke(t) { return t?.status === "active" && (!this.ownershipKnown || this.oversight || this.mine(t)); }
   ownerHtml(t) { return this.mine(t) ? `<span class="fx-api__you">Created by you</span>` : this.esc(t.owner?.name || "A former user"); }
-  // The datasets a key may be given: only sales and inventory (DATASET_SCOPES; the customer ledger has no key scope), and of
-  // those only what /features lists. Without the panel's check: sales and inventory, never anything else.
-  get datasetScopes() { return FabricApiPanel.DATASET_SCOPES.filter(([ds]) => (ds === "sales" || ds === "inventory") && (this.f.datasetAllowed ? this.f.datasetAllowed(ds) : true)); }
+  // The Customer Ledger scopes: offered only when the server says this person may issue them (the list response's issuable, else
+  // features.canGrantCustomerLedger / the ledger being in /features datasets). Unknown: not offered. The server refuses them anyway
+  // (403 FABRIC_CUSTOMER_LEDGER_ACCESS_REQUIRED / _SENSITIVE_ACCESS_REQUIRED).
+  get canGrantCustomerLedger() {
+    if (typeof this.issuable?.customerLedger === "boolean") return this.issuable.customerLedger;
+    const f = this.f.features;
+    if (typeof f?.canGrantCustomerLedger === "boolean") return f.canGrantCustomerLedger;
+    return Boolean(this.f.datasetAllowed && this.f.datasetAllowed("customerLedger"));
+  }
+  get canGrantCustomerLedgerSensitive() {
+    if (!this.canGrantCustomerLedger) return false;
+    if (typeof this.issuable?.customerLedgerSensitive === "boolean") return this.issuable.customerLedgerSensitive;
+    return this.f.features?.canGrantCustomerLedgerSensitive === true;
+  }
+  // The datasets a key may be given: sales and inventory as /features lists them (without the panel's check: both), and the
+  // Customer Ledger only for someone who may issue it.
+  get datasetScopes() {
+    return FabricApiPanel.DATASET_SCOPES.filter(([ds]) => (ds === "customerLedger" ? this.canGrantCustomerLedger
+      : (ds === "sales" || ds === "inventory") && (this.f.datasetAllowed ? this.f.datasetAllowed(ds) : true)));
+  }
   esc(v) { return this.view.escape(v ?? ""); }
   api(method, path, body) { return this.adapter.request(method, `/fabric/api-tokens${path}`, body); }
   message(error) {
@@ -81,6 +107,7 @@ class FabricApiPanel {
       if (seq !== this.seq) return;
       this.items = Array.isArray(list?.tokens) ? list.tokens : [];
       this.listScope = list?.scope === "all" || list?.scope === "own" ? list.scope : "";
+      this.issuable = list?.issuable && typeof list.issuable === "object" ? list.issuable : null;
       this.events = Array.isArray(activity?.items) ? activity.items : []; this.error = "";
     } catch (error) { if (seq !== this.seq) return; this.error = this.message(error); }
     finally { if (seq === this.seq) this.loading = false; }
@@ -126,8 +153,8 @@ class FabricApiPanel {
   // Datasets first, then the sensitive badge (warning tone); an unknown scope shows as its (escaped) name.
   scopeBadges(scopes) {
     const list = Array.isArray(scopes) ? scopes.filter((s) => typeof s === "string") : [];
-    const order = (s) => (s === FabricApiPanel.SENSITIVE_SCOPE ? 1 : 0);
-    return [...list].sort((a, b) => order(a) - order(b)).map((s) => `<span class="account-badge ${s === FabricApiPanel.SENSITIVE_SCOPE ? "is-warn fabric-sensitive" : ""}">${this.esc(FabricApiPanel.SCOPES[s] || s)}</span>`).join(" ") || `<span class="fx-null" title="No value" aria-label="No value">—</span>`;
+    const order = (s) => (FabricApiPanel.SENSITIVE_SCOPES.has(s) ? 1 : 0);
+    return [...list].sort((a, b) => order(a) - order(b)).map((s) => `<span class="account-badge ${FabricApiPanel.SENSITIVE_SCOPES.has(s) ? "is-warn fabric-sensitive" : ""}">${this.esc(FabricApiPanel.SCOPES[s] || s)}</span>`).join(" ") || `<span class="fx-null" title="No value" aria-label="No value">—</span>`;
   }
   tokensHtml() {
     const items = this.items || [];
@@ -181,29 +208,33 @@ class FabricApiPanel {
     return (at > latest ? latest : at).toISOString();
   }
   showCreate(error = "", values = {}) {
-    const chosen = Array.isArray(values.datasets) ? values.datasets : this.datasetScopes.map(([ds]) => ds);
+    const chosen = Array.isArray(values.datasets) ? values.datasets : this.datasetScopes.map(([ds]) => ds).filter((ds) => FabricApiPanel.DEFAULT_DATASETS.includes(ds));
     const datasets = this.datasetScopes.map(([ds, scope, label]) => `<label class="fx-api__check"><input type="checkbox" name="ds-${ds}" value="${ds}" ${chosen.includes(ds) ? "checked" : ""}> <span>${label}</span> <code class="fx-api__scope">${scope}</code></label>`).join("");
     const sensitive = this.canGrantSensitive ? `<label class="fx-api__check fx-api__check--sensitive"><input type="checkbox" name="sensitive" ${values.sensitive ? "checked" : ""}> <span>Sensitive fields</span> <code class="fx-api__scope">${FabricApiPanel.SENSITIVE_SCOPE}</code><small class="fx-api__hint">Adds the restricted cost and price fields of the chosen datasets (listed in Documentation). Only for integrations that need them.</small></label>` : "";
+    const ledgerSensitive = this.canGrantCustomerLedgerSensitive ? `<label class="fx-api__check fx-api__check--sensitive"><input type="checkbox" name="ledgerSensitive" ${values.ledgerSensitive ? "checked" : ""}> <span>Customer Ledger sensitive fields</span> <code class="fx-api__scope">${FabricApiPanel.LEDGER_SENSITIVE_SCOPE}</code><small class="fx-api__hint">Adds the Customer Ledger's restricted fields (listed in Documentation). Only with Customer Ledger; Sensitive fields above never include them.</small></label>` : "";
     this.view.overlay(`<form class="fx-dialog fx-api-dialog" role="dialog" aria-modal="true" data-action="fabric-api-create-form" aria-labelledby="fabric-api-new-title">${this.dialogHead("fabric-api-new-title", "Create API key")}
       <div class="fx-dialog__body"><p class="fx-api__lead">The key reads the Fabric datasets you choose, read-only. It can't reach boards.</p>
       <div class="fx-api__form">
       <label class="fx-api__field"><span class="fx-field__label">Name</span><input class="fx-input" name="name" required maxlength="100" autocomplete="off" value="${this.esc(values.name || "")}" placeholder="For example: Power BI sales report"></label>
       <label class="fx-api__field"><span class="fx-field__label">Description <small>(optional)</small></span><input class="fx-input" name="description" maxlength="500" autocomplete="off" value="${this.esc(values.description || "")}"></label>
       <label class="fx-api__field"><span class="fx-field__label">Expires on</span><input class="fx-input" type="date" name="expires" required min="${this.dateInput(1)}" max="${this.localDate(this.latestExpiry())}" value="${this.esc(values.expires || this.dateInput(90))}" aria-describedby="fabric-api-expiry-help"><small id="fabric-api-expiry-help" class="fx-api__hint">Any date from tomorrow up to ${FabricApiPanel.MAX_YEARS} years from today.</small></label>
-      <fieldset class="fx-fieldgroup fx-api__scopes" aria-describedby="fabric-api-scope-help"><legend class="fx-fieldgroup__legend">Datasets (choose at least one)</legend>${datasets}${sensitive}<small id="fabric-api-scope-help" class="fx-api__hint">Every key is read-only.</small></fieldset>
+      <fieldset class="fx-fieldgroup fx-api__scopes" aria-describedby="fabric-api-scope-help"><legend class="fx-fieldgroup__legend">Datasets (choose at least one)</legend>${datasets}${sensitive}${ledgerSensitive}<small id="fabric-api-scope-help" class="fx-api__hint">Every key is read-only.</small></fieldset>
       </div><p class="fx-api-dialog__error apitok-error" role="alert">${this.esc(error)}</p></div>
       <div class="fx-dialog__foot"><button type="button" class="fx-btn" data-action="close-overlay">Cancel</button><button type="submit" class="fx-btn fx-btn--primary">Create key</button></div></form>`, "apitok-overlay fx-api-overlay");
     this.focus('[data-action="fabric-api-create-form"] input[name="name"]');
   }
   async submitCreate(form) {
     const el = form.elements, datasets = this.datasetScopes.filter(([ds]) => Boolean(el[`ds-${ds}`]?.checked));
-    const values = { name: String(el.name?.value || "").trim(), description: String(el.description?.value || "").trim(), expires: el.expires?.value, sensitive: Boolean(this.canGrantSensitive && el.sensitive?.checked) };
+    const values = { name: String(el.name?.value || "").trim(), description: String(el.description?.value || "").trim(), expires: el.expires?.value, sensitive: Boolean(this.canGrantSensitive && el.sensitive?.checked), ledgerSensitive: Boolean(this.canGrantCustomerLedgerSensitive && el.ledgerSensitive?.checked) };
+    const picked = datasets.map(([ds]) => ds);
     const say = (text) => { const out = form.querySelector(".apitok-error"); if (out) out.textContent = text; };
     if (!values.name) { say("Give the key a name."); return; }
     if (!datasets.length) { say("Choose at least one dataset: Sales or Inventory."); return; }
+    if (values.sensitive && !picked.includes("sales") && !picked.includes("inventory")) { say("Sensitive fields apply to Sales or Inventory: choose one of them, or clear Sensitive fields."); return; }
+    if (values.ledgerSensitive && !picked.includes("customerLedger")) { say("Customer Ledger sensitive fields need Customer Ledger: choose it, or clear them."); return; }
     const expiresAt = this.endOfDay(values.expires);
     if (!expiresAt) { say(`Choose an expiry date from tomorrow up to ${FabricApiPanel.MAX_YEARS} years from today.`); return; }
-    const body = { name: values.name, scopes: [...datasets.map(([, scope]) => scope), ...(values.sensitive ? [FabricApiPanel.SENSITIVE_SCOPE] : [])], expiresAt };
+    const body = { name: values.name, scopes: [...datasets.map(([, scope]) => scope), ...(values.sensitive ? [FabricApiPanel.SENSITIVE_SCOPE] : []), ...(values.ledgerSensitive ? [FabricApiPanel.LEDGER_SENSITIVE_SCOPE] : [])], expiresAt };
     if (values.description) body.description = values.description;
     const button = form.querySelector(".fx-btn--primary"); if (button) button.disabled = true;
     try { const result = await this.api("POST", "", body); this.reveal(result); }
@@ -264,6 +295,7 @@ class FabricApiPanel {
       "Authorized datasets:"];
     for (const [ds, scope, label] of datasets) { const u = this.urlsOf(ds); lines.push(`  ${label} (dataset ID: ${ds}, scope ${scope})`, `    Schema:  GET ${u.schema}`, `    Records: GET ${u.records}`); }
     if (!datasets.length) lines.push("  None: this key has no dataset scope.");
+    if (datasets.some(([ds]) => ds === "customerLedger")) lines.push(`  Customer Ledger sensitive fields: ${t.scopes.includes(FabricApiPanel.LEDGER_SENSITIVE_SCOPE) ? "included (fabric.customerLedger.sensitive.read), while the key's owner may still see them" : "not included"}`);
     lines.push(`  Sensitive fields: ${sensitive ? "included (fabric.sensitive.read), while the key's owner may still see them" : "not included"}`,
       `  Status of the key's datasets: GET ${base}/status`, "",
       "Paging:",
