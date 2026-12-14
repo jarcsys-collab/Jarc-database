@@ -63,7 +63,7 @@ class AppController {
     // soon as they leave the field — unless they moved straight into another one (refreshWhenIdle checks again).
     root.addEventListener("focusout",e=>{if(this.pendingRefresh&&e.target.matches?.('input:not([type="checkbox"]),textarea,select'))setTimeout(()=>this.flushRefresh(),0);});
     document.addEventListener("pointerdown",e=>{const overlay=this.root.querySelector('#overlay-root');if(overlay?.querySelector('.popover,.profile-popover')&&!overlay.contains(e.target)&&!e.target.closest('[data-action]'))this.view.closeOverlay();});
-    window.addEventListener("jarc-save",()=>this.saveFeedback());window.addEventListener("jarc-session-expired",()=>{if(this.entra)this.showEntraGate("expired");});window.addEventListener("jarc-access-denied",()=>{if(this.entra){if(typeof BoardCache==="function")BoardCache.clearAll();this.showEntraGate("denied");}});window.addEventListener("jarc-reauth-required",()=>this.offerReauth());
+    window.addEventListener("jarc-save",()=>this.saveFeedback());window.addEventListener("jarc-session-expired",()=>{if(this.entra&&!this.entraGate)this.showEntraGate("expired");});window.addEventListener("jarc-access-denied",()=>{if(this.entra){if(typeof BoardCache==="function")BoardCache.clearAll();this.showEntraGate("denied");}});window.addEventListener("jarc-reauth-required",()=>this.offerReauth());
     // A board's saved copy asks to be checked: revalidateBoard. Saves that change shared data are counted by the model
     // (dataSaves) from the start, so a check made before live updates connect is protected too.
     this.model.refreshFailed = new Set(); // boards showing their saved copy whose check failed (server IDs): Retry is offered
@@ -175,9 +175,32 @@ class AppController {
     if (!this.shellOnly) this.startBackground();
   }
   // What the app keeps current in the background once JARC's data is loaded (at start-up, or after loadJarc).
+  // FU-AUTH-POLL: only while someone is signed in (no gate, not locked). An ended session stops it (stopBackground) and only a
+  // successful sign-in starts it again (syncBackground): an expired tab never keeps polling the server into 401s.
   startBackground() {
+    this.backgroundWanted = true;
+    if (!this.signedIn) return; // the temporary sign-in's screen is showing: starts once someone signs in (syncBackground)
+    this.backgroundOn = true;
     this.loadPeople(); this.loadFeed(); this.startLive(); this.startBoardRefresh();
-    if (!this.feedTimer && this.model.storage.adapter.loadActivityFeed) this.feedTimer = setInterval(() => { if (this.ready && document.visibilityState === "visible") this.loadFeed(); }, 60000);
+    if (!this.feedTimer && this.model.storage.adapter.loadActivityFeed) this.feedTimer = setInterval(() => { if (this.ready && this.signedIn && document.visibilityState === "visible") this.loadFeed(); }, 60000);
+    if (this.conversionPanel?.track) this.conversionPanel.schedule(); // a conversion followed before the lock
+  }
+  // The session ended (a sign-in gate, the idle lock, Lock or Sign out): every background poll stops at once. Nothing is
+  // retried and nothing re-authenticates by itself; the sign-in screen the app already uses is what's shown.
+  // Safe to call at any time (also from a Fabric-only start, where only some of these ever ran).
+  stopBackground() {
+    this.imports?.ensureTracker(); // stops the import-progress tracker (it runs only while signed in)
+    clearTimeout(this.conversionPanel?.timer); clearTimeout(this.integrations?.timer); clearTimeout(this.integrations?.midTimer); clearTimeout(this.health?.timer);
+    if (!this.backgroundOn) return; // the feed, live updates and board refresh were never started (or already stopped)
+    this.backgroundOn = false;
+    clearInterval(this.feedTimer); this.feedTimer = null; clearTimeout(this.feedTimerSoon);
+    clearInterval(this.boardRefreshTimer); this.boardRefreshTimer = null;
+    this.stopLive();
+  }
+  // Called whenever the screen is drawn: stops the polling once nobody is signed in, and starts it again after a sign-in.
+  syncBackground() {
+    if (!this.signedIn) this.stopBackground();
+    else if (this.backgroundWanted && !this.backgroundOn && this.ready && !this.shellOnly) this.startBackground();
   }
   // A start-up (or loadJarc) failure that ends the session shows its sign-in gate. Returns whether it did.
   startFailed(error) {
@@ -381,7 +404,8 @@ class AppController {
   // started meanwhile — fetch again later; otherwise update the cached server copy and the model in one step.
   async processRemote() {
     if (this.remoteBusy || !this.remoteQueue?.length) return;
-    const saving = () => this.model.pendingSaves > 0 || this.busy;
+    if (!this.signedIn) return; // FU-AUTH-POLL: the session ended: nothing is fetched (the queue waits for a sign-in)
+    const saving =() => this.model.pendingSaves > 0 || this.busy;
     if (saving()) { clearTimeout(this.remoteTimer); this.remoteTimer = setTimeout(() => this.processRemote(), 300); return; }
     this.remoteBusy = true;
     // dataSaves: saves that change shared data (BoardModel.save) — a per-user save (selection, last view) never makes an answer stale.
@@ -404,7 +428,8 @@ class AppController {
     } catch { this.remoteQueue.unshift(...events); this.needsResync = true; this.revalidateFailed(events); } // e.g. offline: retried when live again
     finally {
       this.remoteBusy = false;
-      if (this.remoteQueue.length) { clearTimeout(this.remoteTimer); this.remoteTimer = setTimeout(() => this.processRemote(), 300); }
+      // FU-AUTH-POLL: never re-armed once the session ended (a 401 here would otherwise repeat every 300 ms behind the gate).
+      if (this.remoteQueue.length && this.signedIn) { clearTimeout(this.remoteTimer); this.remoteTimer = setTimeout(() => this.processRemote(), 300); }
     }
   }
   // ---- A board's saved copy (BoardCache) and keeping the open board current ------------------------------------------
@@ -449,11 +474,12 @@ class AppController {
   static BOARD_REFRESH_MS = 60000;
   startBoardRefresh() {
     if (this.boardRefreshTimer || !this.model.storage?.adapter?.fetchRemote) return;
-    document.addEventListener("visibilitychange", () => {
+    if (!this.boardRefreshListening) document.addEventListener("visibilitychange", () => { // once, even when restarted after a sign-in
       if (document.visibilityState === "hidden") { this.hiddenAt = Date.now(); return; }
       const away = this.hiddenAt ? Date.now() - this.hiddenAt : 0; this.hiddenAt = 0;
       if (away >= AppController.BOARD_REFRESH_MS && this.liveState !== "live") this.refreshOpenBoard();
     });
+    this.boardRefreshListening = true;
     this.boardRefreshTimer = setInterval(() => { if (document.visibilityState === "visible" && this.liveState !== "live") this.refreshOpenBoard(); }, AppController.BOARD_REFRESH_MS);
   }
   refreshOpenBoard() {
@@ -566,6 +592,7 @@ class AppController {
   }
   update() {
     this.pendingRefresh = false;
+    this.syncBackground();
     this.imports?.ensureTracker();
     this.conversionPanel?.boardShown();
     this.model.syncReveal?.(); // a record revealed from search: ended once its view or filters changed (BoardModel.syncReveal)
@@ -712,7 +739,7 @@ class AppController {
   // Inside OneJarc's frame a screen that offers "Sign in with Microsoft" also gets that sign-in ready (EntraAuth.prepareFrameSignIn),
   // so the click can open the pop-up at once; options.prepare === false skips it (an automatic sign-in is starting).
   showEntraGate(state, options = {}) {
-    this.entraGate = state; this.command?.reset(); this.fabric?.forget(); this.employees?.forget(); if (typeof FilterValuePicker === "function") FilterValuePicker.forget(); this.clearModuleReturn?.(); this.navOpen = false; this.applyNav(); this.view.renderEntraGate(state, this.model, options);
+    this.entraGate = state; this.stopBackground(); this.command?.reset(); this.fabric?.forget(); this.employees?.forget(); if (typeof FilterValuePicker === "function") FilterValuePicker.forget(); this.clearModuleReturn?.(); this.navOpen = false; this.applyNav(); this.view.renderEntraGate(state, this.model, options);
     if (options.prepare !== false && ["signed-out", "expired", "error"].includes(state)) this.entra?.prepareFrameSignIn?.();
   }
   // Inside OneJarc's frame signIn resolves with an outcome instead of leaving the page (EntraAuth.signInInFrame): Microsoft needs
