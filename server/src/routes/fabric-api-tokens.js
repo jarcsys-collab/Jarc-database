@@ -6,8 +6,10 @@
 // only THEIR OWN tokens; only Fabric API oversight (fabricPermissions.isApiOversight, FABRIC_API_OVERSIGHT_OIDS) covers everyone's.
 // Another person's token is 404 NOT_FOUND without oversight, exactly like an unknown ID.
 //
-//   GET    /fabric/api-tokens                   { tokens, scope: "own" | "all" }: own tokens, or every owner's with oversight
-//                                               (never the digest or the token; each token has mine: boolean)
+//   GET    /fabric/api-tokens                   { tokens, scope: "own" | "all", issuable }: own tokens, or every owner's with
+//                                               oversight (never the digest or the token; each token has mine: boolean).
+//                                               issuable = { sensitive, customerLedger, customerLedgerSensitive }: which optional
+//                                               scopes this session may put on a new token now (POST enforces it again)
 //   GET    /fabric/api-tokens/activity          { items, scope }: audit entries about own tokens, or every Fabric token with oversight
 //   POST   /fabric/api-tokens                   { name, description?, scopes, expiresAt } → the token, and its secret this once
 //   POST   /fabric/api-tokens/:tokenId/revoke   an own Fabric token, or anyone's with oversight
@@ -33,7 +35,7 @@ function fabricApiTokenRoutes({ tokens, fabricPermissions, limiter = searchLimit
     fabric.requireAdmin(req.actor);
     return next();
   });
-  router.get("/", async (req, res) => { noQuery(req); send(res, 200, { tokens: await fabric.list(req.actor), scope: fabric.scopeOf(req.actor) }); });
+  router.get("/", async (req, res) => { noQuery(req); send(res, 200, { tokens: await fabric.list(req.actor), scope: fabric.scopeOf(req.actor), issuable: fabric.issuable(req.actor) }); });
   router.get("/activity", async (req, res) => { noQuery(req); send(res, 200, await fabric.activity(req.actor)); });
   router.post("/", async (req, res) => {
     noQuery(req);

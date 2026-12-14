@@ -377,15 +377,20 @@ describe("Fabric API tokens never read the customer ledger", () => {
   before(async () => { env = await boot(); });
   after(() => env.close());
 
-  test("the scope map is unchanged: sales and inventory only", () => {
-    assert.deepEqual(FABRIC_DATASET_SCOPES, { "fabric.sales.read": "sales", "fabric.inventory.read": "inventory" });
+  test("the scope map: sales, inventory and the explicit ledger scope (fabric.customerLedger.read)", () => {
+    assert.deepEqual(FABRIC_DATASET_SCOPES, { "fabric.sales.read": "sales", "fabric.inventory.read": "inventory", "fabric.customerLedger.read": "customerLedger" });
   });
 
-  test("issuing with any ledger-like scope is 400; a token (even one whose owner reads the ledger) gets 404 on every ledger path", async () => {
+  test("issuing: ledger-like names are 400, the ledger scope is 403 for a non-ledger reader; a token with every earlier scope gets 404 on every ledger path", async () => {
     const issue = (scopes) => env.as(people.apiAdmin, "POST", "/api/v1/fabric/api-tokens", { name: "Synthetic BI", scopes, expiresAt: inDays(30) });
-    for (const scopes of [["fabric.customerLedger.read"], ["fabric.customer_ledger.read"], ["fabric.custledger.read"], ["fabric.sales.read", "fabric.customerLedger.read"], ["fabric.ledger.read", "fabric.sensitive.read"]]) {
+    for (const scopes of [["fabric.customer_ledger.read"], ["fabric.custledger.read"], ["fabric.ledger.read", "fabric.sensitive.read"], ["fabric.customerLedger.sensitive.read"]]) {
       const res = await issue(scopes);
       assert.deepEqual([res.status, code(res)], [400, "VALIDATION_ERROR"], scopes.join(","));
+    }
+    // apiAdmin reads Fabric (and its sensitive fields) but is not on FABRIC_CUSTOMER_LEDGER_READER_OIDS.
+    for (const scopes of [["fabric.customerLedger.read"], ["fabric.sales.read", "fabric.customerLedger.read"]]) {
+      const res = await issue(scopes);
+      assert.deepEqual([res.status, code(res)], [403, "FABRIC_CUSTOMER_LEDGER_ACCESS_REQUIRED"], scopes.join(","));
     }
     const made = await issue(["fabric.sales.read", "fabric.inventory.read", "fabric.sensitive.read"]);
     assert.equal(made.status, 201, made.text);
@@ -400,16 +405,28 @@ describe("Fabric API tokens never read the customer ledger", () => {
     }
   });
 
-  test("authorize(): no scope combination ever yields the ledger, whatever the owner may read", async () => {
-    const fabric = new FabricTokenService({ tokens: Object.assign(Object.create(ApiTokenService.prototype), { auditOnce() {} }), permissions: { isApiAdmin: () => true, isApiOversight: () => true, isReader: () => true, isSensitiveReader: () => true } });
-    fabric.ownerAccess = async () => ({ read: true, sensitive: true });
+  test("authorize(): the ledger only with its own scope AND a ledger-reader owner; earlier scopes never yield it", async () => {
+    const service = (owner) => {
+      const fabric = new FabricTokenService({ tokens: Object.assign(Object.create(ApiTokenService.prototype), { auditOnce() {} }), permissions: { isApiAdmin: () => true, isApiOversight: () => true, isReader: () => true, isSensitiveReader: () => true } });
+      fabric.ownerAccess = async () => owner;
+      return fabric;
+    };
     const scopes = ["fabric.sales.read", "fabric.inventory.read", "fabric.sensitive.read", "fabric.customerLedger.read", "fabric.customer_ledger.read", "fabric.ledger.read"];
-    for (let mask = 1; mask < 1 << scopes.length; mask += 1) {
-      const chosen = scopes.filter((_, i) => mask & (1 << i));
-      let out = null;
-      try { out = await fabric.authorize({ _id: "x", product: "fabric", ownerUserId: "u", scopes: chosen }); } catch (error) { assert.equal(error.code, "INSUFFICIENT_SCOPE", chosen.join(",")); continue; }
-      assert.equal(out.datasets.has(LEDGER), false, chosen.join(","));
-      for (const n of out.datasets) assert.ok(["sales", "inventory"].includes(n));
+    for (const owner of [{ read: true, sensitive: true }, { read: true, sensitive: true, customerLedger: true, customerLedgerSensitive: true }]) {
+      const fabric = service(owner);
+      for (let mask = 1; mask < 1 << scopes.length; mask += 1) {
+        const chosen = scopes.filter((_, i) => mask & (1 << i));
+        const label = `${chosen.join(",")} ledger owner=${owner.customerLedger === true}`;
+        const datasetScopes = chosen.filter((s) => ["fabric.sales.read", "fabric.inventory.read", "fabric.customerLedger.read"].includes(s));
+        let out = null;
+        try { out = await fabric.authorize({ _id: "x", product: "fabric", ownerUserId: "u", scopes: chosen }); } catch (error) {
+          if (!datasetScopes.length) assert.equal(error.code, "INSUFFICIENT_SCOPE", label);
+          else { assert.deepEqual([datasetScopes, owner.customerLedger === true, error.code], [["fabric.customerLedger.read"], false, "TOKEN_ACCESS_REVOKED"], label); }
+          continue;
+        }
+        assert.equal(out.datasets.has(LEDGER), chosen.includes("fabric.customerLedger.read") && owner.customerLedger === true, label);
+        assert.equal(out.customerLedgerSensitive, false, label);
+      }
     }
   });
 });
