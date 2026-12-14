@@ -1334,7 +1334,8 @@ describe("Undo after this tab's own delete: its live update coming back doesn't 
     const context = vm.createContext({ window: { location: { search: "" }, addEventListener() {}, dispatchEvent() {} }, console, URL, URLSearchParams, setTimeout, clearTimeout, performance, structuredClone, document: { querySelector: () => null, querySelectorAll: () => [] } });
     vm.runInContext(`${source.slice(0, source.indexOf(bootstrap))}\nglobalThis.AppController = AppController;`, context, { filename: "AppController.js" });
     const ctrl = Object.create(context.AppController.prototype);
-    Object.assign(ctrl, { model, busy: false, remoteQueue: [], rendered: 0, failed: 0 });
+    // auth: a signed-in tab (FU-AUTH-POLL: processRemote fetches nothing once the session has ended).
+    Object.assign(ctrl, { model, auth: { authenticated: true }, busy: false, remoteQueue: [], rendered: 0, failed: 0 });
     ctrl.renderRemote = () => { ctrl.rendered += 1; }; ctrl.afterRevalidate = () => {}; ctrl.revalidateFailed = () => { ctrl.failed += 1; };
     ctrl.drained = () => until(() => !ctrl.remoteQueue.length && !ctrl.remoteBusy, 8000);
     return ctrl;

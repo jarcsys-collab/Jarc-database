@@ -733,7 +733,8 @@ class AppController {
   }
   // Microsoft sign-in screens: "signed-out" | "expired" | "denied" | "error". Shown instead of the app.
   // Someone may use the app now: signed in, and no sign-in gate (an expired, denied or signed-out session) is shown.
-  get signedIn() { return Boolean(this.auth.authenticated) && !this.entraGate; }
+  // No auth object at all (only a stand-in controller in a test; the app sets one in its constructor) counts as signed out.
+  get signedIn() { return Boolean(this.auth?.authenticated) && !this.entraGate; }
   // A gate means the person's session ended: search results, recents and filters of the Command Center are dropped
   // before the gate shows, so the next person at this computer can't open them.
   // Inside OneJarc's frame a screen that offers "Sign in with Microsoft" also gets that sign-in ready (EntraAuth.prepareFrameSignIn),
