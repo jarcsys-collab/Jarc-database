@@ -1,0 +1,261 @@
+// PE-1 / PE-2: saves whose outcome the browser can't confirm, and getting back online by itself.
+//
+// PE-1. A write the browser gave up waiting for (its 15 s timeout) or whose connection broke after it was sent may still have
+// been done by the server. Such an outcome is UNCONFIRMED: it is never reported as "wasn't saved" / "Nothing was changed",
+// a column change is checked against the server before it's reported, and a create the server may already have done is never
+// sent again by Retry. A write the browser provably never sent (the browser was offline) is a CONFIRMED failure, as before.
+// PE-2. After a connection failure the app checks the server by itself (GET /api/v1/health/ready, with backoff) and comes back
+// online only once that check succeeds; the browser's "online" event only makes it check sooner.
+//
+// The unchanged browser model (StorageService.js, ResourceApiAdapter.js, BoardModel.js) in resource mode against the real API on
+// the fake MongoDB. The slow server is simulated in the fetch the adapter uses: the request really reaches the server, but its
+// answer is held past the client's timeout (and, for "late" cases, the request itself is held until released). Synthetic data only.
+const { test, describe, before, after, afterEach } = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("fs"), path = require("path"), vm = require("vm"), http = require("http");
+const { startMongoApp, api } = require("./helpers");
+const { loadBrowser } = require("./support/browser-model");
+
+const COLUMNS = [{ key: "serial", label: "Name", type: "text", required: true }, { key: "note", label: "Note", type: "text" }];
+const TIMEOUT = 400; // the client's timeout in these tests (15 s in the app)
+let app, fault = null, writes = [], pings = 0;
+const call = (method, p, body) => api(app.url, method, p, body);
+const fetchImpl = (u, init = {}) => {
+  const url = new URL(String(u)), method = init.method || "GET";
+  if (method !== "GET") writes.push(`${method} ${url.pathname}`);
+  if (url.pathname.endsWith("/health/ready")) pings += 1;
+  return fault?.(String(u), init) || fetch(u, init);
+};
+const deferred = () => { let release; const promise = new Promise((r) => { release = r; }); return { promise, release }; };
+const until = async (check, ms = 5000) => { const end = Date.now() + ms; while (Date.now() < end) { if (await check()) return true; await new Promise((r) => setTimeout(r, 10)); } return false; };
+const abortError = () => { const e = new Error("The operation was aborted."); e.name = "AbortError"; return e; };
+// The request reaches the server (after `gate`, if given) and is done there, but its answer never reaches the page: the page's
+// own timeout aborts first. done.promise resolves once the server has answered.
+function lateAnswer(match, { gate = null } = {}) {
+  const done = deferred();
+  fault = (u, init) => {
+    if (!match(u, init)) return null;
+    fault = null; // only the first matching request
+    const { signal, ...rest } = init;
+    const aborted = new Promise((_, reject) => { if (signal?.aborted) reject(abortError()); signal?.addEventListener("abort", () => reject(abortError()), { once: true }); });
+    const sent = (gate ? gate.promise : Promise.resolve()).then(() => fetch(u, rest)).then((r) => r.text()).then(() => done.release(), () => done.release());
+    void sent;
+    return aborted; // the answer is never handed to the page
+  };
+  return done;
+}
+const isColumnsPost = (u, init) => init?.method === "POST" && /\/boards\/[^/]+\/columns$/.test(new URL(u).pathname);
+const isRecordsPost = (u, init) => init?.method === "POST" && /\/boards\/[^/]+\/records(\/batch)?$/.test(new URL(u).pathname);
+const isRecordPatch = (u, init) => init?.method === "PATCH" && /\/records\/[^/]+$/.test(new URL(u).pathname);
+
+async function makeBoard(ws, name, count = 3) {
+  const board = (await call("POST", `/api/v1/workspaces/${ws}/boards`, { name, columns: COLUMNS })).body.board;
+  if (count) assert.equal((await call("POST", `/api/v1/boards/${board.id}/records/batch`, { records: Array.from({ length: count }, (_, j) => ({ values: { serial: `${name} ${j}`, note: "n" } })) })).status, 201);
+  return board;
+}
+const serverBoard = async (id) => (await call("GET", `/api/v1/boards/${id}`)).body.board;
+const serverRecords = async (id) => (await call("GET", `/api/v1/boards/${id}/records?limit=1000`)).body.items;
+async function tab({ timeoutMs = TIMEOUT } = {}) {
+  const browser = loadBrowser();
+  const model = browser.newResourceModel({ baseUrl: `${app.url}/api/v1`, fetchImpl, timeoutMs: 10000 });
+  await model.init();
+  model.storage.adapter.timeoutMs = timeoutMs;
+  return { model, storage: model.storage, adapter: model.storage.adapter, browser, window: browser.window, events: browser.events };
+}
+const settle = async (model) => { await model.lastSave; await model.storage.queue; };
+async function open(model, board, ws) {
+  model.openBoard(board.id, ws);
+  assert.ok(await until(() => !["loading", "none"].includes(model.boardLoadState(board.id).state)), "board loaded");
+  await settle(model);
+}
+const modelColumns = (model, label) => model.board.columns.filter((c) => c.label === label);
+const NOT_SAVED = /wasn't saved|was not saved|Nothing was changed|not been changed/i;
+
+before(async () => { app = await startMongoApp(); });
+after(async () => { fault = null; await app.close(); });
+afterEach(() => { fault = null; });
+
+describe("PE-1: the browser's request layer tells an unconfirmed outcome from a confirmed failure", () => {
+  // The unchanged StorageService.js with a controllable navigator.onLine.
+  function storageContext({ online = true } = {}) {
+    const window = { location: { search: "" }, addEventListener() {}, dispatchEvent() {} };
+    const navigator = { onLine: online };
+    const context = vm.createContext({ window, navigator, console, URLSearchParams, AbortController, setTimeout, clearTimeout, CustomEvent: class CustomEvent { constructor(t, i) { this.type = t; this.detail = i?.detail; } } });
+    vm.runInContext(fs.readFileSync(path.resolve(__dirname, "..", "..", "site", "assets", "StorageService.js"), "utf8"), context);
+    return { window, navigator };
+  }
+  let stub;
+  before(async () => {
+    const server = http.createServer(() => { /* never answers */ });
+    await new Promise((r) => server.listen(0, "127.0.0.1", r));
+    stub = { url: `http://127.0.0.1:${server.address().port}`, close: () => new Promise((r) => { server.closeAllConnections(); server.close(r); }) };
+  });
+  after(() => stub.close());
+
+  test("a write that times out after it was sent is UNCONFIRMED; its message never says it wasn't saved", async () => {
+    const { window } = storageContext();
+    const adapter = new window.ApiAdapter({ baseUrl: stub.url, fetch: (...a) => fetch(...a), timeoutMs: 300 });
+    const error = await adapter.request("POST", "/boards/x/columns", "{}").then(() => null, (e) => e);
+    assert.ok(error instanceof window.StorageError);
+    assert.equal(error.unconfirmed, true, "the server may have done it");
+    assert.doesNotMatch(error.message, NOT_SAVED);
+    assert.doesNotMatch(window.StorageError.describeUnconfirmed(error.code).message, NOT_SAVED);
+    // A read that times out changes nothing on the server: no unconfirmed outcome.
+    const read = await adapter.request("GET", "/boards/x").then(() => null, (e) => e);
+    assert.equal(read.code, "SERVICE_UNAVAILABLE");
+    assert.notEqual(read.unconfirmed, true);
+  });
+
+  test("a write the browser couldn't send because it was offline is a CONFIRMED failure (OFFLINE)", async () => {
+    const { window } = storageContext({ online: false });
+    const refuse = async () => { throw new TypeError("Failed to fetch"); };
+    const error = await new window.ApiAdapter({ baseUrl: stub.url, fetch: refuse }).request("POST", "/x", "{}").then(() => null, (e) => e);
+    assert.equal(error.code, "OFFLINE");
+    assert.notEqual(error.unconfirmed, true);
+    // The same network error while the browser thinks it is online: the request may have left, so the outcome is unknown.
+    const online = storageContext({ online: true }).window;
+    const unknown = await new online.ApiAdapter({ baseUrl: stub.url, fetch: refuse }).request("POST", "/x", "{}").then(() => null, (e) => e);
+    assert.equal(unknown.code, "OFFLINE");
+    assert.equal(unknown.unconfirmed, true);
+  });
+});
+
+describe("PE-1: structural saves (add column) that the server finishes after the browser stopped waiting", () => {
+  let ws;
+  before(async () => { ws = (await call("POST", "/api/v1/workspaces", { name: "PE1" })).body.workspace.id; });
+
+  test("the server finished: the column is confirmed by reading the board, reported as added, and shown once", async () => {
+    const board = await makeBoard(ws, "Slow add");
+    const { model, adapter } = await tab();
+    await open(model, board, ws);
+    const done = lateAnswer(isColumnsPost);
+    const outcome = await model.applyAfterSave(() => model.addColumn({ label: "Qty", type: "number" }));
+    await done.promise;
+    const onServer = (await serverBoard(board.id)).columns.filter((c) => c.label === "Qty");
+    assert.equal(onServer.length, 1, "the server added it once");
+    assert.equal(outcome.ok, true, `reported as added (got ${outcome.code})`);
+    assert.equal(modelColumns(model, "Qty").length, 1, "shown once");
+    assert.equal(adapter.boards.get(board.id).version, (await serverBoard(board.id)).version, "the browser has the board's new version");
+    // The records were rewritten on the server (filled for the new column): the next cell edit saves without a false conflict.
+    const row = model.board.records[0];
+    model.updateCell(row.id, "note", "after");
+    await settle(model);
+    assert.equal(model.saveState, "saved", `cell edit saved (${model.saveError})`);
+    assert.equal((await serverRecords(board.id)).find((r) => r.id === row.id).values.note, "after");
+  });
+
+  test("the server finishes only after the browser's check: reported as unconfirmed, the re-check then shows it once; a second attempt can't add a duplicate", async () => {
+    const board = await makeBoard(ws, "Later add");
+    const { model, storage } = await tab();
+    await open(model, board, ws);
+    const gate = deferred();
+    const done = lateAnswer(isColumnsPost, { gate });
+    const outcome = await model.applyAfterSave(() => model.addColumn({ label: "Qty", type: "number" }));
+    assert.equal(outcome.ok, false);
+    assert.equal(outcome.unconfirmed, true, `the outcome says it is unconfirmed (got ${outcome.code})`);
+    assert.ok(storage.unconfirmed, "the outcome is kept as unconfirmed");
+    // The person clicks Add again before anything is known: same board version, so the server can't take it twice.
+    gate.release(); await done.promise;
+    const again = await model.applyAfterSave(() => model.addColumn({ label: "Qty", type: "number" }));
+    assert.equal(again.ok, false, "the second attempt is refused (board version)");
+    assert.equal((await serverBoard(board.id)).columns.filter((c) => c.label === "Qty").length, 1, "only one column on the server");
+    // Re-check: the board is read again and shows the column the server added.
+    const checked = await storage.reconcileUnconfirmed();
+    if (checked?.reconcile) model.applyReconcile(checked.reconcile);
+    assert.equal(modelColumns(model, "Qty").length, 1, "the column is shown once after the re-check");
+    assert.equal(storage.unconfirmed, null, "nothing left unconfirmed");
+  });
+});
+
+describe("PE-1: an optimistic record create with an unconfirmed outcome is never sent twice by Retry", () => {
+  let ws;
+  before(async () => { ws = (await call("POST", "/api/v1/workspaces", { name: "PE1 create" })).body.workspace.id; });
+
+  test("quick add times out after the server created it; Retry doesn't create a second record", async () => {
+    const board = await makeBoard(ws, "Create");
+    const { model, storage } = await tab();
+    await open(model, board, ws);
+    const before = (await serverRecords(board.id)).length;
+    const done = lateAnswer(isRecordsPost);
+    model.quickAdd();
+    await settle(model); await done.promise;
+    assert.equal(model.saveState, "error");
+    assert.equal((await serverRecords(board.id)).length, before + 1, "the server created it");
+    writes = [];
+    await model.retryFailedSave(); await settle(model);
+    assert.equal((await serverRecords(board.id)).length, before + 1, "still one new record on the server");
+    assert.equal(writes.filter((w) => /\/records(\/batch)?$/.test(w) && w.startsWith("POST")).length, 0, "no second create was sent");
+    assert.equal(model.board.records.filter((r) => /^New item/.test(r.serial)).length <= 1, true, "the board never shows it twice");
+  });
+
+  test("a record edit (PATCH with its version) that the server applied: Retry can't apply it twice or overwrite anything", async () => {
+    const board = await makeBoard(ws, "Edit");
+    const { model } = await tab();
+    await open(model, board, ws);
+    const row = model.board.records[0];
+    const done = lateAnswer(isRecordPatch);
+    model.updateCell(row.id, "note", "mine");
+    await settle(model); await done.promise;
+    const onServer = (await serverRecords(board.id)).find((r) => r.id === row.id);
+    assert.equal(onServer.values.note, "mine", "the server applied it");
+    await model.retryFailedSave(); await settle(model);
+    const after = (await serverRecords(board.id)).find((r) => r.id === row.id);
+    assert.equal(after.values.note, "mine");
+    assert.equal(after.version, onServer.version, "not applied a second time");
+    assert.equal(model.board.records.find((r) => String(r.id) === String(row.id)).note, "mine", "the board shows the saved value");
+  });
+});
+
+describe("PE-2: back online by itself after a confirmed check", () => {
+  let ws;
+  before(async () => { ws = (await call("POST", "/api/v1/workspaces", { name: "PE2" })).body.workspace.id; });
+
+  test("after a network failure the app checks the server with backoff and goes back online once the check succeeds", async () => {
+    const board = await makeBoard(ws, "Offline");
+    const { model, storage, window } = await tab({ timeoutMs: 2000 });
+    window.StorageService.CHECK_DELAYS = [150, 300, 600, 1200];
+    await open(model, board, ws);
+    let down = true;
+    fault = () => (down ? Promise.reject(new TypeError("Failed to fetch")) : null);
+    const row = model.board.records[0];
+    model.updateCell(row.id, "note", "offline edit");
+    await settle(model);
+    assert.equal(storage.connection, "offline");
+    pings = 0;
+    await new Promise((r) => setTimeout(r, 1000));
+    assert.equal(storage.connection, "offline", "still offline while the server can't be reached");
+    assert.ok(pings >= 2 && pings <= 4, `checks back off (${pings} in 1 s)`);
+    down = false; fault = null;
+    assert.ok(await until(() => storage.connection === "online", 4000), "back online after a successful check, without any click");
+    const checks = pings;
+    await new Promise((r) => setTimeout(r, 700));
+    assert.equal(pings, checks, "no more checks once online");
+    // The failed edit is still there for Retry (never dropped), and saves with its version check.
+    assert.ok(model.failure, "the unsaved edit is kept");
+    await model.retryFailedSave(); await settle(model);
+    assert.equal((await serverRecords(board.id)).find((r) => r.id === row.id).values.note, "offline edit");
+  });
+
+  test("the browser's online event alone doesn't bring the app back: it only triggers a check, which must succeed", async () => {
+    const board = await makeBoard(ws, "Online event");
+    const { model, storage, window } = await tab({ timeoutMs: 2000 });
+    window.StorageService.CHECK_DELAYS = [60000];
+    const listeners = {};
+    window.addEventListener = (type, fn) => { (listeners[type] ||= []).push(fn); };
+    await open(model, board, ws);
+    let down = true;
+    fault = () => (down ? Promise.reject(new TypeError("Failed to fetch")) : null);
+    const row = model.board.records[0];
+    model.updateCell(row.id, "note", "x");
+    await settle(model);
+    assert.equal(storage.connection, "offline");
+    pings = 0;
+    for (const fn of listeners.online || []) fn();
+    await new Promise((r) => setTimeout(r, 200));
+    assert.ok(pings >= 1, "the online event made it check");
+    assert.equal(storage.connection, "offline", "the check failed, so it stays offline");
+    down = false; fault = null;
+    for (const fn of listeners.online || []) fn();
+    assert.ok(await until(() => storage.connection === "online", 2000), "the next check succeeded");
+  });
+});
