@@ -43,7 +43,7 @@ class BoardModel {
     // Files columns (resource mode): attachment metadata by ID, and the boards whose attachments are loaded.
     this.attachments = new Map(); this.attachmentIndex = null; this.attachmentBoards = new Set();
     // Boards whose attachments are loading, or failed to load (shown in Files cells and the Files panel).
-    this.attachmentLoading = new Set(); this.attachmentErrors = new Set();
+    this.attachmentLoading = new Set(); this.attachmentErrors = new Set(); this.attachmentIncomplete = new Set(); // O-2: boards whose file list was cut off
     // When each record's files were last known to be current (newer than any board-wide list fetched before it).
     this.attachmentStamps = new Map();
     // People columns: user references ("user:<id>") → { displayName, email, isYou }, from the server's directory.
@@ -1413,6 +1413,8 @@ class BoardModel {
     rows.forEach((source,index)=>{
       const row={}; let reason="";
       this.board.columns.forEach(c=>{
+        // O-2: Files cells take files only by upload; an exported CSV's file names (or "[not loaded]") are not imported.
+        if(c.type==="files"){row[c.key]="";return;}
         const key=mapping?mapping[c.key]:Object.keys(source).find(k=>k.toLowerCase()===c.key.toLowerCase()||k.toLowerCase()===c.label.toLowerCase());
         const value=key?source[key]:c.defaultValue;if(value!==null&&typeof value==="object"&&!(Array.isArray(value)&&this.isMultiColumn(c))){reason=c.label+" has an unsupported nested value";return;}
         // People and multi-select columns: "A, B" (or a list) becomes several values; names match colleagues where possible.

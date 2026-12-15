@@ -470,7 +470,8 @@ class ResourceApiAdapter {
   // ---- People who can be assigned in a workspace (People columns): [{ id: "user:<id>", displayName, email, isYou }].
   // ---- Files columns. Metadata comes as JSON; file contents only from /attachments/:id/content on this origin (the
   // session cookie authorises them; there are no public links).
-  async loadAttachments(boardId) { return (await this.background(`/boards/${encodeURIComponent(this.resolve(boardId))}/attachments`)).items; }
+  // O-2: the server lists at most 20,000 files per board; `complete: false` marks a cut-off list (the array's `incomplete`).
+  async loadAttachments(boardId) { const body=await this.background(`/boards/${encodeURIComponent(this.resolve(boardId))}/attachments`); const items=body.items; if(body.complete===false)items.incomplete=true; return items; }
   async loadRecordAttachments(recordId) {
     try { return (await this.background(`/records/${encodeURIComponent(this.resolve(recordId))}/attachments`)).items; }
     catch (error) { if (error instanceof StorageError && error.code === StorageError.CODES.NOT_FOUND) return []; throw error; }

@@ -1716,7 +1716,7 @@ class AppController {
     const board=this.model.board, id=board?String(this.model.serverId(board.id)):"", hasFiles=Boolean(board?.columns.some((col)=>col.type==="files"));
     const pending=hasFiles&&this.attachmentLoads?.get(id);
     if(pending)await Promise.race([pending,new Promise((r)=>setTimeout(r,5000))]);
-    return { files: board?this.model.boardFileCount(board,{recordIds:ids}):0, unknown: hasFiles&&(this.model.attachmentErrors.has(id)||this.model.attachmentLoading.has(id)) };
+    return { files: board?this.model.boardFileCount(board,{recordIds:ids}):0, unknown: hasFiles&&(this.model.attachmentErrors.has(id)||this.model.attachmentLoading.has(id)||Boolean(this.model.attachmentIncomplete?.has(id))) };
   }
   async requestDeleteRecords(ids) {
     if (!ids.length) return;
@@ -1825,6 +1825,12 @@ class AppController {
       if(m.relatedPartial?.(row,field.key))text=`${text}${text?" ":""}[partial]`;
       return this.csvCell(text);
     }
+    // O-2: a Files cell stores nothing; its files are the board's attachment list (loaded once per board). Export the file names
+    // as Copy gives them (no IDs, links or download addresses). While that list is loading, failed or was never loaded, the
+    // browser can't tell which records have files: "[not loaded]", never a blank that reads as "no files". A cut-off list (over
+    // the server's 20,000 files per board) can't show which records are complete: the names it has, then "[partial]".
+    if(field.type==="files"){const id=String(m.serverId(m.board?.id));const loaded=m.attachmentBoards?.has(id)&&!m.attachmentLoading?.has(id)&&!m.attachmentErrors?.has(id);
+      if(!loaded)return this.csvCell("[not loaded]");const names=m.copyValue(row,field);return this.csvCell(m.attachmentIncomplete?.has(id)?`${names}${names?" ":""}[partial]`:names);}
     return this.csvCell(m.isMultiColumn(field)?m.valueText(field,row[field.key]):row[field.key],field);
   }).join(",");}
   csvFileName(){return `${this.model.board.name.toLowerCase().replace(/[^a-z0-9]+/g,"-")||"board"}.csv`;}
@@ -2426,7 +2432,7 @@ class AppController {
     // Loading → shown in the Files cells and panel; a failure is shown (with Try again) instead of retrying on every render.
     this.model.attachmentBoards.add(id); this.model.attachmentLoading.add(id); this.model.attachmentErrors.delete(id);
     const startedAt=Date.now();
-    const load=adapter.loadAttachments(id).then((items)=>{this.model.replaceBoardAttachments(id,items,startedAt);},()=>{this.model.attachmentErrors.add(id);}).finally(()=>{this.model.attachmentLoading.delete(id);this.attachmentLoads?.delete(id);this.refreshFilesCells();});
+    const load=adapter.loadAttachments(id).then((items)=>{this.model.replaceBoardAttachments(id,items,startedAt);if(items?.incomplete)this.model.attachmentIncomplete?.add(id);else this.model.attachmentIncomplete?.delete(id);},()=>{this.model.attachmentErrors.add(id);}).finally(()=>{this.model.attachmentLoading.delete(id);this.attachmentLoads?.delete(id);this.refreshFilesCells();});
     (this.attachmentLoads||=new Map()).set(id,load);
   }
   // Redraws every Files cell on the open board, and the Files panel if one is open.

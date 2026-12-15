@@ -21,6 +21,7 @@ const UPLOADS_PER_WINDOW = 60;
 const WINDOW_MS = 10 * 60 * 1000;
 const CONCURRENT_PER_USER = 4;
 const CONCURRENT_TOTAL = 16;
+const BOARD_LIST_MAX = 20000; // files listed per board (GET /boards/:id/attachments); beyond it the list says complete: false
 
 // In-memory upload limits (one server instance): per person, uploads per 10 minutes and at once; and at once overall.
 function uploadLimiter({ perWindow = UPLOADS_PER_WINDOW, windowMs = WINDOW_MS, perUser = CONCURRENT_PER_USER, total = CONCURRENT_TOTAL } = {}) {
@@ -60,7 +61,10 @@ function fileRoutes({ services, access, limiter = uploadLimiter() }) {
   router.get("/boards/:boardId/attachments", async (req, res) => {
     const { board } = await access.board(req.actor, parseId(req.params.boardId, "boardId"), "VIEWER");
     allowOnly(req.query, [], "the query");
-    send(res, 200, { items: (await files.listByBoard(board._id)).map(attachmentToApi) });
+    // O-2: bounded at BOARD_LIST_MAX files; `complete: false` says the list was cut off, so the browser never presents it as
+    // every file on the board (CSV export marks Files cells "[partial]"; delete confirmations say the file count is unknown).
+    const list = await files.listByBoard(board._id, { limit: BOARD_LIST_MAX });
+    send(res, 200, { items: list.slice(0, BOARD_LIST_MAX).map(attachmentToApi), complete: list.length <= BOARD_LIST_MAX });
   });
   router.get("/records/:recordId/attachments", async (req, res) => {
     const { record } = await access.record(req.actor, parseId(req.params.recordId, "recordId"), "VIEWER");

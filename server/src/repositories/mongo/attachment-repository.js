@@ -24,7 +24,8 @@ class AttachmentRepository {
     return [...new Map([...oldest, ...newest].map((doc) => [String(doc._id), doc])).values()];
   }
   findByUploadKey(recordId, uploadKey) { return this.collection.findOne({ recordId, uploadKey, status: "ready" }); }
-  listByBoard(boardId) { return this.collection.find({ boardId, status: "ready" }, { sort: { createdAt: 1, _id: 1 }, limit: 20000 }).toArray(); }
+  // At most `limit` files (oldest first) plus one more, so the caller can tell a cut-off list from a complete one (O-2).
+  listByBoard(boardId, { limit = 20000 } = {}) { return this.collection.find({ boardId, status: "ready" }, { sort: { createdAt: 1, _id: 1 }, limit: limit + 1 }).toArray(); }
   listByRecord(recordId) { return this.collection.find({ recordId, status: "ready" }, { sort: { createdAt: 1, _id: 1 }, limit: 1000 }).toArray(); }
   countForCell(recordId, columnKey) { return this.collection.countDocuments({ recordId, columnKey }); }
   find(filter, { limit = 1000 } = {}) { return this.collection.find(filter, { limit }).toArray(); }

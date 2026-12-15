@@ -61,7 +61,7 @@ class FileService {
     return column;
   }
 
-  listByBoard(boardId) { return this.repos.attachments.listByBoard(boardId); }
+  listByBoard(boardId, options) { return this.repos.attachments.listByBoard(boardId, options); }
   listByRecord(recordId) { return this.repos.attachments.listByRecord(recordId); }
 
   // A ready attachment, or 404 (also for pending or removed ones).
