@@ -2811,18 +2811,21 @@ class AppController {
     if(single&&this.cellRange?.focus){for(const id of range.rows)for(const field of range.cols)targets.push({id,field,text:grid[0][0]});}
     else grid.forEach((line,ri)=>line.forEach((value,ci)=>{const id=rows[startRow+ri],field=cols[startCol+ci];if(id!==undefined&&field!==undefined)targets.push({id,field,text:value});}));
     const byId=new Map(this.model.rows.map((r)=>[String(r.id),r])), changes=[];
-    let skipped=0, overwrites=0;
+    let skipped=0, overwrites=0, links=0;
     for(const t of targets){
       const row=byId.get(String(t.id)), column=this.model.board.columns.find((c)=>c.key===t.field);
       if(!row||!column){skipped+=1;continue;}
       const value=this.model.pasteValue(column,t.text);
+      if(value===BoardModel.INVALID&&(column.type==="connect"||column.type==="mirror"))links+=1; // FU-O2-CONNECT: links aren't pasted
       if(value===BoardModel.INVALID||(column.required&&!this.model.hasValue(value))){skipped+=1;continue;}
       if(JSON.stringify(row[t.field]??"")===JSON.stringify(value))continue;
       if(this.model.hasValue(row[t.field]))overwrites+=1;
       changes.push({id:row.id,field:t.field,value});
     }
-    if(!changes.length){this.view.toast(skipped?`Nothing pasted: ${skipped} value${skipped===1?" doesn't":"s don't"} fit ${skipped===1?"its column":"their columns"}`:"Nothing to change");return;}
-    this.pendingPaste={changes,skipped};
+    if(!changes.length&&links&&links===skipped){this.view.toast("Links can't be pasted. Use the link picker in the cell.");return;}
+    const linkHint=links?" Links can't be pasted: use the link picker in the cell.":"";
+    if(!changes.length){this.view.toast(skipped?`Nothing pasted: ${skipped} value${skipped===1?" doesn't":"s don't"} fit ${skipped===1?"its column":"their columns"}${linkHint?`.${linkHint}`:""}`:"Nothing to change");return;}
+    this.pendingPaste={changes,skipped,linkHint};
     if(overwrites>1){this.view.showConfirm(`Replace ${overwrites} filled cells?`,`Pasting changes ${changes.length} cell${changes.length===1?"":"s"}, including ${overwrites} that already have values. Undo is available afterwards.`,"confirm-paste","","Replace");return;}
     this.applyPaste();
   }
@@ -2830,7 +2833,7 @@ class AppController {
     const pending=this.pendingPaste;this.pendingPaste=null;if(!pending)return;
     const n=this.model.updateCells(pending.changes,"Paste undone");
     this.update();
-    this.view.toast(`Pasted ${n} cell${n===1?"":"s"}${pending.skipped?` · ${pending.skipped} skipped (not valid for ${pending.skipped===1?"its column":"those columns"})`:""}`,true);
+    this.view.toast(`Pasted ${n} cell${n===1?"":"s"}${pending.skipped?` · ${pending.skipped} skipped (not valid for ${pending.skipped===1?"its column":"those columns"})`:""}${pending.linkHint?`.${pending.linkHint}`:""}`,true);
   }
   // Delete / Backspace on a focused cell or range: empties the cells that can be emptied (not required ones, not
   // People/Files/Group). Undo is available.

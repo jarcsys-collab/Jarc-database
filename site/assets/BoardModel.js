@@ -1357,10 +1357,11 @@ class BoardModel {
   }
   static INVALID=Symbol("invalid");
   // Pasted text → a value for this column, or BoardModel.INVALID. Labels must already exist (paste never creates them);
-  // People, Files and Group cells can't be pasted into.
+  // People, Files, Group, Connect and Mirror cells can't be pasted into.
   pasteValue(column,text){
     const bad=BoardModel.INVALID, t=String(text??"").replace(/\r/g,"").trim();
-    if(["owner","files","group"].includes(column.type))return bad;
+    // FU-O2-CONNECT: links are made only with the link picker; pasted text (names or IDs) never creates or replaces a link.
+    if(["owner","files","group","connect","mirror"].includes(column.type))return bad;
     if(t==="")return column.type==="checkbox"?false:this.isMultiColumn(column)?[]:"";
     switch(column.type){
       case "number":{const n=Number(t.replace(/[,\s]/g,""));return Number.isFinite(n)?String(n):bad;}
@@ -1415,6 +1416,9 @@ class BoardModel {
       this.board.columns.forEach(c=>{
         // O-2: Files cells take files only by upload; an exported CSV's file names (or "[not loaded]") are not imported.
         if(c.type==="files"){row[c.key]="";return;}
+        // FU-O2-CONNECT: links are never imported (an exported CSV holds display names and markers, not links). The cell is left
+        // out entirely, so nothing is sent for it, whether Connect is switched on or off.
+        if(c.type==="connect"||c.type==="mirror")return;
         const key=mapping?mapping[c.key]:Object.keys(source).find(k=>k.toLowerCase()===c.key.toLowerCase()||k.toLowerCase()===c.label.toLowerCase());
         const value=key?source[key]:c.defaultValue;if(value!==null&&typeof value==="object"&&!(Array.isArray(value)&&this.isMultiColumn(c))){reason=c.label+" has an unsupported nested value";return;}
         // People and multi-select columns: "A, B" (or a list) becomes several values; names match colleagues where possible.
