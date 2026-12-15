@@ -37,7 +37,7 @@ describe("PE-3: Lock and Sign out warn about a change that couldn't be saved (re
   // Clicks an app action the way its menu item would (the controller delegates clicks on [data-action] inside #app).
   const clickAction = (action) => b.evaluate(`(() => { const el = document.createElement("button"); el.type = "button"; el.dataset.action = ${JSON.stringify(action)}; el.hidden = true; document.querySelector("#app").append(el); el.click(); el.remove(); })()`);
   const network = (offline) => b.send("Network.emulateNetworkConditions", { offline, latency: 0, downloadThroughput: -1, uploadThroughput: -1 });
-  const dialog = () => b.evaluate(`(() => { const m = document.querySelector("#overlay-root .confirm-modal"); return m ? { text: m.textContent, retry: !!m.querySelector('[data-action="retry-save"]'), confirm: m.querySelector(".danger-button")?.textContent.trim() } : null; })()`);
+  const dialog = () => b.evaluate(`(() => { const m = document.querySelector("#overlay-root .confirm-modal"); return m ? { title: m.querySelector("h2")?.textContent.trim(), text: m.textContent, retry: !!m.querySelector('[data-action="retry-save"]'), confirm: m.querySelector(".danger-button")?.textContent.trim() } : null; })()`);
   const gateShown = () => b.evaluate("!!document.querySelector('main.entra-login')");
   const statusOnServer = async (boardId) => (await api("GET", `/boards/${boardId}/records?limit=50`)).body.items.find((r) => r.values.serial === "R-2")?.values.status;
   async function makeBoard(name) {
@@ -90,6 +90,7 @@ describe("PE-3: Lock and Sign out warn about a change that couldn't be saved (re
     const warned = Boolean(asked && WARNING.test(asked.text) && asked.retry);
     if (warned) {
       assert.equal(asked.confirm, "Lock anyway");
+      assert.equal(asked.title, "Lock with a change not saved?");
       assert.match(asked.text, DISCARDED, "the warning says locking anyway discards the change");
       assert.equal(await gateShown(), false, "not locked before the answer");
       await b.evaluate(`document.querySelector("#overlay-root .confirm-modal .danger-button").click()`);
@@ -139,25 +140,30 @@ describe("PE-3: Lock and Sign out warn about a change that couldn't be saved (re
         return window.__realFetch(u, i);
       };
     })()`);
-    await b.evaluate(`document.querySelector(${JSON.stringify(cellSel("R-2", "status") + " .cell-display")}).click()`); await sleep(200);
-    await b.evaluate(`document.querySelector('.cell-option[data-value="Done"]').click()`);
-    const unconfirmed = await b.waitFor("!!window.jarcStorage?.unconfirmed && ['unconfirmed', 'error', 'offline'].includes(document.querySelector('.save-state')?.dataset.state)", 8000);
-    const seen = await b.evaluate("({ state: document.querySelector('.save-state')?.dataset.state, unconfirmed: !!window.jarcStorage?.unconfirmed })");
-    await b.evaluate("window.fetch = window.__realFetch"); // restored before any assertion, so a failure here can't break later tests
-    assert.ok(unconfirmed, `the save is unconfirmed (${JSON.stringify(seen)})`);
-    await clickAction("lock-session");
-    assert.ok(await b.waitFor("!!document.querySelector('#overlay-root .confirm-modal')", 5000), "Lock asks first");
-    const asked = await dialog();
-    assert.match(asked.text, /couldn't confirm whether a change was saved/);
-    assert.match(asked.text, /the change is discarded from this page and can't be recovered: it may or may not have reached the server/);
-    assert.doesNotMatch(asked.text, /it is not saved/, "an unconfirmed change is never called 'not saved'");
-    assert.ok(asked.retry);
-    assert.equal(asked.confirm, "Lock anyway");
-    await b.evaluate(`document.querySelector("#overlay-root .confirm-modal .danger-button").click()`);
-    assert.ok(await b.waitFor("!!document.querySelector('main.entra-login')", 5000), "locked after 'Lock anyway'");
-    const note = await b.evaluate("document.querySelector('main.entra-login .entra-text').textContent");
-    assert.match(note, /couldn't confirm whether a change you made was saved\. It will be lost from this page when you sign in: check the board/);
-    assert.doesNotMatch(note, /discarded, not saved/);
+    // The 502 stays on for record writes until the sign-in note is read: PE-2's automatic retry (after the connection check)
+    // gets a 502 too, so the save can't succeed behind the test's back on a slow machine. Restored in finally.
+    try {
+      await b.evaluate(`document.querySelector(${JSON.stringify(cellSel("R-2", "status") + " .cell-display")}).click()`); await sleep(200);
+      await b.evaluate(`document.querySelector('.cell-option[data-value="Done"]').click()`);
+      const unconfirmed = await b.waitFor("!!window.jarcStorage?.unconfirmed && ['unconfirmed', 'error', 'offline'].includes(document.querySelector('.save-state')?.dataset.state)", 8000);
+      assert.ok(unconfirmed, `the save is unconfirmed (${JSON.stringify(await b.evaluate("({ state: document.querySelector('.save-state')?.dataset.state, unconfirmed: !!window.jarcStorage?.unconfirmed })"))})`);
+      await clickAction("lock-session");
+      assert.ok(await b.waitFor("!!document.querySelector('#overlay-root .confirm-modal')", 5000), "Lock asks first");
+      const asked = await dialog();
+      assert.equal(asked.title, "Lock with a change not confirmed?", "the title doesn't call it 'not saved' either");
+      assert.match(asked.text, /couldn't confirm whether a change was saved/);
+      assert.match(asked.text, /the change is discarded from this page and can't be recovered: it may or may not have reached the server/);
+      assert.doesNotMatch(asked.text, /it is not saved/, "an unconfirmed change is never called 'not saved'");
+      assert.ok(asked.retry);
+      assert.equal(asked.confirm, "Lock anyway");
+      await b.evaluate(`document.querySelector("#overlay-root .confirm-modal .danger-button").click()`);
+      assert.ok(await b.waitFor("!!document.querySelector('main.entra-login')", 5000), "locked after 'Lock anyway'");
+      const note = await b.evaluate("document.querySelector('main.entra-login .entra-text').textContent");
+      assert.match(note, /couldn't confirm whether a change you made was saved\. It will be lost from this page when you sign in: check the board/);
+      assert.doesNotMatch(note, /discarded, not saved/);
+    } finally {
+      await b.evaluate("if (window.__realFetch) window.fetch = window.__realFetch").catch(() => {});
+    }
   });
 
   // The warning is only for the person's own Lock / Sign out: it never holds back a mandatory lock. Here the warning is open

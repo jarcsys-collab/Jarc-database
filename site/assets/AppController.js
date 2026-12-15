@@ -1159,7 +1159,7 @@ class AppController {
     if (action === "invite") this.view.showInvite();
     if (action === "profile-menu") this.togglePanel("profile",()=>this.view.showProfileMenu(this.model,this.auth));
     // PE-3: a change that couldn't be saved lives only in this page, and Microsoft sign-in reloads it: Lock and Sign out ask first.
-    if (action === "lock-session" && this.failedEditAtRisk() && target.dataset.payload !== "anyway") { this.view.showConfirm("Lock with a change not saved?",this.failedEditWarning("lock"),"lock-session","anyway","Lock anyway",{action:"retry-save",label:"Retry now"}); return; }
+    if (action === "lock-session" && this.failedEditAtRisk() && target.dataset.payload !== "anyway") { this.view.showConfirm(this.model.storage?.unconfirmed?"Lock with a change not confirmed?":"Lock with a change not saved?",this.failedEditWarning("lock"),"lock-session","anyway","Lock anyway",{action:"retry-save",label:"Retry now"}); return; }
     if (action === "lock-session") { this.command?.reset(); this.clearModuleReturn(); this.auth.lock(); this.update(); }
     if (action === "request-logout") { const risk=this.failedEditAtRisk(); this.view.showConfirm("Sign out of Jarc?",(risk?this.failedEditWarning("sign out")+" ":"")+(this.entra?"The copies of boards saved in this browser for faster opening are deleted when you sign out.":"Your local board data will remain on this browser."),"confirm-logout","",risk?"Sign out anyway":"Confirm",risk?{action:"retry-save",label:"Retry now"}:null); }
     if (action === "retry-board-refresh") { const id=this.model.board?.id; if(id)this.revalidateBoard(id,{copy:true}); this.update(); return; }
