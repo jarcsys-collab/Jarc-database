@@ -68,7 +68,7 @@ class AppController {
     // (dataSaves) from the start, so a check made before live updates connect is protected too.
     this.model.refreshFailed = new Set(); // boards showing their saved copy whose check failed (server IDs): Retry is offered
     window.addEventListener("jarc-related", (event) => this.patchRelationCells(event.detail?.boardId));
-    window.addEventListener("jarc-board-revalidate", (event) => this.revalidateBoard(event.detail?.boardId, { copy: true }));window.addEventListener("jarc-account-pending",()=>{if(this.entra)this.showEntraGate("pending");});window.addEventListener("jarc-board-status",()=>this.refreshWhenIdle());window.addEventListener("jarc-server-view",(e)=>this.renderServerView(e.detail?.groups||null));this.root.addEventListener("scroll",()=>this.scheduleVirtual(),true);window.addEventListener("jarc-ids-changed",()=>{this.patchRecordIds();this.refreshWhenIdle();});window.addEventListener("jarc-rollback",(event)=>this.onRollback(event.detail));window.addEventListener("jarc-connection",(event)=>{this.saveFeedback();if(event.detail==="online")this.afterReconnect();});window.addEventListener("jarc-save",(event)=>{if(event.detail==="saved")this.autoRetries=0;});if(this.model.storage)this.model.storage.checkAllowed=()=>this.signedIn;window.addEventListener("online",()=>this.saveFeedback());window.addEventListener("offline",()=>this.saveFeedback());
+    window.addEventListener("jarc-board-revalidate", (event) => this.revalidateBoard(event.detail?.boardId, { copy: true }));window.addEventListener("jarc-account-pending",()=>{if(this.entra)this.showEntraGate("pending");});window.addEventListener("jarc-board-status",()=>this.refreshWhenIdle());window.addEventListener("jarc-server-view",(e)=>this.renderServerView(e.detail?.groups||null));this.root.addEventListener("scroll",()=>this.scheduleVirtual(),true);window.addEventListener("jarc-ids-changed",()=>{this.patchRecordIds();this.refreshWhenIdle();});window.addEventListener("jarc-rollback",(event)=>this.onRollback(event.detail));window.addEventListener("jarc-kept-edits",(event)=>this.onKeptEdits(event.detail));window.addEventListener("jarc-connection",(event)=>{this.saveFeedback();if(event.detail==="online")this.afterReconnect();});window.addEventListener("jarc-save",(event)=>{if(event.detail==="saved")this.autoRetries=0;});if(this.model.storage)this.model.storage.checkAllowed=()=>this.signedIn;window.addEventListener("online",()=>this.saveFeedback());window.addEventListener("offline",()=>this.saveFeedback());
     matchMedia('(prefers-color-scheme: dark)').addEventListener('change',()=>this.view.applyDisplay(this.model));
     // Printing a long board prints all of its records in this view (search, filters and collapsed groups as on screen),
     // not only the rows drawn near the viewport: the board is drawn in full for the print, then as before.
@@ -410,7 +410,9 @@ class AppController {
   pendingWork() {
     const failed = Boolean(this.entra && AppView.failedEditPending(this.model)), kept = (this.unsavedCreates || []).length;
     const checking = Boolean(this.retrying), sending = Boolean(this.retrySending);
-    return { failed, unconfirmed: failed && Boolean(this.model.storage?.unconfirmed), kept, checking, sending, any: failed || kept > 0 || Boolean(this.entra && (checking || sending)) };
+    // O-1 / O-3: edits — typed cell values JARC kept after they stopped being pending (keptEdits; cleared like kept).
+    const edits = (this.keptEdits || []).length;
+    return { failed, unconfirmed: failed && Boolean(this.model.storage?.unconfirmed), kept, edits, checking, sending, any: failed || kept > 0 || edits > 0 || Boolean(this.entra && (checking || sending)) };
   }
   // verb: "lock" or "sign out". { title, text, extras } for the warning, or null when nothing would be lost. It says plainly what
   // going ahead discards, never calls an unconfirmed change "not saved", and never says Lock or Sign out cancels a save already sent.
@@ -420,6 +422,9 @@ class AppController {
     if (w.failed) parts.push(w.unconfirmed
       ? `${AppController.UNCONFIRMED_EDIT_NOTE} If you ${verb} anyway, ${reload}the change is discarded from this page and can't be recovered: it may or may not have reached the server, so check the board before making it again.`
       : `${AppController.FAILED_EDIT_NOTE} If you ${verb} anyway, ${reload}the change is discarded: it is not saved and can't be recovered.`);
+    // O-1 (D5): which change, when it is a record cell's (after the sentences above, which stay word for word).
+    const pend = w.failed ? this.model.pendingSummary?.() : null;
+    if (pend) parts.push(`The change: ${AppView.clip(pend.label, 40)} on ${AppView.clip(pend.record, 40)}${pend.count > 1 ? ` and ${pend.count - 1} more` : ""}, “${AppView.clip(pend.value, 80) || "empty"}”.`);
     if (w.checking) parts.push(`JARC is checking the connection before retrying it. If you ${verb} now, it isn't sent.`);
     else if (w.sending) parts.push(`A retry of a change is on its way to the server. ${verb === "lock" ? "Locking" : "Signing out"} doesn't cancel it: if the server accepts it, it is saved. ${this.entra
       ? "If it fails, it is discarded; if no answer comes back, it may or may not have been saved, so check the board after signing in again."
@@ -430,11 +435,19 @@ class AppController {
       parts.push(`JARC also keeps what you typed into ${one ? "a new record" : `${w.kept} new records`} it couldn't confirm. ${one ? "It" : "They"} may already have been created on the server. These values are kept only in this tab and are cleared if you ${verb} anyway: review them first to copy the values or check the board.`);
       extras.push({ action: "retry-save", state: "kept", label: "Review values" });
     }
+    if (w.edits) {
+      // M2 (PE-1): a value from a save JARC couldn't confirm may be on the server: never "wasn't saved".
+      const one = w.edits === 1, unsure = this.keptUnconfirmed();
+      const what = unsure === "all" ? `that JARC couldn't confirm ${one ? "was" : "were"} saved (check the board)` : unsure ? "that weren't saved or that JARC couldn't confirm were saved (check the board)" : `that ${one ? "wasn't" : "weren't"} saved`;
+      parts.push(`JARC also keeps ${one ? "a value" : `${w.edits} values`} you typed ${what}. ${one ? "It is" : "They are"} kept only in this tab and ${one ? "is" : "are"} cleared if you ${verb} anyway: review ${one ? "it" : "them"} first to copy ${one ? "it" : "them"}.`);
+      if (!w.kept) extras.push({ action: "retry-save", state: "kept", label: "Review values" });
+    }
     const title = verb !== "lock" ? "Sign out of Jarc?"
       : w.sending ? "Lock while a change is being saved?"
       : w.failed ? (w.unconfirmed ? "Lock with a change not confirmed?" : "Lock with a change not saved?")
       : w.checking ? "Lock while a change is being retried?"
-      : "Lock and clear values JARC couldn't confirm?";
+      : w.kept || this.keptUnconfirmed() ? "Lock and clear values JARC couldn't confirm?"
+      : "Lock and clear values that weren't saved?";
     return { title, text: parts.join(" "), extras };
   }
   // The open record form (the side editor) holds edits not saved yet. Asked by unsavedWork and by the Command Center, which
@@ -943,8 +956,9 @@ class AppController {
     // Choosing anything in the drawer (a screen, board, workspace, settings…) closes it first.
     if(this.navOpen&&target.closest("#sidebar")&&action!=="toggle-workspace-section")this.setNav(false,{restoreFocus:false});
     if(this.needsWorkspace(AppController.NO_WORKSPACE_ACTIONS.has(action)))return;
-    if(action==="retry-save"){if(target.dataset?.state==="kept"){this.showUnsavedCreates();return;}if(target.closest("#overlay-root"))this.view.closeOverlay();this.retrySave();return;}
+    if(action==="retry-save"){if(target.dataset?.state==="kept"||(target.dataset?.state==="conflict"&&!this.conflictState&&this.keptEdits?.length)){this.showUnsavedCreates();return;}if(target.closest("#overlay-root"))this.view.closeOverlay();this.retrySave();return;}
     if(typeof action==="string"&&action.startsWith("unsaved-")){this.unsavedAction(action,target.dataset.id);return;}
+    if(typeof action==="string"&&action.startsWith("kept-edit-")){this.keptEditAction(action,target.dataset.id);return;}
     if(action==="retry-board-load"){this.model.ensureBoardRecords(this.model.board?.id);this.update();return;}
     if(action==="load-more-records"){this.model.ensureBoardRecords(this.model.board?.id,{more:true});return;}
     if(action==="view-load-more"){this.model.loadServerPage(null);return;}
@@ -1866,6 +1880,7 @@ class AppController {
   }
   toggleSidebar(){document.body.classList.toggle("nav-collapsed");window.jarcStorage.setPreference("navCollapsed",document.body.classList.contains("nav-collapsed")?"1":"0");}
   saveFeedback(){
+    this.syncPendingMarks();
     const button=this.root.querySelector(".save-state");if(!button)return;
     const state=this.model.saveState||"saved";button.classList.toggle("save-error",state==="error");
     const offline=window.jarcStorage?.connection==="offline"; document.body.classList.toggle("storage-offline",offline);
@@ -1873,14 +1888,28 @@ class AppController {
     const uploading=this.activeUploads();
     // PE-1: "unconfirmed" — the last save was sent but never answered (it may have been saved); "checking" — Retry is checking the server.
     const unconfirmed=state==="error"&&Boolean(window.jarcStorage?.unconfirmed||this.model.storage?.unconfirmed);
-    const shown=this.retrying?"checking":offline||live==="offline"?"offline":this.conflictState?"conflict":state==="error"?(unconfirmed?"unconfirmed":"error"):state==="saving"?"saving":uploading?"uploading":this.unsavedCreates?.length?"kept":live==="reconnecting"||live==="connecting"?"reconnecting":live==="polling"?"polling":live==="live"?"live":"saved";
-    const labels={checking:"Checking the connection…",unconfirmed:"Couldn't confirm the last save · Check",kept:"<i></i> Unconfirmed new record · Review",offline:"Offline — changes can't be saved",conflict:"Conflict — review the change",error:"Couldn't save · Retry",saving:"Saving…",uploading:`<span class="save-spinner" aria-hidden="true"></span> Uploading ${uploading} file${uploading===1?"":"s"}…`,reconnecting:"<i></i> Saved · Reconnecting…",polling:"<i></i> Saved · Checking for updates",live:"<i></i> Saved · Live",saved:`<i></i> ${server?"Saved":navigator.onLine?"Saved locally":"Offline · saved locally"}`};
+    // O-3: keptConflict — typed values kept after a colleague's change won (a 409 / 404, or a live update): "conflict" until Review.
+    // O-1: keptEdits — typed values kept, no longer pending: "kept" (Review), like the new records MINOR-1 keeps.
+    const edits=this.keptEdits?.length||0, creates=this.unsavedCreates?.length||0, keptConflict=Boolean(this.keptConflict&&edits);
+    const shown=this.retrying?"checking":offline||live==="offline"?"offline":this.conflictState?"conflict":state==="error"?(unconfirmed?"unconfirmed":"error"):state==="saving"?"saving":keptConflict?"conflict":uploading?"uploading":creates||edits?"kept":live==="reconnecting"||live==="connecting"?"reconnecting":live==="polling"?"polling":live==="live"?"live":"saved";
+    // O-1: a failed or unconfirmed cell change names its cell ("Notes on R-2"), and its tooltip the typed value.
+    const pend=state==="error"?this.model.pendingSummary?.():null, named=pend?`${AppView.clip(pend.label,40)} on ${AppView.clip(pend.record,40)}${pend.count>1?` and ${pend.count-1} more`:""}`:"";
+    const esc=(x)=>this.view.escape(x), unsure=edits?this.keptUnconfirmed():""; // M2: values from a save JARC couldn't confirm
+    const labels={checking:"Checking the connection…",unconfirmed:named?`Couldn't confirm ${esc(named)} · Check`:"Couldn't confirm the last save · Check",kept:creates&&edits?"<i></i> Values kept · Review":edits?(unsure==="all"?`<i></i> Unconfirmed change${edits===1?"":"s"} kept · Review`:unsure?"<i></i> Changes kept · Review":`<i></i> Unsaved change${edits===1?"":"s"} kept · Review`):"<i></i> Unconfirmed new record · Review",offline:"Offline — changes can't be saved",conflict:this.conflictState?"Conflict — review the change":"Changed by someone else · Review",error:named?`Couldn't save ${esc(named)} · Retry`:"Couldn't save · Retry",saving:"Saving…",uploading:`<span class="save-spinner" aria-hidden="true"></span> Uploading ${uploading} file${uploading===1?"":"s"}…`,reconnecting:"<i></i> Saved · Reconnecting…",polling:"<i></i> Saved · Checking for updates",live:"<i></i> Saved · Live",saved:`<i></i> ${server?"Saved":navigator.onLine?"Saved locally":"Offline · saved locally"}`};
     const tips={checking:"Checking that the JARC server can be reached before anything is sent again.",kept:"JARC couldn't confirm a new record and didn't send it again. What you typed is kept in this tab until you lock or sign out. Click to copy it, check the board, or create it again.",unconfirmed:"The server didn't answer in time, so JARC can't tell whether your last change was saved. Click to check the server and try again safely.",offline:"No connection. Changes can't be saved until you're back online. JARC checks the connection by itself and carries on once the server answers.",conflict:"Someone else changed what you were editing.",error:"The last change wasn't saved. Click to try again.",saving:"Saving to JARC…",reconnecting:"Everything is saved. Reconnecting to live updates…",polling:"Everything is saved. Live updates are unavailable, so JARC checks for changes every 20 seconds.",live:"Everything is saved. Colleagues' changes appear automatically.",saved:server?"Everything is saved.":"Saved in this browser."};
     tips.uploading=`Uploading ${uploading} file${uploading===1?"":"s"}. Files appear for everyone once each upload finishes.`;
-    if(button.dataset.state===shown&&button.dataset.rendered===String(uploading))return; // unchanged: no flicker
+    const editsWhat=unsure==="all"?`JARC couldn't confirm whether ${edits===1?"a value you typed was":"values you typed were"} saved (check the board), and ${edits===1?"it is":"they are"}`:unsure?"Values you typed weren't saved or JARC couldn't confirm them (check the board), and they are":`${edits===1?"A value you typed wasn't":"Values you typed weren't"} saved and ${edits===1?"is":"are"}`;
+    const editsTip=`${editsWhat} no longer waiting for Retry. JARC never saves ${edits===1?"it":"them"} by itself: what you typed is kept in this tab until you lock or sign out. Click to review and copy ${edits===1?"it":"them"}.`;
+    if(edits)tips.kept=creates?`${tips.kept} ${editsTip}`:editsTip;
+    if(keptConflict&&!this.conflictState)tips.conflict=`Someone else changed or deleted a record ${unsure?"while your change was waiting (JARC couldn't confirm whether yours was saved: check the board)":"before your change was saved"}, so JARC shows their version. What you typed is kept in this tab until you lock or sign out. Click to review and copy it.`;
+    if(named){ const v=`“${AppView.clip(pend.value,80)||"empty"}”`; tips.error=`${tips.error} Not saved yet: ${named}, ${v}.`; tips.unconfirmed=`${tips.unconfirmed} Not confirmed yet: ${named}, ${v}.`; }
+    // Values kept while a failure waits for Retry stay reachable: the message's Review button, and Review once this one is saved.
+    if(edits&&(shown==="error"||shown==="unconfirmed")){ const more=` JARC also keeps ${edits===1?"a value":`${edits} values`} you typed earlier: review ${edits===1?"it":"them"} from the message, or from this status once this change is saved.`; tips.error+=more; tips.unconfirmed+=more; }
+    const rendered=`${uploading}|${labels[shown]}|${tips[shown]}`;
+    if(button.dataset.state===shown&&button.dataset.rendered===rendered)return; // unchanged: no flicker
     button.dataset.state=shown;
     const settled=["saving","uploading"].includes(this.lastSaveShown)&&["live","saved","polling","reconnecting"].includes(shown);
-    button.innerHTML=labels[shown]; button.title=tips[shown]; button.setAttribute("aria-label",tips[shown]); button.dataset.rendered=String(uploading);
+    button.innerHTML=labels[shown]; button.title=tips[shown]; button.setAttribute("aria-label",tips[shown]); button.dataset.rendered=rendered;
     if(settled)this.view.play(button,"just-saved");
     this.lastSaveShown=shown;
 
@@ -1969,6 +1998,7 @@ class AppController {
   // and offer a single user-triggered Retry when it can help. Busy (pessimistic) operations report in their dialog.
   onRollback(detail){
     const kept=this.keepUnsavedCreates(); // MINOR-1: before anything else (a busy dialog or a later save must not lose them)
+    const keptEdits=this.keepEdits(detail?.keptEdits); // O-1 / O-3: the same for typed cell values that stop being pending
     if(this.busy||!this.ready)return;
     // A column change the server refused (PATCH columns, Undo of a type change…): nothing was changed and retrying
     // can't help, so the failed attempt is dropped and the same refusal dialog as Change type explains why.
@@ -2000,9 +2030,14 @@ class AppController {
       const typed=this.valueRefusalMessage(detail.details,recent)||(recent&&this.typedValidationMessage(recent.type)?`${recent.label} not saved: ${this.typedValidationMessage(recent.type)}`:"");
       if(typed){info={...info,message:typed};this.lastTypedEdit=null;}
     }
+    // O-3: a refused (stale) cell change is a CONFLICT, not a failed save: their version is shown, and the typed values are kept
+    // and offered (Review) — never applied by themselves. O-1: an earlier failure this one replaced: its typed values are named.
+    let action=info.retryable?{label:"Retry",onClick:()=>this.retrySave()}:false;
+    if(keptEdits.length&&detail?.refreshed&&keptEdits.some((x)=>x.conflict)){ info={...info,message:this.keptEditsMessage(keptEdits)}; action=this.keptReviewAction(keptEdits); }
+    else if(keptEdits.length)info={...info,message:`${info.message} ${this.keptEditsMessage(keptEdits)}`};
     // One save-error toast at a time: a newer failure replaces the previous message instead of stacking.
     document.querySelectorAll('.toast[data-kind="save-error"]').forEach((toast)=>toast.remove());
-    const toast=this.view.toast(info.message,info.retryable?{label:"Retry",onClick:()=>this.retrySave()}:false);
+    const toast=this.view.toast(info.message,action);
     if(toast)toast.dataset.kind="save-error";
   }
   // PE-1 / PE-2: a failed save is tried again only once the server has answered a check (never blindly while it can't be reached).
@@ -2072,11 +2107,84 @@ class AppController {
     return added>0;
   }
   dropUnsaved(id){ this.unsavedCreates=(this.unsavedCreates||[]).filter((x)=>x.id!==String(id)); this.saveFeedback(); }
+  // The Review dialog: new records JARC couldn't confirm (MINOR-1) and cell values that weren't saved (O-1 / O-3, keptEdits).
+  // Opening it ends the "conflict" save status (the person has seen it); the values stay until Forget, Lock or Sign out.
   showUnsavedCreates(){
-    const list=this.unsavedCreates||[], v=this.view;
-    if(!list.length){ v.closeOverlay(); this.saveFeedback(); return; }
+    const list=this.unsavedCreates||[], edits=this.keptEdits||[], v=this.view;
+    if(edits.length&&this.keptConflict){ this.keptConflict=false; this.saveFeedback(); }
+    if(!list.length&&!edits.length){ v.closeOverlay(); this.saveFeedback(); return; }
     const button=(action,id,label,kind="secondary")=>`<button type="button" class="button ${kind} small" data-action="${action}" data-id="${v.attr(id)}">${label}</button>`;
-    v.overlay(`<div class="modal small-modal unsaved-creates" aria-label="New records JARC couldn't confirm"><div class="modal-head"><h2>New records JARC couldn't confirm</h2>${v.closeButton()}</div><p class="modal-intro">The server didn't confirm these, so JARC didn't send them again: they may or may not have been created. What you typed is kept in this tab until you lock or sign out. Check the board first; if a record isn't there, create it again from these values.</p>${list.map((x)=>`<section class="unsaved-create" data-unsaved-id="${v.attr(x.id)}"><h3>${v.escape(x.boardName||"Board")}</h3><dl>${x.lines.map((l)=>`<dt>${v.escape(l.label)}</dt><dd>${v.escape(l.value)}</dd>`).join("")}</dl><div class="modal-actions">${button("unsaved-forget",x.id,"Forget")}${button("unsaved-copy",x.id,"Copy values")}${button("unsaved-check",x.id,"Check board")}${button("unsaved-create",x.id,"Create again…","primary")}</div></section>`).join("")}</div>`);
+    // M2 (PE-1): values from a save JARC couldn't confirm may be on the server: never called "not saved".
+    const unsure=edits.length?this.keptUnconfirmed():"", dropped=this.keptDropped||0;
+    const editsTitle=unsure==="all"?"Values JARC couldn't confirm":unsure?"Values JARC didn't save or couldn't confirm":"Values JARC didn't save";
+    const editsIntro=`${unsure==="all"?"JARC couldn't confirm whether these values were saved — check the board. It":unsure?"JARC didn't save these values, or couldn't confirm whether they were saved (check the board). It":"JARC didn't save these values and"} doesn't send them again by itself: a colleague's version (or a newer save) is shown on the board. What you typed is kept in this tab until you lock or sign out. Copy a value to use it again.${dropped?` JARC keeps the latest ${AppController.KEPT_EDITS_MAX} values: ${dropped} older ${dropped===1?"one was":"ones were"} dropped.`:""}`;
+    const editsHtml=edits.map((x)=>`<section class="kept-edit" data-kept-id="${v.attr(x.id)}"><h3>${v.escape(x.recordName||"Untitled")} · ${v.escape(x.label)}</h3><dl><dt>Your value</dt><dd>${v.escape(x.yours||"(empty)")}</dd><dt>Now</dt><dd>${x.deleted?"Deleted by someone else":x.now===null?"Not shown in this tab":v.escape(x.now||"(empty)")}</dd><dt>Board</dt><dd>${v.escape(x.boardName||"Board")}</dd></dl><p class="kept-edit-why">${v.escape(this.keptEditReason(x))}</p><div class="modal-actions">${button("kept-edit-forget",x.id,"Forget")}${button("kept-edit-copy",x.id,"Copy your value","primary")}</div></section>`).join("")+(edits.length>1?`<div class="modal-actions">${button("kept-edit-forget-all","","Forget all values")}</div>`:"");
+    if(!list.length){ v.overlay(`<div class="modal small-modal unsaved-creates kept-edits" aria-label="${editsTitle}"><div class="modal-head"><h2>${editsTitle}</h2>${v.closeButton()}</div><p class="modal-intro">${editsIntro}</p>${editsHtml}</div>`); return; }
+    v.overlay(`<div class="modal small-modal unsaved-creates" aria-label="New records JARC couldn't confirm"><div class="modal-head"><h2>New records JARC couldn't confirm</h2>${v.closeButton()}</div><p class="modal-intro">The server didn't confirm these, so JARC didn't send them again: they may or may not have been created. What you typed is kept in this tab until you lock or sign out. Check the board first; if a record isn't there, create it again from these values.</p>${list.map((x)=>`<section class="unsaved-create" data-unsaved-id="${v.attr(x.id)}"><h3>${v.escape(x.boardName||"Board")}</h3><dl>${x.lines.map((l)=>`<dt>${v.escape(l.label)}</dt><dd>${v.escape(l.value)}</dd>`).join("")}</dl><div class="modal-actions">${button("unsaved-forget",x.id,"Forget")}${button("unsaved-copy",x.id,"Copy values")}${button("unsaved-check",x.id,"Check board")}${button("unsaved-create",x.id,"Create again…","primary")}</div></section>`).join("")}${edits.length?`<h3 class="kept-edits-title">${editsTitle}</h3><p class="modal-intro">${editsIntro}</p>${editsHtml}`:""}</div>`);
+  }
+  // O-1 / O-3: typed cell values that are no longer pending and weren't saved (BoardModel.keptCellsOf). Like unsavedCreates: IN
+  // MEMORY for this signed-in session only (never stored in the browser or on the server), capped, cleared when the session ends
+  // (stopReconnect), offered through the save status → Review (Copy, Forget) and never applied by themselves. A newer copy of the
+  // same cell replaces the older one. keptConflict: one of them came from a colleague's change (the "conflict" save status) until
+  // the person opens Review or forgets them.
+  // The cap keeps a large failed paste from filling memory; the oldest go first, and the person is told (keptDropped: the
+  // message and Review say how many).
+  static KEPT_EDITS_MAX = 200;
+  keepEdits(entries){
+    if(!this.signedIn||!Array.isArray(entries)||!entries.length)return [];
+    const list=(this.keptEdits||=[]); this.keptDroppedNow=0;
+    for(const e of entries){ const at=list.findIndex((x)=>x.id===e.id); if(at>=0)list.splice(at,1); list.push({...e,at:Date.now()}); }
+    if(list.length>AppController.KEPT_EDITS_MAX){ const over=list.length-AppController.KEPT_EDITS_MAX; list.splice(0,over); this.keptDropped=(this.keptDropped||0)+over; this.keptDroppedNow=over; }
+    if(entries.some((e)=>e.conflict))this.keptConflict=true;
+    this.saveFeedback();
+    return entries;
+  }
+  // Values that stopped being pending outside a rollback (a newer save succeeded, Undo, a colleague's live update): kept, the
+  // pending marks go, and the person is told once.
+  onKeptEdits(detail){
+    const added=this.keepEdits(detail?.entries);
+    if(!added.length||!this.ready||this.busy)return;
+    this.syncPendingMarks();
+    document.querySelectorAll('.toast[data-kind="save-error"]').forEach((t)=>t.remove());
+    const t=this.view.toast(this.keptEditsMessage(added),this.keptReviewAction(added)); if(t)t.dataset.kind="save-error";
+  }
+  keptReviewAction(entries){ return {label:entries.length===1?"Review your value":"Review your values",onClick:()=>this.showUnsavedCreates()}; }
+  // One message for values just kept. A conflict never says "wasn't saved": nothing of the colleague's was lost and their version shows.
+  // M2 (PE-1): an entry from a save JARC couldn't confirm (unconfirmed) may be on the server, so it is never called "not saved".
+  keptEditsMessage(entries){
+    const n=entries.length, one=n===1, e=entries[0], q=(x)=>`“${AppView.clip(x.yours,80)||"empty"}”`;
+    const unsureAll=entries.every((x)=>x.unconfirmed), unsure=entries.some((x)=>x.unconfirmed), dropped=this.keptDroppedNow||0; this.keptDroppedNow=0;
+    const tail=dropped?` JARC keeps the latest ${AppController.KEPT_EDITS_MAX} values: ${dropped} older ${dropped===1?"one was":"ones were"} dropped.`:"";
+    if(entries.some((x)=>x.conflict)){
+      const all=entries.every((x)=>x.deleted), some=entries.some((x)=>x.deleted), live=entries.some((x)=>x.reason==="live");
+      const records=new Set(entries.map((x)=>`${x.boardId}|${x.recordId}`)).size;
+      const did=all?"deleted":some?"changed or deleted":"changed", what=records===1?e.recordName||"this record":"one or more of these records";
+      return `Conflict: someone else ${did} ${what} ${live?"while your change was waiting to be saved":"first"}${all?"":", so JARC shows their version"}.${unsure?" JARC couldn't confirm whether your change was saved — check the board.":""} ${one?`Your value for ${e.label} (${q(e)}) is`:`Your ${n} ${unsure?"":"unsaved "}values are`} kept in this tab until you lock or sign out.${tail}`;
+    }
+    if(unsureAll)return (one?`JARC couldn't confirm whether your earlier change to ${e.label} on ${e.recordName} (${q(e)}) was saved — check the board. It is no longer waiting for Retry and is kept in this tab until you lock or sign out.`:`JARC couldn't confirm whether ${n} earlier changes were saved — check the board. They are no longer waiting for Retry and are kept in this tab until you lock or sign out.`)+tail;
+    if(unsure)return `${n} earlier changes weren't saved, or JARC couldn't confirm whether they were saved — check the board. They are no longer waiting for Retry and are kept in this tab until you lock or sign out.${tail}`;
+    return (one?`Your earlier change to ${e.label} on ${e.recordName} (${q(e)}) wasn't saved and is no longer waiting for Retry. It is kept in this tab until you lock or sign out.`:`${n} earlier changes weren't saved and are no longer waiting for Retry. They are kept in this tab until you lock or sign out.`)+tail;
+  }
+  // "" | "some" | "all": how many kept values come from a save JARC couldn't confirm.
+  keptUnconfirmed(){ const list=this.keptEdits||[], n=list.filter((x)=>x.unconfirmed).length; return !n?"":n===list.length?"all":"some"; }
+  keptEditReason(x){
+    const unsure=x.unconfirmed?"JARC couldn't confirm whether this was saved — check the board. ":"";
+    if(x.conflict)return unsure+(x.deleted?(x.unconfirmed?"Someone else deleted this record.":"Someone else deleted this record before your change was saved."):(x.unconfirmed?"Someone else changed this record, so their version is shown.":"Someone else changed this record before your change was saved, so their version is shown."));
+    return unsure+({undo:"Undo saved an earlier state while this change was waiting for Retry.",redo:"Redo saved another state while this change was waiting for Retry.",replaced:"Another change failed after it, and Retry only sends the latest attempt.",dropped:"Someone else changed another record in the same save, so JARC loaded the latest version and this change is no longer waiting for Retry."}[x.reason]||"A newer change was saved while this one was waiting for Retry.");
+  }
+  keptEditAction(action,id){
+    if(action==="kept-edit-forget-all"){ this.keptEdits=[]; this.keptConflict=false; this.keptDropped=0; this.saveFeedback(); this.showUnsavedCreates(); return; }
+    const entry=(this.keptEdits||[]).find((x)=>x.id===String(id)); if(!entry){ this.showUnsavedCreates(); return; }
+    if(action==="kept-edit-copy"){ this.copyText(entry.yours,"Your value"); return; }
+    if(action==="kept-edit-forget"){ this.keptEdits=this.keptEdits.filter((x)=>x!==entry); if(!this.keptEdits.length)this.keptConflict=false; this.saveFeedback(); this.showUnsavedCreates(); }
+  }
+  // O-1: the pending marks follow model.failure without a full redraw (a newer save, a live update, a Retry).
+  syncPendingMarks(){
+    for(const td of this.root.querySelectorAll("td.cell-pending")){
+      const id=td.closest("tr")?.dataset.recordContext;
+      if(id!=null&&this.model.pendingMark?.(this.model.idOf(id),td.dataset.columnKey))continue;
+      td.classList.remove("cell-pending","is-failed","is-unconfirmed"); td.querySelector(".cell-pending-mark")?.remove(); td.querySelector(".cell-display")?.removeAttribute("aria-describedby");
+    }
   }
   unsavedAction(action,id){
     const entry=(this.unsavedCreates||[]).find((x)=>x.id===String(id)); if(!entry){ this.showUnsavedCreates(); return; }
@@ -2095,7 +2203,8 @@ class AppController {
   // and pause while the tab is hidden. stopReconnect() stops them now (sign-out, lock, session ended: AppController.stopBackground);
   // resumeReconnect() starts them again if the app is still offline (back from the sign-in screen).
   // MINOR-1: the session ended (stopBackground: sign-in gate, idle lock, Lock, Sign out): the kept values of unconfirmed new records go too.
-  stopReconnect(){ this.model.storage?.stopChecks?.(); if(this.unsavedCreates?.length){ this.unsavedCreates=[]; this.saveFeedback(); } }
+  // O-1 / O-3: the kept cell values (keptEdits) go the same way.
+  stopReconnect(){ this.model.storage?.stopChecks?.(); this.model.forgetParsedStates?.(); if(this.unsavedCreates?.length||this.keptEdits?.length){ this.unsavedCreates=[]; this.keptEdits=[]; this.keptConflict=false; this.keptDropped=0; this.saveFeedback(); } }
   resumeReconnect(){ this.model.storage?.resumeChecks?.(); }
   // PE-2: back online (a check or another request succeeded): a save that failed because the server couldn't be reached is tried
   // again by itself, with the same safeguards as Retry. A refused save (validation, permission, conflict) is never retried by itself.

@@ -120,7 +120,9 @@ describe("Undo, bulk changes and moves when a colleague's change hasn't arrived 
     await ctrlZ(ana);
     await settled(ana);
     assert.equal((await byName("U-1")).values.notes, "Ben's newer note", "the server refused the undo (version check)");
-    assert.match(await ana.evaluate("document.querySelector('#toast-region').textContent"), /changed by another user. The latest version has been loaded/, "Ana is told, and her screen reloads the latest version");
+    // O-3 (changed): the refused undo's value is kept in this tab, so the message is the conflict notice (their version shown,
+    // hers kept for Review) instead of the generic "changed by another user. The latest version has been loaded".
+    assert.match(await ana.evaluate("document.querySelector('#toast-region').textContent"), /Conflict: someone else changed U-1 first, so JARC shows their version\./, "Ana is told, and her screen reloads the latest version");
     assert.ok(await ana.waitFor(`document.querySelector(${JSON.stringify(cell("U-1", "notes"))})?.textContent.includes("Ben's newer note")`, 5000), "Ana now sees Ben's value");
   });
 

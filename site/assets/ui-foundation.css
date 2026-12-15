@@ -1058,6 +1058,12 @@ body.nav-collapsed .sidebar:not(.open) .sidebar-settings span {
 /* Live updates: a colleague's change briefly highlights the cell; a cell being edited shows their value. */
 .remote-flash { animation: jarc-remote-flash 1.6s ease-out; }
 @keyframes jarc-remote-flash { 0% { background: color-mix(in srgb, var(--accent) 22%, transparent); } 100% { background: transparent; } }
+/* O-1: a change of this cell waits for Retry (failed) or for a check (unconfirmed): the cell shows the saved value, with a
+   dashed outline and a corner mark whose title says what was typed. Gone once it is saved or moved to the kept list. */
+.cell-pending { outline: 1px dashed var(--danger); outline-offset: -3px; }
+.cell-pending.is-unconfirmed { outline-color: var(--warning); }
+.cell-pending-mark { position: absolute; top: 0; right: 0; width: 0; height: 0; border-style: solid; border-width: 0 10px 10px 0; border-color: transparent var(--danger) transparent transparent; cursor: help; z-index: 1; }
+.cell-pending.is-unconfirmed .cell-pending-mark { border-right-color: var(--warning); }
 /* A change of this person's that the server refused: the cell, now showing its previous value, is marked for a few seconds. */
 .save-refused-flash { box-shadow: inset 0 0 0 2px var(--danger); animation: jarc-refused-flash 4s ease-out; }
 @keyframes jarc-refused-flash { 0% { background: color-mix(in srgb, var(--danger) 20%, transparent); } 100% { background: transparent; } }

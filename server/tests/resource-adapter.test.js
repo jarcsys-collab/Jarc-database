@@ -417,7 +417,11 @@ describe("Conflicts, failures and Retry", () => {
     assert.equal(b.rows.find((r) => r.id === id).status, "In Progress", "B now shows A's saved value");
     assert.equal(b.failure, null, "nothing left for Retry to re-send");
     assert.equal(b.saveState, "saved");
-    same(rollbackEvents(b).at(-1), { code: "CONFLICT", op: "updateRecord", refreshed: true, columnKey: null });
+    // O-3 (changed): the rollback detail also carries keptEdits, B's typed value kept in that tab (never re-sent). The original
+    // fields are checked exactly as before; keptEdits separately.
+    const { keptEdits, ...rolledBack } = rollbackEvents(b).at(-1);
+    same(rolledBack, { code: "CONFLICT", op: "updateRecord", refreshed: true, columnKey: null });
+    same((keptEdits || []).map((e) => [String(e.recordId), e.field, e.label, e.yours, e.now, e.conflict, e.deleted, e.reason, e.unconfirmed]), [[String(id), "status", "Status", "Done", "In Progress", true, false, "conflict", false]]);
     assert.equal(b.browser.window.StorageError.describeRefreshed("CONFLICT").message, "This item was changed by another user. The latest version has been loaded.");
     b.updateCell(id, "notes", "B again"); await settle(b);
     assert.equal((await serverRecords(board.id))[0].values.notes, "B again", "B can keep working on the latest version");
