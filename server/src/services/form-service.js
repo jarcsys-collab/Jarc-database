@@ -91,7 +91,11 @@ class FormService {
         if (!existing || !existing.boardId.equals(board._id)) throw notFound("record");
         record = await this.records.update(existing._id, { expectedVersion: body.expectedVersion, values }, actor, people);
       } else {
-        record = await this.records.create(board._id, { values, ...(form.groupId ? { groupId: form.groupId } : {}) }, actor, people);
+        // R5-FORM: "The board's first group" (groupId null) means the board's first non-archived group, as read for this
+        // submission (board.groups is in display order). No active group: no groupId (saved without a group, as before).
+        // An explicitly chosen group is passed exactly as before.
+        const groupId = form.groupId || (board.groups || []).find((g) => !g.archived)?.id || null;
+        record = await this.records.create(board._id, { values, ...(groupId ? { groupId } : {}) }, actor, people);
       }
     } catch (error) {
       await this.submissions.deleteOne({ formId: form._id, submissionKey }).catch(() => {}); // a refused attempt can be corrected and sent again
