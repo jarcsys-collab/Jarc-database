@@ -401,13 +401,39 @@ class AppController {
   // An unconfirmed save (PE-1: sent, no answer) may already be on the server, so it is never called "not saved".
   static FAILED_EDIT_NOTE = "A change couldn't be saved yet, and it is kept only in this page.";
   static UNCONFIRMED_EDIT_NOTE = "JARC couldn't confirm whether a change was saved, and it is kept only in this page.";
-  failedEditAtRisk() { return Boolean(this.entra && AppView.failedEditPending(this.model)); }
-  // verb: "lock" or "sign out". Says plainly that going ahead discards the change from this page.
-  failedEditWarning(verb) {
-    const reload = verb === "lock" ? "signing in again reloads the page and " : "";
-    return this.model.storage?.unconfirmed
-      ? `${AppController.UNCONFIRMED_EDIT_NOTE} If you ${verb} anyway, ${reload}the change is discarded from this page and can't be recovered: it may or may not have reached the server, so check the board before making it again. Retry now to check and save it first.`
-      : `${AppController.FAILED_EDIT_NOTE} If you ${verb} anyway, ${reload}the change is discarded: it is not saved and can't be recovered. Retry now to save it first.`;
+  // What a manual Lock or Sign out would lose, or leave running (only these two actions ask; the idle lock and an ended session
+  // never do: they go straight to the sign-in screen).
+  //   failed:   a change that couldn't be saved waits for Retry (Microsoft sign-in only: signing in again reloads the page).
+  //   kept:     what was typed into new records JARC couldn't confirm (MINOR-1). Cleared by Lock and Sign out in every sign-in mode.
+  //   checking: a Retry is checking the connection; nothing is sent yet, and after Lock or Sign out it isn't sent (retrySave).
+  //   sending:  a Retry's save is already on its way; Lock and Sign out don't cancel it, so the server may still accept it.
+  pendingWork() {
+    const failed = Boolean(this.entra && AppView.failedEditPending(this.model)), kept = (this.unsavedCreates || []).length;
+    const checking = Boolean(this.retrying), sending = Boolean(this.retrySending);
+    return { failed, unconfirmed: failed && Boolean(this.model.storage?.unconfirmed), kept, checking, sending, any: failed || kept > 0 || Boolean(this.entra && (checking || sending)) };
+  }
+  // verb: "lock" or "sign out". { title, text, extras } for the warning, or null when nothing would be lost. It says plainly what
+  // going ahead discards, never calls an unconfirmed change "not saved", and never says Lock or Sign out cancels a save already sent.
+  pendingWarning(verb) {
+    const w = this.pendingWork(); if (!w.any) return null;
+    const reload = verb === "lock" ? "signing in again reloads the page and " : "", parts = [], extras = [];
+    if (w.failed) parts.push(w.unconfirmed
+      ? `${AppController.UNCONFIRMED_EDIT_NOTE} If you ${verb} anyway, ${reload}the change is discarded from this page and can't be recovered: it may or may not have reached the server, so check the board before making it again.`
+      : `${AppController.FAILED_EDIT_NOTE} If you ${verb} anyway, ${reload}the change is discarded: it is not saved and can't be recovered.`);
+    if (w.checking) parts.push(`JARC is checking the connection before retrying it. If you ${verb} now, it isn't sent.`);
+    else if (w.sending) parts.push(`A retry of a change has already been sent to the server. ${verb === "lock" ? "Locking" : "Signing out"} doesn't cancel it: if the server accepts it, it is saved; if not, it is discarded.`);
+    else if (w.failed) { parts.push(w.unconfirmed ? "Retry now to check and save it first." : "Retry now to save it first."); extras.push({ action: "retry-save", label: "Retry now" }); }
+    if (w.kept) {
+      const one = w.kept === 1;
+      parts.push(`JARC also keeps what you typed into ${one ? "a new record" : `${w.kept} new records`} it couldn't confirm. ${one ? "It" : "They"} may already have been created on the server. These values are kept only in this tab and are cleared if you ${verb} anyway: review them first to copy the values or check the board.`);
+      extras.push({ action: "retry-save", state: "kept", label: "Review values" });
+    }
+    const title = verb !== "lock" ? "Sign out of Jarc?"
+      : w.sending ? "Lock while a change is being saved?"
+      : w.failed ? (w.unconfirmed ? "Lock with a change not confirmed?" : "Lock with a change not saved?")
+      : w.checking ? "Lock while a change is being retried?"
+      : "Lock and clear values JARC couldn't confirm?";
+    return { title, text: parts.join(" "), extras };
   }
   // The open record form (the side editor) holds edits not saved yet. Asked by unsavedWork and by the Command Center, which
   // would replace the form (CommandCenter.open).
@@ -1158,10 +1184,10 @@ class AppController {
     if (action === "theme") { this.model.updateSetting("theme",target.dataset.theme); this.model.updateSetting("palette","default"); this.appearance?.save(); this.view.applyDisplay(this.model); this.view.showSettings(this.model); this.markPanel("settings"); }
     if (action === "invite") this.view.showInvite();
     if (action === "profile-menu") this.togglePanel("profile",()=>this.view.showProfileMenu(this.model,this.auth));
-    // PE-3: a change that couldn't be saved lives only in this page, and Microsoft sign-in reloads it: Lock and Sign out ask first.
-    if (action === "lock-session" && this.failedEditAtRisk() && target.dataset.payload !== "anyway") { this.view.showConfirm(this.model.storage?.unconfirmed?"Lock with a change not confirmed?":"Lock with a change not saved?",this.failedEditWarning("lock"),"lock-session","anyway","Lock anyway",{action:"retry-save",label:"Retry now"}); return; }
+    // PE-3: a manual Lock or Sign out asks first when it would discard pending work, or leave a retry running (pendingWarning).
+    if (action === "lock-session" && target.dataset.payload !== "anyway") { const w=this.pendingWarning("lock"); if(w){ this.view.showConfirm(w.title,w.text,"lock-session","anyway","Lock anyway",w.extras); return; } }
     if (action === "lock-session") { this.command?.reset(); this.clearModuleReturn(); this.auth.lock(); this.update(); }
-    if (action === "request-logout") { const risk=this.failedEditAtRisk(); this.view.showConfirm("Sign out of Jarc?",(risk?this.failedEditWarning("sign out")+" ":"")+(this.entra?"The copies of boards saved in this browser for faster opening are deleted when you sign out.":"Your local board data will remain on this browser."),"confirm-logout","",risk?"Sign out anyway":"Confirm",risk?{action:"retry-save",label:"Retry now"}:null); }
+    if (action === "request-logout") { const w=this.pendingWarning("sign out"); this.view.showConfirm("Sign out of Jarc?",(w?w.text+" ":"")+(this.entra?"The copies of boards saved in this browser for faster opening are deleted when you sign out.":"Your local board data will remain on this browser."),"confirm-logout","",w?"Sign out anyway":"Confirm",w?w.extras:null); }
     if (action === "retry-board-refresh") { const id=this.model.board?.id; if(id)this.revalidateBoard(id,{copy:true}); this.update(); return; }
     if (action === "confirm-logout") { this.command?.reset(); this.clearModuleReturn(); this.auth.logout(); this.update(); }
     if (action === "profile-settings") this.view.showProfileSettings(this.model);
@@ -1847,7 +1873,7 @@ class AppController {
     const unconfirmed=state==="error"&&Boolean(window.jarcStorage?.unconfirmed||this.model.storage?.unconfirmed);
     const shown=this.retrying?"checking":offline||live==="offline"?"offline":this.conflictState?"conflict":state==="error"?(unconfirmed?"unconfirmed":"error"):state==="saving"?"saving":uploading?"uploading":this.unsavedCreates?.length?"kept":live==="reconnecting"||live==="connecting"?"reconnecting":live==="polling"?"polling":live==="live"?"live":"saved";
     const labels={checking:"Checking the connection…",unconfirmed:"Couldn't confirm the last save · Check",kept:"<i></i> Unconfirmed new record · Review",offline:"Offline — changes can't be saved",conflict:"Conflict — review the change",error:"Couldn't save · Retry",saving:"Saving…",uploading:`<span class="save-spinner" aria-hidden="true"></span> Uploading ${uploading} file${uploading===1?"":"s"}…`,reconnecting:"<i></i> Saved · Reconnecting…",polling:"<i></i> Saved · Checking for updates",live:"<i></i> Saved · Live",saved:`<i></i> ${server?"Saved":navigator.onLine?"Saved locally":"Offline · saved locally"}`};
-    const tips={checking:"Checking that the JARC server can be reached before anything is sent again.",kept:"JARC couldn't confirm a new record and didn't send it again. What you typed is kept in this tab until you sign out. Click to copy it, check the board, or create it again.",unconfirmed:"The server didn't answer in time, so JARC can't tell whether your last change was saved. Click to check the server and try again safely.",offline:"No connection. Changes can't be saved until you're back online. JARC checks the connection by itself and carries on once the server answers.",conflict:"Someone else changed what you were editing.",error:"The last change wasn't saved. Click to try again.",saving:"Saving to JARC…",reconnecting:"Everything is saved. Reconnecting to live updates…",polling:"Everything is saved. Live updates are unavailable, so JARC checks for changes every 20 seconds.",live:"Everything is saved. Colleagues' changes appear automatically.",saved:server?"Everything is saved.":"Saved in this browser."};
+    const tips={checking:"Checking that the JARC server can be reached before anything is sent again.",kept:"JARC couldn't confirm a new record and didn't send it again. What you typed is kept in this tab until you lock or sign out. Click to copy it, check the board, or create it again.",unconfirmed:"The server didn't answer in time, so JARC can't tell whether your last change was saved. Click to check the server and try again safely.",offline:"No connection. Changes can't be saved until you're back online. JARC checks the connection by itself and carries on once the server answers.",conflict:"Someone else changed what you were editing.",error:"The last change wasn't saved. Click to try again.",saving:"Saving to JARC…",reconnecting:"Everything is saved. Reconnecting to live updates…",polling:"Everything is saved. Live updates are unavailable, so JARC checks for changes every 20 seconds.",live:"Everything is saved. Colleagues' changes appear automatically.",saved:server?"Everything is saved.":"Saved in this browser."};
     tips.uploading=`Uploading ${uploading} file${uploading===1?"":"s"}. Files appear for everyone once each upload finishes.`;
     if(button.dataset.state===shown&&button.dataset.rendered===String(uploading))return; // unchanged: no flicker
     button.dataset.state=shown;
@@ -1961,7 +1987,7 @@ class AppController {
     // Resource mode already loaded the server's latest copy after a conflict, so the message says so.
     let info=detail?.refreshed?StorageError.describeRefreshed(detail.code):StorageError.describe(detail?.code);
     // PE-1: sent but never answered — the server may have saved it. Never "wasn't saved"; Retry checks the server first.
-    if(!detail?.refreshed&&this.model.storage?.unconfirmed){ info=StorageError.describeUnconfirmed(detail?.code); if(kept)info={...info,message:`${info.message} What you typed in the new record is kept in this tab until you sign out: after Retry, click the save status to review it.`}; }
+    if(!detail?.refreshed&&this.model.storage?.unconfirmed){ info=StorageError.describeUnconfirmed(detail?.code); if(kept)info={...info,message:`${info.message} What you typed in the new record is kept in this tab until you lock or sign out: after Retry, click the save status to review it.`}; }
     // A Retry of such a change that the server then refused as changed: most likely the first attempt had gone through.
     else if(detail?.refreshed&&this.unconfirmedRetryAt&&Date.now()-this.unconfirmedRetryAt<60000)info={...info,message:"JARC loaded the latest version from the server. Your earlier change may already have been saved — check it before making it again."};
     this.unconfirmedRetryAt=0;
@@ -1986,19 +2012,23 @@ class AppController {
   // Records, boards and workspaces whose create got no answer are never sent again by any retry (ResourceApiAdapter.uncertainIds).
   static RETRY_AUTO_MAX = 3;
   async retrySave({ auto = false } = {}){
-    if(this.busy||this.retrying)return;
-    if(auto&&!this.signedIn)return; // PE-2 (M3): nothing is sent by itself while signed out or locked
+    // One retry at a time: a second click while one is checking or on its way sends nothing more (it says so).
+    if(this.busy||this.retrying||this.retrySending){ if(!auto&&!this.busy&&this.signedIn)this.view.toast("JARC is already retrying this change. Wait for it to finish."); return; }
+    if(!this.signedIn)return; // nothing is retried while signed out or locked (PE-2 M3; PE-3: manual too)
     const storage=this.model.storage, pending=storage?.unconfirmed||null;
     this.retrying=true; this.saveFeedback();
     try{ await storage?.confirmReachable?.(); }
-    catch{ this.retrying=false; this.saveFeedback(); if(!auto){ document.querySelectorAll('.toast[data-kind="save-error"]').forEach((t)=>t.remove()); const t=this.view.toast("JARC still can't reach the server. Your change is kept and is tried again once the connection is back.",false); if(t)t.dataset.kind="save-error"; } return; }
+    catch{ this.retrying=false; this.saveFeedback(); if(!auto&&this.signedIn){ document.querySelectorAll('.toast[data-kind="save-error"]').forEach((t)=>t.remove()); const t=this.view.toast("JARC still can't reach the server. Your change is kept and is tried again once the connection is back.",false); if(t)t.dataset.kind="save-error"; } return; }
     this.retrying=false;
-    if(this.busy||auto&&(!this.model.failure||!this.signedIn)){ this.saveFeedback(); return; }
+    // PE-3: Lock, Sign out or an ended session while the connection was being checked: nothing was sent, and nothing is sent now.
+    if(this.busy||!this.signedIn||auto&&!this.model.failure){ this.saveFeedback(); return; }
     if(pending)this.unconfirmedRetryAt=Date.now();
     if(auto)this.autoRetries=(this.autoRetries||0)+1;
     // The automatic retry fires 2–60 s after the connection returns, whatever the person is doing: an open cell editor, field or
     // dialog is never redrawn under them (refreshWhenIdle draws once they leave it). A manual Retry is a click: drawn at once.
-    const done=this.model.retryFailedSave({auto}); if(auto)this.refreshWhenIdle(); else this.update();
+    // retrySending: this retry's save is on its way (Lock / Sign out say they don't cancel it; no second retry starts meanwhile).
+    const done=this.model.retryFailedSave({auto}); this.retrySending=done; Promise.resolve(done).finally(()=>{ if(this.retrySending===done)this.retrySending=null; });
+    if(auto)this.refreshWhenIdle(); else this.update();
     if(pending?.create){
       if(!await done)return; // failed again: that failure is reported as usual
       this.reloadAfterUncertainCreate(pending);
@@ -2043,7 +2073,7 @@ class AppController {
     const list=this.unsavedCreates||[], v=this.view;
     if(!list.length){ v.closeOverlay(); this.saveFeedback(); return; }
     const button=(action,id,label,kind="secondary")=>`<button type="button" class="button ${kind} small" data-action="${action}" data-id="${v.attr(id)}">${label}</button>`;
-    v.overlay(`<div class="modal small-modal unsaved-creates" aria-label="New records JARC couldn't confirm"><div class="modal-head"><h2>New records JARC couldn't confirm</h2>${v.closeButton()}</div><p class="modal-intro">The server didn't confirm these, so JARC didn't send them again: they may or may not have been created. What you typed is kept in this tab until you sign out. Check the board first; if a record isn't there, create it again from these values.</p>${list.map((x)=>`<section class="unsaved-create" data-unsaved-id="${v.attr(x.id)}"><h3>${v.escape(x.boardName||"Board")}</h3><dl>${x.lines.map((l)=>`<dt>${v.escape(l.label)}</dt><dd>${v.escape(l.value)}</dd>`).join("")}</dl><div class="modal-actions">${button("unsaved-forget",x.id,"Forget")}${button("unsaved-copy",x.id,"Copy values")}${button("unsaved-check",x.id,"Check board")}${button("unsaved-create",x.id,"Create again…","primary")}</div></section>`).join("")}</div>`);
+    v.overlay(`<div class="modal small-modal unsaved-creates" aria-label="New records JARC couldn't confirm"><div class="modal-head"><h2>New records JARC couldn't confirm</h2>${v.closeButton()}</div><p class="modal-intro">The server didn't confirm these, so JARC didn't send them again: they may or may not have been created. What you typed is kept in this tab until you lock or sign out. Check the board first; if a record isn't there, create it again from these values.</p>${list.map((x)=>`<section class="unsaved-create" data-unsaved-id="${v.attr(x.id)}"><h3>${v.escape(x.boardName||"Board")}</h3><dl>${x.lines.map((l)=>`<dt>${v.escape(l.label)}</dt><dd>${v.escape(l.value)}</dd>`).join("")}</dl><div class="modal-actions">${button("unsaved-forget",x.id,"Forget")}${button("unsaved-copy",x.id,"Copy values")}${button("unsaved-check",x.id,"Check board")}${button("unsaved-create",x.id,"Create again…","primary")}</div></section>`).join("")}</div>`);
   }
   unsavedAction(action,id){
     const entry=(this.unsavedCreates||[]).find((x)=>x.id===String(id)); if(!entry){ this.showUnsavedCreates(); return; }
@@ -2067,7 +2097,7 @@ class AppController {
   // PE-2: back online (a check or another request succeeded): a save that failed because the server couldn't be reached is tried
   // again by itself, with the same safeguards as Retry. A refused save (validation, permission, conflict) is never retried by itself.
   afterReconnect(){
-    if(!this.ready||this.busy||this.retrying||!this.signedIn)return;
+    if(!this.ready||this.busy||this.retrying||this.retrySending||!this.signedIn)return;
     // A structural change left unconfirmed while the server couldn't be checked (checkUnconfirmed): the board is read again now.
     const pending=this.model.storage?.unconfirmed;
     if(pending&&!this.model.failure&&!this.model.pendingSaves){ this.model.storage.unconfirmed=null; this.reloadAfterUncertainCreate(pending); return; }
