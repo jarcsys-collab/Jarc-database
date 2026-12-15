@@ -398,8 +398,17 @@ class AppController {
   // PE-3: a change that couldn't be saved (waiting for Retry) is kept only in this page (BoardModel.failure, never stored).
   // Microsoft sign-in and sign-out reload or leave the page, so Lock and Sign out ask first. The temporary (dev) sign-in
   // doesn't reload: the change stays there, so nothing is asked. Nothing is stored and no session is extended.
+  // An unconfirmed save (PE-1: sent, no answer) may already be on the server, so it is never called "not saved".
   static FAILED_EDIT_NOTE = "A change couldn't be saved yet, and it is kept only in this page.";
-  failedEditAtRisk() { return Boolean(this.entra && (this.model.failure || this.model.saveState === "error")); }
+  static UNCONFIRMED_EDIT_NOTE = "JARC couldn't confirm whether a change was saved, and it is kept only in this page.";
+  failedEditAtRisk() { return Boolean(this.entra && AppView.failedEditPending(this.model)); }
+  // verb: "lock" or "sign out". Says plainly that going ahead discards the change from this page.
+  failedEditWarning(verb) {
+    const reload = verb === "lock" ? "signing in again reloads the page and " : "";
+    return this.model.storage?.unconfirmed
+      ? `${AppController.UNCONFIRMED_EDIT_NOTE} If you ${verb} anyway, ${reload}the change is discarded from this page and can't be recovered: it may or may not have reached the server, so check the board before making it again. Retry now to check and save it first.`
+      : `${AppController.FAILED_EDIT_NOTE} If you ${verb} anyway, ${reload}the change is discarded: it is not saved and can't be recovered. Retry now to save it first.`;
+  }
   // The open record form (the side editor) holds edits not saved yet. Asked by unsavedWork and by the Command Center, which
   // would replace the form (CommandCenter.open).
   hasUnsavedRecordEdits() {
@@ -1150,9 +1159,9 @@ class AppController {
     if (action === "invite") this.view.showInvite();
     if (action === "profile-menu") this.togglePanel("profile",()=>this.view.showProfileMenu(this.model,this.auth));
     // PE-3: a change that couldn't be saved lives only in this page, and Microsoft sign-in reloads it: Lock and Sign out ask first.
-    if (action === "lock-session" && this.failedEditAtRisk() && target.dataset.payload !== "anyway") { this.view.showConfirm("Lock with a change not saved?",AppController.FAILED_EDIT_NOTE+" If you lock anyway, signing in again reloads the page and the change is discarded: it is not saved and can't be recovered. Retry now to save it first.","lock-session","anyway","Lock anyway",{action:"retry-save",label:"Retry now"}); return; }
+    if (action === "lock-session" && this.failedEditAtRisk() && target.dataset.payload !== "anyway") { this.view.showConfirm("Lock with a change not saved?",this.failedEditWarning("lock"),"lock-session","anyway","Lock anyway",{action:"retry-save",label:"Retry now"}); return; }
     if (action === "lock-session") { this.command?.reset(); this.clearModuleReturn(); this.auth.lock(); this.update(); }
-    if (action === "request-logout") { const risk=this.failedEditAtRisk(); this.view.showConfirm("Sign out of Jarc?",(risk?AppController.FAILED_EDIT_NOTE+" If you sign out anyway, the change is discarded: it is not saved and can't be recovered. Retry now to save it first. ":"")+(this.entra?"The copies of boards saved in this browser for faster opening are deleted when you sign out.":"Your local board data will remain on this browser."),"confirm-logout","",risk?"Sign out anyway":"Confirm",risk?{action:"retry-save",label:"Retry now"}:null); }
+    if (action === "request-logout") { const risk=this.failedEditAtRisk(); this.view.showConfirm("Sign out of Jarc?",(risk?this.failedEditWarning("sign out")+" ":"")+(this.entra?"The copies of boards saved in this browser for faster opening are deleted when you sign out.":"Your local board data will remain on this browser."),"confirm-logout","",risk?"Sign out anyway":"Confirm",risk?{action:"retry-save",label:"Retry now"}:null); }
     if (action === "retry-board-refresh") { const id=this.model.board?.id; if(id)this.revalidateBoard(id,{copy:true}); this.update(); return; }
     if (action === "confirm-logout") { this.command?.reset(); this.clearModuleReturn(); this.auth.logout(); this.update(); }
     if (action === "profile-settings") this.view.showProfileSettings(this.model);

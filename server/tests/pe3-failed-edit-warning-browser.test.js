@@ -126,6 +126,40 @@ describe("PE-3: Lock and Sign out warn about a change that couldn't be saved (re
     assert.equal(await gateShown(), false, "still signed in");
   });
 
+  // PE-1 + PE-3: an edit answered by a non-JSON 502 is UNCONFIRMED (it may already be on the server). The warning and the
+  // sign-in note must not call it "not saved": they say it may or may not have reached the server, and to check the board.
+  test("an unconfirmed change: the warning says it is discarded from this page but may already be saved", async () => {
+    await makeBoard("PE3 unconfirmed");
+    await openBoard("PE3 unconfirmed");
+    await b.evaluate(`(() => {
+      window.__realFetch = window.__realFetch || window.fetch;
+      window.fetch = (u, i) => {
+        const p = new URL(String(u), location.href).pathname, m = String(i?.method || "GET").toUpperCase();
+        if (m !== "GET" && m !== "HEAD" && /\\/records(\\/|$)/.test(p)) return Promise.resolve(new Response("<html>Bad Gateway</html>", { status: 502, headers: { "Content-Type": "text/html" } }));
+        return window.__realFetch(u, i);
+      };
+    })()`);
+    await b.evaluate(`document.querySelector(${JSON.stringify(cellSel("R-2", "status") + " .cell-display")}).click()`); await sleep(200);
+    await b.evaluate(`document.querySelector('.cell-option[data-value="Done"]').click()`);
+    const unconfirmed = await b.waitFor("!!window.jarcStorage?.unconfirmed && ['unconfirmed', 'error', 'offline'].includes(document.querySelector('.save-state')?.dataset.state)", 8000);
+    const seen = await b.evaluate("({ state: document.querySelector('.save-state')?.dataset.state, unconfirmed: !!window.jarcStorage?.unconfirmed })");
+    await b.evaluate("window.fetch = window.__realFetch"); // restored before any assertion, so a failure here can't break later tests
+    assert.ok(unconfirmed, `the save is unconfirmed (${JSON.stringify(seen)})`);
+    await clickAction("lock-session");
+    assert.ok(await b.waitFor("!!document.querySelector('#overlay-root .confirm-modal')", 5000), "Lock asks first");
+    const asked = await dialog();
+    assert.match(asked.text, /couldn't confirm whether a change was saved/);
+    assert.match(asked.text, /the change is discarded from this page and can't be recovered: it may or may not have reached the server/);
+    assert.doesNotMatch(asked.text, /it is not saved/, "an unconfirmed change is never called 'not saved'");
+    assert.ok(asked.retry);
+    assert.equal(asked.confirm, "Lock anyway");
+    await b.evaluate(`document.querySelector("#overlay-root .confirm-modal .danger-button").click()`);
+    assert.ok(await b.waitFor("!!document.querySelector('main.entra-login')", 5000), "locked after 'Lock anyway'");
+    const note = await b.evaluate("document.querySelector('main.entra-login .entra-text').textContent");
+    assert.match(note, /couldn't confirm whether a change you made was saved\. It will be lost from this page when you sign in: check the board/);
+    assert.doesNotMatch(note, /discarded, not saved/);
+  });
+
   // The warning is only for the person's own Lock / Sign out: it never holds back a mandatory lock. Here the warning is open
   // when the server ends every session (as idle or absolute expiry does); the next request gets 401 and the expired sign-in
   // screen replaces the page, dialog included, with nothing asked. Runs last: it ends the test's only session.
@@ -137,7 +171,8 @@ describe("PE-3: Lock and Sign out warn about a change that couldn't be saved (re
     assert.ok(await b.waitFor("!!document.querySelector('#overlay-root .confirm-modal')", 5000), "the Lock warning is open");
     await fetch(`${base}/__test/config`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ expireSessions: true }) });
     await network(false); // back online: the automatic retry reaches the server, which refuses the ended session (401)
-    assert.ok(await b.waitFor("!!document.querySelector('main.entra-login')", 20000), "the expired sign-in screen shows without any answer to the warning");
+    assert.ok(await b.waitFor("!!document.querySelector('main.entra-login')", 20000), "the sign-in screen shows without any answer to the warning");
+    assert.equal(await b.evaluate("document.querySelector('main.entra-login').dataset.state"), "expired", "it is the session-expired screen (the server ended it), not a Lock");
     assert.equal(await dialog(), null, "the warning is gone with the page; nothing is asked");
   });
 });

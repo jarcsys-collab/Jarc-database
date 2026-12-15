@@ -101,7 +101,10 @@ class AppView {
     };
     const [title, base, action, label] = screens[state] || screens["signed-out"];
     // PE-3: after Lock, a change that couldn't be saved is still only in this page; signing in reloads it, so say so.
-    const text = state === "signed-out" && model?.failure ? `${base} A change you made couldn't be saved and will be lost when you sign in: it is discarded, not saved.` : base;
+    const lost = state === "signed-out" && AppView.failedEditPending(model);
+    const text = !lost ? base : model.storage?.unconfirmed
+      ? `${base} JARC couldn't confirm whether a change you made was saved. It will be lost from this page when you sign in: check the board before making it again.`
+      : `${base} A change you made couldn't be saved and will be lost when you sign in: it is discarded, not saved.`;
     const logo = `<svg class="entra-ms-logo" viewBox="0 0 21 21" aria-hidden="true" focusable="false"><rect x="1" y="1" width="9" height="9" fill="#f25022"/><rect x="11" y="1" width="9" height="9" fill="#7fba00"/><rect x="1" y="11" width="9" height="9" fill="#00a4ef"/><rect x="11" y="11" width="9" height="9" fill="#ffb900"/></svg>`;
     const working = signingOut ? "Signing you out…" : "Redirecting to Microsoft…";
     this.root.innerHTML = `<main class="entra-login" data-state="${this.attr(state)}"><section class="entra-card" aria-labelledby="entra-title"><div class="entra-brand"><span class="entra-mark" aria-hidden="true">J</span><span>JARC Database</span></div><h1 id="entra-title">${this.escape(title)}</h1><p class="entra-text">${this.escape(text)}</p><div class="entra-status" role="status" aria-live="polite">${busy ? `<span class="entra-spinner" aria-hidden="true"></span>${this.escape(working)}` : ""}</div><button type="button" class="entra-button" data-action="${this.attr(action)}" ${busy ? "disabled aria-busy=\"true\"" : ""}>${action === "entra-sign-in" ? logo : ""}<span>${this.escape(label)}</span></button>${state === "pending" && claim ? `<button type="button" class="entra-button entra-secondary" data-action="acct-claim"><span>Set up as Super Admin</span></button>` : ""}<p class="entra-note">Secured by Microsoft Entra ID. JARC never sees or stores your password.</p></section></main><div id="overlay-root"></div>`;
@@ -336,6 +339,8 @@ class AppView {
     }
   }
   static FILTER_NO_VALUE=new Set(["empty","notEmpty","checked","unchecked"]);
+  // PE-3: one check for "a change that couldn't be saved waits for Retry in this page" (the Lock / Sign out warning and the sign-in note).
+  static failedEditPending(model){ return Boolean(model?.failure || model?.saveState === "error"); }
   // Which suggestions a list condition offers (FilterValuePicker.sourceFor; the same rules when that file isn't loaded).
   static filterValueSource(column,cmp){
     if(typeof FilterValuePicker==="function")return FilterValuePicker.sourceFor(column,cmp);
