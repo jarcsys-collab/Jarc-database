@@ -8,7 +8,7 @@
 // The idle lock and an ended session never ask (they lock at once), and the kept values are cleared whenever the session changes.
 // Negative controls: on 0bbb240 the kept-values, checking and sending tests fail (no warning; a manual retry continues after Lock).
 // Skipped when no Chrome or Edge is installed (set JARC_TEST_BROWSER to use a specific one).
-const { test, describe, before, after } = require("node:test");
+const { test, describe, before, after, afterEach } = require("node:test");
 const assert = require("node:assert/strict");
 const path = require("path");
 const { spawn } = require("child_process");
@@ -126,6 +126,12 @@ describe("PE-3 pending work, Microsoft sign-in (real app, headless browser)", { 
     await b.send("Network.enable");
   });
   after(async () => { await b?.close(); server?.kill(); });
+  // After every test, passed or failed: held pings and writes are released and the real fetch is back, so a failure can't leave a
+  // write held for the next test's setup (which writes through the same page) and hang it. Runs only after the assertions.
+  afterEach(async () => {
+    await b?.evaluate("(() => { window.__holdPings = false; window.__writeMode = 'pass'; window.__releaseWrites?.(); window.__releasePings?.(); if (window.__realFetch) window.fetch = window.__realFetch; })()").catch(() => {});
+    await b?.send("Network.emulateNetworkConditions", { offline: false, latency: 0, downloadThroughput: -1, uploadThroughput: -1 }).catch(() => {});
+  });
 
   test("values of an unconfirmed new record: Lock and Sign out warn (may already be created, cleared if you go ahead) and offer Review", async () => {
     await makeBoard("PE3 kept");
