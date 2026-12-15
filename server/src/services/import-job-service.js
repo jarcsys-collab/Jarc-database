@@ -89,6 +89,10 @@ function peopleIndex(users) {
   for (const u of users) { const ref = `user:${u._id.toHexString()}`; add(u.displayName, ref); add(u.email, ref); }
   return index;
 }
+// Automatic "first group" (as form-service.js since R5-FORM): the board's first non-archived group, as read for this batch
+// (board.groups is in display order). No active group: null, so the record has no groupId (saved without a group, "No group"),
+// exactly as before on a board without groups. Only the fallback uses this: an explicitly chosen or named group is kept as is.
+const firstActiveGroupId = (board) => (board.groups || []).find((g) => !g.archived)?.id ?? null;
 // A row → the record input, or the first problem. No value of the row appears in the message.
 function rowToInput(cells, job, board, context) {
   const columns = new Map(board.columns.map((c) => [c.key, c])), values = {};
@@ -98,7 +102,9 @@ function rowToInput(cells, job, board, context) {
     if (error) return { error: `${column.label || key} ${error}` };
     if (value !== undefined) values[key] = value;
   }
-  let groupId = job.groupId || board.groups?.[0]?.id || null;
+  // Existing-board path: the routes only allow new-board imports (routes/imports.js refuses existing boards), so this fallback
+  // changes for consistency only. job.groupId (chosen) and the groupFrom name (any group, archived included) are unchanged.
+  let groupId = job.groupId || firstActiveGroupId(board);
   if (job.groupFrom !== null && job.groupFrom !== undefined) {
     const name = String(cells[job.groupFrom] ?? "").trim().toLowerCase();
     if (name) { const hit = (board.groups || []).find((g) => g.name.trim().toLowerCase() === name); if (!hit) return { error: "Its group isn't on this board" }; groupId = hit.id; }
@@ -503,7 +509,7 @@ class ImportJobService {
   // start while an import is queued, running or paused on the board (BOARD_BUSY).
   async runBatch(job, board, batch, readAt = Date.now()) {
     const hex = job._id.toHexString(), legacyOf = (line) => `import:${hex}:${line}`;
-    if (job.target === "new-board") { const { skip, groupOf } = lineLookup(job.structure), groupIds = new Map(board.groups.map((g) => [g.name, g.id])); batch = { ...batch, rows: batch.rows.filter(([line]) => !skip.has(line) && line >= job.structure.headerLine) }; job = { ...job, groupOf: (line) => groupIds.get(groupOf(line)) ?? board.groups[0]?.id ?? null }; }
+    if (job.target === "new-board") { const { skip, groupOf } = lineLookup(job.structure), groupIds = new Map(board.groups.map((g) => [g.name, g.id])); batch = { ...batch, rows: batch.rows.filter(([line]) => !skip.has(line) && line >= job.structure.headerLine) }; job = { ...job, groupOf: (line) => groupIds.get(groupOf(line) ?? DEFAULT_GROUP) ?? firstActiveGroupId(board) }; } // a heading keeps its named group; lines before any heading go to "Imported records" as the preview showed; neither on the board: the first active group
     const context = job.target === "new-board" ? { dateOrder: job.dateOrder } : { people: await this.peopleFor(board, job.everyone), dateOrder: job.dateOrder };
     const written = await this.repos.records.collection.find({ boardId: board._id, legacyId: { $in: batch.rows.map(([line]) => legacyOf(line)) } }, { projection: { legacyId: 1 } }).toArray();
     const already = new Set(written.map((r) => r.legacyId));

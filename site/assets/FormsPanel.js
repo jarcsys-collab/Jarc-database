@@ -157,7 +157,7 @@ class FormsPanel {
       <label class="field">Name<input name="name" value="${this.attr(d.name)}" maxlength="200" required></label>
       <label class="field">Description<textarea name="description" rows="2" maxlength="2000">${this.esc(d.description)}</textarea></label>
       <label class="field">Submitting a form<select name="mode"><option value="create" ${d.mode !== "update" ? "selected" : ""}>Creates a record</option><option value="update" ${d.mode === "update" ? "selected" : ""}>Updates an existing record</option></select></label>
-      <label class="field">Add new records to<select name="groupId"><option value="">The board's first group</option>${(this.adapter.boards?.get?.(this.boardId())?.groups || []).map((g) => `<option value="${this.attr(g.id)}" ${d.groupId === g.id ? "selected" : ""}>${this.esc(g.name)}</option>`).join("")}</select></label>
+      <label class="field">Add new records to<select name="groupId"><option value="">The board's first active group</option>${(this.adapter.boards?.get?.(this.boardId())?.groups || []).map((g) => `<option value="${this.attr(g.id)}" ${d.groupId === g.id ? "selected" : ""}>${this.esc(g.name)}</option>`).join("")}</select></label>
       <label class="field">Refuse duplicates of<select name="uniqueKey"><option value="">No check</option>${d.fields.map((f) => `<option value="${this.attr(f.key)}" ${d.uniqueKey === f.key ? "selected" : ""}>${this.esc(f.label || this.column(f.key)?.label || f.key)}</option>`).join("")}</select></label>
       <label class="field">Confirmation message<input name="confirmation" value="${this.attr(d.confirmation)}" maxlength="500" placeholder="Thanks, your answers were saved."></label>
       <div class="form-design-fields">${d.fields.map(row).join("")}</div>
