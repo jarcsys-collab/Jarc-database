@@ -421,7 +421,9 @@ class AppController {
       ? `${AppController.UNCONFIRMED_EDIT_NOTE} If you ${verb} anyway, ${reload}the change is discarded from this page and can't be recovered: it may or may not have reached the server, so check the board before making it again.`
       : `${AppController.FAILED_EDIT_NOTE} If you ${verb} anyway, ${reload}the change is discarded: it is not saved and can't be recovered.`);
     if (w.checking) parts.push(`JARC is checking the connection before retrying it. If you ${verb} now, it isn't sent.`);
-    else if (w.sending) parts.push(`A retry of a change has already been sent to the server. ${verb === "lock" ? "Locking" : "Signing out"} doesn't cancel it: if the server accepts it, it is saved; if not, it is discarded.`);
+    else if (w.sending) parts.push(`A retry of a change is on its way to the server. ${verb === "lock" ? "Locking" : "Signing out"} doesn't cancel it: if the server accepts it, it is saved. ${this.entra
+      ? "If it fails, it is discarded; if no answer comes back, it may or may not have been saved, so check the board after signing in again."
+      : "If it fails, it waits for Retry in this page."}`);
     else if (w.failed) { parts.push(w.unconfirmed ? "Retry now to check and save it first." : "Retry now to save it first."); extras.push({ action: "retry-save", label: "Retry now" }); }
     if (w.kept) {
       const one = w.kept === 1;
@@ -2027,10 +2029,11 @@ class AppController {
     // The automatic retry fires 2–60 s after the connection returns, whatever the person is doing: an open cell editor, field or
     // dialog is never redrawn under them (refreshWhenIdle draws once they leave it). A manual Retry is a click: drawn at once.
     // retrySending: this retry's save is on its way (Lock / Sign out say they don't cancel it; no second retry starts meanwhile).
-    const done=this.model.retryFailedSave({auto}); this.retrySending=done; Promise.resolve(done).finally(()=>{ if(this.retrySending===done)this.retrySending=null; });
+    const done=this.model.retryFailedSave({auto}); this.retrySending=done; Promise.resolve(done).finally(()=>{ if(this.retrySending===done)this.retrySending=null; }).catch(()=>{});
     if(auto)this.refreshWhenIdle(); else this.update();
     if(pending?.create){
       if(!await done)return; // failed again: that failure is reported as usual
+      if(!this.signedIn)return; // locked or signed out meanwhile: no notice on the sign-in screen (the board is read at sign-in)
       this.reloadAfterUncertainCreate(pending);
       const what={board:"new board",workspace:"new workspace"}[pending.kind]||"new record";
       const where=pending.kind==="board"||pending.kind==="workspace"?"Your workspaces are being reloaded":"The board is being reloaded";

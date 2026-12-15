@@ -207,7 +207,7 @@ describe("PE-3 pending work, Microsoft sign-in (real app, headless browser)", { 
     assert.ok(await b.waitFor("!!document.querySelector('#overlay-root .confirm-modal')", 5000), "Lock asks first");
     const asked = await h.dialog();
     assert.equal(asked.title, "Lock while a change is being saved?");
-    assert.match(asked.text, /A retry of a change has already been sent to the server\. Locking doesn't cancel it: if the server accepts it, it is saved; if not, it is discarded\./);
+    assert.match(asked.text, /A retry of a change is on its way to the server\. Locking doesn't cancel it: if the server accepts it, it is saved\. If it fails, it is discarded; if no answer comes back, it may or may not have been saved, so check the board after signing in again\./);
     assert.doesNotMatch(asked.text, /it is not saved and can't be recovered/, "it never says a save on its way is lost");
     assert.equal(asked.retry, false);
     await b.evaluate(`document.querySelector("#overlay-root .confirm-modal .danger-button").click()`);
