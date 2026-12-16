@@ -2169,6 +2169,7 @@ class AppController {
     }
     if(unsureAll)return (one?`JARC couldn't confirm whether your earlier change to ${e.label} on ${e.recordName} (${q(e)}) was saved — check the board. It is no longer waiting for Retry and is kept in this tab until you lock or sign out.`:`JARC couldn't confirm whether ${n} earlier changes were saved — check the board. They are no longer waiting for Retry and are kept in this tab until you lock or sign out.`)+tail;
     if(unsure)return `${n} earlier changes weren't saved, or JARC couldn't confirm whether they were saved — check the board. They are no longer waiting for Retry and are kept in this tab until you lock or sign out.${tail}`;
+    if(entries.every((x)=>x.newRecord))return (one?`Your new record ${e.recordName} wasn't saved and is no longer waiting for Retry. What you filled in is`:`${n} new records weren't saved and are no longer waiting for Retry. What you filled in is`)+` kept in this tab until you lock or sign out.${tail}`;
     return (one?`Your earlier change to ${e.label} on ${e.recordName} (${q(e)}) wasn't saved and is no longer waiting for Retry. It is kept in this tab until you lock or sign out.`:`${n} earlier changes weren't saved and are no longer waiting for Retry. They are kept in this tab until you lock or sign out.`)+tail;
   }
   // "" | "some" | "all": how many kept values come from a save JARC couldn't confirm.

@@ -39,6 +39,7 @@ async function openTab(boardId) {
     if (method !== "GET") net.writes.push({ method, path: new URL(String(url)).pathname, body: init.body ? JSON.parse(String(init.body)) : null });
     if (!fault) return fetch(url, init);
     net.fault = null; // one write only
+    if (fault === 429) return new Response(JSON.stringify({ error: { code: "RATE_LIMITED", message: "synthetic" } }), { status: 429, headers: { "Content-Type": "application/json" } });
     return new Response(JSON.stringify({ error: { code: "SERVICE_UNAVAILABLE", message: "synthetic" } }), { status: 503, headers: { "Content-Type": "application/json" } });
   };
   const browser = loadBrowser(), m = browser.newResourceModel({ baseUrl: `${app.url}/api/v1`, fetchImpl });
@@ -146,6 +147,33 @@ describe("an earlier failed save, then a form or an import is saved, then Retry"
     assert.deepEqual(plain(w.m.rows.map((r) => r.serial).sort()), all); assert.deepEqual(await names(), all);
     w.m.updateCell(w.row("Imported").id, "note", "later"); await w.settle(); assert.equal((await w.stored("Imported")).note, "later"); assert.equal(w.m.saveState, "saved");
   });
+});
+describe("a new record the server refused, and then a newer change is saved", () => {
+  const refused = async () => { const w = await world(); w.net.fault = 429; w.m.upsert({ serial: "Fresh", text: "typed" }); await w.settle(); assert.ok(w.m.failure); assert.equal(w.m.saveState, "error"); return w; };
+  const ways = {
+    "a cell edit": async (w) => { w.m.updateCell(w.row().id, "note", "newer"); await w.settle(); },
+    "a form": async (w) => { assert.equal((await w.m.applyAfterSave(() => { w.m.upsert({ id: String(w.row().id), note: "newer" }); })).ok, true); },
+    "Retry pressed while a cell edit is saving": async (w) => { w.m.updateCell(w.row().id, "note", "newer"); await w.m.retryFailedSave(); }
+  };
+  for (const [name, act] of Object.entries(ways)) test(`${name}: what was filled in is kept for Review, nothing is stored twice`, async () => {
+    const w = await refused(); await act(w); await w.everywhere("note", "newer", name);
+    assert.deepEqual(plain(w.kept().map((e) => [e.recordName, e.label, e.yours, e.unconfirmed])), [["Fresh", "New record", "Item: Fresh\nExtra: typed", false]]);
+    assert.equal(w.row("Fresh"), undefined); assert.equal((await call("GET", `/boards/${w.id}/records?limit=50`)).body.items.length, 2);
+  });
+  test("Retry without a newer change stores it once, and nothing is kept", async () => {
+    const w = await refused(); assert.equal(await w.m.retryFailedSave(), true); await w.settle();
+    assert.equal((await w.stored("Fresh")).text, "typed"); assert.ok(w.row("Fresh")); assert.deepEqual(plain(w.kept()), []);
+  });
+  test("a second change refused too: the new record is kept for Review, the second is offered by Retry", async () => {
+    const w = await refused(); w.net.fault = true; w.m.updateCell(w.row().id, "note", "second"); await w.settle();
+    assert.deepEqual(plain(w.kept().map((e) => e.recordName)), ["Fresh"]); assert.equal(await w.m.retryFailedSave(), true); await w.everywhere("note", "second", "Retry");
+  });
+});
+test("an edit refused, then a form refused: the status says not saved, not saving", async () => {
+  const w = await world(); w.net.fault = true; w.m.updateCell(w.row().id, "note", "mine"); await w.settle();
+  w.net.fault = true; assert.equal((await w.m.applyAfterSave(() => { w.m.upsert({ id: String(w.row("Other").id), note: "x" }); })).ok, false);
+  assert.equal(w.m.saveState, "error"); assert.equal(w.m.pendingSummary().value, "mine");
+  assert.equal(await w.m.retryFailedSave(), true); await w.everywhere("note", "mine", "Retry");
 });
 test("a conflict with another save waiting: the status ends as saved, and what was typed is kept", async () => {
   const w = await world(), other = await openTab(w.id), row = other.m.rows.find((r) => r.serial === "Old");

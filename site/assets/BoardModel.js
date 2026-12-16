@@ -389,7 +389,7 @@ class BoardModel {
   // its board is here but the record isn't. unconfirmed: the failure was a save JARC couldn't confirm (PE-1), so the value may
   // be on the server: never called "not saved". conflict: true, false, or a function of the cell (rollback's stale case).
   keptCellsOf(failure, { against = null, reason, conflict = false }) {
-    const cells = failure?.cells || []; if (!cells.length) return [];
+    const cells = failure?.cells || [], fresh = this.keptNewRecords(failure, { against, reason }); if (!cells.length) return fresh;
     const other = against ? BoardModel.stateIndex(typeof against === "string" ? this.parsedState(against) : against) : null;
     const live = BoardModel.stateIndex({ data: { workspaces: this.workspaces } }), unconfirmed = Boolean(failure.unconfirmed), out = [];
     for (const c of cells) {
@@ -399,6 +399,22 @@ class BoardModel {
       if (row && BoardModel.sameValue(row[c.field], c.value)) continue;
       const clash = typeof conflict === "function" ? conflict(c) : conflict;
       out.push({ id: `${c.boardId}|${c.recordId}|${c.field}`, boardId: c.boardId, boardName: board?.name || c.boardName, recordId: c.recordId, recordName: row ? (String(row.serial || "") || "Untitled") : c.recordName, field: c.field, label: c.label, yours: BoardModel.cellText(c, c.value), now: row ? BoardModel.cellText(c, row[c.field]) : null, deleted: Boolean(board) && !row, conflict: clash, reason: clash || reason !== "conflict" ? reason : "dropped", unconfirmed });
+    }
+    return out.concat(fresh);
+  }
+  // The same for new records a failed change held: one entry each, with everything filled in. Not those JARC couldn't confirm
+  // (AppController.keepUnsavedCreates offers them), nor any that the newer save stored or that are on the board.
+  keptNewRecords(failure, { against = null, reason } = {}) {
+    if (!failure?.text || !failure.other) return [];
+    const index = (state) => BoardModel.stateIndex(state), has = (map, boardId, id) => map.has(`${boardId}|${id}`);
+    const live = index({ data: { workspaces: this.workspaces } }), other = against ? index(typeof against === "string" ? this.parsedState(against) : against) : new Map();
+    const uncertain = this.storage?.adapter?.uncertainIds, out = [];
+    for (const w of this.parsedState(failure.text)?.data?.workspaces || []) for (const b of w.boards || []) for (const row of b.records || []) {
+      const id = this.latestId(row.id); // a server ID: not a new record
+      if (!this.serverBacked || BoardModel.isRecordId(id) || uncertain?.has(String(row.id)) || has(live, b.id, row.id) || has(live, b.id, id) || has(other, b.id, row.id) || has(other, b.id, id)) continue;
+      const filled = (b.columns || []).filter((c) => !BoardModel.KEPT_SKIP_TYPES.has(c.type) && this.hasValue(row[c.key]));
+      if (!filled.length) continue;
+      out.push({ id: `${b.id}|${id}|new`, newRecord: true, boardId: b.id, boardName: b.name || "", recordId: row.id, recordName: String(row.serial || "") || "Untitled", field: null, label: "New record", yours: filled.map((c) => `${c.label || c.key}: ${BoardModel.cellText(c, row[c.key])}`).join("\n"), now: null, deleted: false, conflict: false, unconfirmed: false, reason });
     }
     return out;
   }
@@ -881,7 +897,10 @@ class BoardModel {
     }
     if (!this.pendingSaves) this.loadLog = [];
     this.applyReconcile(outcome.reconcile);
-    if (!this.pendingSaves && !this.failure) { this.saveState = "saved"; this.saveError = ""; window.dispatchEvent(new CustomEvent("jarc-save", {detail:"saved"})); }
+    if (!this.pendingSaves) { // an earlier failed change may still wait for Retry: then the status says so again
+      this.saveState = this.failure ? "error" : "saved"; this.saveError = this.failure ? this.failure.code : "";
+      window.dispatchEvent(new CustomEvent("jarc-save", {detail:this.saveState}));
+    }
     if (outcome.ok) return { ok: true, result };
     // CANCELLED: an earlier optimistic save failed first; report that failure's reason.
     return { ok: false, result, code: outcome.code === StorageError.CODES.CANCELLED ? (this.saveError || outcome.code) : outcome.code, ...(outcome.details ? { details: outcome.details } : {}) };
