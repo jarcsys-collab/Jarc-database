@@ -2030,7 +2030,7 @@ class AppController {
     // Resource mode already loaded the server's latest copy after a conflict, so the message says so.
     let info=detail?.refreshed?StorageError.describeRefreshed(detail.code):StorageError.describe(detail?.code);
     // Never sent: the change before it was refused (BoardModel.save). Retry sends it for the first time.
-    if(detail?.code===StorageError.CODES.CANCELLED)info={...info,retryable:true,message:"Your last change wasn't sent, because the change before it wasn't saved. Use Retry to send it."};
+    if(detail?.code===StorageError.CODES.CANCELLED)info={...info,retryable:true,message:`${AppController.NOT_SENT} Use Retry to send it.`};
     // PE-1: sent but never answered — the server may have saved it. Never "wasn't saved"; Retry checks the server first.
     if(!detail?.refreshed&&detail?.code!==StorageError.CODES.CANCELLED&&this.model.storage?.unconfirmed){ info=StorageError.describeUnconfirmed(detail?.code); if(kept){ const n=this.unsavedNow?.added||1; info={...info,message:`${info.message} What you typed in ${n===1?"the new record":`the ${n.toLocaleString("en-US")} new records`} is kept in this tab until you lock or sign out: after Retry, click the save status to review it.${this.unsavedLimitText(this.unsavedNow?.dropped)}`}; } }
     // A Retry of such a change that the server then refused as changed: most likely the first attempt had gone through.
@@ -2103,10 +2103,10 @@ class AppController {
   static UNSAVED_MAX = 5000;
   static KEPT_TEXT_MAX = 20e6;
   static REVIEW_PAGE = 200; // how many entries Review draws at a time; Copy all takes every one
-  // Drops the oldest entries over the limits, in place, and returns how many. size: the text an entry holds.
+  // Drops the oldest entries over the limits, in place, and returns how many (the newest always stays). size: the text an entry holds.
   static trimKept(list,max,size){
     let over=Math.max(0,list.length-max), text=0;
-    for(let i=list.length-1;i>=over;i--){ text+=size(list[i]); if(text>AppController.KEPT_TEXT_MAX){ over=i+1; break; } }
+    for(let i=list.length-1;i>=over;i--){ text+=size(list[i]); if(text>AppController.KEPT_TEXT_MAX&&i<list.length-1){ over=i+1; break; } }
     if(over)list.splice(0,over);
     return over;
   }
@@ -2180,6 +2180,7 @@ class AppController {
   // pending marks go, and the person is told once.
   onKeptEdits(detail){
     const added=this.keepEdits(detail?.entries);
+    if(this.busy&&this.ready)(this.keptWhileBusy||=[]).push(...added); // said when the dialog's work ends (drawMissedRollback)
     if(!added.length||!this.ready||this.busy)return;
     this.syncPendingMarks();
     document.querySelectorAll('.toast[data-kind="save-error"]').forEach((t)=>t.remove());
@@ -2213,7 +2214,9 @@ class AppController {
     if(x.newRecord&&x.boardGone)return "The board was deleted or is no longer shared with you, so this record can't be created there.";
     if(x.newRecord&&x.reason==="queued")return "A change made just before it was refused, so this new record was never sent.";
     if(x.newRecord&&x.reason==="dropped")return "The board, or another record in the same save, had been changed or deleted, so JARC loaded the latest version and this new record is no longer waiting for Retry.";
-    if(x.newRecord&&x.reason==="live")return "Someone else changed the board while this new record was waiting for Retry, so JARC loaded the board again.";
+    if(x.newRecord&&x.reason==="live")return "JARC loaded the board again from the server while this new record was waiting, so Retry no longer has it.";
+    if(x.reason==="queued")return "A change made just before it was refused, so this was never sent.";
+    if(x.reason==="live"&&!x.conflict)return unsure+"JARC loaded the board again from the server while this was waiting, so Retry no longer has it.";
     if(x.conflict)return unsure+(x.deleted?(x.unconfirmed?"Someone else deleted this record.":"Someone else deleted this record before your change was saved."):(x.unconfirmed?"Someone else changed this record, so their version is shown.":"Someone else changed this record before your change was saved, so their version is shown."));
     return unsure+({live:"Someone else changed the same record or board while this was waiting for Retry, so JARC shows their version.",undo:"Undo saved an earlier state while this change was waiting for Retry.",redo:"Redo saved another state while this change was waiting for Retry.",replaced:"Another change failed after it, and Retry only sends the latest attempt.",dropped:"Someone else changed another record in the same save, so JARC loaded the latest version and this change is no longer waiting for Retry."}[x.reason]||"A newer change was saved while this one was waiting for Retry.");
   }
@@ -2297,7 +2300,7 @@ class AppController {
     // validationHint: a type-specific message for a refused link / email / phone value (record form).
     const context=this.conversionContext, hint=this.validationHint; this.conversionContext=null; this.validationHint="";
     if(this.busy)return false;
-    this.busy=true; this.rolledWhileBusy=false; this.view.clearDialogError(); this.view.setBusy(button,true);
+    this.busy=true; this.rolledWhileBusy=false; this.keptWhileBusy=[]; this.view.clearDialogError(); this.view.setBusy(button,true);
     let ok=false,skipped=false,message="",refusal=null,unknown=null;
     const startedAt=Date.now();
     try{ const outcome=await this.model.applyAfterSave(perform); ok=outcome.ok; skipped=outcome.skipped&&!outcome.ok;
@@ -2314,14 +2317,22 @@ class AppController {
     if(skipped)return false;
     // The server refused a column conversion: the refusal dialog (counts by reason, masked examples, no convert button).
     // The values changed after the dry run (PREVIEW_STALE): nothing changed; Try again runs a fresh check.
-    if(refusal?.reason==="preview_stale"&&context?.key){ this.view.showConversionCheckFailed({column:context.column,target:context.target,text:"The column changed since you checked. Review again.",key:context.key,type:context.type}); this.saveFeedback(); return false; }
-    if(refusal){ this.view.showConversionRefused({column:context?.column||"",target:context?.target||"",details:refusal}); this.saveFeedback(); return false; }
+    if(refusal?.reason==="preview_stale"&&context?.key){ this.view.showConversionCheckFailed({column:context.column,target:context.target,text:"The column changed since you checked. Review again.",key:context.key,type:context.type}); this.drawMissedRollback(); this.saveFeedback(); return false; }
+    if(refusal){ this.view.showConversionRefused({column:context?.column||"",target:context?.target||"",details:refusal}); this.drawMissedRollback(); this.saveFeedback(); return false; }
     if(unknown){ await this.checkUnconfirmed(button,unknown); return false; }
     this.view.showDialogError(`${message} Nothing was changed.`); this.drawMissedRollback();
     this.saveFeedback(); return false;
   }
   // A change went back while a dialog was busy: the board still showed it. Drawn again now, without closing the dialog.
-  drawMissedRollback(){ if(!this.rolledWhileBusy)return; this.rolledWhileBusy=false; this.refreshBoard(); }
+  // The message says what became of it: it waits for Retry, or the server's latest copy replaced it and Review has it.
+  static NOT_SENT = "Your last change wasn't sent, because the change before it wasn't saved.";
+  drawMissedRollback(){
+    const kept=this.keptWhileBusy||[], rolled=this.rolledWhileBusy; this.keptWhileBusy=[]; this.rolledWhileBusy=false; if(!rolled)return;
+    this.refreshBoard();
+    const waits=this.model.failure?.code===StorageError.CODES.CANCELLED; if(!waits&&!kept.length)return;
+    document.querySelectorAll('.toast[data-kind="save-error"]').forEach((t)=>t.remove());
+    const t=this.view.toast([waits?`${AppController.NOT_SENT} Use Retry to send it.`:"",kept.length?this.keptEditsMessage(kept):""].filter(Boolean).join(" "),waits?{label:"Retry",onClick:()=>this.retrySave()}:this.keptReviewAction(kept)); if(t)t.dataset.kind="save-error";
+  }
   // PE-1: a structural change (add column, create board…) was sent but never answered: the server may have made it. Never "Nothing
   // was changed". The dialog stays busy (no second attempt) while the server is checked and the board read again, the way a live
   // update reads it, so a change the server made shows up; then the person decides. A later attempt carries the old board version

@@ -161,6 +161,29 @@ describe("a new record made while a dialog's change is being sent, which the ser
     same([w.m.saveState, Boolean(w.m.failure), w.m.failure?.unconfirmed, w.m.rows.some((r) => r.serial === "Fresh")], ["error", true, false, false], "not saved, rolled back, offered by Retry"); same(await w.server(), left);
     strict.equal(await w.m.retryFailedSave(), true); await w.settle(); if (fault === "unanswered") await w.reread(); await w.everywhere([...left, "Fresh:typed"], "after Retry"); strict.equal(w.creates().length, 1);
   });
+  // The refusal is a conflict (or the board is gone), so JARC reads the board again: what was queued must not vanish with it.
+  const stale = async (prepare, queue, dialog) => {
+    const w = await world(["C", "D"]), real = w.m.storage.adapter.commitState.bind(w.m.storage.adapter); let go; const gate = new Promise((r) => { go = r; });
+    await prepare(w); w.m.storage.adapter.commitState = async (...a) => { await gate; return real(...a); };
+    const del = w.m.applyAfterSave(() => dialog(w)); queue(w); go(); const out = await del; await w.settle(); strict.equal(out.ok, false); return w;
+  };
+  const changeA = (w) => w.theirs((m) => THEIRS["changes a record"][0](m, w)), deleteAB = (w) => { w.m.remove([w.id("A"), w.id("B")]); };
+  test("the delete is refused as a conflict and the board is read again: the new record, a cell and a paste are all in Review, none blamed on a colleague", async () => {
+    const w = await stale(changeA, (x) => { x.m.updateCells(["C", "D"].map((s) => ({ id: x.id(s), field: "note", value: `${s} mine` }))); x.m.upsert({ serial: "Fresh", note: "typed" }); }, deleteAB);
+    same(w.kept().map((e) => [e.recordName, e.yours, e.reason, e.conflict]).sort(), [["C", "C mine", "live", false], ["D", "D mine", "live", false], ["Fresh", "Item: Fresh\nNote: typed", "live", false]]);
+    same([w.m.failure, w.m.saveState], [null, "saved"], "no Retry with nothing left to send"); await w.everywhere(["A:theirs", "B:b", "C:c", "D:d"], "after"); strict.equal(w.creates().length, 0);
+  });
+  test("the queued edit is of the record the colleague changed: a conflict", async () => {
+    const w = await stale(changeA, (x) => x.m.updateCell(x.id("A"), "note", "mine"), deleteAB); same(w.kept().map((e) => [e.recordName, e.yours, e.conflict]), [["A", "mine", true]]); strict.equal(w.m.failure, null); await w.everywhere(["A:theirs", "B:b", "C:c", "D:d"], "after");
+  });
+  test("one record's delete is refused as a conflict: the queued new record and cell stay with Retry, which sends both once", async () => {
+    const w = await stale(changeA, (x) => { x.m.upsert({ serial: "Fresh", note: "typed" }); x.m.updateCell(x.id("C"), "note", "mine"); }, (x) => { x.m.remove([x.id("A")]); });
+    same(w.kept(), []); strict.equal(w.m.saveState, "error"); strict.equal(await w.m.retryFailedSave(), true); await w.everywhere(["A:theirs", "B:b", "C:mine", "D:d", "Fresh:typed"], "after Retry"); strict.equal(w.creates().length, 1);
+  });
+  test("the board was deleted (404): the queued new record is in Review", async () => {
+    const w = await stale(async (x) => { const v = (await call("GET", `/boards/${x.board.id}`)).body.board.version; strict.ok((await call("DELETE", `/boards/${x.board.id}?expectedVersion=${v}`)).status < 300); }, (x) => x.m.upsert({ serial: "Fresh", note: "typed" }), (x) => x.m.deleteColumn("note"));
+    same(w.kept().map(brief), [FRESH]); strict.equal(w.m.failure, null); strict.equal(w.creates().length, 0);
+  });
   test("two changes made meanwhile: one Retry sends both, once", async () => {
     const { w } = await during("busy", (x) => { x.m.upsert({ serial: "Fresh", note: "typed" }); x.m.updateCell(x.id("B"), "note", "mine"); });
     strict.equal(w.m.saveState, "error"); strict.equal(await w.m.retryFailedSave(), true); await w.everywhere(["A:a", "B:mine", "Fresh:typed"], "after Retry"); strict.equal(w.creates().length, 1);
@@ -220,6 +243,15 @@ describe("Review, messages and the end of the session", () => {
       strict.ok(w.m.failure); c.model = w.m; c.saveFeedback(); strict.equal(c.button.dataset.state, state, `${first}, then ${then}`);
     }
   });
+  for (const [what, prepare, expected] of [["429", async () => {}, /^Your last change wasn't sent, because the change before it wasn't saved\. Use Retry to send it\.$/], ["409, the board is read again", (w) => w.theirs((m) => THEIRS["changes a record"][0](m, w)), /^Your new record Fresh wasn't saved and is no longer waiting for Retry/]])
+    test(`a dialog refused (${what}) with a new record queued: the dialog keeps its reason, the board behind it is redrawn, the record's fate is said`, async () => {
+      const w = await world(), c = controller(), log = [], real = w.m.storage.adapter.commitState.bind(w.m.storage.adapter); let go; const gate = new Promise((r) => { go = r; }); await prepare(w); if (what === "429") w.net.faults.push("busy");
+      Object.assign(c, { model: w.m, update() { log.push("page redrawn"); }, refreshBoard() { log.push(`board ${rows(w.m).join()}`); }, syncPendingMarks() {}, flashCell() {} }); Object.assign(c.view, { clearDialogError() {}, setBusy() {}, showDialogError(text) { log.push(text); } });
+      w.browser.window.dispatchEvent = (e) => { w.browser.events.push(e); if (e.type === "jarc-rollback") c.onRollback(e.detail); if (e.type === "jarc-kept-edits") c.onKeptEdits(e.detail); };
+      w.m.storage.adapter.commitState = async (...a) => { await gate; return real(...a); };
+      const done = c.runBusy(null, () => { w.m.remove([w.id("A"), w.id("B")]); }, () => log.push("success")); w.m.upsert({ serial: "Fresh", note: "typed" }); go(); strict.equal(await done, false); await w.settle();
+      strict.match(log[0], /Nothing was changed\.$/); same(log.slice(1), [`board ${rows(w.m).join()}`], "never the whole page, which would close the dialog"); strict.equal(rows(w.m).some((r) => /Fresh/.test(r)), false); strict.equal(c.toasts.length, 1); strict.match(c.toasts[0][0], expected);
+    });
   // Records copied together (bulk duplicate) go in one request: one lost answer leaves all of them unconfirmed.
   const many = async (n, fault) => {
     const w = await world(), c = controller(); Object.assign(c, { model: w.m, update() {}, syncPendingMarks() {}, flashCell() {} }); c.view.showConversionRefused = () => {};
@@ -268,7 +300,7 @@ describe("Review, messages and the end of the session", () => {
   test("the message names the record and says it wasn't saved; Review shows and copies every value; only Copy and Forget are offered", async () => {
     const c = controller(), entries = await listed(); c.onKeptEdits({ entries }); c.showUnsavedCreates();
     strict.match(c.toasts[0][0], /^Your new record Fresh wasn't saved and is no longer waiting for Retry\. What you filled in is kept in this tab until you lock or sign out\./); strict.equal(c.toasts[0][1], "Review your value");
-    strict.equal(c.button.dataset.state, "kept"); for (const t of [/Fresh · New record/, /Note: typed/, /Not on the board/, /Someone else changed the board while this new record was waiting for Retry/]) strict.match(c.html, t);
+    strict.equal(c.button.dataset.state, "kept"); for (const t of [/Fresh · New record/, /Note: typed/, /Not on the board/, /JARC loaded the board again from the server while this new record was waiting/]) strict.match(c.html, t);
     strict.doesNotMatch(c.html, /couldn't confirm/); same([...c.html.matchAll(/data-action="(kept-[^"]+|retry[^"]*|unsaved[^"]*)"/g)].map((x) => x[1]), ["kept-edit-forget", "kept-edit-copy"]);
     c.keptEditAction("kept-edit-copy", entries[0].id); same(c.copied, ["Item: Fresh\nNote: typed"]); strict.match(c.pendingWarning("lock").text, /wasn't saved/);
     c.keptEditAction("kept-edit-forget", entries[0].id); same(c.keptEdits, []);

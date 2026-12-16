@@ -138,7 +138,8 @@ describe("a change made while a confirmed change is being sent, which the server
   }
 
   // After the refusal. accepted: JARC showed the change while the confirmed one was being sent. wanted: the board with that change.
-  async function judge(t, board, { was, accepted, wanted, isCreate = false, mayBeKept = false }) {
+  // typed: what Review must list when the server's latest copy replaced the change, so Retry no longer has it.
+  async function judge(t, board, { was, accepted, wanted, isCreate = false, mayBeKept = false, typed = null }) {
     await b.waitFor(`!["saving", "checking"].includes(document.querySelector(".save-state")?.dataset.state)`, 10000); await sleep(1200);
     const end = await report(t, board, "after the refusal", { overlay: await b.evaluate("document.querySelector('#overlay-root')?.textContent.trim().slice(0, 200)"), messages: await b.evaluate("document.querySelector('#toast-region')?.textContent.slice(0, 400)") });
     assert.deepEqual(end.server, was, "the server has neither change");
@@ -147,7 +148,10 @@ describe("a change made while a confirmed change is being sent, which the server
     assert.deepEqual(end.screen, end.server, "the change that was never sent went back");
     if (!accepted) return; // nothing was taken, so nothing is owed
     assert.ok((mayBeKept ? OFFERED : ["error"]).includes(end.state), `the change JARC had shown is offered, not dropped without a word: "${end.text}" (${end.state})`);
-    if (end.state !== "error") return;
+    if (end.state !== "error") {
+      await click(".save-state"); assert.ok(await b.waitFor(`document.querySelector("#overlay-root .kept-edits, #overlay-root .unsaved-creates")?.textContent.includes(${q(typed)})`, 5000), `Review lists ${typed}`);
+      return;
+    }
     if (isCreate) assert.equal(await creates(), 0, "no create was sent before Retry");
     if (await has("#overlay-root > *")) { await b.evaluate(`document.querySelector('#overlay-root [data-action="close-overlay"], #overlay-root .overlay')?.click()`); await sleep(200); }
     await click(".save-state");
@@ -190,18 +194,23 @@ describe("a change made while a confirmed change is being sent, which the server
       if (accepted) wanted = withNotes(was, target.row, "Pasted-7781");
       if (accepted) assert.deepEqual(now.screen, wanted, "TEST SETUP: only that cell changed");
     }
-    await refuse(429); await judge(t, board, { was, accepted, wanted });
+    await refuse(429);
+    // A paste redraws the page, which closes the dialog (also before this change); the reason is then a message.
+    assert.ok(await b.waitFor("/Nothing was changed/.test((document.querySelector('#overlay-root .dialog-error')?.textContent || '') + document.querySelector('#toast-region').textContent)", 10000), "JARC says the delete was refused, and why"); await sleep(500);
+    if (accepted) assert.match(await b.evaluate("document.querySelector('#toast-region').textContent"), /Nothing was changed.*Your last change wasn't sent.*Retry/, "both are said: the refusal, and what became of the paste");
+    await judge(t, board, { was, accepted, wanted });
   });
 
   // 429: the column was not deleted. 504: no usable answer, so JARC also checks the server (checkUnconfirmed) while the paste waits.
-  for (const code of [429, 504]) test(`Delete column from its menu (${code}): a click on a cell and Ctrl+V`, async (t) => {
+  // 409: refused as a conflict, so JARC reads the board again, which replaces the pasted value: it is in Review instead.
+  for (const code of [429, 504, 409]) test(`Delete column from its menu (${code}): a click on a cell and Ctrl+V`, async (t) => {
     const board = await start(`Menu paste ${code}`), was = await onServer(board);
     await deleteColumnHeld();
     if (code === 429) await tryBlocked(t, board);
     const p = await click(cell("R-1", "notes")), target = await paste("Pasted-5521"), now = await report(t, board, "while held, click + Ctrl+V", { click: p, target });
     const accepted = JSON.stringify(now.screen) !== JSON.stringify(was), wanted = withNotes(was, "R-1", "Pasted-5521");
     if (accepted) assert.deepEqual(now.screen, wanted, "TEST SETUP: only that cell changed");
-    await refuse(code); await judge(t, board, { was, accepted, wanted, mayBeKept: code === 504 });
+    await refuse(code); await judge(t, board, { was, accepted, wanted, mayBeKept: code !== 429, typed: "Pasted-5521" });
   });
 
   test("Delete column from its menu: a row dragged into another group", async (t) => {

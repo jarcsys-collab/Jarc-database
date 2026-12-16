@@ -156,7 +156,7 @@ class BoardModel {
     this.pendingSaves += 1; this.saveState = "saving"; this.countDataSave(change);
     window.dispatchEvent(new CustomEvent("jarc-save", {detail:"saving"}));
     const shared = BoardModel.changesData(change); if (shared) this.pendingData = (this.pendingData || 0) + 1; // see retryFailedSave
-    const rolledBefore = this.rollbacks || 0;
+    const rolledBefore = this.rollbacks || 0; if (shared) this.lastDataChange = change;
     const done = this.storage.commit(change, state).then((result) => {
       this.pendingSaves -= 1; if (shared) this.pendingData -= 1;
       change = this.withLatestIds(change); // a new record may have got its server ID while this save waited
@@ -178,9 +178,8 @@ class BoardModel {
         return true;
       }
       if (!this.pendingSaves) this.loadLog = [];
-      // Cancelled (never sent) because the save before it was refused. After an optimistic save that refusal rolled this change back with
-      // it. A dialog's save (applyAfterSave) has nothing to roll back, so this change would stay on screen as if saved: it goes back
-      // now and waits for Retry by itself.
+      // Cancelled (never sent) because the save before it was refused, which rolled this change back with it (rollback, applyAfterSave).
+      // If nothing did, it would stay on screen as if saved: it goes back now and waits for Retry.
       const queued = result.code === StorageError.CODES.CANCELLED && shared && (this.rollbacks || 0) === rolledBefore;
       if (result.code !== StorageError.CODES.CANCELLED || queued) this.rollback(change, result);
       // Cancelled with the conflict before it, which left nothing to retry: no save is running any more.
@@ -215,9 +214,9 @@ class BoardModel {
   // Undo history is cleared when that happens — an older snapshot restored later would quietly undo their change.
   applyRemote(reconcile) {
     if (!reconcile || reconcile.empty) return false;
-    const held = this.failure;
+    const held = this.failure, saved = this.persisted?.text;
     this.applyReconcile(reconcile);
-    this.releaseReplacedCells(held);
+    this.releaseReplacedCells(held, saved);
     this.invalidateRelated(); // a live change (here or on a linked board): mirror values are asked for again on the next draw
     this.clearUndoForRemote();
     return true;
@@ -505,7 +504,8 @@ class BoardModel {
   // state (another cell, a queued change, a new record, a column change); only a failure with nothing left goes.
   // earlier: the failure as it was before that change. A board read again whole holds only the server's records, so a refused new record
   // went out of the failure: what was typed is copied, and Retry, which would report "saved" without creating it, is withdrawn.
-  releaseReplacedCells(earlier = null) {
+  // saved: the last saved state before that change. Only a record that really differs from it now was changed by someone else.
+  releaseReplacedCells(earlier = null, saved = null) {
     // The same for pins, deletes and group changes it replaced (keptOperations): Retry would report "saved" without doing them.
     const failure = this.failure, cells = failure?.cells || [];
     const dropped = Boolean(failure?.added && earlier && earlier.text !== failure.text && this.newRecordsIn(earlier.text, failure.text).length);
@@ -515,7 +515,8 @@ class BoardModel {
     const held = new Set(ops.flatMap((o) => this.operationKeys(o))), lost = (failure.ops || []).some((o) => this.operationKeys(o).some((k) => !held.has(k)));
     if (!replaced.length && !lost && !dropped) return;
     const diff = BoardModel.stateDiff(now, base, failure.change);
-    const kept = this.keptCellsOf({ cells: replaced, unconfirmed: failure.unconfirmed }, { reason: "live", conflict: true });
+    const before = saved ? BoardModel.stateIndex(this.parsedState(saved)) : null, shown = BoardModel.stateIndex({ data: { workspaces: this.workspaces } });
+    const kept = this.keptCellsOf({ cells: replaced, unconfirmed: failure.unconfirmed }, { reason: "live", conflict: (c) => { const was = before?.get(`${c.boardId}|${c.recordId}`); return !was || !BoardModel.sameRow(shown.get(`${c.boardId}|${c.recordId}`), was); } });
     if (dropped) kept.push(...this.keptNewRecords(earlier, { against: failure.text, reason: "live" }));
     // A new record JARC couldn't confirm: the status keeps offering the check (Retry never sends it again).
     if (diff.cells.length || diff.other || (failure.unconfirmed && this.storage?.unconfirmed?.create)) this.failure = { ...failure, cells: diff.cells, other: diff.other, added: diff.added, ops };
@@ -942,9 +943,10 @@ class BoardModel {
     return this.save({ ...change, retry: true, ...marked });
   }
   // Used after a pessimistic (busy-button) operation fails: the dialog reports it and the user retries from there.
-  // New records queued behind the refused change were never sent and go with it: what was typed in them is copied to the kept list.
+  // New records and cell values queued behind the refused change were never sent and go with it: what was typed is copied to the kept
+  // list (not the cells of the column the refused change was about, which it had rewritten itself).
   discardFailedSave() {
-    const kept = this.keptNewRecords(this.failure, { reason: "queued" });
+    const column = this.failure?.change?.columnKey, kept = this.keptCellsOf(this.failure, { reason: "queued" }).filter((e) => !e.operation && (e.newRecord || (column && e.field !== column)));
     this.failure = null; this.saveState = "saved"; this.saveError = "";
     if (kept.length) window.dispatchEvent(new CustomEvent("jarc-kept-edits", { detail: { entries: kept } }));
     window.dispatchEvent(new CustomEvent("jarc-save", {detail:"saved"}));
@@ -992,9 +994,12 @@ class BoardModel {
       }
     }
     if (!this.pendingSaves) this.loadLog = [];
-    const held = this.failure;
+    // Changes made while this one was being sent were queued behind it and never sent. They go back and wait for Retry, before the
+    // server's latest copy is applied: that would replace them on screen, and Retry would report "saved" with nothing left to send.
+    if (!outcome.ok && outcome.code !== StorageError.CODES.CANCELLED && this.pendingData > 0 && this.lastDataChange) this.rollback(this.withLatestIds(this.lastDataChange), { ok: false, code: StorageError.CODES.CANCELLED });
+    const held = this.failure, saved = this.persisted.text;
     this.applyReconcile(outcome.reconcile);
-    if (held) this.releaseReplacedCells(held); // a conflict brought the server's latest copy: the same as a live update for the failure that waits
+    if (held) this.releaseReplacedCells(held, saved); // a conflict brought the server's latest copy: the same as a live update for the failure that waits
     if (!this.pendingSaves) { // an earlier failed change may still wait for Retry: then the status says so again
       this.saveState = this.failure ? "error" : "saved"; this.saveError = this.failure ? this.failure.code : "";
       window.dispatchEvent(new CustomEvent("jarc-save", {detail:this.saveState}));
