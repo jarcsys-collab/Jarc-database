@@ -1635,8 +1635,9 @@ class ResourceApiAdapter {
       }
       this.noteDropped(response);
       const created = chunk.length === 1 ? [response.record] : response.items;
+      const copied = chunk.map(({ row }) => this.records.has(String(row.id))); // undo of a move: the record is still on the other board
       created.forEach((record, n) => { this.records.set(record.id, this.recordFrom(record)); this.keepRecordKnown(record.id); this.alias(chunk[n].row.id, record.id, reconcile); this.syncCreated?.push({ boardId, id: record.id, expectedVersion: record.version, from: chunk[n].row.id }); });
-      if (!this.syncCreated) for (const record of created) this.syncStored?.push({ boardId, id: record.id });
+      if (!this.syncCreated) created.forEach((record, n) => { if (!copied[n]) this.syncStored?.push({ boardId, id: record.id }); });
       board.recordCount += created.filter((r) => !r.archived).length;
     }
   }

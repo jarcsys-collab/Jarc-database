@@ -46,7 +46,8 @@ async function openTab(boardId) {
   assert.ok(await until(() => !["loading", "none"].includes(m.boardLoadState(boardId).state)), "board loaded");
   const settle = async () => { for (let last = null; last !== m.lastSave;) { last = m.lastSave; await last; await m.storage.queue; } };
   await settle();
-  return { m, net, settle };
+  const kept = () => browser.events.flatMap((e) => (e.type === "jarc-kept-edits" ? e.detail.entries : e.type === "jarc-rollback" ? e.detail.keptEdits || [] : []));
+  return { m, net, settle, kept };
 }
 // Two records ("Old", "Other") older than the extra columns. required: keys of extra columns that are required.
 async function world({ required = [] } = {}) {
@@ -106,8 +107,51 @@ describe("every way a missing cell is filled", () => {
     const w = await world();
     w.net.fault = true; w.m.updateCell(w.row().id, "note", "edited"); await w.settle(); assert.ok(w.m.failure);
     w.m.updateCell(w.row().id, "text", "typed"); assert.equal(await w.m.retryFailedSave(), true);
-    await w.everywhere("text", "", "Retry goes back to the refused edit"); await w.everywhere("note", "edited", "Retry");
+    await w.everywhere("text", "typed", "the newer value is kept"); await w.everywhere("note", "n", "the refused edit isn't sent over it");
+    assert.deepEqual(plain(w.kept().map((e) => [e.label, e.yours])), [["Note", "edited"]], "what was typed is kept for Review");
   });
+});
+
+// The record form, imports and other dialogs save first and show after (applyAfterSave).
+describe("an earlier failed save, then a form or an import is saved, then Retry", () => {
+  const form = (w, values) => w.m.applyAfterSave(() => { w.m.upsert({ id: String(w.row("Other").id), ...values }); });
+  for (const before of [undefined, "before"]) test(`the form's value stays (${before ? "over another value" : "no stored value before"})`, async () => {
+    const w = await world(); if (before) { w.m.updateCell(w.row("Other").id, "text", before); await w.settle(); }
+    w.net.fault = true; w.m.updateCell(w.row().id, "note", "refused"); await w.settle(); assert.ok(w.m.failure);
+    assert.equal((await form(w, { text: "from the form" })).ok, true);
+    assert.equal(w.m.saveState, "saved"); assert.equal(w.m.failure, null);
+    assert.deepEqual(plain(w.kept().map((e) => [e.label, e.yours])), [["Note", "refused"]], "what was typed is kept for Review");
+    await w.m.retryFailedSave(); await w.settle();
+    assert.equal(w.row("Other").text, "from the form"); assert.equal((await w.stored("Other")).text, "from the form"); await w.everywhere("note", "n", "after Retry");
+  });
+  test("a refused Undo, an import saved, Retry: the imported record stays", async () => {
+    const w = await world(); w.m.updateCell(w.row().id, "note", "edited"); await w.settle(); w.net.fault = true; w.m.undo(); await w.settle();
+    assert.equal((await w.m.applyAfterSave(() => { w.m.importRows([{ Item: "Imported" }], { serial: "Item" }); })).ok, true);
+    await w.m.retryFailedSave(); await w.settle(); assert.ok(w.row("Imported")); assert.ok(await w.stored("Imported")); assert.equal(w.m.saveState, "saved");
+  });
+  test("a refused Undo, a new record, Retry before its first save finishes: the new record stays", async () => {
+    const w = await world(); w.m.updateCell(w.row().id, "note", "edited"); await w.settle(); w.net.fault = true; w.m.undo(); await w.settle();
+    const id = w.m.quickAdd(), name = w.m.rows.find((r) => r.id === id).serial; assert.equal(await w.m.retryFailedSave(), true); await w.settle();
+    assert.ok(w.row(name)); assert.equal((await w.stored(name)).serial, name); assert.equal(w.m.saveState, "saved");
+  });
+  test("a form the server refuses leaves the earlier failure, and Retry saves it", async () => {
+    const w = await world(); w.net.fault = true; w.m.updateCell(w.row().id, "note", "refused"); await w.settle();
+    w.net.fault = true; assert.equal((await form(w, { text: "x" })).ok, false);
+    assert.equal(await w.m.retryFailedSave(), true); await w.everywhere("note", "refused", "Retry");
+  });
+  test("an import sent while a new record's first save runs: every record once, on screen and on the server", async () => {
+    const w = await world(), id = w.m.quickAdd(), name = w.m.rows.find((r) => r.id === id).serial;
+    assert.equal((await w.m.applyAfterSave(() => { w.m.importRows([{ Item: "Imported" }], { serial: "Item" }); })).ok, true); await w.settle();
+    const names = async () => (await call("GET", `/boards/${w.id}/records?limit=50`)).body.items.map((r) => r.values.serial).sort(), all = ["Imported", "Old", "Other", name].sort();
+    assert.deepEqual(plain(w.m.rows.map((r) => r.serial).sort()), all); assert.deepEqual(await names(), all);
+    w.m.updateCell(w.row("Imported").id, "note", "later"); await w.settle(); assert.equal((await w.stored("Imported")).note, "later"); assert.equal(w.m.saveState, "saved");
+  });
+});
+test("a conflict with another save waiting: the status ends as saved, and what was typed is kept", async () => {
+  const w = await world(), other = await openTab(w.id), row = other.m.rows.find((r) => r.serial === "Old");
+  other.m.updateCell(row.id, "note", "colleague"); await other.settle();
+  w.m.updateCell(w.row().id, "note", "mine"); w.m.updateCell(w.row("Other").id, "note", "waiting"); await w.settle();
+  await w.everywhere("note", "colleague", "the colleague's value is shown"); assert.deepEqual(plain(w.kept().map((e) => e.yours).sort()), ["mine", "waiting"]);
 });
 
 describe("what Undo must not change", () => {

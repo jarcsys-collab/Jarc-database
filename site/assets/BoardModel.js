@@ -155,8 +155,9 @@ class BoardModel {
     const state = this.toStorageState(), text = JSON.stringify(state), history = this.history.slice(), loadsBefore = this.loadSeq || 0, clearsBefore = this.undoClears || 0;
     this.pendingSaves += 1; this.saveState = "saving"; this.countDataSave(change);
     window.dispatchEvent(new CustomEvent("jarc-save", {detail:"saving"}));
+    const shared = BoardModel.changesData(change); if (shared) this.pendingData = (this.pendingData || 0) + 1; // see retryFailedSave
     const done = this.storage.commit(change, state).then((result) => {
-      this.pendingSaves -= 1;
+      this.pendingSaves -= 1; if (shared) this.pendingData -= 1;
       change = this.withLatestIds(change); // a new record may have got its server ID while this save waited
       if (result.ok) {
         // Records loaded while this save ran (a board's records, a page of a large board) were added to the last saved
@@ -170,15 +171,15 @@ class BoardModel {
         // A newer successful save supersedes an earlier failure: the failed change stays rolled back (the user saw it
         // revert) and Retry is no longer offered, so it can never overwrite these newer, saved edits.
         // O-1: what that failure typed is copied to the kept list (never saved again by itself), unless this save stored it.
-        const superseded = this.failure;
-        this.saveState = this.pendingSaves ? "saving" : "saved"; this.saveError = ""; this.failure = null;
-        const kept = superseded ? this.keptCellsOf(superseded, { against: text, reason: ["undo", "redo"].includes(change.reason) ? change.reason : "superseded" }).filter((e) => !BoardModel.touchesCell(change, e)) : [];
-        if (kept.length) window.dispatchEvent(new CustomEvent("jarc-kept-edits", { detail: { entries: kept } }));
+        this.saveState = this.pendingSaves ? "saving" : "saved"; this.saveError = "";
+        this.supersedeFailure(text, [change]);
         if (!this.pendingSaves) window.dispatchEvent(new CustomEvent("jarc-save", {detail:this.saveState}));
         return true;
       }
       if (!this.pendingSaves) this.loadLog = [];
       if (result.code !== StorageError.CODES.CANCELLED) this.rollback(change, result);
+      // Cancelled with the conflict before it, which left nothing to retry: no save is running any more.
+      else if (!this.pendingSaves && !this.failure && this.saveState === "saving") { this.saveState = "saved"; window.dispatchEvent(new CustomEvent("jarc-save", {detail:"saved"})); }
       return false;
     });
     this.lastSave = done;
@@ -186,7 +187,16 @@ class BoardModel {
   }
   // Saves that change shared data, counted (AppController.processRemote: an answer fetched before one may predate it).
   // Per-user state never reaches the server (ResourceApiAdapter.USER_ONLY_OPS), so it never makes an answer stale.
-  countDataSave(change) { if (!(change.ops || [change.op]).every((op) => op === "updateUserState" || op === "updateMembers")) this.dataSaves += 1; }
+  countDataSave(change) { if (BoardModel.changesData(change)) this.dataSaves += 1; }
+  static changesData(change) { return !(change.ops || [change.op]).every((op) => op === "updateUserState" || op === "updateMembers"); }
+  // A newer change was saved: an earlier failure is no longer offered for Retry (it holds the older state, which would take the newer
+  // change back); the cell values it typed go to the kept list, unless this save stored them (text) or typed those cells again.
+  supersedeFailure(text, changes) {
+    const failure = this.failure; this.failure = null; if (!failure) return;
+    const reason = changes.map((c) => c.reason).find((r) => r === "undo" || r === "redo") || "superseded";
+    const kept = this.keptCellsOf(failure, { against: text, reason }).filter((e) => !changes.some((c) => BoardModel.touchesCell(c, e)));
+    if (kept.length) window.dispatchEvent(new CustomEvent("jarc-kept-edits", { detail: { entries: kept } }));
+  }
   markPersisted() { this.persisted = { text: JSON.stringify(this.toStorageState()), history: this.history.slice() }; this.failure = null; }
   // Replaces shared data and per-user state from a serialized storage state, keeping view-only state (search, filters).
   adoptState(text) {
@@ -815,9 +825,12 @@ class BoardModel {
   retryFailedSave({ auto = false } = {}) {
     const failure = this.failure;
     const marked = auto === true ? { auto: true } : {};
+    // Newer changes are still being saved. The failed state doesn't have them, so re-applying it now would take them back (or delete
+    // the new records in them). They decide first: saved, they replace the failure (supersedeFailure); refused, theirs is offered.
+    if (failure && this.pendingData > 0) return this.lastSave.then(() => (this.failure === failure ? this.retryFailedSave({ auto }) : !this.failure));
     if (!failure) return this.save({ op: "saveState", reason: "retry", ...marked });
     this.failure = null;
-    this.replaceRows(() => this.adoptState(failure.text)); // cells filled since it failed, still being saved: Retry goes back to before them
+    this.adoptState(failure.text);
     this.history = failure.history.slice();
     const { auto: previous, ...change } = failure.change; // a failed automatic retry's mark never carries over to the next attempt
     return this.save({ ...change, retry: true, ...marked });
@@ -835,7 +848,7 @@ class BoardModel {
   async applyAfterSave(perform) {
     const capture = () => ({ text: JSON.stringify(this.toStorageState()), history: this.history.slice() });
     const restore = (snapshot) => { this.adoptState(snapshot.text); this.history = snapshot.history.slice(); };
-    const before = capture(), changes = [], clearsBefore = this.undoClears || 0;
+    const before = capture(), changes = [], clearsBefore = this.undoClears || 0, loadsBefore = this.loadSeq || 0;
     let result;
     this.collecting = changes;
     try { result = perform(); }
@@ -846,22 +859,27 @@ class BoardModel {
     restore(before);
 
     const change = { ...changes[changes.length - 1], ops: changes.map((c) => c.op) };
+    const shared = BoardModel.changesData(change); if (shared) this.pendingData = (this.pendingData || 0) + 1;
     this.pendingSaves += 1; this.saveState = "saving"; this.countDataSave(change);
     window.dispatchEvent(new CustomEvent("jarc-save", {detail:"saving"}));
     const done = this.storage.commit(change, JSON.parse(proposed.text));
     this.lastSave = done.then((outcome) => outcome.ok);
     const outcome = await done;
-    this.pendingSaves -= 1;
+    this.pendingSaves -= 1; if (shared) this.pendingData -= 1;
     if (outcome.ok) {
       // Another change made while this one was saving was built on the old state; re-apply on top so it isn't lost
-      // and the next save stores both. Otherwise adopt exactly what was saved.
-      if (capture().text !== before.text) { result = perform(); }
+      // and the next save stores both. Otherwise adopt exactly what was saved. Server IDs and loaded records that arrived meanwhile
+      // are not such a change: they are added to what was saved (performing an import again would create its records twice).
+      if (capture().text !== this.withLoadsSince(loadsBefore, before).text) { this.supersedeFailure(proposed.text, changes); result = perform(); }
       else {
-        restore(proposed); this.persisted = proposed;
+        const saved = this.withLoadsSince(loadsBefore, proposed);
+        restore(saved); this.persisted = saved;
         // Undo was cleared while this saved (someone else's change came in): the history taken before it isn't brought back.
-        if ((this.undoClears || 0) !== clearsBefore) { this.history = []; this.future = []; this.persisted = { ...proposed, history: [] }; }
+        if ((this.undoClears || 0) !== clearsBefore) { this.history = []; this.future = []; this.persisted = { ...saved, history: [] }; }
+        this.supersedeFailure(proposed.text, changes);
       }
     }
+    if (!this.pendingSaves) this.loadLog = [];
     this.applyReconcile(outcome.reconcile);
     if (!this.pendingSaves && !this.failure) { this.saveState = "saved"; this.saveError = ""; window.dispatchEvent(new CustomEvent("jarc-save", {detail:"saved"})); }
     if (outcome.ok) return { ok: true, result };
@@ -1056,7 +1074,7 @@ class BoardModel {
   groupHistory(label, fn) { if (this.historyGroup) return fn(); this.historyGroup = { label, taken: false }; try { return fn(); } finally { this.historyGroup = null; } }
   snapshot(label) { this.future = []; const group = this.historyGroup; if (group) { if (group.taken) return; group.taken = true; label = group.label || label; } this.history.push({ label, workspaces: JSON.stringify(this.workspaces), currentWorkspaceId: this.currentWorkspaceId, currentBoardId: this.currentBoardId, manualSort:this.manualSort, sortKey:this.sortKey, sortDirection:this.sortDirection }); this.history = this.history.slice(-30); }
   captureState(label) { return { label, workspaces: JSON.stringify(this.workspaces), currentWorkspaceId: this.currentWorkspaceId, currentBoardId: this.currentBoardId, manualSort:this.manualSort, sortKey:this.sortKey, sortDirection:this.sortDirection }; }
-  // Undo, redo and Retry replace the rows with an earlier state, which may hold a row WITHOUT a cell it has now: a record older than
+  // Undo and redo replace the rows with an earlier state, which may hold a row WITHOUT a cell it has now: a record older than
   // the column, or an imported one. A missing cell is never sent, so the value filled in since would stay on the server while the
   // screen shows none. Such a cell goes back to "empty" instead, which is sent like any cleared cell.
   // Connect cells: only links this person added to an empty cell (noteLinked, remembered while there is undo history), and only while

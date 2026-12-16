@@ -122,8 +122,8 @@ for (const kind of ["imported", "older than the column"]) describe(`Connect on, 
     const w = await world(kind);
     w.net.fault = "refused"; w.note("edited"); await w.settle(); strict.ok(w.m.failure);
     w.link([ana]); strict.equal(await w.m.retryFailedSave(), true);
-    await w.both({ links: [], note: "edited" }, "Retry goes back to the refused edit, as for any other cell");
-    await w.reopened({ links: [], note: "edited" });
+    await w.both({ links: [ana], note: "n" }, "the newer link is kept; the refused edit isn't sent over it (it goes to the kept list)");
+    await w.reopened({ links: [ana], note: "n" });
   });
   test("links set through the record form, then Undo (no failure)", async () => {
     const w = await world(kind);
