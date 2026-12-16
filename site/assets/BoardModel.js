@@ -210,8 +210,9 @@ class BoardModel {
   // Undo history is cleared when that happens — an older snapshot restored later would quietly undo their change.
   applyRemote(reconcile) {
     if (!reconcile || reconcile.empty) return false;
+    const held = this.failure;
     this.applyReconcile(reconcile);
-    this.releaseReplacedCells();
+    this.releaseReplacedCells(held);
     this.invalidateRelated(); // a live change (here or on a linked board): mirror values are asked for again on the next draw
     this.clearUndoForRemote();
     return true;
@@ -236,7 +237,7 @@ class BoardModel {
       change = { ...change, ...(change.recordId != null ? { recordId: result.reconcile.id(change.recordId) } : {}), ...(Array.isArray(change.recordIds) ? { recordIds: change.recordIds.map((id) => result.reconcile.id(id)) } : {}) };
     }
     const diff = BoardModel.stateDiff(tried, base, change);
-    this.failure = { text: attempted, history: this.history.slice(), change, code: result.code, unconfirmed: Boolean(result.unconfirmed), cells: diff.cells, other: diff.other, ops: BoardModel.stateOps(tried, base) };
+    this.failure = { text: attempted, history: this.history.slice(), change, code: result.code, unconfirmed: Boolean(result.unconfirmed), cells: diff.cells, other: diff.other, added: diff.added, ops: BoardModel.stateOps(tried, base) };
     this.adoptState(this.persisted.text); this.history = this.persisted.history.slice(); this.future = [];
     this.applyReconcile(result.reconcile);
     if (created.length) this.keepCreated(created, state.data.workspaces, result.reconcile);
@@ -251,7 +252,8 @@ class BoardModel {
     // goes), is copied as "dropped".
     if (stale) {
       const before = BoardModel.stateIndex(base), now = BoardModel.stateIndex({ data: { workspaces: this.workspaces } }), key = (c) => `${c.boardId}|${c.recordId}`;
-      kept.push(...this.keptCellsOf(this.failure, { reason: "conflict", conflict: (c) => !BoardModel.sameRow(now.get(key(c)), before.get(key(c))) }));
+      // attempted: the new records as they were, also when the server's latest copy just took them (or their board) out of the failure.
+      kept.push(...this.keptCellsOf(this.failure, { reason: "conflict", text: attempted, conflict: (c) => !BoardModel.sameRow(now.get(key(c)), before.get(key(c))) }));
     }
     // The latest server copy came in as a live update would: older undo steps would quietly undo the colleague's change (or
     // delete their new record, or create a deleted one again), so the undo history is cleared the same way (applyRemote).
@@ -316,11 +318,11 @@ class BoardModel {
   }
   // The session ended (AppController.stopReconnect): the parsed copies go with it.
   forgetParsedStates() { this.parsedStates = null; }
-  // { cells, other }: the record cells that differ between a failed state and the last saved state (the failed change's first),
-  // and how many other differences there are. Both states parsed; neither is changed.
+  // { cells, other, added }: the record cells that differ between a failed state and the last saved state (the failed change's first),
+  // how many other differences there are, and how many of those are records the saved state doesn't have. Both states parsed; neither is changed.
   static stateDiff(attempted, base, change = null) {
-    const cells = []; let other = 0;
-    if (!attempted || !base) return { cells, other: 1 };
+    const cells = []; let other = 0, added = 0;
+    if (!attempted || !base) return { cells, other: 1, added };
     const boards = (s) => { const m = new Map(); for (const w of s?.data?.workspaces || []) for (const b of w.boards || []) m.set(String(b.id), b); return m; };
     const shape = (s) => JSON.stringify((s?.data?.workspaces || []).map((w) => ({ ...w, boards: (w.boards || []).map((b) => b.id) })));
     if (shape(attempted) !== shape(base)) other += 1;
@@ -332,7 +334,7 @@ class BoardModel {
       const rows = new Map((was.records || []).map((r) => [String(r.id), r])), seen = new Set();
       for (const row of board.records || []) {
         const prior = rows.get(String(row.id)); seen.add(String(row.id));
-        if (!prior) { other += 1; continue; }
+        if (!prior) { other += 1; added += 1; continue; }
         for (const k of new Set([...Object.keys(row), ...Object.keys(prior)])) {
           if (BoardModel.ROW_META.has(k) || (k === "@group" && grouped) || BoardModel.sameValue(row[k], prior[k])) continue;
           const column = columns.get(k);
@@ -348,7 +350,7 @@ class BoardModel {
     }
     for (const id of saved.keys()) if (!from.has(id)) other += 1;
     cells.sort((a, b) => Number(BoardModel.touchesCell(change, b)) - Number(BoardModel.touchesCell(change, a))); // stable
-    return { cells, other };
+    return { cells, other, added };
   }
   // The pins, record deletes and group changes a failed state holds that the last saved state doesn't (parsed; neither is changed).
   // Only to name them once they stop being pending (keptOperations): never used to send or repeat anything. A record that is on
@@ -406,8 +408,8 @@ class BoardModel {
   // not copied. A cell this tab already shows with the typed value lost nothing either. "now": what this tab shows now; deleted:
   // its board is here but the record isn't. unconfirmed: the failure was a save JARC couldn't confirm (PE-1), so the value may
   // be on the server: never called "not saved". conflict: true, false, or a function of the cell (rollback's stale case).
-  keptCellsOf(failure, { against = null, reason, conflict = false }) {
-    const cells = failure?.cells || [], fresh = this.keptNewRecords(failure, { against, reason }).concat(this.keptOperations(failure, reason, against)); if (!cells.length) return fresh;
+  keptCellsOf(failure, { against = null, reason, conflict = false, text = failure?.text }) {
+    const cells = failure?.cells || [], fresh = this.keptNewRecords(failure && { ...failure, text }, { against, reason }).concat(this.keptOperations(failure, reason, against)); if (!cells.length) return fresh;
     const other = against ? BoardModel.stateIndex(typeof against === "string" ? this.parsedState(against) : against) : null;
     const live = BoardModel.stateIndex({ data: { workspaces: this.workspaces } }), unconfirmed = Boolean(failure.unconfirmed), out = [];
     for (const c of cells) {
@@ -424,15 +426,24 @@ class BoardModel {
   // (AppController.keepUnsavedCreates offers them), nor any that the newer save stored or that are on the board.
   keptNewRecords(failure, { against = null, reason } = {}) {
     if (!failure?.text || !failure.other) return [];
+    const live = new Set(this.workspaces.flatMap((w) => w.boards || []).map((b) => String(b.id))), out = [];
+    for (const { board: b, row, id } of this.newRecordsIn(failure.text, against)) {
+      const filled = (b.columns || []).filter((c) => !BoardModel.KEPT_SKIP_TYPES.has(c.type) && this.hasValue(row[c.key]));
+      if (!filled.length) continue;
+      out.push({ id: `${b.id}|${id}|new`, newRecord: true, boardId: b.id, boardName: b.name || "", recordId: row.id, recordName: String(row.serial || "") || "Untitled", field: null, label: "New record", yours: filled.map((c) => `${c.label || c.key}: ${BoardModel.cellText(c, row[c.key])}`).join("\n"), now: null, deleted: false, boardGone: !live.has(String(b.id)), conflict: false, unconfirmed: false, reason: reason === "conflict" ? "dropped" : reason });
+    }
+    return out;
+  }
+  // The new records in a failed state's text that were never stored: { board, row, id }. Not those JARC couldn't confirm, nor any that
+  // are on the board or in the other state (against).
+  newRecordsIn(text, against = null) {
     const index = (state) => BoardModel.stateIndex(state), has = (map, boardId, id) => map.has(`${boardId}|${id}`);
     const live = index({ data: { workspaces: this.workspaces } }), other = against ? index(typeof against === "string" ? this.parsedState(against) : against) : new Map();
     const uncertain = this.storage?.adapter?.uncertainIds, out = [];
-    for (const w of this.parsedState(failure.text)?.data?.workspaces || []) for (const b of w.boards || []) for (const row of b.records || []) {
+    for (const w of this.parsedState(text)?.data?.workspaces || []) for (const b of w.boards || []) for (const row of b.records || []) {
       const id = this.latestId(row.id); // a server ID: not a new record
       if (!this.serverBacked || BoardModel.isRecordId(id) || uncertain?.has(String(row.id)) || has(live, b.id, row.id) || has(live, b.id, id) || has(other, b.id, row.id) || has(other, b.id, id)) continue;
-      const filled = (b.columns || []).filter((c) => !BoardModel.KEPT_SKIP_TYPES.has(c.type) && this.hasValue(row[c.key]));
-      if (!filled.length) continue;
-      out.push({ id: `${b.id}|${id}|new`, newRecord: true, boardId: b.id, boardName: b.name || "", recordId: row.id, recordName: String(row.serial || "") || "Untitled", field: null, label: "New record", yours: filled.map((c) => `${c.label || c.key}: ${BoardModel.cellText(c, row[c.key])}`).join("\n"), now: null, deleted: false, conflict: false, unconfirmed: false, reason: reason === "conflict" ? "dropped" : reason });
+      out.push({ board: b, row, id });
     }
     return out;
   }
@@ -480,16 +491,22 @@ class BoardModel {
   // values there would no longer be sent by Retry, so they are copied as a conflict and stop being pending. What Retry would
   // still send is worked out again (stateDiff): the failure stays, with Retry, while anything still differs from the last saved
   // state (another cell, a queued change, a new record, a column change); only a failure with nothing left goes.
-  releaseReplacedCells() {
+  // earlier: the failure as it was before that change. A board read again whole holds only the server's records, so a refused new record
+  // went out of the failure: what was typed is copied, and Retry, which would report "saved" without creating it, is withdrawn.
+  releaseReplacedCells(earlier = null) {
     // The same for pins, deletes and group changes it replaced (keptOperations): Retry would report "saved" without doing them.
-    const failure = this.failure, cells = failure?.cells || []; if (!cells.length && !failure?.ops?.length) return;
+    const failure = this.failure, cells = failure?.cells || [];
+    const dropped = Boolean(failure?.added && earlier && earlier.text !== failure.text && this.newRecordsIn(earlier.text, failure.text).length);
+    if (!cells.length && !failure?.ops?.length && !dropped) return;
     const now = this.parsedState(failure.text), index = BoardModel.stateIndex(now), base = this.parsedState(this.persisted.text), ops = BoardModel.stateOps(now, base);
     const replaced = cells.filter((c) => { const r = index.get(`${c.boardId}|${c.recordId}`); return !r || !BoardModel.sameValue(r[c.field], c.value); });
     const held = new Set(ops.flatMap((o) => this.operationKeys(o))), lost = (failure.ops || []).some((o) => this.operationKeys(o).some((k) => !held.has(k)));
-    if (!replaced.length && !lost) return;
+    if (!replaced.length && !lost && !dropped) return;
     const diff = BoardModel.stateDiff(now, base, failure.change);
     const kept = this.keptCellsOf({ cells: replaced, unconfirmed: failure.unconfirmed }, { reason: "live", conflict: true });
-    if (diff.cells.length || diff.other) this.failure = { ...failure, cells: diff.cells, other: diff.other, ops };
+    if (dropped) kept.push(...this.keptNewRecords(earlier, { against: failure.text, reason: "live" }));
+    // A new record JARC couldn't confirm: the status keeps offering the check (Retry never sends it again).
+    if (diff.cells.length || diff.other || (failure.unconfirmed && this.storage?.unconfirmed?.create)) this.failure = { ...failure, cells: diff.cells, other: diff.other, added: diff.added, ops };
     else { this.failure = null; this.saveState = this.pendingSaves ? "saving" : "saved"; this.saveError = ""; }
     if (lost) kept.push(...this.keptOperations(failure, "live"));
     window.dispatchEvent(new CustomEvent("jarc-save", {detail:this.saveState}));
@@ -913,7 +930,13 @@ class BoardModel {
     return this.save({ ...change, retry: true, ...marked });
   }
   // Used after a pessimistic (busy-button) operation fails: the dialog reports it and the user retries from there.
-  discardFailedSave() { this.failure = null; this.saveState = "saved"; this.saveError = ""; window.dispatchEvent(new CustomEvent("jarc-save", {detail:"saved"})); }
+  // New records queued behind the refused change were never sent and go with it: what was typed in them is copied to the kept list.
+  discardFailedSave() {
+    const kept = this.keptNewRecords(this.failure, { reason: "queued" });
+    this.failure = null; this.saveState = "saved"; this.saveError = "";
+    if (kept.length) window.dispatchEvent(new CustomEvent("jarc-kept-edits", { detail: { entries: kept } }));
+    window.dispatchEvent(new CustomEvent("jarc-save", {detail:"saved"}));
+  }
   // Resolves true when every save started so far has succeeded.
   async whenSaved() { await this.lastSave; return !this.failure && this.saveState !== "error"; }
 
@@ -957,7 +980,9 @@ class BoardModel {
       }
     }
     if (!this.pendingSaves) this.loadLog = [];
+    const held = this.failure;
     this.applyReconcile(outcome.reconcile);
+    if (held) this.releaseReplacedCells(held); // a conflict brought the server's latest copy: the same as a live update for the failure that waits
     if (!this.pendingSaves) { // an earlier failed change may still wait for Retry: then the status says so again
       this.saveState = this.failure ? "error" : "saved"; this.saveError = this.failure ? this.failure.code : "";
       window.dispatchEvent(new CustomEvent("jarc-save", {detail:this.saveState}));

@@ -1038,6 +1038,9 @@ class ResourceApiAdapter {
     this.autoCommit = change?.auto === true; // MINOR-4: an automatic retry is not activity (see request); saves run one at a time
     try {
       await this.sync(change, data, reconcile, mark);
+      // Only what was saved: a refused change is rolled back with its notification ("Added …"), which names the record. Written here it
+      // stayed in this browser although the record was never created, also after Lock.
+      this.saveUserState(user || {}, data || {});
       return { reconcile };
     } catch (error) {
       const failure = error instanceof StorageError ? error : new StorageError(StorageError.CODES.INTERNAL_ERROR, "Something went wrong and your change wasn't saved.", error);
@@ -1046,7 +1049,6 @@ class ResourceApiAdapter {
       throw failure;
     } finally {
       this.autoCommit = false;
-      this.saveUserState(user || {}, data || {});
     }
   }
 

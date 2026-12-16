@@ -1894,7 +1894,8 @@ class AppController {
     const live=this.liveState, server=["api","resource"].includes(this.model.storage.adapter.mode);
     const uploading=this.activeUploads();
     // PE-1: "unconfirmed" — the last save was sent but never answered (it may have been saved); "checking" — Retry is checking the server.
-    const unconfirmed=state==="error"&&Boolean(window.jarcStorage?.unconfirmed||this.model.storage?.unconfirmed);
+    // The failure that waits decides: a later dialog's own outcome (storage.unconfirmed) says nothing about it.
+    const waits=this.model.failure, unconfirmed=state==="error"&&Boolean(waits&&"unconfirmed" in waits?waits.unconfirmed:window.jarcStorage?.unconfirmed||this.model.storage?.unconfirmed);
     // O-3: keptConflict — typed values kept after a colleague's change won (a 409 / 404, or a live update): "conflict" until Review.
     // O-1: keptEdits — typed values kept, no longer pending: "kept" (Review), like the new records MINOR-1 keeps.
     const edits=this.keptEdits?.length||0, creates=this.unsavedCreates?.length||0, keptConflict=Boolean(this.keptConflict&&edits);
@@ -2128,7 +2129,7 @@ class AppController {
     const editsTitle=ops?(unsure?"Changes JARC didn't save or couldn't confirm":"Changes JARC didn't save"):unsure==="all"?"Values JARC couldn't confirm":unsure?"Values JARC didn't save or couldn't confirm":"Values JARC didn't save";
     const editsIntro=ops?`JARC ${unsure?"didn't save these changes, or couldn't confirm whether they were saved (check the board). It":"didn't save these changes and"} doesn't send them again by itself. They are listed in this tab until you lock or sign out. ${edits.every((x)=>x.operation)?"Follow the steps":"Copy a value to use it again, or follow the steps"} to do a change again.${dropped?` JARC keeps the latest ${AppController.KEPT_EDITS_MAX}: ${dropped} older ${dropped===1?"one was":"ones were"} dropped.`:""}`:`${unsure==="all"?"JARC couldn't confirm whether these values were saved — check the board. It":unsure?"JARC didn't save these values, or couldn't confirm whether they were saved (check the board). It":"JARC didn't save these values and"} doesn't send them again by itself: a colleague's version (or a newer save) is shown on the board. What you typed is kept in this tab until you lock or sign out. Copy a value to use it again.${dropped?` JARC keeps the latest ${AppController.KEPT_EDITS_MAX} values: ${dropped} older ${dropped===1?"one was":"ones were"} dropped.`:""}`;
     const opHtml=(x)=>`<section class="kept-edit" data-kept-id="${v.attr(x.id)}"><h3>${v.escape(x.recordName)} · ${v.escape(x.label)}</h3><dl><dt>${x.unconfirmed?"Not confirmed":"Not done"}</dt><dd>${v.escape(x.yours)}</dd><dt>${x.deleted?"Now":"To do it"}</dt><dd>${v.escape(x.redo)}</dd><dt>Board</dt><dd>${v.escape(x.boardName||"Board")}</dd></dl><p class="kept-edit-why">${v.escape(this.keptEditReason(x))}</p><div class="modal-actions">${button("kept-edit-forget",x.id,"Forget")}</div></section>`;
-    const editsHtml=edits.map((x)=>x.operation?opHtml(x):`<section class="kept-edit" data-kept-id="${v.attr(x.id)}"><h3>${v.escape(x.recordName||"Untitled")} · ${v.escape(x.label)}</h3><dl><dt>Your value</dt><dd>${v.escape(x.yours||"(empty)")}</dd><dt>Now</dt><dd>${x.deleted?"Deleted by someone else":x.now===null?"Not shown in this tab":v.escape(x.now||"(empty)")}</dd><dt>Board</dt><dd>${v.escape(x.boardName||"Board")}</dd></dl><p class="kept-edit-why">${v.escape(this.keptEditReason(x))}</p><div class="modal-actions">${button("kept-edit-forget",x.id,"Forget")}${button("kept-edit-copy",x.id,"Copy your value","primary")}</div></section>`).join("")+(edits.length>1?`<div class="modal-actions">${button("kept-edit-forget-all","",ops?"Forget all":"Forget all values")}</div>`:"");
+    const editsHtml=edits.map((x)=>x.operation?opHtml(x):`<section class="kept-edit" data-kept-id="${v.attr(x.id)}"><h3>${v.escape(x.recordName||"Untitled")} · ${v.escape(x.label)}</h3><dl><dt>Your value</dt><dd>${v.escape(x.yours||"(empty)")}</dd><dt>Now</dt><dd>${x.deleted?"Deleted by someone else":x.newRecord?(x.boardGone?"The board isn't available any more":"Not on the board"):x.now===null?"Not shown in this tab":v.escape(x.now||"(empty)")}</dd><dt>Board</dt><dd>${v.escape(x.boardName||"Board")}</dd></dl><p class="kept-edit-why">${v.escape(this.keptEditReason(x))}</p><div class="modal-actions">${button("kept-edit-forget",x.id,"Forget")}${button("kept-edit-copy",x.id,"Copy your value","primary")}</div></section>`).join("")+(edits.length>1?`<div class="modal-actions">${button("kept-edit-forget-all","",ops?"Forget all":"Forget all values")}</div>`:"");
     if(!list.length){ v.overlay(`<div class="modal small-modal unsaved-creates kept-edits" aria-label="${editsTitle}"><div class="modal-head"><h2>${editsTitle}</h2>${v.closeButton()}</div><p class="modal-intro">${editsIntro}</p>${editsHtml}</div>`); return; }
     v.overlay(`<div class="modal small-modal unsaved-creates" aria-label="New records JARC couldn't confirm"><div class="modal-head"><h2>New records JARC couldn't confirm</h2>${v.closeButton()}</div><p class="modal-intro">The server didn't confirm these, so JARC didn't send them again: they may or may not have been created. What you typed is kept in this tab until you lock or sign out. Check the board first; if a record isn't there, create it again from these values.</p>${list.map((x)=>`<section class="unsaved-create" data-unsaved-id="${v.attr(x.id)}"><h3>${v.escape(x.boardName||"Board")}</h3><dl>${x.lines.map((l)=>`<dt>${v.escape(l.label)}</dt><dd>${v.escape(l.value)}</dd>`).join("")}</dl><div class="modal-actions">${button("unsaved-forget",x.id,"Forget")}${button("unsaved-copy",x.id,"Copy values")}${button("unsaved-check",x.id,"Check board")}${button("unsaved-create",x.id,"Create again…","primary")}</div></section>`).join("")}${edits.length?`<h3 class="kept-edits-title">${editsTitle}</h3><p class="modal-intro">${editsIntro}</p>${editsHtml}`:""}</div>`);
   }
@@ -2167,8 +2168,8 @@ class AppController {
     const unsureAll=entries.every((x)=>x.unconfirmed), unsure=entries.some((x)=>x.unconfirmed), dropped=this.keptDroppedNow||0; this.keptDroppedNow=0;
     const tail=dropped?` JARC keeps the latest ${AppController.KEPT_EDITS_MAX} values: ${dropped} older ${dropped===1?"one was":"ones were"} dropped.`:"";
     if(entries.some((x)=>x.conflict)){
-      const all=cells.every((x)=>x.deleted), some=cells.some((x)=>x.deleted), live=entries.some((x)=>x.reason==="live");
-      const records=new Set(cells.map((x)=>`${x.boardId}|${x.recordId}`)).size;
+      const theirs=cells.filter((x)=>!x.newRecord), all=theirs.every((x)=>x.deleted), some=theirs.some((x)=>x.deleted), live=entries.some((x)=>x.reason==="live");
+      const records=new Set(theirs.map((x)=>`${x.boardId}|${x.recordId}`)).size;
       const did=all?"deleted":some?"changed or deleted":"changed", what=records===1?e.recordName||"this record":"one or more of these records";
       return `Conflict: someone else ${did} ${what} ${live?"while your change was waiting to be saved":"first"}${all?"":", so JARC shows their version"}.${unsure?" JARC couldn't confirm whether your change was saved — check the board.":""} ${one?`Your value for ${e.label} (${q(e)}) is`:`Your ${n} ${unsure?"":"unsaved "}${ops?"changes":"values"} are`} kept in this tab until you lock or sign out.${tail}`;
     }
@@ -2182,6 +2183,9 @@ class AppController {
   keptUnconfirmed(){ const list=this.keptEdits||[], n=list.filter((x)=>x.unconfirmed).length; return !n?"":n===list.length?"all":"some"; }
   keptEditReason(x){
     const unsure=x.unconfirmed?"JARC couldn't confirm whether this was saved — check the board. ":"";
+    if(x.newRecord&&x.boardGone)return "The board was deleted or is no longer shared with you, so this record can't be created there.";
+    if(x.newRecord&&x.reason==="queued")return "A change made just before it was refused, so this new record was never sent.";
+    if(x.newRecord&&x.reason==="live")return "Someone else changed the board while this new record was waiting for Retry, so JARC loaded the board again.";
     if(x.conflict)return unsure+(x.deleted?(x.unconfirmed?"Someone else deleted this record.":"Someone else deleted this record before your change was saved."):(x.unconfirmed?"Someone else changed this record, so their version is shown.":"Someone else changed this record before your change was saved, so their version is shown."));
     return unsure+({live:"Someone else changed the same record or board while this was waiting for Retry, so JARC shows their version.",undo:"Undo saved an earlier state while this change was waiting for Retry.",redo:"Redo saved another state while this change was waiting for Retry.",replaced:"Another change failed after it, and Retry only sends the latest attempt.",dropped:"Someone else changed another record in the same save, so JARC loaded the latest version and this change is no longer waiting for Retry."}[x.reason]||"A newer change was saved while this one was waiting for Retry.");
   }
@@ -2217,7 +2221,8 @@ class AppController {
   // resumeReconnect() starts them again if the app is still offline (back from the sign-in screen).
   // MINOR-1: the session ended (stopBackground: sign-in gate, idle lock, Lock, Sign out): the kept values of unconfirmed new records go too.
   // O-1 / O-3: the kept cell values (keptEdits) go the same way.
-  stopReconnect(){ this.model.storage?.stopChecks?.(); this.model.forgetParsedStates?.(); if(this.unsavedCreates?.length||this.keptEdits?.length){ this.unsavedCreates=[]; this.keptEdits=[]; this.keptConflict=false; this.keptDropped=0; this.saveFeedback(); } }
+  // So do the messages that name a record or quote what was typed: they are shown outside the app's own area, which the sign-in screen replaces.
+  stopReconnect(){ this.model.storage?.stopChecks?.(); this.model.forgetParsedStates?.(); document.querySelectorAll('.toast[data-kind="save-error"]').forEach((t)=>t.remove()); if(this.unsavedCreates?.length||this.keptEdits?.length){ this.unsavedCreates=[]; this.keptEdits=[]; this.keptConflict=false; this.keptDropped=0; this.saveFeedback(); } }
   resumeReconnect(){ this.model.storage?.resumeChecks?.(); }
   // PE-2: back online (a check or another request succeeded): a save that failed because the server couldn't be reached is tried
   // again by itself, with the same safeguards as Retry. A refused save (validation, permission, conflict) is never retried by itself.
@@ -3054,6 +3059,11 @@ class AppController {
       if(!value){say(`${c.label} is required.`);form.elements[c.key]?.focus();return;}
       record[c.key]=m.isMultiColumn(c)?[value]:value;
     }
+    // An earlier try of this dialog may have been stored since (the app sends it again by itself once it is back online): creating it
+    // again would make two. Said once; after that the person decides.
+    if(this.retrying||this.retrySending){say("JARC is sending this record again. Wait a moment, then check the board.");return;}
+    const stored=(form.refusedTries||[]).map((id)=>m.rows.find((r)=>r.id===m.idOf(id))).find(Boolean);
+    if(stored){form.refusedTries=[];say(`“${stored.serial}” has been created: JARC saved it once the connection was back. Close this window, or choose Create again to add another record.`);return;}
     const group=form.elements.group?.value||"";
     if(group&&m.activeGroups.includes(group)){record[m.groupField]=group;if(m.isGroupCollapsed?.(group))m.toggleGroupCollapsed(group,false);}
     const button=form.querySelector('[data-role="quick-create-submit"]');
@@ -3073,7 +3083,7 @@ class AppController {
       // Rolled back by the model: show the board as it is again, and keep what was typed so it can be tried again.
       this.refreshBoard(); this.saveFeedback(); delete form.dataset.busy; form.removeAttribute("aria-busy");
       if(button){button.disabled=false;button.textContent="Create";}
-      if(form.isConnected){say(`The record wasn't created. ${(m.saveError&&StorageError.describe(m.saveError)?.message)||"Check your connection and try again."}`);form.elements.serial.focus();}
+      if(form.isConnected){say(m.failure?.unconfirmed&&m.storage?.unconfirmed?.create?"JARC couldn't confirm whether the record was created. Check whether it's on the board before creating it again, or it may be there twice.":`The record wasn't created. ${(m.saveError&&StorageError.describe(m.saveError)?.message)||"Check your connection and try again."}`);form.elements.serial.focus();}
       return;
     }
     if(form.isConnected)this.view.closeOverlay();
