@@ -85,7 +85,7 @@ class BoardModel {
   idOf(value) {
     if (value === null || value === undefined || value === "") return value;
     const text = String(value);
-    if (this.idAliases.has(text)) return this.idAliases.get(text);
+    if (this.idAliases.has(text)) return this.latestId(text); // a record created again by undo has had several
     if (typeof value === "number") return value;
     return /^\d{1,17}$/.test(text) ? Number(text) : text;
   }
@@ -157,10 +157,12 @@ class BoardModel {
     window.dispatchEvent(new CustomEvent("jarc-save", {detail:"saving"}));
     const done = this.storage.commit(change, state).then((result) => {
       this.pendingSaves -= 1;
+      change = this.withLatestIds(change); // a new record may have got its server ID while this save waited
       if (result.ok) {
         // Records loaded while this save ran (a board's records, a page of a large board) were added to the last saved
         // state then, but not to the state this save started from: add them again, or a later refused save would roll
-        // the board back to its rows before loading — every loaded row vanished until a reload.
+        // the board back to its rows before loading — every loaded row vanished until a reload. The same for server IDs that
+        // arrived meanwhile (applyReconcile): a rollback to a temporary ID left a row whose later edits were silently ignored.
         // Undo cleared after this save started (a colleague's change came in): the history it took then isn't kept.
         this.persisted = this.withLoadsSince(loadsBefore, { text, history: (this.undoClears || 0) === clearsBefore ? history : [] });
         if (!this.pendingSaves) this.loadLog = [];
@@ -216,11 +218,18 @@ class BoardModel {
   rollback(change, result) {
     // O-1: cells / other: what Retry would send — every record cell that differs from the last saved state (this change's, and
     // any queued after it that was cancelled), and how many other differences there are (BoardModel.stateDiff).
-    const previous = this.failure, state = this.toStorageState(), attempted = JSON.stringify(state), base = this.parsedState(this.persisted.text);
-    const diff = BoardModel.stateDiff(state, base, change);
+    const previous = this.failure, state = this.toStorageState(), attempted = JSON.stringify(state), created = result.reconcile?.created || [];
+    let base = this.parsedState(this.persisted.text), tried = state;
+    if (created.length) { // new records this save did store before it failed: saved, so only what was typed in them since is pending
+      base = JSON.parse(this.persisted.text); BoardModel.addCreated(base.data.workspaces, created, state.data.workspaces, result.reconcile);
+      tried = JSON.parse(attempted); result.reconcile.applyTo(tried, { idsOnly: true });
+      change = { ...change, ...(change.recordId != null ? { recordId: result.reconcile.id(change.recordId) } : {}), ...(Array.isArray(change.recordIds) ? { recordIds: change.recordIds.map((id) => result.reconcile.id(id)) } : {}) };
+    }
+    const diff = BoardModel.stateDiff(tried, base, change);
     this.failure = { text: attempted, history: this.history.slice(), change, code: result.code, unconfirmed: Boolean(result.unconfirmed), cells: diff.cells, other: diff.other };
     this.adoptState(this.persisted.text); this.history = this.persisted.history.slice(); this.future = [];
     this.applyReconcile(result.reconcile);
+    if (created.length) this.keepCreated(created, state.data.workspaces, result.reconcile);
     // Someone else changed (or deleted) it: the latest server version is now shown. Nothing is pending and Retry
     // must not re-send the stale change, so the failed attempt is dropped instead of kept for Retry.
     const stale = [StorageError.CODES.CONFLICT, StorageError.CODES.NOT_FOUND].includes(result.code) && result.reconcile;
@@ -242,6 +251,33 @@ class BoardModel {
     this.refusedChange = change.recordId != null && Array.isArray(change.fields) ? { boardId: change.boardId ?? null, recordId: change.recordId, fields: change.fields.slice() } : null;
     window.dispatchEvent(new CustomEvent("jarc-save", {detail:this.saveState}));
     window.dispatchEvent(new CustomEvent("jarc-rollback", {detail:{ code: result.code, op: change.op, refreshed: Boolean(stale), columnKey: change.columnKey || null, ...(result.details ? { details: result.details } : {}), ...(kept.length ? { keptEdits: kept } : {}) }}));
+  }
+
+  // A failed save that had already stored new records (Retry sends several changes at once; an import is sent in parts): those
+  // records are on the server, so they join the board, the last saved state and its undo steps. Without them every later save
+  // looked like deleting them and was refused until a reload. Retry keeps its own undo steps: there, undo removes the record.
+  keepCreated(created, shown, reconcile) {
+    const add = (workspaces) => BoardModel.addCreated(workspaces, created, shown, reconcile), manualSort = this.manualSort;
+    const live = this.toStorageState(); add(live.data.workspaces); this.adoptState(JSON.stringify(live)); this.manualSort = manualSort;
+    const text = JSON.parse(this.persisted.text); add(text.data.workspaces);
+    this.persisted = { text: JSON.stringify(text), history: this.persisted.history.map((entry) => { const workspaces = JSON.parse(entry.workspaces); add(workspaces); return { ...entry, workspaces: JSON.stringify(workspaces) }; }) };
+    this.history = this.persisted.history.slice();
+  }
+  // created: [{ boardId, row }] as the server stored them; shown: the workspaces as they were on screen, for the order of the rows.
+  static addCreated(workspaces, created, shown, reconcile) {
+    const find = (list, id) => list.flatMap((w) => w.boards || []).find((b) => String(reconcile.id(b.id)) === String(id));
+    for (const boardId of new Set(created.map((c) => String(c.boardId)))) {
+      const board = find(workspaces, boardId); if (!board) continue;
+      const rows = new Map(created.filter((c) => String(c.boardId) === boardId).map((c) => [String(c.row.id), c.row])), known = new Set((board.records || []).map((r) => String(reconcile.id(r.id))));
+      const order = (find(shown, boardId)?.records || []).map((r) => String(reconcile.id(r.id)));
+      for (const id of rows.keys()) if (!order.includes(id)) order.push(id);
+      const records = (board.records || []).slice(); let at = 0;
+      for (const id of order) {
+        if (rows.has(id) && !known.has(id)) { records.splice(at, 0, JSON.parse(JSON.stringify(rows.get(id)))); at += 1; }
+        else if (known.has(id)) { const i = records.findIndex((r) => String(reconcile.id(r.id)) === id); if (i >= 0) at = i + 1; }
+      }
+      board.records = records;
+    }
   }
 
   // ---- O-1 / O-3: the cell values a failed save would send ("pending cells"), and copies of them once they stop being pending
@@ -379,16 +415,28 @@ class BoardModel {
   applyReconcile(reconcile) {
     if (!reconcile || reconcile.empty) return;
     const fix = (text) => { const state = JSON.parse(text); reconcile.applyTo(state); return JSON.stringify(state); };
+    this.selected = new Set([...this.selected].map((id) => reconcile.id(id))); // before adoptState, which drops selected IDs no row has
     const live = this.toStorageState(); reconcile.applyTo(live); this.adoptState(JSON.stringify(live));
+    if (reconcile.ids.size || reconcile.merges.length) {
+      // Every copy of the undo history: the live one, redo, and those a rollback or Retry brings back. They share entries: each is fixed once.
+      const fixed = new Map();
+      const fixHistory = (list) => (list || []).map((entry) => {
+        if (fixed.has(entry)) return fixed.get(entry);
+        const state = { data: { workspaces: JSON.parse(entry.workspaces) }, user: { currentWorkspaceId: entry.currentWorkspaceId, currentBoardId: entry.currentBoardId } };
+        reconcile.applyTo(state, { idsOnly: true });
+        const next = { ...entry, workspaces: JSON.stringify(state.data.workspaces), currentWorkspaceId: state.user.currentWorkspaceId, currentBoardId: state.user.currentBoardId };
+        fixed.set(entry, next); fixed.set(next, next); return next;
+      });
+      this.history = fixHistory(this.history); this.future = fixHistory(this.future);
+      if (this.persisted) this.persisted = { ...this.persisted, history: fixHistory(this.persisted.history) };
+      if (this.failure) this.failure = { ...this.failure, history: fixHistory(this.failure.history) };
+      // A save still running took its state before this: when it succeeds, that state gets the same IDs and cells (withLoadsSince).
+      this.loadSeq = (this.loadSeq || 0) + 1;
+      if (this.pendingSaves > 0) (this.loadLog ||= []).push({ seq: this.loadSeq, fixHistory, fix: (text) => { const state = JSON.parse(text); reconcile.applyTo(state, { idsOnly: true }); return JSON.stringify(state); } });
+    }
     if (this.persisted) this.persisted = { ...this.persisted, text: fix(this.persisted.text) };
     if (this.failure) this.failure = { ...this.failure, text: fix(this.failure.text) };
-    this.history = this.history.map((entry) => {
-      const state = { data: { workspaces: JSON.parse(entry.workspaces) }, user: { currentWorkspaceId: entry.currentWorkspaceId, currentBoardId: entry.currentBoardId } };
-      reconcile.applyTo(state, { idsOnly: true });
-      return { ...entry, workspaces: JSON.stringify(state.data.workspaces), currentWorkspaceId: state.user.currentWorkspaceId, currentBoardId: state.user.currentBoardId };
-    });
     for (const [from, to] of reconcile.ids) this.idAliases.set(from, to);
-    this.selected = new Set([...this.selected].map((id) => reconcile.id(id)));
     if (this.activeSavedViewId !== null) this.activeSavedViewId = reconcile.id(this.activeSavedViewId);
     if (reconcile.ids.size) window.dispatchEvent(new CustomEvent("jarc-ids-changed"));
   }
@@ -755,7 +803,7 @@ class BoardModel {
     this.loadSeq = (this.loadSeq || 0) + 1;
     if (this.pendingSaves > 0) (this.loadLog ||= []).push({ seq: this.loadSeq, fix, fixHistory });
   }
-  // The state a save stored, with every record load since it started (seq > since) added. The log is emptied once no save runs.
+  // The state a save stored, with every record load and server ID since it started (seq > since) added. The log is emptied once no save runs.
   withLoadsSince(since, saved) {
     const loads = (this.loadLog || []).filter((entry) => entry.seq > since);
     return loads.reduce((acc, entry) => ({ text: entry.fix(acc.text), history: entry.fixHistory(acc.history) }), saved);
@@ -769,8 +817,8 @@ class BoardModel {
     const marked = auto === true ? { auto: true } : {};
     if (!failure) return this.save({ op: "saveState", reason: "retry", ...marked });
     this.failure = null;
-    const linked = this.linkedCellsShown(); // links added since it failed, still being saved: Retry goes back to before them
-    this.adoptState(failure.text); this.unlinkMissing(linked); this.history = failure.history.slice();
+    this.replaceRows(() => this.adoptState(failure.text)); // cells filled since it failed, still being saved: Retry goes back to before them
+    this.history = failure.history.slice();
     const { auto: previous, ...change } = failure.change; // a failed automatic retry's mark never carries over to the next attempt
     return this.save({ ...change, retry: true, ...marked });
   }
@@ -1008,33 +1056,48 @@ class BoardModel {
   groupHistory(label, fn) { if (this.historyGroup) return fn(); this.historyGroup = { label, taken: false }; try { return fn(); } finally { this.historyGroup = null; } }
   snapshot(label) { this.future = []; const group = this.historyGroup; if (group) { if (group.taken) return; group.taken = true; label = group.label || label; } this.history.push({ label, workspaces: JSON.stringify(this.workspaces), currentWorkspaceId: this.currentWorkspaceId, currentBoardId: this.currentBoardId, manualSort:this.manualSort, sortKey:this.sortKey, sortDirection:this.sortDirection }); this.history = this.history.slice(-30); }
   captureState(label) { return { label, workspaces: JSON.stringify(this.workspaces), currentWorkspaceId: this.currentWorkspaceId, currentBoardId: this.currentBoardId, manualSort:this.manualSort, sortKey:this.sortKey, sortDirection:this.sortDirection }; }
-  // Links this person added to an empty Connect cell, remembered while there is undo history. An undo step may hold that row without
-  // the cell (an imported record, or one older than the column), and a missing cell is never sent: the links would stay on the
-  // server, unseen. Undo, redo and Retry then go back to "no links", if the row on screen still has the cell (it goes
-  // when this person loses access to the linked board). Any other missing cell is left alone: it may have links this person can't see.
+  // Undo, redo and Retry replace the rows with an earlier state, which may hold a row WITHOUT a cell it has now: a record older than
+  // the column, or an imported one. A missing cell is never sent, so the value filled in since would stay on the server while the
+  // screen shows none. Such a cell goes back to "empty" instead, which is sent like any cleared cell.
+  // Connect cells: only links this person added to an empty cell (noteLinked, remembered while there is undo history), and only while
+  // the row on screen still has the cell (it goes when this person loses access to the linked board). Any other missing Connect cell
+  // is left alone: it may have links this person can't see. Required cells can't be emptied (the server refuses it): the value stays,
+  // on screen too, and undo says so (keptRequired).
   // Record IDs are followed to the current one (a new or re-created record gets its ID from the server).
   noteLinked(row, column, value) { if (column.type === "connect" && !this.valueList(row?.[column.key]).length && this.valueList(value).length) (this.linkedCells ||= []).push([row.id, column.key]); }
   latestId(id) { let text = String(id); for (let n = 0; n < 50 && this.idAliases.has(text); n += 1) text = String(this.idAliases.get(text)); return text; }
-  // visit(row, key, cell) for every Connect cell of every row; cell names it whatever ID the state holds for the record.
-  eachLinkCell(visit) {
+  withLatestIds(change) {
+    const id = (value) => (this.idAliases.has(String(value)) ? this.latestId(value) : value), out = { ...change };
+    for (const k of ["recordId", "boardId"]) if (out[k] !== undefined && out[k] !== null) out[k] = id(out[k]);
+    if (Array.isArray(out.recordIds)) out.recordIds = out.recordIds.map(id);
+    return out;
+  }
+  static UNSENT_TYPES = new Set(["mirror", "formula", "files", "group"]); // worked out by the server, or kept apart from the cells
+  // replace() puts the earlier state in place; then the cells it misses are emptied. Only rows both states have are looked at.
+  replaceRows(replace) {
+    const before = new Map(this.workspaces.flatMap((w) => w.boards).map((b) => [this.latestId(b.id), b]));
+    const linked = new Set((this.linkedCells || []).map(([id, key]) => `${this.latestId(id)}|${key}`));
+    replace();
+    this.keptRequired = [];
     for (const board of this.workspaces.flatMap((w) => w.boards)) {
-      const keys = board.columns.filter((c) => c.type === "connect").map((c) => c.key);
-      if (keys.length) for (const row of board.records) for (const key of keys) visit(row, key, `${this.latestId(row.id)}|${key}`);
+      const was = before.get(this.latestId(board.id)); if (!was) continue;
+      const columns = board.columns.filter((c) => !BoardModel.UNSENT_TYPES.has(c.type)), rows = columns.length ? board.records.filter((row) => columns.some((c) => row[c.key] === undefined)) : [];
+      if (!rows.length) continue;
+      const shown = new Map(was.records.map((row) => [this.latestId(row.id), row]));
+      for (const row of rows) {
+        const id = this.latestId(row.id), now = shown.get(id); if (!now) continue;
+        for (const c of columns) {
+          if (row[c.key] !== undefined || now[c.key] === undefined || (c.type === "connect" && !linked.has(`${id}|${c.key}`))) continue;
+          if (c.required) { row[c.key] = now[c.key]; if (this.hasValue(now[c.key])) this.keptRequired.push(c.label || c.key); }
+          else row[c.key] = c.type === "checkbox" ? false : this.isMultiColumn(c) ? [] : "";
+        }
+      }
     }
   }
-  // The remembered cells the rows on screen have now (asked before undo, redo or Retry replaces the rows).
-  linkedCellsShown() {
-    const shown = new Set();
-    if (!this.linkedCells?.length) return shown;
-    const linked = new Set(this.linkedCells.map(([id, key]) => `${this.latestId(id)}|${key}`));
-    this.eachLinkCell((row, key, cell) => { if (row[key] !== undefined && linked.has(cell)) shown.add(cell); });
-    return shown;
-  }
-  unlinkMissing(linked) { if (linked.size) this.eachLinkCell((row, key, cell) => { if (row[key] === undefined && linked.has(cell)) row[key] = []; }); }
-  restoreEntry(entry, reason = "undo") { const linked = this.linkedCellsShown(); this.workspaces = JSON.parse(entry.workspaces); this.currentWorkspaceId = entry.currentWorkspaceId; this.currentBoardId = entry.currentBoardId; this.normalizeBoards(); this.unlinkMissing(linked); this.manualSort=entry.manualSort??Boolean(this.board?.manualOrder); this.sortKey=entry.sortKey??this.sortKey;this.sortDirection=entry.sortDirection??this.sortDirection; this.save({op:"replaceAll",reason}); }
+  restoreEntry(entry, reason = "undo") { this.replaceRows(() => { this.workspaces = JSON.parse(entry.workspaces); this.currentWorkspaceId = entry.currentWorkspaceId; this.currentBoardId = entry.currentBoardId; this.normalizeBoards(); }); this.manualSort=entry.manualSort??Boolean(this.board?.manualOrder); this.sortKey=entry.sortKey??this.sortKey;this.sortDirection=entry.sortDirection??this.sortDirection; this.save({op:"replaceAll",reason}); }
   // Undo / redo restore whole snapshots and save them like any change (version-checked: a colleague's newer change is
   // a conflict, never overwritten). A colleague's change arriving, a failed save or a new change clears redo.
-  undo() { const entry = this.history.pop(); if (!entry) return "Nothing to undo"; (this.future ||= []).push(this.captureState(entry.label)); this.future = this.future.slice(-30); this.restoreEntry(entry); return entry.label; }
+  undo() { const entry = this.history.pop(); if (!entry) return "Nothing to undo"; (this.future ||= []).push(this.captureState(entry.label)); this.future = this.future.slice(-30); this.restoreEntry(entry); return this.keptRequired.length ? `${entry.label}. ${[...new Set(this.keptRequired)].join(", ")} can't be empty, so its value stays.` : entry.label; }
   redo() { const entry = this.future?.pop(); if (!entry) return "Nothing to redo"; this.history.push(this.captureState(entry.label)); this.restoreEntry(entry, "redo"); return entry.label.replace(/ undone$/, " redone"); }
 
   createBoard(name="Untitled board", description="", template="blank") {

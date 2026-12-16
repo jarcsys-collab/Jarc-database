@@ -17,7 +17,8 @@
 
 // What the server reported back, applied by the model to its visible state, last saved state and undo history.
 class ResourceReconcile {
-  constructor() { this.ids = new Map(); this.ops = []; this.merges = []; }
+  constructor() { this.ids = new Map(); this.ops = []; this.merges = []; this.created = []; }
+  // created: [{ boardId, row }] new records a save stored before it failed (BoardModel.rollback adds them to the board).
   get empty() { return !this.ids.size && !this.ops.length && !this.merges.length; }
   mapId(from, to) { if (String(from) !== String(to)) this.ids.set(String(from), to); }
   id(value) { return value === null || value === undefined ? value : this.ids.has(String(value)) ? this.ids.get(String(value)) : value; }
@@ -1066,6 +1067,7 @@ class ResourceApiAdapter {
 
   async sync(change, data, reconcile, mark = null) {
     this.syncCreated = change.op === "moveRecord" ? [] : null;
+    this.syncStored = [];          // new records this save stored, except a move's copies (undoCreated)
     this.serverMoved = change.op === "moveRecord" && this.serverMove === true ? new Set() : null;
     this.syncMark = Number.isFinite(mark) ? mark : null;
     this.syncVanished = new Map(); // id → board: shown records a re-read in this save found gone (refreshBoardRecords)
@@ -1083,11 +1085,16 @@ class ResourceApiAdapter {
         const s = this.boards.get(id); if (s) reconcile.keepSchema(id, steps, s.columns, s.columnState ?? null);
       }
       for (const { boardId, id, cells } of this.syncMerges) reconcile.mergeCells(boardId, id, cells);
+      // New records it had stored stay on the server: the board keeps them, and Retry sends only the rest.
+      for (const { boardId, id } of this.syncStored) {
+        const record = this.records.get(String(id)), board = this.boards.get(String(boardId));
+        if (record && board) { reconcile.created.push({ boardId, row: this.modelRow(record, board) }); this.noteShown([id]); }
+      }
       throw error;
     } finally {
       // Records someone else deleted or moved meanwhile leave the board, whether or not this save went through.
       for (const [id, boardId] of this.syncVanished) reconcile.removeRecord(boardId, id);
-      this.syncCreated = null; this.serverMoved = null; this.syncMark = null; this.syncVanished = null; this.syncKept = null; this.syncSchema = null; this.syncMerges = null; this.syncDeleted = null;
+      this.syncCreated = null; this.syncStored = null; this.serverMoved = null; this.syncMark = null; this.syncVanished = null; this.syncKept = null; this.syncSchema = null; this.syncMerges = null; this.syncDeleted = null;
     }
   }
   async undoCreated(created, reconcile) {
@@ -1629,6 +1636,7 @@ class ResourceApiAdapter {
       this.noteDropped(response);
       const created = chunk.length === 1 ? [response.record] : response.items;
       created.forEach((record, n) => { this.records.set(record.id, this.recordFrom(record)); this.keepRecordKnown(record.id); this.alias(chunk[n].row.id, record.id, reconcile); this.syncCreated?.push({ boardId, id: record.id, expectedVersion: record.version, from: chunk[n].row.id }); });
+      if (!this.syncCreated) for (const record of created) this.syncStored?.push({ boardId, id: record.id });
       board.recordCount += created.filter((r) => !r.archived).length;
     }
   }
