@@ -2009,7 +2009,7 @@ class AppController {
   onRollback(detail){
     const kept=this.keepUnsavedCreates(); // MINOR-1: before anything else (a busy dialog or a later save must not lose them)
     const keptEdits=this.keepEdits(detail?.keptEdits); // O-1 / O-3: the same for typed cell values that stop being pending
-    if(this.busy&&this.ready)this.rolledWhileBusy=true; // drawn when the dialog's work ends (drawMissedRollback)
+    if(this.busy&&this.ready){ this.rolledWhileBusy=true; (this.keptWhileBusy||=[]).push(...keptEdits); } // drawn when the dialog's work ends (drawMissedRollback)
     if(this.busy||!this.ready)return;
     // A column change the server refused (PATCH columns, Undo of a type change…): nothing was changed and retrying
     // can't help, so the failed attempt is dropped and the same refusal dialog as Change type explains why.
@@ -2047,6 +2047,7 @@ class AppController {
     // and offered (Review) — never applied by themselves. O-1: an earlier failure this one replaced: its typed values are named.
     let action=info.retryable?{label:"Retry",onClick:()=>this.retrySave()}:false;
     if(keptEdits.length&&detail?.refreshed&&keptEdits.some((x)=>x.conflict)){ info={...info,message:this.keptEditsMessage(keptEdits)}; action=this.keptReviewAction(keptEdits); }
+    else if(detail?.unsendable){ info={...info,message:`JARC couldn't send the waiting changes together, so Retry no longer has them.${keptEdits.length?` ${this.keptEditsMessage(keptEdits)}`:""}`}; action=keptEdits.length?this.keptReviewAction(keptEdits):false; }
     else if(keptEdits.length)info={...info,message:`${info.message} ${this.keptEditsMessage(keptEdits)}`};
     // One save-error toast at a time: a newer failure replaces the previous message instead of stacking.
     document.querySelectorAll('.toast[data-kind="save-error"]').forEach((toast)=>toast.remove());
@@ -2215,6 +2216,7 @@ class AppController {
     if(x.newRecord&&x.reason==="queued")return "A change made just before it was refused, so this new record was never sent.";
     if(x.newRecord&&x.reason==="dropped")return "The board, or another record in the same save, had been changed or deleted, so JARC loaded the latest version and this new record is no longer waiting for Retry.";
     if(x.newRecord&&x.reason==="live")return "JARC loaded the board again from the server while this new record was waiting, so Retry no longer has it.";
+    if(x.reason==="unsendable")return unsure+"JARC couldn't send these changes together, so Retry no longer has them.";
     if(x.reason==="queued")return "A change made just before it was refused, so this was never sent.";
     if(x.reason==="live"&&!x.conflict)return unsure+"JARC loaded the board again from the server while this was waiting, so Retry no longer has it.";
     if(x.conflict)return unsure+(x.deleted?(x.unconfirmed?"Someone else deleted this record.":"Someone else deleted this record before your change was saved."):(x.unconfirmed?"Someone else changed this record, so their version is shown.":"Someone else changed this record before your change was saved, so their version is shown."));

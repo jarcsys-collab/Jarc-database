@@ -1065,7 +1065,8 @@ class ResourceApiAdapter {
     }
     return target;
   }
-  blocked() { return new StorageError(StorageError.CODES.INTERNAL_ERROR, "This change would have removed shared data unexpectedly, so it wasn't saved. Reload to see the latest data."); }
+  // blocked: refused here, so trying the same again can't succeed (BoardModel.rollback).
+  blocked() { return Object.assign(new StorageError(StorageError.CODES.INTERNAL_ERROR, "This change would have removed shared data unexpectedly, so it wasn't saved. Reload to see the latest data."), { blocked: true }); }
 
   async sync(change, data, reconcile, mark = null) {
     this.syncCreated = change.op === "moveRecord" ? [] : null;

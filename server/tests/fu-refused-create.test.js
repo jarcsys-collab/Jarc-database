@@ -53,6 +53,7 @@ async function world(extra = []) {
 }
 const FRESH = { name: "Fresh", label: "New record", yours: "Item: Fresh\nNote: typed", reason: "live", unconfirmed: false, conflict: false, newRecord: true };
 const brief = (e) => ({ name: e.recordName, label: e.label, yours: e.yours, reason: e.reason, unconfirmed: e.unconfirmed, conflict: e.conflict, newRecord: e.newRecord });
+let controller2; // set below: an AppController without a page
 const THEIRS = {
   "changes a record": [(m, w) => m.updateCell(w.id("A", m), "note", "theirs"), ["A:theirs", "B:b"]],
   "deletes a record": [(m, w) => m.remove([w.id("A", m)]), ["B:b"]],
@@ -184,6 +185,38 @@ describe("a new record made while a dialog's change is being sent, which the ser
     const w = await stale(async (x) => { const v = (await call("GET", `/boards/${x.board.id}`)).body.board.version; strict.ok((await call("DELETE", `/boards/${x.board.id}?expectedVersion=${v}`)).status < 300); }, (x) => x.m.upsert({ serial: "Fresh", note: "typed" }), (x) => x.m.deleteColumn("note"));
     same(w.kept().map(brief), [FRESH]); strict.equal(w.m.failure, null); strict.equal(w.creates().length, 0);
   });
+  // What isn't a cell or a new record: a row dragged, moved to a group or archived, and the board's own settings.
+  const OTHER = {
+    "a row dragged": [(x) => x.m.reorderRecord(x.id("D"), x.id("C"), "before") || x.m.reorderRecord(x.id("D"), x.id("C"), "after"), "Row order"], "a move to a group": [(x) => x.m.moveToGroup([x.id("D")], "South"), "Move to group"],
+    "an archive": [(x) => x.m.archiveItem(x.id("D")), "Archive record"], "a pin": [(x) => x.m.togglePin(x.id("D")), "Pin record"], "a delete": [(x) => x.m.remove([x.id("D")]), "Delete record"], "a board rename": [(x) => x.m.renameBoard(x.board.id, "Renamed"), null]
+  };
+  for (const [what, [act, label]] of Object.entries(OTHER)) test(`${what}, queued behind a delete refused as a conflict: Retry really sends it, or Review lists it`, async () => {
+    const w = await stale(async (x) => { x.m.addGroup("South"); await x.settle(); await changeA(x); }, (x) => { strict.notEqual(act(x), false); }, deleteAB), from = w.net.writes.length;
+    if (w.m.failure) { same(w.kept(), [], "not both"); strict.equal(await w.m.retryFailedSave(), true); await w.settle(); strict.ok(w.net.writes.length > from, "Retry sent it"); }
+    else { strict.ok(label, "listed only when it can be named"); same(w.kept().map((e) => [e.label, e.operation]), [[label, true]]); strict.equal(await w.m.retryFailedSave(), true); await w.settle(); strict.equal(w.net.writes.length, from); same(await w.server(), ["A:theirs", "B:b", "C:c", "D:d"]); }
+    strict.equal(w.m.saveState, "saved");
+  });
+  test("the first row ever dragged on a board: its order is in Review, and Retry doesn't offer the order setting alone", async () => {
+    const w = await stale(changeA, (x) => { strict.equal(Boolean(x.m.board.manualOrder), false); strict.ok(x.m.reorderRecord(x.id("D"), x.id("C"), "before") || x.m.reorderRecord(x.id("D"), x.id("C"), "after")); }, deleteAB), from = w.net.writes.length;
+    same(w.kept().map((e) => e.label), ["Row order"]); same([w.m.failure, w.m.saveState, Boolean(w.m.board.manualOrder)], [null, "saved", false]); await w.settle(); strict.equal(w.net.writes.length, from);
+  });
+  test("a refused archive waits, then the board is read again (no dialog): it is in Review, and Retry isn't offered", async () => {
+    const w = await world(["C"]); w.net.faults.push("busy"); w.m.archiveItem(w.id("C")); await w.settle(); strict.ok(w.m.failure); await changeA(w); await w.reread();
+    same(w.kept().map((e) => [e.recordName, e.label]), [["C", "Archive record"]]); same([w.m.failure, w.m.saveState], [null, "saved"]);
+  });
+  test("a refused rename waits, then a colleague renames the board: it is in Review", async () => {
+    const w = await world(); w.net.faults.push("busy"); w.m.renameBoard(w.board.id, "Mine"); await w.settle(); strict.ok(w.m.failure); await w.theirs((m) => m.renameBoard(w.board.id, "Theirs")); await w.reread();
+    same(w.kept().map((e) => [e.label, e.yours]), [["Board name", "Mine"]]); strict.equal(w.m.failure, null); strict.equal((await call("GET", `/boards/${w.board.id}`)).body.board.name, "Theirs");
+  });
+  test("a pin saved together with an edit that conflicts is listed beside it", async () => {
+    const w = await world(["C"]); await changeA(w); w.m.updateCell(w.id("A"), "note", "mine"); w.m.togglePin(w.id("C")); await w.settle();
+    same(w.kept().map((e) => [e.recordName, e.label, e.conflict]), [["A", "Note", true], ["C", "Pin record", false]]); strict.equal(w.m.failure, null); same(await w.server(), ["A:theirs", "B:b", "C:c"]);
+  });
+  test("a delete and a cell wait together, which Retry can't send: they go to Review, nothing is deleted, and Retry isn't offered again", async () => {
+    const { w } = await during("busy", (x) => { x.m.remove([x.id("B")]); x.m.updateCell(x.id("A"), "note", "mine"); }, (x) => { x.m.remove([x.id("A")]); }); const from = w.net.writes.length;
+    strict.equal(await w.m.retryFailedSave(), false); await w.settle(); strict.equal(w.net.writes.length, from); same(w.kept().map((e) => [e.recordName, e.label, e.yours, e.unconfirmed]), [["A", "Note", "mine", true], ["B", "Delete record", "B", true]]); same([w.m.failure, w.m.saveState], [null, "saved"]);
+    await w.everywhere(["A:a", "B:b"], "after"); const c = Object.assign(controller2(), { update() {} }); c.onRollback({ ...w.browser.events.filter((e) => e.type === "jarc-rollback").at(-1).detail }); strict.match(c.toasts[0][0], /^JARC couldn't send the waiting changes together, so Retry no longer has them\./); strict.equal(c.toasts[0][1], "Review"); strict.doesNotMatch(c.toasts[0][0], /wasn't saved|weren't saved/);
+  });
   test("two changes made meanwhile: one Retry sends both, once", async () => {
     const { w } = await during("busy", (x) => { x.m.upsert({ serial: "Fresh", note: "typed" }); x.m.updateCell(x.id("B"), "note", "mine"); });
     strict.equal(w.m.saveState, "error"); strict.equal(await w.m.retryFailedSave(), true); await w.everywhere(["A:a", "B:mine", "Fresh:typed"], "after Retry"); strict.equal(w.creates().length, 1);
@@ -211,7 +244,7 @@ describe("Review, messages and the end of the session", () => {
   for (const f of ["ColumnTypes.js", "IconLibrary.js", "AppView.js", "ResourceApiAdapter.js", "StorageService.js", "BoardModel.js"]) vm.runInContext(fs.readFileSync(path.join(ASSETS, f), "utf8"), context, { filename: f });
   const source = fs.readFileSync(path.join(ASSETS, "AppController.js"), "utf8"), boot = source.indexOf('try { new AppController(document.querySelector("#app")); }'); strict.ok(boot > 0);
   vm.runInContext(`${source.slice(0, boot)}\nglobalThis.AppController = AppController;`, context, { filename: "AppController.js" });
-  const controller = () => {
+  const controller = controller2 = () => {
     const c = Object.create(context.AppController.prototype), button = { dataset: {}, classList: { toggle() {} }, innerHTML: "", title: "", setAttribute(k, v) { this[k] = v; } }, view = new context.AppView({ innerHTML: "" });
     view.overlay = (html) => { c.html = html; }; view.toast = (text, action) => { c.toasts.push([text, action?.label]); return null; }; view.play = () => {};
     return Object.assign(c, { button, view, toasts: [], copied: [], copyText(text) { c.copied.push(text); }, ready: true, busy: false, auth: { authenticated: true }, entraGate: null, entra: null, root: { querySelector: (s) => (s === ".save-state" ? button : null), querySelectorAll: () => [] },

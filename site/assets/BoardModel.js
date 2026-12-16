@@ -255,19 +255,25 @@ class BoardModel {
     const kept = previous ? this.keptCellsOf(previous, { against: state, reason: "replaced" }).filter((e) => !BoardModel.touchesCell(change, e)) : [];
     // Only a record the server's version changed (or removed) is a conflict; another record's pending cell, dropped with it (Retry
     // goes), is copied as "dropped".
-    if (stale) {
+    // A Retry refused by JARC itself (ResourceApiAdapter.blocked: several changes waited, a delete among them) would be refused each time:
+    // what it held goes to Review. Part of it may have been sent before that, so it is never called "not saved" (unconfirmed).
+    const unsendable = Boolean(change.retry && result.blocked), failed = this.failure;
+    if (stale || unsendable) this.failure = null; // nothing waits any more: pins, deletes and group changes are listed too
+    if (unsendable) { failed.unconfirmed = true; kept.push(...this.keptCellsOf(failed, { reason: "unsendable", text: attempted })); this.saveState = this.pendingSaves ? "saving" : "saved"; this.saveError = ""; }
+    else if (stale) {
       const before = BoardModel.stateIndex(base), now = BoardModel.stateIndex({ data: { workspaces: this.workspaces } }), key = (c) => `${c.boardId}|${c.recordId}`;
       // attempted: the new records as they were, also when the server's latest copy just took them (or their board) out of the failure.
-      kept.push(...this.keptCellsOf(this.failure, { reason: "conflict", text: attempted, conflict: (c) => !BoardModel.sameRow(now.get(key(c)), before.get(key(c))) }));
+      kept.push(...this.keptCellsOf(failed, { reason: "conflict", text: attempted, conflict: (c) => !BoardModel.sameRow(now.get(key(c)), before.get(key(c))) }));
     }
     // The latest server copy came in as a live update would: older undo steps would quietly undo the colleague's change (or
     // delete their new record, or create a deleted one again), so the undo history is cleared the same way (applyRemote).
-    if (stale) { this.failure = null; this.saveState = this.pendingSaves ? "saving" : "saved"; this.saveError = ""; this.clearUndoForRemote(); }
+    if (unsendable) { /* set above */ }
+    else if (stale) { this.saveState = this.pendingSaves ? "saving" : "saved"; this.saveError = ""; this.clearUndoForRemote(); }
     else { this.saveState = "error"; this.saveError = result.code; }
     // Which record cells went back (AppController.onRollback marks them); null for changes that aren't one record's cells.
     this.refusedChange = change.recordId != null && Array.isArray(change.fields) ? { boardId: change.boardId ?? null, recordId: change.recordId, fields: change.fields.slice() } : null;
     window.dispatchEvent(new CustomEvent("jarc-save", {detail:this.saveState}));
-    window.dispatchEvent(new CustomEvent("jarc-rollback", {detail:{ code: result.code, op: change.op, refreshed: Boolean(stale), columnKey: change.columnKey || null, ...(result.details ? { details: result.details } : {}), ...(kept.length ? { keptEdits: kept } : {}) }}));
+    window.dispatchEvent(new CustomEvent("jarc-rollback", {detail:{ code: result.code, op: change.op, refreshed: Boolean(stale), ...(unsendable ? { unsendable: true } : {}), columnKey: change.columnKey || null, ...(result.details ? { details: result.details } : {}), ...(kept.length ? { keptEdits: kept } : {}) }}));
   }
 
   // A failed save that had already stored new records (Retry sends several changes at once; an import is sent in parts): those
@@ -372,7 +378,29 @@ class BoardModel {
       if (gone.length) out.push({ ...at, kind: "delete", records: gone.map((r) => ({ id: r.id, name: name(r) })) });
       const now = board.groups || [], old = was.groups || [], add = now.filter((g) => !old.includes(g)), remove = old.filter((g) => !now.includes(g));
       if (add.length || remove.length) out.push({ ...at, kind: "group", add, remove });
+      out.push(...BoardModel.stateLayoutOps(board, was, rows, at, name));
     }
+    return out;
+  }
+  // The rest of what a board's failed state can hold that isn't a cell: records archived or moved to another group (a board without a
+  // group column), linked records and files, the order of the rows, and the board's own settings (name, columns…).
+  static stateLayoutOps(board, was, rows, at, name) {
+    const out = [], moved = new Map(), archived = new Map(), same = BoardModel.sameValue, push = (map, key, r) => map.set(key, [...(map.get(key) || []), { id: r.id, name: name(r) }]);
+    const columns = new Map((board.columns || []).map((c) => [c.key, c])), grouped = (board.columns || []).some((c) => c.type === "group"), groupKey = grouped ? (board.columns || []).find((c) => c.type === "group").key : "@group";
+    for (const row of board.records || []) {
+      const prior = rows.get(String(row.id)); if (!prior) continue;
+      if (!grouped && !same(row["@group"], prior["@group"]) && row["@group"]) push(moved, row["@group"], row);
+      if (Boolean(row.archived) !== Boolean(prior.archived)) push(archived, Boolean(row.archived), row);
+      for (const c of columns.values()) if (["connect", "files"].includes(c.type) && !same(row[c.key], prior[c.key])) out.push({ ...at, kind: "link", recordId: row.id, recordName: name(row), field: c.key, label: c.label || c.key, value: row[c.key] });
+    }
+    for (const [group, records] of moved) out.push({ ...at, kind: "move", group, records });
+    for (const [value, records] of archived) out.push({ ...at, kind: "archive", archived: value, records });
+    // Order: of the records both have, without those whose group changed too (they move with it).
+    const present = new Set((board.records || []).map((r) => String(r.id))), regrouped = new Set((board.records || []).filter((r) => { const p = rows.get(String(r.id)); return p && !same(r[groupKey], p[groupKey]); }).map((r) => String(r.id)));
+    const order = (list) => (list || []).map((r) => String(r.id)).filter((r) => rows.has(r) && present.has(r) && !regrouped.has(r)), ids = order(board.records);
+    if (ids.join("|") !== order(was.records).join("|")) out.push({ ...at, kind: "order", ids });
+    const changed = [...new Set([...Object.keys(board), ...Object.keys(was)])].filter((k) => !BoardModel.BOARD_META.has(k) && k !== "manualOrder" && !/^group/.test(k) && !same(board[k], was[k]));
+    for (const key of changed) out.push({ ...at, kind: "setting", key, value: board[key] });
     return out;
   }
   // Two copies of a record hold the same data (this tab's bookkeeping aside).
@@ -422,8 +450,9 @@ class BoardModel {
       if (held && BoardModel.sameValue(held[c.field], c.value)) continue;
       const board = live.get(`b|${c.boardId}`), row = live.get(`${c.boardId}|${c.recordId}`);
       if (row && BoardModel.sameValue(row[c.field], c.value)) continue;
-      const clash = typeof conflict === "function" ? conflict(c) : conflict;
-      out.push({ id: `${c.boardId}|${c.recordId}|${c.field}`, boardId: c.boardId, boardName: board?.name || c.boardName, recordId: c.recordId, recordName: row ? (String(row.serial || "") || "Untitled") : c.recordName, field: c.field, label: c.label, yours: BoardModel.cellText(c, c.value), now: row ? BoardModel.cellText(c, row[c.field]) : null, deleted: Boolean(board) && !row, conflict: clash, reason: clash || reason !== "conflict" ? reason : "dropped", unconfirmed });
+      const unloaded = Boolean(board) && !row && this.boardLoadState(board.id).state === "partial"; // a large board: not shown here, not known to be deleted
+      const clash = (typeof conflict === "function" ? conflict(c) : conflict) && !unloaded;
+      out.push({ id: `${c.boardId}|${c.recordId}|${c.field}`, boardId: c.boardId, boardName: board?.name || c.boardName, recordId: c.recordId, recordName: row ? (String(row.serial || "") || "Untitled") : c.recordName, field: c.field, label: c.label, yours: BoardModel.cellText(c, c.value), now: row ? BoardModel.cellText(c, row[c.field]) : null, deleted: Boolean(board) && !row && !unloaded, conflict: clash, reason: clash || reason !== "conflict" ? reason : "dropped", unconfirmed });
     }
     return out.concat(fresh);
   }
@@ -441,7 +470,7 @@ class BoardModel {
       const filled = (b.columns || []).filter((c) => !BoardModel.KEPT_SKIP_TYPES.has(c.type) && this.hasValue(row[c.key]));
       const omitted = BoardModel.omittedLabels(b.columns, row);
       if (!filled.length && !omitted.length) continue;
-      out.push({ id: `${b.id}|${id}|new`, newRecord: true, boardId: b.id, boardName: b.name || "", recordId: row.id, recordName: String(row.serial || "") || "Untitled", field: null, label: "New record", yours: filled.map((c) => `${c.label || c.key}: ${BoardModel.cellText(c, row[c.key])}`).join("\n"), ...(omitted.length ? { omitted } : {}), now: null, deleted: false, boardGone: !live.has(String(b.id)), conflict: false, unconfirmed: false, reason: reason === "conflict" ? "dropped" : reason });
+      out.push({ id: `${b.id}|${id}|new`, newRecord: true, boardId: b.id, boardName: b.name || "", recordId: row.id, recordName: String(row.serial || "") || "Untitled", field: null, label: "New record", yours: filled.map((c) => `${c.label || c.key}: ${BoardModel.cellText(c, row[c.key])}`).join("\n"), ...(omitted.length ? { omitted } : {}), now: null, deleted: false, boardGone: !live.has(String(b.id)), conflict: false, unconfirmed: reason === "unsendable", reason: reason === "conflict" ? "dropped" : reason });
     }
     return out;
   }
@@ -469,7 +498,7 @@ class BoardModel {
     const gone = (board, id) => Boolean(adapter?.deletedHere?.has(this.latestId(id)) || adapter?.vanishedIds?.has(this.latestId(id)) || (board && this.boardLoadState(board.id).state === "full" && !live.has(`${board.id}|${this.idOf(id)}`)));
     for (const o of ops) {
       const board = live.get(`b|${this.idOf(o.boardId)}`), held = other?.get(`b|${o.boardId}`), boardName = board?.name || o.boardName, waits = (key) => pending.has(key), keys = this.operationKeys(o);
-      const add = (recordName, label, yours, redo, deleted = false) => out.push({ id: keys.join(","), operation: true, boardId: o.boardId, boardName, recordId: o.recordId ?? null, recordName, field: null, label, yours, redo, now: null, deleted, conflict: false, unconfirmed: Boolean(failure.unconfirmed), reason });
+      const add = (recordName, label, yours, redo, deleted = false) => out.push({ id: keys.join(","), operation: true, boardId: o.boardId, boardName, recordId: o.recordId ?? null, recordName, field: null, label, yours, redo, now: null, deleted, conflict: false, unconfirmed: Boolean(failure.unconfirmed), reason: reason === "conflict" ? "dropped" : reason });
       if (o.kind === "pin") {
         const row = live.get(`${this.idOf(o.boardId)}|${this.idOf(o.recordId)}`), label = o.pinned ? "Pin record" : "Unpin record", deleted = !row && gone(board, o.recordId);
         const then = other?.get(`${o.boardId}|${o.recordId}`);
@@ -480,6 +509,26 @@ class BoardModel {
         if (!left.length) continue;
         const n = left.length, names = left.slice(0, 50).map((r) => r.name).join("\n") + (n > 50 ? `\nand ${n - 50} more` : "");
         add(n === 1 ? left[0].name : `${n} records`, n === 1 ? "Delete record" : "Delete records", names, `Check that ${n === 1 ? "it should" : "they should"} still be deleted, then ${n === 1 ? "open the record's menu" : "select them"} and choose Delete.`);
+      } else if (o.kind === "move" || o.kind === "archive") {
+        const done = (index, boardId, r) => { const row = index?.get(`${boardId}|${r.id}`) || index?.get(`${boardId}|${this.idOf(r.id)}`); return row && (o.kind === "move" ? BoardModel.sameValue(row["@group"], o.group) : Boolean(row.archived) === o.archived); };
+        const left = o.records.filter((r, i) => !waits(keys[i]) && !gone(board, r.id) && !done(live, this.idOf(o.boardId), r) && !done(other, o.boardId, r));
+        if (!left.length) continue;
+        const n = left.length, one = n === 1, names = left.slice(0, 50).map((r) => r.name).join("\n") + (n > 50 ? `\nand ${n - 50} more` : ""), what = o.kind === "move" ? "Move to group" : o.archived ? "Archive" : "Restore";
+        add(one ? left[0].name : `${n} records`, o.kind === "move" ? what : `${what} record${one ? "" : "s"}`, o.kind === "move" ? `To “${o.group}”:\n${names}` : names, o.kind === "move" ? `Move ${one ? "the record" : "the records"} to the group “${o.group}” again.` : `${what} ${one ? "the record" : "the records"} again.`);
+      } else if (o.kind === "link") {
+        const row = live.get(`${this.idOf(o.boardId)}|${this.idOf(o.recordId)}`), then = other?.get(`${o.boardId}|${o.recordId}`);
+        if (waits(keys[0]) || (row && BoardModel.sameValue(row[o.field], o.value)) || (then && BoardModel.sameValue(then[o.field], o.value))) continue;
+        add(o.recordName, o.label, `Change ${o.label}`, `Open the record and change ${o.label} again.`);
+      } else if (o.kind === "order") {
+        const at = new Set(o.ids.map((x) => String(this.idOf(x)))), now = (b) => (b?.records || []).map((r) => String(this.idOf(r.id))).filter((x) => at.has(x)), here = new Set(now(board)), wanted = o.ids.map((x) => String(this.idOf(x)));
+        const matches = (b) => b && now(b).join("|") === wanted.filter((x) => new Set(now(b)).has(x)).join("|");
+        if (waits(keys[0]) || matches(board) || matches(held) || (board && here.size < 2)) continue;
+        add(boardName || "Board", "Row order", "The order you gave the rows", "Drag the rows into place again.");
+      } else if (o.kind === "setting") {
+        // Only where the server's latest copy took it (a newer save that left it behind is a separate, recorded follow-up).
+        if (!["live", "conflict", "unsendable"].includes(reason) || waits(keys[0]) || (board && BoardModel.sameValue(board[o.key], o.value)) || (held && BoardModel.sameValue(held[o.key], o.value))) continue;
+        const text = typeof o.value === "string" && o.value ? o.value : o.key === "columns" ? (o.value || []).map((c) => c.label || c.key).join(", ") : "", label = { name: "Board name", description: "Board description", columns: "Columns" }[o.key] || "Board settings";
+        add(boardName || "Board", label, text || "A change to the board's settings", `Check ${label === "Columns" ? "the board's columns" : label === "Board settings" ? "the board's settings" : `the ${label.toLowerCase()}`} and make the change again if it is still needed.`);
       } else {
         const has = (b, g) => Boolean(b?.groups?.includes(g)), q = (list) => list.map((g) => `“${g}”`).join(", ");
         const come = o.add.filter((g, i) => !waits(keys[i]) && !has(board, g) && !has(held, g)), went = o.remove.filter((g, i) => !waits(keys[o.add.length + i]) && (!board || has(board, g)) && (!held || has(held, g)));
@@ -496,7 +545,22 @@ class BoardModel {
   }
   operationKeys(o) {
     const at = `${this.idOf(o.boardId)}|op`;
+    if (o.kind === "move" || o.kind === "archive") return o.records.map((r) => `${at}|${o.kind}|${this.latestId(r.id)}|${o.kind === "move" ? o.group : o.archived}`);
+    if (o.kind === "link") return [`${at}|link|${this.latestId(o.recordId)}|${o.field}`];
+    if (o.kind === "order") return [`${at}|order`];
+    if (o.kind === "setting") return [`${at}|setting|${o.key}`];
     return o.kind === "pin" ? [`${at}|pin|${this.latestId(o.recordId)}`] : o.kind === "delete" ? o.records.map((r) => `${at}|delete|${this.latestId(r.id)}`) : [...o.add.map((g) => `${at}|group|add|${g}`), ...o.remove.map((g) => `${at}|group|remove|${g}`)];
+  }
+  // A row order the server's copy replaced: the board's "manual order" setting that came with it would do nothing by itself, yet Retry
+  // would send it and report "saved". It leaves the failure with the order (which keptOperations lists).
+  withoutLoneOrderSetting(failure) {
+    const orders = (failure?.ops || []).filter((o) => o.kind === "order"); if (!orders.length) return failure;
+    const base = BoardModel.stateIndex(this.parsedState(this.persisted.text)), now = this.parsedState(failure.text), index = BoardModel.stateIndex(now), still = new Set(BoardModel.stateOps(now, this.parsedState(this.persisted.text)).filter((o) => o.kind === "order").map((o) => String(o.boardId)));
+    const lone = orders.map((o) => String(this.idOf(o.boardId))).filter((id) => !still.has(id) && index.has(`b|${id}`) && base.has(`b|${id}`) && !BoardModel.sameValue(index.get(`b|${id}`).manualOrder, base.get(`b|${id}`).manualOrder));
+    if (!lone.length) return failure;
+    const state = JSON.parse(failure.text); // its own copy: the parsed ones are shared
+    for (const w of state.data.workspaces) for (const b of w.boards || []) if (lone.includes(String(b.id))) { const was = base.get(`b|${b.id}`).manualOrder; if (was === undefined) delete b.manualOrder; else b.manualOrder = was; }
+    return { ...failure, text: JSON.stringify(state) };
   }
   // A colleague's change (live update) replaced a record the failure holds (applyReconcile rewrote failure.text): its typed
   // values there would no longer be sent by Retry, so they are copied as a conflict and stop being pending. What Retry would
@@ -507,14 +571,15 @@ class BoardModel {
   // saved: the last saved state before that change. Only a record that really differs from it now was changed by someone else.
   releaseReplacedCells(earlier = null, saved = null) {
     // The same for pins, deletes and group changes it replaced (keptOperations): Retry would report "saved" without doing them.
-    const failure = this.failure, cells = failure?.cells || [];
+    const failure = this.failure = this.withoutLoneOrderSetting(this.failure), cells = failure?.cells || [];
     const dropped = Boolean(failure?.added && earlier && earlier.text !== failure.text && this.newRecordsIn(earlier.text, failure.text).length);
-    if (!cells.length && !failure?.ops?.length && !dropped) return;
+    const touched = Boolean(failure && earlier && earlier.text !== failure.text); // the server's copy rewrote something Retry holds
+    if (!cells.length && !failure?.ops?.length && !dropped && !touched) return;
     const now = this.parsedState(failure.text), index = BoardModel.stateIndex(now), base = this.parsedState(this.persisted.text), ops = BoardModel.stateOps(now, base);
     const replaced = cells.filter((c) => { const r = index.get(`${c.boardId}|${c.recordId}`); return !r || !BoardModel.sameValue(r[c.field], c.value); });
     const held = new Set(ops.flatMap((o) => this.operationKeys(o))), lost = (failure.ops || []).some((o) => this.operationKeys(o).some((k) => !held.has(k)));
-    if (!replaced.length && !lost && !dropped) return;
-    const diff = BoardModel.stateDiff(now, base, failure.change);
+    const diff = BoardModel.stateDiff(now, base, failure.change), empty = !diff.cells.length && !diff.other;
+    if (!replaced.length && !lost && !dropped && !empty) return;
     const before = saved ? BoardModel.stateIndex(this.parsedState(saved)) : null, shown = BoardModel.stateIndex({ data: { workspaces: this.workspaces } });
     const kept = this.keptCellsOf({ cells: replaced, unconfirmed: failure.unconfirmed }, { reason: "live", conflict: (c) => { const was = before?.get(`${c.boardId}|${c.recordId}`); return !was || !BoardModel.sameRow(shown.get(`${c.boardId}|${c.recordId}`), was); } });
     if (dropped) kept.push(...this.keptNewRecords(earlier, { against: failure.text, reason: "live" }));

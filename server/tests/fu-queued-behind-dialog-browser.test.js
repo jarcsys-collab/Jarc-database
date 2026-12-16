@@ -213,13 +213,19 @@ describe("a change made while a confirmed change is being sent, which the server
     await refuse(code); await judge(t, board, { was, accepted, wanted, mayBeKept: code !== 429, typed: "Pasted-5521" });
   });
 
-  test("Delete column from its menu: a row dragged into another group", async (t) => {
-    const board = await start("Menu drag"), was = await onServer(board);
+  // 409 made up by the test: the board is as it was, so Retry still has the move. "changed": a colleague really changed the board and the
+  // dragged row, so the server itself refuses and JARC reads both again: Retry sends the move, or Review has it and Retry isn't offered.
+  for (const code of [429, 409, "changed"]) test(`Delete column from its menu (${code}): a row dragged into another group`, async (t) => {
+    const board = await start(`Menu drag ${code}`); let was = await onServer(board);
     await deleteColumnHeld();
     const p = await drag(`${row("R-2")} [data-action="row-drag"]`, `${row("S-0")} td[data-column-key="serial"]`), now = await report(t, board, "while held, row drag", { drag: p });
     const accepted = JSON.stringify(now.screen) !== JSON.stringify(was), wanted = sorted(was.map((x) => JSON.parse(x)).map((x) => (x[0] === "R-2" ? [x[0], x[1], "South"] : x)));
     if (accepted) assert.deepEqual(now.screen, wanted, "TEST SETUP: only that row moved");
-    await refuse(429); await judge(t, board, { was, accepted, wanted });
+    if (code !== "changed") { await refuse(code); return judge(t, board, { was, accepted, wanted, mayBeKept: code === 409, typed: "To “South”" }); }
+    const record = (await api("GET", `/boards/${board.id}/records?limit=50`)).body.items.find((r) => r.values.serial === "R-2"), now2 = (await api("GET", `/boards/${board.id}`)).body.board;
+    assert.equal((await api("PATCH", `/records/${record.id}`, { expectedVersion: record.version, values: { notes: "theirs" } })).status, 200);
+    assert.equal((await api("PATCH", `/boards/${board.id}`, { expectedVersion: now2.version, name: "Menu drag renamed" })).status, 200);
+    was = await onServer(board); await letGo(); await judge(t, board, { was, accepted, wanted: withNotes(wanted, "R-2", "theirs"), mayBeKept: true, typed: "To “South”" });
   });
 
   // Change type on an empty column: the server's check runs first, and JARC is not busy yet, so an editor can be opened. The check's answer
