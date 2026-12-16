@@ -424,3 +424,37 @@ describe("Local mode: the board after an import (reloaded from this browser's st
     assert.equal(t.toasts.at(-1), "Connect columns are switched off for now: links can't be changed");
   });
 });
+
+describe("Local mode: Ctrl+X on a Connect cell", () => {
+  // The real onCut / onPaste; only the focused cell and the range are given (no DOM grid here).
+  const cutTab = async () => {
+    seed();
+    const t = await tab(), cell = {};
+    Object.assign(t.controller, { cellRange: null, focusedCell: () => cell, rangeCells: () => ({ rows: ["1002"], cols: ["client"] }), gridOrder: () => ({ rows: ["1001", "1002", "1003"], cols: LOCAL_COLUMNS().map((c) => c.key) }), clearRange() {} });
+    ctx.getSelection = () => ({ toString: () => "" });
+    const e = { defaultPrevented: false, preventDefault() { this.defaultPrevented = true; }, clipboardData: { setData: (type, text) => { t.clip = text; } } };
+    t.controller.onCut(e);
+    assert.equal(await t.model.lastSave, true);
+    return t;
+  };
+  const linksOf = (model) => Array.from(model.rows, (r) => r.client);
+  const START_LINKS = EXISTING().map((r) => r.client), CUT_LINKS = [[LINK_A], [], []];
+  test("[both] no ID on the clipboard, only that cell is cleared, and undo restores its exact links (also after a reload)", async () => {
+    const t = await cutTab();
+    assert.equal(t.clip, "linked record, linked record");
+    assert.deepEqual(linksOf(t.model), CUT_LINKS);
+    assert.equal(t.model.undo(), "Clear undone");
+    assert.equal(await t.model.lastSave, true);
+    assert.deepEqual(linksOf(t.model), START_LINKS);
+    assert.deepEqual(linksOf((await tab()).model), START_LINKS);
+  });
+  test("[e0682b0] the paste-back is refused and stores no fake link; one undo still restores the links", async () => {
+    const t = await cutTab();
+    t.controller.onPaste({ clipboardData: { getData: () => t.clip }, preventDefault() {} });
+    assert.equal(t.toasts.at(-1), "Links can't be pasted. Use the link picker in the cell.");
+    assert.deepEqual(linksOf(t.model), CUT_LINKS);
+    assert.equal(t.model.undo(), "Clear undone");
+    assert.equal(await t.model.lastSave, true);
+    assert.deepEqual(linksOf((await tab()).model), START_LINKS);
+  });
+});

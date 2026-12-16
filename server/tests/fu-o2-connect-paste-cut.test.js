@@ -368,6 +368,16 @@ describe("FU-O2-CONNECT Ctrl+X on link cells, Connect OFF (production)", () => {
     await s.expect(START(), "after undo");
   });
 
+  test("[e0682b0] a mixed row cut (refused) and pasted onto another row: the text is copied there, the source keeps everything, links are untouched; one undo", async () => {
+    const s = await open("OFF");
+    const clip = s.cut("P1.note", "P1.place");
+    await s.expect(START(), "after the refused cut");
+    s.paste(clip, "P3.note");
+    await s.expect(withCells({ P3: { note: "n1", place: "p1" } }), "after the paste onto P3");
+    assert.equal(s.undo(), "Paste undone");
+    await s.expect(START(), "after undo");
+  });
+
   test("[both] after a refused cut, undo takes back the EARLIER edit (the cut left no undo step); links are untouched", async () => {
     const s = await open("OFF");
     s.m.updateCell(s.ids.P1, "note", "edited");
@@ -430,19 +440,6 @@ test("[compare] cut → paste-back → undo: what is stored, said and rolled bac
     r.once = await step(s, () => { const clip = s.cut("P2.client"); s.paste(clip, "P2.client"); s.undo(); });
     if (s.m.history.length) r.undoAgain = await step(s, () => s.undo());
     out.quick = r;
-  }
-  { // Not about links: a text cell the server holds NO key for (as migrated records can have), pasted, then undone.
-    const s = await open("ON");
-    const made = await call("POST", `/boards/${B.id}/records`, { values: { serial: "No value" } });
-    s.m.openBoard(B.id, ws);
-    for (const end = Date.now() + 5000; !s.m.rows.some((x) => x.id === made.body.record.id) && Date.now() < end;) await new Promise((x) => setTimeout(x, 10));
-    const at = () => s.m.rows.find((x) => x.id === made.body.record.id), stored = async () => (await call("GET", `/boards/${B.id}/records?limit=200`)).body.items.find((x) => x.id === made.body.record.id).values.value ?? null;
-    const r = { before: await stored() };
-    s.m.updateCells([{ id: made.body.record.id, field: "value", value: "7" }], "Paste undone"); await s.settle();
-    r.pasted = await stored();
-    r.label = s.m.undo(); await s.settle();
-    r.undoneScreen = at()?.value ?? null; r.undoneServer = await stored();
-    out.absentCellUndo = r;
   }
   console.log(`[compare] ${JSON.stringify(out)}`);
 });
