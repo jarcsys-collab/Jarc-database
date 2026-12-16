@@ -2811,29 +2811,41 @@ class AppController {
     if(single&&this.cellRange?.focus){for(const id of range.rows)for(const field of range.cols)targets.push({id,field,text:grid[0][0]});}
     else grid.forEach((line,ri)=>line.forEach((value,ci)=>{const id=rows[startRow+ri],field=cols[startCol+ci];if(id!==undefined&&field!==undefined)targets.push({id,field,text:value});}));
     const byId=new Map(this.model.rows.map((r)=>[String(r.id),r])), changes=[];
-    let skipped=0, overwrites=0, links=0;
+    let skipped=0, overwrites=0; const linkCells=[]; // linkCells: the column of every Connect / Mirror cell refused
     for(const t of targets){
       const row=byId.get(String(t.id)), column=this.model.board.columns.find((c)=>c.key===t.field);
       if(!row||!column){skipped+=1;continue;}
       const value=this.model.pasteValue(column,t.text);
-      if(value===BoardModel.INVALID&&(column.type==="connect"||column.type==="mirror"))links+=1; // FU-O2-CONNECT: links aren't pasted
+      if(value===BoardModel.INVALID&&(column.type==="connect"||column.type==="mirror"))linkCells.push(column); // FU-O2-CONNECT: links aren't pasted
       if(value===BoardModel.INVALID||(column.required&&!this.model.hasValue(value))){skipped+=1;continue;}
       if(JSON.stringify(row[t.field]??"")===JSON.stringify(value))continue;
       if(this.model.hasValue(row[t.field]))overwrites+=1;
       changes.push({id:row.id,field:t.field,value});
     }
-    if(!changes.length&&links&&links===skipped){this.view.toast("Links can't be pasted. Use the link picker in the cell.");return;}
-    const linkHint=links?" Links can't be pasted: use the link picker in the cell.":"";
-    if(!changes.length){this.view.toast(skipped?`Nothing pasted: ${skipped} value${skipped===1?" doesn't":"s don't"} fit ${skipped===1?"its column":"their columns"}${linkHint?`.${linkHint}`:""}`:"Nothing to change");return;}
-    this.pendingPaste={changes,skipped,linkHint};
+    const refused=this.pasteRefusal(linkCells);
+    if(!changes.length&&linkCells.length&&linkCells.length===skipped){this.view.toast(refused.nothing);return;}
+    if(!changes.length){this.view.toast(skipped?`Nothing pasted: ${skipped} value${skipped===1?" doesn't":"s don't"} fit ${skipped===1?"its column":"their columns"}${refused?`. ${refused.nothing}`:""}`:"Nothing to change");return;}
+    this.pendingPaste={changes,skipped,refused};
     if(overwrites>1){this.view.showConfirm(`Replace ${overwrites} filled cells?`,`Pasting changes ${changes.length} cell${changes.length===1?"":"s"}, including ${overwrites} that already have values. Undo is available afterwards.`,"confirm-paste","","Replace");return;}
     this.applyPaste();
+  }
+  // What a paste says about the Connect / Mirror cells it left alone (cells: their columns, one per cell), or null without any.
+  // nothing: no cell was pasted; partial: other cells were, so it counts the cells left out and says no link came back (a cut link
+  // returns only with Undo). The link picker is named only for columns where it can be used now.
+  pasteRefusal(cells){
+    if(!cells.length)return null;
+    const connect=cells.filter((c)=>c.type==="connect"), mirrors=cells.length-connect.length;
+    const columns=[...new Set(connect)], usable=columns.filter((c)=>this.model.linkPickerUsable(c));
+    const picker=usable.length?` Use the link picker in ${usable.length===columns.length?"the link cell":usable.map((c)=>c.label).join(", ")}.`:"";
+    const what=connect.length?mirrors?"Links and mirrored values":"Links":"Mirrored values", n=(k,name)=>`${k} ${name} cell${k===1?"":"s"}`;
+    return {count:cells.length,cells:[connect.length&&n(connect.length,"link"),mirrors&&n(mirrors,"mirrored")].filter(Boolean).join(", "),nothing:`${what} can't be pasted.${picker}`,partial:connect.length?`No links were added or restored.${picker}`:`${what} can't be pasted.`};
   }
   applyPaste(){
     const pending=this.pendingPaste;this.pendingPaste=null;if(!pending)return;
     const n=this.model.updateCells(pending.changes,"Paste undone");
     this.update();
-    this.view.toast(`Pasted ${n} cell${n===1?"":"s"}${pending.skipped?` · ${pending.skipped} skipped (not valid for ${pending.skipped===1?"its column":"those columns"})`:""}${pending.linkHint?`.${pending.linkHint}`:""}`,true);
+    const refused=pending.refused, other=pending.skipped-(refused?.count||0), invalid=`not valid for ${other===1?"its column":"those columns"}`;
+    this.view.toast(`Pasted ${n} cell${n===1?"":"s"}${pending.skipped?` · ${pending.skipped} skipped${refused?`: ${refused.cells}${other?`, ${other} ${invalid}`:""}. ${refused.partial}`:` (${invalid})`}`:""}`,true);
   }
   // Delete / Backspace on a focused cell or range: empties the cells that can be emptied (not required ones, not
   // People/Files/Group). Undo is available.

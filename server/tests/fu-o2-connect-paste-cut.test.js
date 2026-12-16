@@ -8,12 +8,17 @@
 // a second app on the same fake database). Only the DOM the code reads is a stub: the grid's rows / cells, the focused cell, the
 // overlay's innerHTML and the clipboard. update() (redraw) does nothing and toast() records its text. Synthetic data only.
 //
-// Names: [both] must hold on a3df67c AND e0682b0; [e0682b0] is the candidate only; [compare] prints what was observed.
+// Section 4: the paste messages per state of the Connect column (the link picker is named only where it can be used).
+//
+// Names: [both] must hold on a3df67c AND e0682b0; [e0682b0] is the candidate only (its message texts are those of the later
+// message-only change); [messages] is that change only; [compare] prints what was observed.
 const { test, describe, before, after } = require("node:test");
 const strict = require("node:assert/strict");
 const plain = (x) => (x === undefined ? x : JSON.parse(JSON.stringify(x)));
 const assert = Object.assign((...a) => strict(...a), strict, { deepEqual: (a, b, m) => strict.deepEqual(plain(a), plain(b), m) });
 const fs = require("fs"), path = require("path"), vm = require("vm");
+const { ObjectId } = require("mongodb");
+const { RecordLinkStatus } = require("../src/relations/record-links");
 const { startMongoApp, api } = require("./helpers");
 const { memoryStorage } = require("./support/browser-model");
 
@@ -43,8 +48,7 @@ const ctx = (() => {
 })();
 
 // ---- World: board Clients, and a fresh board Pumps per test.
-const COLS = ["serial", "note", "client", "lead", "total", "place"]; // the grid's order
-const COLUMNS = (bId) => [
+const COLUMNS = (bId) => [ // in the grid's order
   { key: "serial", label: "Item", type: "text", required: true },
   { key: "note", label: "Note", type: "text" },
   { key: "client", label: "Clients", type: "connect", multiple: true, link: { boardId: bId } },
@@ -53,8 +57,8 @@ const COLUMNS = (bId) => [
   { key: "place", label: "Place", type: "text" }
 ];
 const ROWS = ["P1", "P2", "P3"];
-let on, off, ws, B, ANA, BEN, CARLA, names;
-const appOf = (mode) => (mode === "ON" ? on : off);
+let on, off, notReady, ws, B, ANA, BEN, CARLA, names; // notReady: Connect ON, the record link index failed its start-up check
+const appOf = (mode) => ({ ON: on, OFF: off, "NOT READY": notReady })[mode];
 const call = (method, p, body) => api(on.url, method, `/api/v1${p}`, body);
 const cellsOf = (v) => ({ note: v.note ?? "", client: v.client ?? [], lead: v.lead ?? [], place: v.place ?? "" });
 const START = () => ({
@@ -68,24 +72,28 @@ const named = (value) => (Array.isArray(value) ? value.map((v) => names[v] || `N
 before(async () => {
   on = await startMongoApp();
   off = await startMongoApp({ fake: on.fake, app: { features: { connectBoards: false } } });
+  notReady = await startMongoApp({ fake: on.fake, app: { relations: new RecordLinkStatus({ ok: false, reason: "index-missing:to_record" }) } });
   ws = (await call("POST", "/workspaces", { name: "FU-O2 paste and cut" })).body.workspace.id;
   B = (await call("POST", `/workspaces/${ws}/boards`, { name: "Clients", columns: [{ key: "serial", label: "Name", type: "text", required: true }, { key: "value", label: "Value", type: "number" }] })).body.board;
   const add = async (serial, value) => (await call("POST", `/boards/${B.id}/records`, { values: { serial, value } })).body.record.id;
   ANA = await add("Ana Reyes", 10); BEN = await add("Ben Cruz", 20); CARLA = await add("Carla Diaz", 5);
   names = { [ANA]: "Ana", [BEN]: "Ben", [CARLA]: "Carla" };
 });
-after(async () => { await off?.close(); await on?.close(); });
+after(async () => { await notReady?.close(); await off?.close(); await on?.close(); });
 
-// A new Pumps board opened in a "browser tab" on the Connect ON / OFF app.
-async function open(mode, { loadNames = true } = {}) {
-  const made = await call("POST", `/workspaces/${ws}/boards`, { name: "Pumps", columns: COLUMNS(B.id) });
+// A new Pumps board opened in a "browser tab" on the Connect ON / OFF / NOT READY app. columns / start: another board layout and
+// its cells (Ana is linked somewhere on it when loadNames). beforeOpen: a change on the server before the browser reads anything;
+// seen: what the API then returns, when that differs from start.
+async function open(mode, { loadNames = true, columns = COLUMNS(B.id), start = START(), beforeOpen = null, seen = start } = {}) {
+  const made = await call("POST", `/workspaces/${ws}/boards`, { name: "Pumps", columns });
   assert.equal(made.status, 201, JSON.stringify(made.body));
-  const board = made.body.board, ids = {}, start = START();
+  const board = made.body.board, ids = {}, cols = columns.map((c) => c.key);
   for (const item of ROWS) {
     const r = await call("POST", `/boards/${board.id}/records`, { values: { serial: item, ...start[item] } });
     assert.equal(r.status, 201, JSON.stringify(r.body));
     ids[item] = r.body.record.id;
   }
+  await beforeOpen?.();
   localStorage.store.clear(); events.length = 0; overlay.innerHTML = ""; doc.activeElement = null;
   const requests = [];
   const fetchImpl = async (u, init = {}) => {
@@ -96,14 +104,15 @@ async function open(mode, { loadNames = true } = {}) {
   const m = new ctx.BoardModel(new ctx.StorageService(new ctx.ResourceApiAdapter({ baseUrl: `${appOf(mode).url}/api/v1`, fetch: fetchImpl, timeoutMs: 5000 })));
   await m.init();
   await m.loadFeatures();
-  assert.equal(m.features.connectBoards === true, mode === "ON", "the browser knows the Connect switch");
+  assert.equal(m.features.connectBoards === true, mode !== "OFF", "the browser knows the Connect switch");
+  assert.equal(m.features.connectStatus, mode === "NOT READY" ? "unavailable" : undefined, "and whether Connect is ready");
   m.openBoard(board.id, ws);
   for (const end = Date.now() + 5000; ["loading", "none"].includes(m.boardLoadState(board.id).state) && Date.now() < end;) await new Promise((r) => setTimeout(r, 10));
   assert.equal(m.rows.length, 3, "records loaded");
 
   const toasts = [];
   const view = Object.create(ctx.AppView.prototype); view.toast = (text) => { toasts.push(text); };
-  const trs = ROWS.map((item) => ({ dataset: { recordContext: ids[item] }, querySelectorAll: (sel) => (sel === ".cell-display" ? COLS.map((field) => ({ dataset: { id: ids[item], field } })) : []) }));
+  const trs = ROWS.map((item) => ({ dataset: { recordContext: ids[item] }, querySelectorAll: (sel) => (sel === ".cell-display" ? cols.map((field) => ({ dataset: { id: ids[item], field } })) : []) }));
   const c = Object.create(ctx.AppController.prototype);
   c.model = m; c.view = view; c.auth = { authenticated: true }; c.cellRange = null; c.pendingPaste = null; c.update = () => {};
   c.root = { contains: () => true, querySelector: () => null, querySelectorAll: (sel) => (sel === ".editable-table tbody tr[data-record-context]" ? trs : []) };
@@ -130,14 +139,20 @@ async function open(mode, { loadNames = true } = {}) {
   s.rollbacks = () => events.filter((e) => e.type === "jarc-rollback").map((e) => e.detail.code);
   // Screen and server both hold `expected`.
   s.expect = async (expected, label) => { await s.settle(); assert.deepEqual(s.screen(), expected, `${label}: on screen`); assert.deepEqual(await s.server(), expected, `${label}: on the server`); };
-  if (loadNames) { m.relatedState().wanted = new Set(Object.values(ids)); await m.flushRelated(); assert.equal(m.linkedName(ANA)?.name, "Ana Reyes", "linked names loaded"); }
+  // Asks the server for the linked names and the state of the Connect / Mirror columns again (GET …/related), as a redraw does.
+  s.related = async () => { m.relatedState().wanted = new Set(Object.values(ids)); await m.flushRelated(); };
+  // Every value as stored in the database, also the links the API leaves out (deleted or restricted linked board).
+  s.stored = async () => { const docs = await on.db.collection("records").find({ boardId: new ObjectId(board.id) }).toArray(); return Object.fromEntries(ROWS.map((item) => [item, docs.find((d) => String(d._id) === ids[item]).values])); };
+  if (loadNames) { await s.related(); assert.equal(m.linkedName(ANA)?.name, "Ana Reyes", "linked names loaded"); }
   assert.equal(m.history.length, 0);
-  await s.expect(START(), "start");
+  await s.expect(Object.fromEntries(ROWS.map((item) => [item, cellsOf(seen[item])])), "start");
   requests.length = 0; // opening a board writes nothing to it; only what the test does counts
   return s;
 }
-const REFUSED = "Links can't be pasted. Use the link picker in the cell.";
-const HINT = " Links can't be pasted: use the link picker in the cell.";
+// Expected texts, written out per mode (every Connect column of the default board can be used while Connect is ON).
+const LINKS_REFUSED = { ON: "Links can't be pasted. Use the link picker in the link cell.", OFF: "Links can't be pasted." };
+const LINKS_MIRROR_REFUSED = { ON: "Links and mirrored values can't be pasted. Use the link picker in the link cell.", OFF: "Links and mirrored values can't be pasted." };
+const NO_LINKS = { ON: "No links were added or restored. Use the link picker in the link cell.", OFF: "No links were added or restored." };
 const dialogText = () => overlay.innerHTML;
 
 // ---- 1. One value over a selected range.
@@ -146,7 +161,7 @@ for (const mode of ["ON", "OFF"]) describe(`FU-O2-CONNECT fill a range with one 
     const s = await open(mode);
     s.paste("Ana Reyes", "P2.note", "P3.place"); // 2 rows × Note, Clients, Lead, Total, Place (one of them filled: P2 Place)
     assert.equal(dialogText(), "", "one filled cell: no confirmation");
-    assert.deepEqual(s.toasts, [`Pasted 4 cells · 6 skipped (not valid for those columns).${HINT}`]);
+    assert.deepEqual(s.toasts, [`Pasted 4 cells · 6 skipped: 4 link cells, 2 mirrored cells. ${NO_LINKS[mode]}`]);
     assert.equal(s.m.history.length, 1, "one undo step");
     await s.expect(withCells({ P2: { note: "Ana Reyes", place: "Ana Reyes" }, P3: { note: "Ana Reyes", place: "Ana Reyes" } }), "after the fill");
     for (const item of ["P2", "P3"]) assert.ok(!Object.hasOwn(s.m.rows.find((r) => r.id === s.ids[item]), "total"), "nothing written into the Mirror cell");
@@ -161,7 +176,7 @@ for (const mode of ["ON", "OFF"]) describe(`FU-O2-CONNECT fill a range with one 
     test(`[e0682b0] a range of only Connect and Mirror cells, ${what}: refused, nothing saved, no undo step, no confirmation`, async () => {
       const s = await open(mode);
       s.paste(text(), "P1.client", "P3.total");
-      assert.deepEqual(s.toasts, [REFUSED]);
+      assert.deepEqual(s.toasts, [LINKS_MIRROR_REFUSED[mode]]);
       assert.equal(dialogText(), "");
       assert.equal(s.m.history.length, 0);
       await s.expect(START(), "after the refused fill");
@@ -174,7 +189,7 @@ for (const mode of ["ON", "OFF"]) describe(`FU-O2-CONNECT fill a range with one 
   test("[e0682b0] an empty value over a mixed range empties the ordinary cells only; one undo restores them", async () => {
     const s = await open(mode);
     s.paste("", "P2.note", "P3.place"); // only P2 Place is filled
-    assert.deepEqual(s.toasts, [`Pasted 1 cell · 6 skipped (not valid for those columns).${HINT}`]);
+    assert.deepEqual(s.toasts, [`Pasted 1 cell · 6 skipped: 4 link cells, 2 mirrored cells. ${NO_LINKS[mode]}`]);
     await s.expect(withCells({ P2: { place: "" } }), "after the empty fill");
     assert.deepEqual(s.rollbacks(), []);
     assert.equal(s.undo(), "Paste undone");
@@ -184,7 +199,7 @@ for (const mode of ["ON", "OFF"]) describe(`FU-O2-CONNECT fill a range with one 
   test("[e0682b0] an empty value over links next to ordinary cells that are already empty: refused, nothing saved", async () => {
     const s = await open(mode);
     s.paste("", "P3.note", "P3.total");
-    assert.deepEqual(s.toasts, [REFUSED]);
+    assert.deepEqual(s.toasts, [LINKS_MIRROR_REFUSED[mode]]);
     assert.equal(s.m.history.length, 0);
     await s.expect(START(), "after the empty fill");
     assert.deepEqual(s.requests, []);
@@ -193,9 +208,9 @@ for (const mode of ["ON", "OFF"]) describe(`FU-O2-CONNECT fill a range with one 
 
 // ---- 2. "Replace N filled cells?"
 const PASTES = [
-  ["one value over a range", (s) => s.paste("Same", "P1.note", "P3.place"), { filled: 3, changes: 6, skipped: 9 },
+  ["one value over a range", (s) => s.paste("Same", "P1.note", "P3.place"), { filled: 3, changes: 6, skipped: "9 skipped: 6 link cells, 3 mirrored cells" },
     { P1: { note: "Same", place: "Same" }, P2: { note: "Same", place: "Same" }, P3: { note: "Same", place: "Same" } }],
-  ["a block of cells", (s) => s.paste("a1\tCarla Diaz\tCarla Diaz\t99\tb1\na2\tCarla Diaz\tCarla Diaz\t99\tb2", "P1.note"), { filled: 3, changes: 4, skipped: 6 },
+  ["a block of cells", (s) => s.paste("a1\tCarla Diaz\tCarla Diaz\t99\tb1\na2\tCarla Diaz\tCarla Diaz\t99\tb2", "P1.note"), { filled: 3, changes: 4, skipped: "6 skipped: 4 link cells, 2 mirrored cells" },
     { P1: { note: "a1", place: "b1" }, P2: { note: "a2", place: "b2" } }]
 ];
 for (const mode of ["ON", "OFF"]) describe(`FU-O2-CONNECT "Replace N filled cells?" with link cells in the paste, Connect ${mode}`, () => {
@@ -211,7 +226,7 @@ for (const mode of ["ON", "OFF"]) describe(`FU-O2-CONNECT "Replace N filled cell
       assert.deepEqual(s.requests, []);
       s.click("confirm-paste");
       assert.equal(dialogText(), "", "the dialog closed");
-      assert.deepEqual(s.toasts, [`Pasted ${n.changes} cells · ${n.skipped} skipped (not valid for those columns).${HINT}`]);
+      assert.deepEqual(s.toasts, [`Pasted ${n.changes} cells · ${n.skipped}. ${NO_LINKS[mode]}`]);
       await s.expect(withCells(result), "after Replace");
       assert.deepEqual(s.rollbacks(), []);
       assert.equal(s.undo(), "Paste undone");
@@ -236,10 +251,10 @@ for (const mode of ["ON", "OFF"]) describe(`FU-O2-CONNECT "Replace N filled cell
     const s = await open(mode);
     s.paste("Carla Diaz", "P1.client", "P2.lead"); // three filled link cells
     assert.equal(dialogText(), "", "only links: no confirmation");
-    assert.deepEqual(s.toasts, [REFUSED]);
+    assert.deepEqual(s.toasts, [LINKS_REFUSED[mode]]);
     s.paste("Carla Diaz", "P1.note", "P1.total"); // Note, Clients and Lead filled
     assert.equal(dialogText(), "", "one filled ordinary cell: no confirmation");
-    assert.equal(s.toasts.at(-1), `Pasted 1 cell · 3 skipped (not valid for those columns).${HINT}`);
+    assert.equal(s.toasts.at(-1), `Pasted 1 cell · 3 skipped: 2 link cells, 1 mirrored cell. ${NO_LINKS[mode]}`);
     await s.expect(withCells({ P1: { note: "Carla Diaz" } }), "after the paste");
     assert.equal(s.undo(), "Paste undone");
     await s.expect(START(), "after undo");
@@ -281,7 +296,7 @@ describe("FU-O2-CONNECT Ctrl+X on link cells, Connect ON", () => {
       await s.settle();
       const sent = s.requests.length;
       s.paste(clip, cell);
-      assert.equal(s.toasts.at(-1), REFUSED);
+      assert.equal(s.toasts.at(-1), "Links can't be pasted. Use the link picker in the link cell.");
       assert.equal(s.m.history.length, 1, "only the cut can be undone");
       await s.expect(withCells(cleared), "after the refused paste-back");
       assert.equal(s.requests.length, sent);
@@ -318,12 +333,13 @@ describe("FU-O2-CONNECT Ctrl+X on link cells, Connect ON", () => {
     const clip = s.cut("P1.note", "P2.place");
     await s.settle();
     s.paste(clip, "P1.note");
-    assert.equal(s.toasts.at(-1), `Pasted 3 cells · 6 skipped (not valid for those columns).${HINT}`);
+    assert.equal(s.toasts.at(-1), "Pasted 3 cells · 6 skipped: 4 link cells, 2 mirrored cells. No links were added or restored. Use the link picker in the link cell.");
     await s.expect(withCells({ P1: { client: [], lead: [] }, P2: { client: [] } }), "after the paste-back");
     assert.equal(s.undo(), "Paste undone");
-    await s.expect(withCells(MIXED_CUT), "after the first undo");
+    await s.expect(withCells(MIXED_CUT), "after the first undo: the links are still cleared");
     assert.equal(s.undo(), "Clear undone");
-    await s.expect(START(), "after the second undo");
+    await s.expect(START(), "after the second undo: the exact links are back");
+    assert.equal(s.m.history.length, 0);
     assert.deepEqual(s.rollbacks(), []);
   });
 });
@@ -351,7 +367,7 @@ describe("FU-O2-CONNECT Ctrl+X on link cells, Connect OFF (production)", () => {
       const clip = s.cut(cell);
       await s.settle();
       s.paste(clip, cell);
-      assert.equal(s.toasts.at(-1), REFUSED);
+      assert.equal(s.toasts.at(-1), "Links can't be pasted.");
       await s.expect(START(), "after the paste-back");
       assert.equal(s.requests.length, 1, "only the cut was sent");
       assert.equal(s.rollbacks().length, 1);
@@ -373,6 +389,7 @@ describe("FU-O2-CONNECT Ctrl+X on link cells, Connect OFF (production)", () => {
     const clip = s.cut("P1.note", "P1.place");
     await s.expect(START(), "after the refused cut");
     s.paste(clip, "P3.note");
+    assert.equal(s.toasts.at(-1), "Pasted 2 cells · 3 skipped: 2 link cells, 1 mirrored cell. No links were added or restored.");
     await s.expect(withCells({ P3: { note: "n1", place: "p1" } }), "after the paste onto P3");
     assert.equal(s.undo(), "Paste undone");
     await s.expect(START(), "after undo");
@@ -399,6 +416,157 @@ for (const mode of ["ON", "OFF"]) describe(`FU-O2-CONNECT Ctrl+X on Mirror cells
     assert.equal(s.m.history.length, 0);
     await s.expect(START(), "after the cuts");
     assert.deepEqual(s.requests, []);
+  });
+});
+
+// ---- 4. What the messages say about the link picker, per state of the Connect column.
+// Clients links to a board of its own (T), whose state the test changes; Lead links to B, which stays usable. A real server change
+// where the test actor can cause one; the actor is a system administrator, so "restricted" (and "unavailable" for one column only)
+// is put where the browser keeps the server's answer.
+const PICKER = " Use the link picker in the link cell.", IN_LEAD = " Use the link picker in Lead.", NONE = "";
+const boardNow = async (id) => (await call("GET", `/boards/${id}`)).body.board;
+const ok = (r) => assert.equal(r.status, 200, JSON.stringify(r.body));
+const deleteBoard = async (T) => ok(await call("DELETE", `/boards/${T.id}?expectedVersion=${(await boardNow(T.id)).version}`));
+const archiveBoard = async (T) => ok(await call("PATCH", `/boards/${T.id}`, { expectedVersion: (await boardNow(T.id)).version, archived: true }));
+const listed = (s, T) => s.m.workspaces.flatMap((w) => w.boards).find((b) => s.m.serverId(b.id) === T.id); // T in the browser's board list
+// before: on the server, before the browser opens; after: once the board is open. access / archived: the state of Clients the
+// test must have reached; one / both: the hint for a paste into Clients only / into Clients and Lead.
+const STATES = [
+  { what: "usable", mode: "ON", access: null, archived: false, one: PICKER, both: PICKER },
+  { what: "linked board restricted", mode: "ON", access: "restricted", archived: false, one: NONE, both: IN_LEAD,
+    after: async (s) => { s.m.storage.adapter.noteRestricted(s.boardId, { restrictedColumns: ["client", "total"] }); } },
+  { what: "linked board deleted", mode: "ON", access: "broken", archived: false, one: NONE, both: IN_LEAD, before: deleteBoard, hidden: true },
+  { what: "column unavailable", mode: "ON", access: "unavailable", archived: false, one: NONE, both: IN_LEAD,
+    after: async (s) => { s.m.relatedState().access.get(s.boardId).unavailable.add("client"); } },
+  { what: "linked board archived while the board is open (said by the server)", mode: "ON", access: null, archived: true, one: NONE, both: IN_LEAD,
+    after: async (s, T) => { await archiveBoard(T); await s.related(); assert.equal(listed(s, T).archived, false, "the board list doesn't know yet"); } },
+  { what: "linked board archived before (known from the board list only)", mode: "ON", access: null, archived: true, one: NONE, both: IN_LEAD, before: archiveBoard, loadNames: false,
+    after: async (s, T) => { assert.equal(listed(s, T).archived, true); assert.equal(s.m.relatedState().access.has(s.boardId), false, "the server hasn't answered for the links yet"); } },
+  { what: "connectStatus unavailable", mode: "NOT READY", access: null, archived: false, one: NONE, both: NONE, loadNames: false },
+  { what: "connectStatus unavailable, and the server said so for the columns", mode: "NOT READY", access: "unavailable", archived: false, one: NONE, both: NONE, loadNames: false, after: (s) => s.related() },
+  { what: "Connect off", mode: "OFF", access: null, archived: false, one: NONE, both: NONE }
+];
+describe("FU-O2-CONNECT the link picker is named only for the Connect columns where it can be used", () => {
+  for (const { what, mode, access, archived, one, both, before: change = null, after: then = null, hidden = false, loadNames = true } of STATES) {
+    test(`[messages] ${what}: links only, two Connect columns, and a mixed paste; links stay as stored, ordinary cells and undo work`, async () => {
+      const T = (await call("POST", `/workspaces/${ws}/boards`, { name: "Sites", columns: [{ key: "serial", label: "Name", type: "text", required: true }, { key: "value", label: "Value", type: "number" }] })).body.board;
+      const SITE = (await call("POST", `/boards/${T.id}/records`, { values: { serial: "Site 1", value: 7 } })).body.record.id;
+      const columns = COLUMNS(B.id).map((c) => (c.key === "client" ? { ...c, link: { boardId: T.id } } : c));
+      const start = { P1: { note: "n1", client: [SITE], lead: [BEN], place: "p1" }, P2: { note: "", client: [SITE], lead: [ANA], place: "p2" }, P3: { note: "", client: [], lead: [], place: "" } };
+      const seen = hidden ? { ...start, P1: { ...start.P1, client: [] }, P2: { ...start.P2, client: [] } } : start; // the API leaves links to a deleted board out
+      const s = await open(mode, { columns, start, seen, loadNames, beforeOpen: change && (() => change(T)) });
+      await then?.(s, T);
+      assert.equal(s.m.accessState("client"), access, "the state of Clients");
+      assert.equal(s.m.linkedBoardArchived("client"), archived);
+      if (mode !== "NOT READY") { assert.equal(s.m.accessState("lead"), null); assert.equal(s.m.linkedBoardArchived("lead"), false); }
+      const before = await s.stored();
+      assert.deepEqual([before.P2.client, before.P2.lead], [[SITE], [ANA]]);
+
+      s.paste("Site 1", "P2.client");
+      assert.equal(s.toasts.at(-1), `Links can't be pasted.${one}`);
+      s.paste("Site 1", "P1.client", "P2.lead");
+      assert.equal(s.toasts.at(-1), `Links can't be pasted.${both}`);
+      s.paste("Site 1", "P2.client", "P2.total");
+      assert.equal(s.toasts.at(-1), `Links and mirrored values can't be pasted.${both}`);
+      s.paste("Site 1", "P2.total");
+      assert.equal(s.toasts.at(-1), "Mirrored values can't be pasted.");
+      await s.settle();
+      assert.equal(s.m.history.length, 0);
+      assert.deepEqual(s.requests, []);
+
+      s.paste("same", "P2.note", "P2.place");
+      assert.equal(s.toasts.at(-1), `Pasted 2 cells · 3 skipped: 2 link cells, 1 mirrored cell. No links were added or restored.${both}`);
+      await s.settle();
+      assert.deepEqual(await s.stored(), { ...before, P2: { ...before.P2, note: "same", place: "same" } });
+      assert.equal(s.toasts.length, 5, "one message per paste");
+      assert.equal(s.undo(), "Paste undone");
+      await s.settle();
+      assert.deepEqual(await s.stored(), before);
+      assert.equal(s.m.history.length, 0);
+      for (const key of ["client", "lead", "total"]) assert.ok(!JSON.stringify(s.requests.map((r) => r.body)).includes(`"${key}"`), `${key} is never sent`);
+      assert.deepEqual(s.rollbacks(), []);
+    });
+  }
+});
+
+for (const mode of ["ON", "OFF"]) describe(`FU-O2-CONNECT messages for Mirror cells and for other refused cells, Connect ${mode}`, () => {
+  test("[messages] Mirror cells only: refused without naming links or the picker; nothing saved", async () => {
+    const s = await open(mode);
+    s.paste("5", "P1.total");
+    s.paste("5", "P1.total", "P3.total");
+    assert.deepEqual(s.toasts, ["Mirrored values can't be pasted.", "Mirrored values can't be pasted."]);
+    assert.equal(s.m.history.length, 0);
+    await s.expect(START(), "after the refused pastes");
+    assert.deepEqual(s.requests, []);
+  });
+
+  test("[messages] Mirror and ordinary cells: the ordinary ones are pasted; the message counts the Mirror cells and says nothing of links", async () => {
+    const s = await open(mode);
+    s.paste("x", "P3.total", "P3.place");
+    assert.deepEqual(s.toasts, ["Pasted 1 cell · 1 skipped: 1 mirrored cell. Mirrored values can't be pasted."]);
+    await s.expect(withCells({ P3: { place: "x" } }), "after the paste");
+    assert.equal(s.undo(), "Paste undone");
+    await s.expect(START(), "after undo");
+    s.paste("y", "P2.total", "P3.place");
+    assert.equal(s.toasts.at(-1), "Pasted 2 cells · 2 skipped: 2 mirrored cells. Mirrored values can't be pasted.");
+    await s.expect(withCells({ P2: { place: "y" }, P3: { place: "y" } }), "after the second paste");
+    assert.equal(s.undo(), "Paste undone");
+    await s.expect(START(), "after the second undo");
+  });
+
+  // Note, Clients, Qty (number), Person (People), Total (Mirror), Place; row P3 is empty.
+  const openWide = async () => {
+    const base = Object.fromEntries(COLUMNS(B.id).map((c) => [c.key, c]));
+    const columns = [base.serial, base.note, base.client, { key: "qty", label: "Qty", type: "number" }, { key: "person", label: "Person", type: "owner" }, base.total, base.place];
+    const start = { P1: { note: "n1", client: [ANA], qty: "1", person: [], place: "p1" }, P2: { note: "", client: [BEN], qty: "2", person: [], place: "p2" }, P3: { note: "", client: [], qty: "", person: [], place: "" } };
+    const s = await open(mode, { columns, start });
+    return { s, before: await s.stored() };
+  };
+  for (const [what, text, message, saved] of [
+    ["one invalid number", "hello\tAna Reyes\tabc", `Pasted 1 cell · 2 skipped: 1 link cell, 1 not valid for its column. ${NO_LINKS[mode]}`, { note: "hello" }],
+    ["an invalid number and a People cell", "hello\tAna Reyes\tabc\tSomeone\t9\tthere", `Pasted 2 cells · 4 skipped: 1 link cell, 1 mirrored cell, 2 not valid for those columns. ${NO_LINKS[mode]}`, { note: "hello", place: "there" }]
+  ]) test(`[messages] link cells and ${what}: each kind is counted; only the valid cells are saved; one undo`, async () => {
+    const { s, before } = await openWide();
+    s.paste(text, "P3.note");
+    assert.deepEqual(s.toasts, [message]);
+    await s.settle();
+    assert.deepEqual(await s.stored(), { ...before, P3: { ...before.P3, ...saved } });
+    assert.deepEqual(s.rollbacks(), []);
+    assert.equal(s.undo(), "Paste undone");
+    await s.settle();
+    assert.deepEqual(await s.stored(), before);
+    assert.equal(s.m.history.length, 0);
+  });
+
+  test("[messages] a link cell and an invalid number, nothing to paste: both are said; nothing saved", async () => {
+    const { s, before } = await openWide();
+    s.paste("Ana Reyes\tabc", "P3.client");
+    assert.deepEqual(s.toasts, [`Nothing pasted: 2 values don't fit their columns. ${LINKS_REFUSED[mode]}`]);
+    await s.settle();
+    assert.deepEqual(await s.stored(), before);
+    assert.deepEqual(s.requests, []);
+    assert.equal(s.m.history.length, 0);
+  });
+
+  test("[both] pastes that touch no Connect or Mirror cell keep their messages", async () => {
+    const { s, before } = await openWide();
+    s.paste("abc\tSomeone", "P3.qty");
+    s.paste("abc", "P3.qty");
+    s.paste("", "P3.note");
+    assert.deepEqual(s.toasts, ["Nothing pasted: 2 values don't fit their columns", "Nothing pasted: 1 value doesn't fit its column", "Nothing to change"]);
+    await s.settle();
+    assert.deepEqual(s.requests, []);
+    s.paste("5\tSomeone", "P3.qty");
+    assert.equal(s.toasts.at(-1), "Pasted 1 cell · 1 skipped (not valid for its column)");
+    await s.settle();
+    assert.equal(String((await s.stored()).P3.qty), "5");
+    assert.equal(s.undo(), "Paste undone");
+    await s.settle();
+    assert.deepEqual(await s.stored(), before);
+    s.paste("plain", "P3.note");
+    assert.equal(s.toasts.at(-1), "Pasted 1 cell");
+    await s.settle();
+    assert.equal((await s.stored()).P3.note, "plain");
   });
 });
 

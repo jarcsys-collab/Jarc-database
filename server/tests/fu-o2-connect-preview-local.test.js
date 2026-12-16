@@ -6,7 +6,9 @@
 //
 // This file is also run against the base a3df67c. Test names say what is expected there:
 //   [both]    the same behaviour before and after the change;
-//   [e0682b0] the change itself: expected to FAIL on a3df67c.
+//   [e0682b0] the change itself: expected to FAIL on a3df67c. Those checking a message's exact text also need the later wording
+//             (advice only where it works now: no link picker and no uploads in local mode), so they fail before it too;
+//   [wording] that later wording itself.
 const { test, describe, before, after } = require("node:test");
 const strict = require("node:assert/strict");
 const fs = require("fs"), path = require("path"), vm = require("vm");
@@ -72,11 +74,29 @@ const EVIL_ROWS = [
   { [EVIL.serial]: "", [EVIL.client]: "", [EVIL.total]: "", [EVIL.photos]: "", [EVIL.note]: "no name", [EVIL.qty]: "2" }
 ];
 const EVIL_ISSUES = [`Row 3: ${EVIL.qty} must be a number`, `Row 4: ${EVIL.serial} is required`];
-const EVIL_NOTE = `Not imported: ${EVIL.client}, ${EVIL.total}, ${EVIL.photos}. After importing, add files by uploading; link records with the link picker; mirrored values fill in from the links.`;
+// A second Connect column and its Mirror: with only one Connect column usable, the note repeats the names after "in …".
+const EVIL_MORE = { client2: `"><svg onload='alert(7)'> &amp; 'q'`, total2: `</p></form><iframe onload=alert(8)></iframe> & "x"` };
+const EVIL_TWO = [
+  ...EVIL_COLUMNS,
+  { key: "client2", label: EVIL_MORE.client2, type: "connect", multiple: true, link: { boardId: "d".repeat(24) } },
+  { key: "total2", label: EVIL_MORE.total2, type: "mirror", mirror: { via: "client2", column: "value", show: "sum" } }
+];
+const EVIL_NAMES = `${EVIL.client}, ${EVIL.total}, ${EVIL.photos}`, EVIL_NAMES_TWO = `${EVIL_NAMES}, ${EVIL_MORE.client2}, ${EVIL_MORE.total2}`;
+// The note in each case: restricted = the columns /related reported (null: local mode, nothing available).
+const EVIL_CASES = [
+  { label: "nothing available", columns: EVIL_COLUMNS, restricted: null, note: `Not imported: ${EVIL_NAMES}.` },
+  { label: "everything usable", columns: EVIL_COLUMNS, restricted: [], note: `Not imported: ${EVIL_NAMES}. After importing, add files by uploading; link records with the link picker; mirrored values fill in from the links.` },
+  { label: "only the first Connect column usable", columns: EVIL_TWO, restricted: ["client2", "total2"], note: `Not imported: ${EVIL_NAMES_TWO}. After importing, add files by uploading; link records with the link picker in ${EVIL.client}; mirrored values fill in from the links in ${EVIL.total}.` },
+  { label: "only the second Connect column usable", columns: EVIL_TWO, restricted: ["client", "total"], note: `Not imported: ${EVIL_NAMES_TWO}. After importing, add files by uploading; link records with the link picker in ${EVIL_MORE.client2}; mirrored values fill in from the links in ${EVIL_MORE.total2}.` }
+];
 // The exact markup AppView puts in #overlay-root (its own overlay(), not replaced here).
-function evilPreview() {
-  const model = Object.create(ctx.BoardModel.prototype), board = { id: "a".repeat(24), name: "Pumps", columns: EVIL_COLUMNS, records: [] };
+function evilPreview({ columns, restricted } = EVIL_CASES[0]) {
+  const model = Object.create(ctx.BoardModel.prototype), board = { id: "a".repeat(24), name: "Pumps", columns, records: [] };
   Object.defineProperties(model, { board: { value: board }, rows: { value: [] } });
+  if (restricted) { // signed in, Connect on, and /related has answered
+    Object.assign(model, { workspaces: [], features: { connectBoards: true }, storage: { adapter: { mode: "resource", uploadAttachment() {} }, related: async () => ({}) } });
+    model.relatedState().access.set(board.id, { restricted: new Set(restricted), unavailable: new Set(), broken: new Set(), reasons: {}, archived: new Set() });
+  }
   overlay.innerHTML = "";
   Object.create(ctx.AppView.prototype).showImportPreview(model, parseCsv(toCsv(EVIL_HEADERS, EVIL_ROWS)));
   assert.ok(overlay.innerHTML.includes("import-modal"));
@@ -84,17 +104,19 @@ function evilPreview() {
 }
 
 describe("Import preview: column names holding HTML (markup)", () => {
-  test("[e0682b0] the note holds the three names escaped: no tag inside it, and its text is exactly the names", () => {
-    const html = evilPreview(), found = html.match(/<p class="import-note">([\s\S]*?)<\/p>/);
-    assert.ok(found, "the note is there");
-    assert.doesNotMatch(found[1], /[<>"']/, "no raw markup or quote inside the note");
-    assert.equal(decode(found[1]), EVIL_NOTE);
-  });
-  test("[both] no column name or cell value appears unescaped anywhere in the preview", () => {
-    const html = evilPreview();
-    for (const raw of [...Object.values(EVIL), EVIL_CELL]) assert.ok(!html.includes(raw), `unescaped: ${raw}`);
-    assert.doesNotMatch(html, /<(img|script|i|b|iframe)[\s>]/i);
-  });
+  for (const c of EVIL_CASES) {
+    test(`[${c.restricted ? "wording" : "e0682b0"}] ${c.label}: the note holds the names escaped, also after "in …": no tag inside it, and its text is exactly the names and the advice`, () => {
+      const html = evilPreview(c), found = html.match(/<p class="import-note">([\s\S]*?)<\/p>/);
+      assert.ok(found, "the note is there");
+      assert.doesNotMatch(found[1], /[<>"']/, "no raw markup or quote inside the note");
+      assert.equal(decode(found[1]), c.note);
+    });
+    test(`[both] ${c.label}: no column name or cell value appears unescaped anywhere in the preview`, () => {
+      const html = evilPreview(c);
+      for (const raw of [...Object.values(EVIL), ...Object.values(EVIL_MORE), EVIL_CELL]) assert.ok(!html.includes(raw), `unescaped: ${raw}`);
+      assert.doesNotMatch(html, /<(img|script|i|b|iframe)[\s>]/i);
+    });
+  }
 });
 
 const BROWSER = findBrowser();
@@ -126,21 +148,23 @@ describe("Import preview: column names holding HTML (parsed by a real browser)",
     assert.ok(await b.waitFor("window.fired.length > 0"), "an injected handler ran");
     await settled(); // late ones belong to this test, not the next
   });
-  test("[e0682b0] the note shows the Connect, Mirror and Files names as text: no element, no extra attribute, not cut short by </p>", async () => {
-    const { note } = await parse(evilPreview());
-    assert.ok(note, "the note is there");
-    assert.equal(note.text, EVIL_NOTE);
-    assert.equal(note.children, 0);
-    assert.deepEqual(note.attributes, ["class"]);
-    assert.equal(note.parent, "FORM");
-    assert.match(note.next, /import-preview/);
-  });
-  test("[both] the whole preview creates no element or event handler from a name or a value, and nothing runs", async () => {
-    const seen = await parse(evilPreview());
-    assert.equal(seen.injected, 0);
-    assert.equal(seen.handlers, 0);
-    assert.deepEqual(await settled(), []);
-  });
+  for (const c of EVIL_CASES) {
+    test(`[${c.restricted ? "wording" : "e0682b0"}] ${c.label}: the note shows the Connect, Mirror and Files names as text: no element, no extra attribute, not cut short by </p>`, async () => {
+      const { note } = await parse(evilPreview(c));
+      assert.ok(note, "the note is there");
+      assert.equal(note.text, c.note);
+      assert.equal(note.children, 0);
+      assert.deepEqual(note.attributes, ["class"]);
+      assert.equal(note.parent, "FORM");
+      assert.match(note.next, /import-preview/);
+    });
+    test(`[both] ${c.label}: the whole preview creates no element or event handler from a name or a value, and nothing runs`, async () => {
+      const seen = await parse(evilPreview(c));
+      assert.equal(seen.injected, 0);
+      assert.equal(seen.handlers, 0);
+      assert.deepEqual(await settled(), []);
+    });
+  }
   test("[both] mapping selects, header row, sample row and issues show the other columns' names exactly", async () => {
     const seen = await parse(evilPreview());
     for (const key of ["serial", "note", "qty"]) {
@@ -272,7 +296,9 @@ for (const how of Object.keys(START)) {
     test("[e0682b0] the preview offers no Connect / Mirror mapping and says they aren't imported", async () => {
       const t = await importedTab(how);
       assert.deepEqual(t.mapping, { serial: "Item", group: "Group", status: "Status", qty: "Qty", due: "Due", checked: "Checked", team: "Team", note: "Note" });
-      assert.match(t.preview, /<p class="import-note">Not imported: Clients, Total, Files\. /);
+      assert.ok(t.preview.includes('<p class="import-note">Not imported: Clients, Total, Files.</p>'), "the names only");
+      assert.doesNotMatch(t.preview, /After importing|picker|upload/i, "nothing local mode doesn't have is advised");
+      for (const said of t.toasts) assert.doesNotMatch(said, /picker|upload/i);
     });
     test("[both] undo removes exactly the imported rows, redo brings them back; both are saved", async () => {
       const t = await importedTab(how);
@@ -415,7 +441,7 @@ describe("Local mode: the board after an import (reloaded from this browser's st
     assert.equal(model.hasValue(row().total), false, JSON.stringify(row().total));
     assert.equal(await model.lastSave, true);
   });
-  // What the note's advice ("link records with the link picker", "add files by uploading") meets in this mode.
+  // Why the note gives no advice ("link records with the link picker", "add files by uploading") in this mode.
   test("[both] local mode has no link picker and no uploads: clicking a Connect cell only says links can't be changed", async () => {
     const t = await reloaded(), row = rowNamed(t.model, "Imp names");
     assert.equal(t.model.relationsAvailable, false);
@@ -451,10 +477,33 @@ describe("Local mode: Ctrl+X on a Connect cell", () => {
   test("[e0682b0] the paste-back is refused and stores no fake link; one undo still restores the links", async () => {
     const t = await cutTab();
     t.controller.onPaste({ clipboardData: { getData: () => t.clip }, preventDefault() {} });
-    assert.equal(t.toasts.at(-1), "Links can't be pasted. Use the link picker in the cell.");
+    assert.equal(t.toasts.at(-1), "Links can't be pasted.");
     assert.deepEqual(linksOf(t.model), CUT_LINKS);
     assert.equal(t.model.undo(), "Clear undone");
     assert.equal(await t.model.lastSave, true);
     assert.deepEqual(linksOf((await tab()).model), START_LINKS);
   });
+  // Pasted into record 1002, from the given column on; the columns in the order given.
+  for (const [label, cols, text, toast, note] of [
+    ["into a Mirror cell", ["total"], "30", "Mirrored values can't be pasted.", "old-2"],
+    ["into Connect + Mirror cells", ["client", "total"], "Ana Reyes\t30", "Links and mirrored values can't be pasted.", "old-2"],
+    ["into Connect + Mirror + Files cells", ["client", "total", "photos"], "Ana Reyes\t30\ta.png", "Nothing pasted: 3 values don't fit their columns. Links and mirrored values can't be pasted.", "old-2"],
+    ["into Note + Connect cells", ["note", "client"], "new\tAna Reyes", "Pasted 1 cell · 1 skipped: 1 link cell. No links were added or restored.", "new"],
+    ["into Note + Mirror cells", ["note", "total"], "new\t30", "Pasted 1 cell · 1 skipped: 1 mirrored cell. Mirrored values can't be pasted.", "new"],
+    ["into Note + Connect + Mirror + Files cells", ["note", "client", "total", "photos"], "new\tAna Reyes\t30\ta.png", "Pasted 1 cell · 3 skipped: 1 link cell, 1 mirrored cell, 1 not valid for its column. No links were added or restored.", "new"]
+  ]) {
+    test(`[wording] a paste ${label} changes no link, and its message names no link picker and no upload`, async () => {
+      seed();
+      const t = await tab(), cell = {};
+      Object.assign(t.controller, { cellRange: null, focusedCell: () => cell, rangeCells: () => ({ rows: ["1002"], cols: [cols[0]] }), gridOrder: () => ({ rows: ["1001", "1002", "1003"], cols }) });
+      t.controller.onPaste({ clipboardData: { getData: () => text }, preventDefault() {} });
+      assert.deepEqual(t.toasts, [toast]);
+      assert.doesNotMatch(t.toasts[0], /picker|upload/i);
+      assert.equal(await t.model.lastSave, true);
+      const expected = EXISTING().map((r) => (r.id === 1002 ? { ...r, note } : r));
+      const pick = (rows) => Array.from(rows, (r) => Object.fromEntries(Object.keys(expected[0]).map((k) => [k, r[k]])));
+      assert.deepEqual(pick(t.model.rows), expected);
+      assert.deepEqual(pick((await tab()).model.rows), expected);
+    });
+  }
 });

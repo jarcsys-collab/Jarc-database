@@ -9,8 +9,9 @@
 //
 // Owner decisions: (1) browser imports (CSV file, JSON list, paste-as-import) NEVER import Connect or Mirror — the cell is left
 // out of the row, so nothing is sent for it, Connect on or off; the preview says which columns aren't imported; (2) pasting into
-// Connect / Mirror cells is refused ("Links can't be pasted. Use the link picker in the cell."). Explicit IDs stay writable
-// through the session API (the link picker's path). Labels: [safety] = the neutral rules from the reproduction, still checked.
+// Connect / Mirror cells is refused ("Links can't be pasted."). Explicit IDs stay writable through the session API (the link
+// picker's path). Both messages name uploading, the link picker or the mirrored values only where that works now.
+// Labels: [safety] = the neutral rules from the reproduction, still checked.
 //
 // Path driven (real code, synthetic data only):
 //   export:  AppController.exportCsv / csvLine (site code in a vm, as o2-csv-files.test.js) over the REAL browser model in resource
@@ -271,16 +272,76 @@ describe("FU-O2-CONNECT [safety]: an import never changes the links of records t
   });
 });
 
+// An imported record has no Connect key in this browser until it is loaded again. Linking it with the link picker (updateCell) and
+// undoing must leave screen and server without links, as on a3df67c (882dffa kept the links on the server, unseen).
+describe("FU-O2-CONNECT: undo after linking a record imported in the same tab (Connect on)", () => {
+  const world = async () => {
+    const boardId = (await newBoardA(`Undo ${Date.now()} ${Math.random()}`)).id, t = await tab(on, boardId), m = t.model;
+    const settle = async () => { for (let last = null; last !== m.lastSave;) { last = m.lastSave; await last; await m.storage.queue; } };
+    m.importRows(parseCsv(csv([["Imp", "", "", "n"]])), MAPPING); // a blank cell: a3df67c imports it too, so this can be compared there
+    await settle();
+    const row = () => m.rows.find((r) => r.serial === "Imp");
+    const both = async (client, note, label) => {
+      await settle();
+      const stored = (await recordsOf(boardId)).find((r) => r.values.serial === "Imp").values;
+      assert.deepEqual([m.valueList(row().client), row().note], [client, note], `${label}: on screen`);
+      assert.deepEqual([stored.client ?? [], stored.note], [client, note], `${label}: on the server`);
+      assert.equal(t.browser.events.filter((e) => e.type === "jarc-rollback").length, 0, `${label}: nothing rolled back`);
+    };
+    await both([], "n", "imported");
+    return { m, row, both, boardId, link: (ids) => m.updateCell(row().id, "client", ids), note: (text) => m.updateCell(row().id, "note", text) };
+  };
+  test("link → undo → redo → undo", async () => {
+    const w = await world(), ana = [b["Ana Reyes"]];
+    w.link(ana); await w.both(ana, "n", "linked");
+    assert.equal(w.m.undo(), "Clients change undone"); await w.both([], "n", "undone");
+    w.m.redo(); await w.both(ana, "n", "redone");
+    w.m.undo(); await w.both([], "n", "undone again");
+  });
+  test("another edit, then link: two undos, each saved or both at once", async () => {
+    for (const atOnce of [false, true]) {
+      const w = await world(), ids = [b["Ana Reyes"], b["Ben Cruz"]];
+      w.note("edited"); await w.both([], "edited", "edited");
+      w.link(ids); await w.both(ids, "edited", "linked");
+      w.m.undo(); if (!atOnce) await w.both([], "edited", "first undo");
+      w.m.undo(); await w.both([], "n", `second undo (at once: ${atOnce})`);
+    }
+  });
+  test("undoing the import itself after linking removes the record", async () => {
+    const w = await world();
+    w.link([b["Ana Reyes"]]); await w.both([b["Ana Reyes"]], "n", "linked");
+    w.m.undo(); await w.both([], "n", "undone");
+    assert.equal(w.m.undo(), "Import undone");
+    assert.equal(await w.m.whenSaved(), true); await w.m.storage.queue;
+    assert.deepEqual(await recordsOf(w.boardId), []);
+  });
+});
+
 // ---- The import preview (AppView.showImportPreview rendered in the vm).
 const vmModel = (columns, rows = []) => { const m = Object.create(ctx.BoardModel.prototype); Object.defineProperties(m, { board: { value: { id: "0".repeat(23) + "a", name: "Pumps", columns, records: rows } }, rows: { value: rows } }); m.screen = "board"; return m; };
-const previewHtml = (columns, rows) => { const view = Object.create(ctx.AppView.prototype); let html = ""; view.overlay = (h) => { html = h; }; view.showImportPreview(vmModel(columns), rows); return html; };
+const previewOf = (model, rows) => { const view = Object.create(ctx.AppView.prototype); let html = ""; view.overlay = (h) => { html = h; }; view.showImportPreview(model, rows); return html; };
+const previewHtml = (columns, rows) => previewOf(vmModel(columns), rows); // no storage: nothing is available, as in local mode
+const noteOf = (html) => (html.match(/<p class="import-note">([^<]*)<\/p>/) || [])[1];
+// A signed-in browser's model (resource mode, uploads, Connect on unless features say otherwise).
+//   answer: what /related answers (read by the real flushRelated), "fails", or null = not answered yet;
+//   page: the restricted / broken columns the records page named; workspaces: the boards this browser knows.
+const RID = "0".repeat(23) + "1";
+const ANSWER = (over = {}) => ({ linked: {}, values: { [RID]: {} }, restricted: [], unavailable: [], unavailableReasons: {}, partial: {}, ...over });
+async function signedIn(columns, { answer = ANSWER(), features = { connectBoards: true }, page = {}, workspaces = [], rows = [{ id: RID, serial: "Pump" }] } = {}) {
+  const m = vmModel(columns, rows);
+  m.features = features; m.workspaces = workspaces;
+  m.storage = { adapter: { mode: "resource", uploadAttachment() {} }, related: async () => { if (answer === "fails") throw new Error("offline"); return answer; }, restrictedColumns: () => new Set(page.restricted || []), brokenColumns: () => new Set(page.broken || []) };
+  if (answer) { m.relatedState().wanted = new Set([RID]); await m.flushRelated(); }
+  assert.equal(m.relatedState().access.has(m.board.id), Boolean(answer) && answer !== "fails", "the /related answer was read");
+  return m;
+}
 const mappingPart = (html) => { const start = html.indexOf('<div class="import-mapping">'); assert.ok(start >= 0); return html.slice(start, html.indexOf("</div>", start)); };
 
 describe("FU-O2-CONNECT: the import preview", () => {
   const COLS = [...A_COLUMNS("0".repeat(23) + "b"), { key: "photos", label: "Files", type: "files" }];
-  const note = (html) => (html.match(/<p class="import-note">([^<]*)<\/p>/) || [])[1];
-  test("Connect + Mirror + Files board: no selects for them; the note lists them and says what to do for each type, in order", () => {
-    const html = previewHtml(COLS, parseCsv(csv([["Pump A", "Ana Reyes", "30", "n"]])));
+  const note = noteOf;
+  test("Connect + Mirror + Files board, everything usable: no selects for them; the note lists them and says what to do for each type, in order", async () => {
+    const html = previewOf(await signedIn(COLS), parseCsv(csv([["Pump A", "Ana Reyes", "30", "n"]])));
     const mapping = mappingPart(html);
     assert.match(mapping, /<select name="serial"/);
     assert.match(mapping, /<select name="note"/);
@@ -288,13 +349,14 @@ describe("FU-O2-CONNECT: the import preview", () => {
     assert.equal(note(html), "Not imported: Clients, Total, Files. After importing, add files by uploading; link records with the link picker; mirrored values fill in from the links.");
     assert.match(html, /1 rows found\. 1 ready to import\. 0 need review\./);
   });
-  test("Connect + Mirror board (no Files): the note has the link and mirror parts only", () => {
-    const html = previewHtml(A_COLUMNS("0".repeat(23) + "b"), parseCsv(csv([["Pump A", "Ana Reyes", "30", "n"]])));
+  test("Connect + Mirror board (no Files): the note has the link and mirror parts only", async () => {
+    const html = previewOf(await signedIn(A_COLUMNS("0".repeat(23) + "b")), parseCsv(csv([["Pump A", "Ana Reyes", "30", "n"]])));
     assert.equal(note(html), "Not imported: Clients, Total. After importing, link records with the link picker; mirrored values fill in from the links.");
     for (const key of ["client", "total"]) assert.doesNotMatch(mappingPart(html), new RegExp(`name="${key}"`), key);
   });
-  test("Files-only board: the note has the upload part only", () => {
-    const html = previewHtml([{ key: "serial", label: "Item", type: "text", required: true }, { key: "photos", label: "Files", type: "files" }], [{ Item: "Pump A", Files: "pump-photo.png" }]);
+  test("Files-only board: the note has the upload part only", async () => {
+    const html = previewOf(await signedIn([{ key: "serial", label: "Item", type: "text", required: true }, { key: "photos", label: "Files", type: "files" }], { answer: null }), [ // no Connect column: /related is never asked
+{ Item: "Pump A", Files: "pump-photo.png" }]);
     assert.equal(note(html), "Not imported: Files. After importing, add files by uploading.");
     assert.doesNotMatch(mappingPart(html), /name="photos"/);
   });
@@ -305,15 +367,113 @@ describe("FU-O2-CONNECT: the import preview", () => {
   });
 });
 
+describe("FU-O2-CONNECT: the import note advises only what works now", () => {
+  const BID = "0".repeat(23) + "b";
+  const COLS = [...A_COLUMNS(BID), { key: "photos", label: "Files", type: "files" }];
+  const ROWS = [{ Item: "Pump A", Clients: "Ana Reyes", Total: "30", Note: "n", Files: "a.png" }];
+  const NAMES_ONLY = "Not imported: Clients, Total, Files.";
+  const UPLOAD_ONLY = "Not imported: Clients, Total, Files. After importing, add files by uploading.";
+  const NO_MIRROR = "Not imported: Clients, Total, Files. After importing, add files by uploading; link records with the link picker.";
+  const ALL = "Not imported: Clients, Total, Files. After importing, add files by uploading; link records with the link picker; mirrored values fill in from the links.";
+  const noteFor = async (options, columns = COLS) => noteOf(previewOf(await signedIn(columns, options), ROWS));
+
+  test("local mode: the names only", () => {
+    assert.equal(noteOf(previewHtml(COLS, ROWS)), NAMES_ONLY);
+  });
+  for (const [label, options] of [
+    ["Connect off", { features: { connectBoards: false } }],
+    ["features not known", { features: {} }],
+    ["Connect's link index unavailable (connectStatus)", { features: { connectBoards: true, connectStatus: "unavailable" } }],
+    ["Connect column restricted", { answer: ANSWER({ restricted: ["client", "total"] }) }],
+    ["Connect column restricted, known from the records page only", { answer: null, page: { restricted: ["client", "total"] } }],
+    ["linked board deleted", { answer: ANSWER({ broken: ["client"], unavailable: ["client", "total"], unavailableReasons: { client: "broken", total: "connect-broken" } }) }],
+    ["linked board deleted, known from the records page only", { answer: null, page: { restricted: ["client", "total"], broken: ["client"] } }],
+    ["linked board archived (/related)", { answer: ANSWER({ archived: ["client"] }) }],
+    ["linked board archived (this browser's board list)", { workspaces: [{ id: "w", boards: [{ id: BID, archived: true }] }] }],
+    ["linked board in an archived workspace", { workspaces: [{ id: "w", archived: true, boards: [{ id: BID }] }] }],
+    ["Connect column unavailable", { answer: ANSWER({ status: "unavailable", unavailable: ["client", "total"], unavailableReasons: { client: "relations-unavailable", total: "relations-unavailable" } }) }]
+  ]) test(`${label}: the upload advice only`, async () => { assert.equal(await noteFor(options), UPLOAD_ONLY); });
+
+  test("the linked board open and not archived in this browser's board list: all three", async () => {
+    assert.equal(await noteFor({ workspaces: [{ id: "w", boards: [{ id: BID, archived: false }] }] }), ALL);
+  });
+  for (const [label, options] of [
+    ["no /related answer yet", { answer: null }],
+    ["/related failed", { answer: "fails" }],
+    ["Mirror columns switched off", { answer: ANSWER({ unavailable: ["total"], unavailableReasons: { total: "mirror-off" } }) }],
+    ["Mirror columns not available for this board", { answer: ANSWER({ unavailable: ["total"], unavailableReasons: { total: "mirror-out-of-scope" } }) }],
+    ["the mirrored column is gone", { answer: ANSWER({ unavailable: ["total"], unavailableReasons: { total: "source-missing" } }) }],
+    ["only the Mirror is restricted", { answer: ANSWER({ restricted: ["total"] }) }]
+  ]) test(`${label}: no mirrored-values advice, the link picker still named`, async () => { assert.equal(await noteFor(options), NO_MIRROR); });
+
+  const TWO = [...COLS, { key: "site", label: "Sites", type: "connect", multiple: true, link: { boardId: "0".repeat(23) + "e" } }, { key: "area", label: "Area", type: "mirror", mirror: { via: "site", column: "value", show: "sum" } }];
+  test("two Connect columns, one usable: it is named, and so is the Mirror that follows it", async () => {
+    assert.equal(await noteFor({ answer: ANSWER({ restricted: ["site", "area"] }) }, TWO), "Not imported: Clients, Total, Files, Sites, Area. After importing, add files by uploading; link records with the link picker in Clients; mirrored values fill in from the links in Total.");
+    assert.equal(await noteFor({ answer: ANSWER({ archived: ["client"] }) }, TWO), "Not imported: Clients, Total, Files, Sites, Area. After importing, add files by uploading; link records with the link picker in Sites; mirrored values fill in from the links in Area.");
+  });
+  test("two Connect columns, both usable: no column is named; one Mirror switched off: only the other Mirror is", async () => {
+    assert.equal(await noteFor({}, TWO), "Not imported: Clients, Total, Files, Sites, Area. After importing, add files by uploading; link records with the link picker; mirrored values fill in from the links.");
+    assert.equal(await noteFor({ answer: ANSWER({ unavailable: ["area"], unavailableReasons: { area: "mirror-off" } }) }, TWO), "Not imported: Clients, Total, Files, Sites, Area. After importing, add files by uploading; link records with the link picker; mirrored values fill in from the links in Total.");
+  });
+  test("a Mirror whose own Connect column takes no links isn't advised, though another Connect column is usable", async () => {
+    // Archived: the server reports only the Connect column, nothing about its Mirror.
+    assert.equal(await noteFor({ answer: ANSWER({ archived: ["site"] }) }, TWO.filter((c) => c.key !== "total")), "Not imported: Clients, Files, Sites, Area. After importing, add files by uploading; link records with the link picker in Clients.");
+    const orphan = TWO.filter((c) => c.key !== "total" && c.key !== "site");
+    assert.equal(await noteFor({ answer: ANSWER({ unavailable: ["area"], unavailableReasons: { area: "connect-missing" } }) }, orphan), "Not imported: Clients, Files, Area. After importing, add files by uploading; link records with the link picker.");
+  });
+
+  // ---- Models loaded from the real API (features, /related and the adapter are the real ones).
+  const realBoard = async (name) => {
+    const target = (await call(on, "POST", `/workspaces/${ws}/boards`, { name: `${name} clients`, columns: B_COLUMNS })).body.board;
+    const linked = (await call(on, "POST", `/boards/${target.id}/records`, { values: { serial: "Ana Reyes", value: 10 } })).body.record.id;
+    const made = await call(on, "POST", `/workspaces/${ws}/boards`, { name, columns: [...A_COLUMNS(target.id), { key: "photos", label: "Files", type: "files" }] });
+    assert.equal(made.status, 201, JSON.stringify(made.body));
+    const record = await call(on, "POST", `/boards/${made.body.board.id}/records`, { values: { serial: "Pump A", client: [linked], note: "n" } });
+    assert.equal(record.status, 201, JSON.stringify(record.body));
+    return { target, boardId: made.body.board.id };
+  };
+  const askRelated = async (model) => {
+    model.relatedState().wanted = new Set(Array.from(model.rows, (r) => r.id));
+    await model.flushRelated();
+    assert.equal(model.relatedState().access.has(String(model.board.id)), true, "/related answered");
+  };
+  test("real API, Connect on: no mirrored-values advice before /related has answered, all three after", async () => {
+    const { boardId } = await realBoard("Note on"), { model } = await tab(on, boardId);
+    assert.equal(model.relationsAvailable, true);
+    assert.equal(model.relatedState().access.size, 0);
+    assert.equal(noteOf(previewOf(model, ROWS)), NO_MIRROR);
+    await askRelated(model);
+    assert.equal(noteOf(previewOf(model, ROWS)), ALL);
+  });
+  test("real API, Connect off: the upload advice only, before and after /related has answered", async () => {
+    const { boardId } = await realBoard("Note off"), { model } = await tab(off, boardId);
+    assert.equal(model.features.connectBoards, false);
+    assert.equal(noteOf(previewOf(model, ROWS)), UPLOAD_ONLY);
+    await askRelated(model);
+    assert.equal(noteOf(previewOf(model, ROWS)), UPLOAD_ONLY);
+  });
+  test("real API, Connect on, the linked board archived: the upload advice only", async () => {
+    const { target, boardId } = await realBoard("Note archived");
+    const { version } = (await call(on, "GET", `/boards/${target.id}`)).body.board;
+    const archived = await call(on, "PATCH", `/boards/${target.id}`, { expectedVersion: version, archived: true });
+    assert.equal(archived.status, 200, JSON.stringify(archived.body));
+    const { model } = await tab(on, boardId);
+    await askRelated(model);
+    assert.equal(model.relationsAvailable, true);
+    assert.equal(noteOf(previewOf(model, ROWS)), UPLOAD_ONLY);
+  });
+});
+
 // ---- Cell paste and Delete through the real AppController.onPaste / clearCells (vm; updateCells spied, so nothing is saved).
 describe("FU-O2-CONNECT: pasting into Connect / Mirror cells is refused", () => {
   const BID = "0".repeat(23) + "b";
   const COLS = [{ key: "serial", label: "Item", type: "text", required: true }, { key: "note", label: "Note", type: "text" }, { key: "client", label: "Clients", type: "connect", multiple: true, link: { boardId: BID } },
     { key: "total", label: "Total", type: "mirror", mirror: { via: "client", column: "value", show: "sum" } }, { key: "owner", label: "Owner", type: "owner" }];
   const LINKED = "0".repeat(23) + "c";
-  const setup = () => {
-    const rows = [{ id: "r1", serial: "Pump A", note: "old", client: [LINKED], owner: [] }];
-    const m = vmModel(COLS, rows), updates = [], toasts = [];
+  const ROW = () => ({ id: "r1", serial: "Pump A", note: "old", client: [LINKED], owner: [] });
+  // Without a model: no storage, so the link picker can't be used.
+  const setup = (m = vmModel(COLS, [ROW()])) => {
+    const rows = m.rows, updates = [], toasts = [];
     m.updateCells = (changes, label) => { updates.push({ changes: plain(changes), label }); return changes.length; };
     const c = Object.create(ctx.AppController.prototype);
     c.model = m; c.view = { toast: (t) => toasts.push(t), showConfirm: (...a) => toasts.push(`confirm: ${a[0]}`) }; c.update = () => {};
@@ -324,36 +484,50 @@ describe("FU-O2-CONNECT: pasting into Connect / Mirror cells is refused", () => 
     const clear = (field) => c.clearCells({ field });
     return { m, c, rows, updates, toasts, paste, clear };
   };
-  const LINKS_TOAST = "Links can't be pasted. Use the link picker in the cell.";
+  const usable = (options) => signedIn(COLS, { ...options, rows: [ROW()] }).then(setup);
 
   for (const [label, text] of [["a display name", "Ana Reyes"], ["an explicit record ID", "0".repeat(23) + "d"], ["an empty string", ""]]) {
-    test(`${label} pasted into a Connect cell changes nothing, saves nothing, and says to use the link picker`, () => {
-      const s = setup();
-      s.paste("client", text);
-      assert.deepEqual(s.updates, []);
-      assert.deepEqual(plain(s.rows[0].client), [LINKED]);
-      assert.deepEqual(s.toasts, [LINKS_TOAST]);
+    test(`${label} pasted into a Connect cell changes nothing, saves nothing, and says links can't be pasted (and to use the link picker only when usable)`, async () => {
+      for (const [s, toast] of [[setup(), "Links can't be pasted."], [await usable(), "Links can't be pasted. Use the link picker in the link cell."], [await usable({ features: { connectBoards: false } }), "Links can't be pasted."], [await usable({ answer: ANSWER({ restricted: ["client", "total"] }) }), "Links can't be pasted."]]) {
+        s.paste("client", text);
+        assert.deepEqual(s.updates, []);
+        assert.deepEqual(plain(s.rows[0].client), [LINKED]);
+        assert.deepEqual(s.toasts, [toast]);
+      }
     });
   }
-  test("pasting into a Mirror cell is refused the same way", () => {
-    const s = setup();
-    s.paste("total", "30");
-    assert.deepEqual(s.updates, []);
-    assert.deepEqual(s.toasts, [LINKS_TOAST]);
+  test("pasting into a Mirror cell is refused the same way (never naming the link picker)", async () => {
+    for (const s of [setup(), await usable()]) {
+      s.paste("total", "30");
+      assert.deepEqual(s.updates, []);
+      assert.deepEqual(s.toasts, ["Mirrored values can't be pasted."]);
+    }
   });
-  test("a mixed paste (Note + Clients): the Note cell is pasted, the Connect cell skipped; the skipped message gets the link hint", () => {
+  test("link picker usable: the mixed and the nothing-pasted messages end with the picker sentence; what is pasted is the same", async () => {
+    const s = await usable();
+    s.paste("note", "new note\tAna Reyes\t30\tAna Reyes"); // Note, Clients, Total, Owner
+    assert.equal(s.updates.length, 1);
+    assert.deepEqual(s.updates[0].changes, [{ id: "r1", field: "note", value: "new note" }]);
+    assert.deepEqual(plain(s.rows[0].client), [LINKED]);
+    assert.deepEqual(s.toasts, ["Pasted 1 cell · 3 skipped: 1 link cell, 1 mirrored cell, 1 not valid for its column. No links were added or restored. Use the link picker in the link cell."]);
+    const t = await usable();
+    t.paste("client", "Ana Reyes\t\tAna Reyes");
+    assert.deepEqual(t.updates, []);
+    assert.deepEqual(t.toasts, ["Nothing pasted: 3 values don't fit their columns. Links and mirrored values can't be pasted. Use the link picker in the link cell."]);
+  });
+  test("a mixed paste (Note + Clients): the Note cell is pasted, the Connect cell skipped; the message counts the link cell", () => {
     const s = setup();
     s.paste("note", "new note\tAna Reyes");
     assert.equal(s.updates.length, 1);
     assert.deepEqual(s.updates[0].changes, [{ id: "r1", field: "note", value: "new note" }]);
-    assert.deepEqual(s.toasts, ["Pasted 1 cell · 1 skipped (not valid for its column). Links can't be pasted: use the link picker in the cell."]);
+    assert.deepEqual(s.toasts, ["Pasted 1 cell · 1 skipped: 1 link cell. No links were added or restored."]);
     assert.deepEqual(plain(s.rows[0].client), [LINKED]);
   });
-  test("nothing pasted with link cells AND another refused cell (Clients + Total + Owner): the generic message plus the link hint", () => {
+  test("nothing pasted with link cells AND another refused cell (Clients + Total + Owner): the generic message plus what can't be pasted", () => {
     const s = setup();
     s.paste("client", "Ana Reyes\t\tAna Reyes"); // Clients, Total, Owner
     assert.deepEqual(s.updates, []);
-    assert.deepEqual(s.toasts, ["Nothing pasted: 3 values don't fit their columns. Links can't be pasted: use the link picker in the cell."]);
+    assert.deepEqual(s.toasts, ["Nothing pasted: 3 values don't fit their columns. Links and mirrored values can't be pasted."]);
   });
   test("no link cell involved: the generic messages are unchanged (no hint, no trailing period)", () => {
     const s = setup();
