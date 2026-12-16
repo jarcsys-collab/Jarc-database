@@ -352,8 +352,7 @@ class BoardModel {
   }
   // The pins, record deletes and group changes a failed state holds that the last saved state doesn't (parsed; neither is changed).
   // Only to name them once they stop being pending (keptOperations): never used to send or repeat anything. A record that is on
-  // another board in the failed state was moved, not deleted. A group gone and one new after the same neighbour: a rename, or a delete
-  // and an add; both names are given.
+  // another board in the failed state was moved, not deleted. Groups gone and groups new are kept together: they may be renames.
   static stateOps(attempted, base) {
     const out = [], boards = (s) => new Map((s?.data?.workspaces || []).flatMap((w) => w.boards || []).map((b) => [String(b.id), b]));
     const from = boards(attempted), saved = boards(base), name = (r) => String(r.serial || "") || "Untitled";
@@ -364,10 +363,8 @@ class BoardModel {
       for (const row of board.records || []) { const prior = rows.get(String(row.id)); if (prior && Boolean(row.pinned) !== Boolean(prior.pinned)) out.push({ ...at, kind: "pin", recordId: row.id, recordName: name(row), pinned: Boolean(row.pinned) }); }
       const gone = (was.records || []).filter((r) => !placed.has(String(r.id)));
       if (gone.length) out.push({ ...at, kind: "delete", records: gone.map((r) => ({ id: r.id, name: name(r) })) });
-      const now = board.groups || [], old = was.groups || [], before = (list, g, other) => list.slice(0, list.indexOf(g)).filter((x) => other.includes(x)).at(-1);
-      const removed = old.filter((g) => !now.includes(g));
-      for (const g of now.filter((x) => !old.includes(x))) { const i = removed.findIndex((r) => before(old, r, now) === before(now, g, old)); out.push({ ...at, kind: "group", add: g, remove: i < 0 ? null : removed.splice(i, 1)[0] }); }
-      for (const g of removed) out.push({ ...at, kind: "group", add: null, remove: g });
+      const now = board.groups || [], old = was.groups || [], add = now.filter((g) => !old.includes(g)), remove = old.filter((g) => !now.includes(g));
+      if (add.length || remove.length) out.push({ ...at, kind: "group", add, remove });
     }
     return out;
   }
@@ -410,7 +407,7 @@ class BoardModel {
   // its board is here but the record isn't. unconfirmed: the failure was a save JARC couldn't confirm (PE-1), so the value may
   // be on the server: never called "not saved". conflict: true, false, or a function of the cell (rollback's stale case).
   keptCellsOf(failure, { against = null, reason, conflict = false }) {
-    const cells = failure?.cells || [], fresh = this.keptNewRecords(failure, { against, reason }).concat(this.keptOperations(failure, reason)); if (!cells.length) return fresh;
+    const cells = failure?.cells || [], fresh = this.keptNewRecords(failure, { against, reason }).concat(this.keptOperations(failure, reason, against)); if (!cells.length) return fresh;
     const other = against ? BoardModel.stateIndex(typeof against === "string" ? this.parsedState(against) : against) : null;
     const live = BoardModel.stateIndex({ data: { workspaces: this.workspaces } }), unconfirmed = Boolean(failure.unconfirmed), out = [];
     for (const c of cells) {
@@ -440,19 +437,21 @@ class BoardModel {
     return out;
   }
   // The same for pins, record deletes and group changes a newer save left behind: what wasn't done and how to do it again, never a way
-  // to repeat it by itself. Not those already in effect, nor those the newer failed attempt (this.failure) still offers for Retry.
-  keptOperations(failure, reason) {
+  // to repeat it by itself. Not those in effect here or in the state just saved (against), nor those a newer failure still offers for Retry.
+  keptOperations(failure, reason, against = null) {
     const ops = failure?.ops || []; if (!ops.length || failure === this.failure) return [];
     const live = BoardModel.stateIndex({ data: { workspaces: this.workspaces } }), adapter = this.storage?.adapter, out = [];
+    const other = against ? BoardModel.stateIndex(typeof against === "string" ? this.parsedState(against) : against) : null;
     const pending = new Set((this.failure?.ops || []).flatMap((o) => this.operationKeys(o)));
     // Deleted since: the server said so, or it isn't on a board that is fully loaded. On a large board it may only be unloaded: still listed.
     const gone = (board, id) => Boolean(adapter?.deletedHere?.has(this.latestId(id)) || adapter?.vanishedIds?.has(this.latestId(id)) || (board && this.boardLoadState(board.id).state === "full" && !live.has(`${board.id}|${this.idOf(id)}`)));
     for (const o of ops) {
-      const board = live.get(`b|${this.idOf(o.boardId)}`), boardName = board?.name || o.boardName, waits = (key) => pending.has(key), keys = this.operationKeys(o);
+      const board = live.get(`b|${this.idOf(o.boardId)}`), held = other?.get(`b|${o.boardId}`), boardName = board?.name || o.boardName, waits = (key) => pending.has(key), keys = this.operationKeys(o);
       const add = (recordName, label, yours, redo, deleted = false) => out.push({ id: keys.join(","), operation: true, boardId: o.boardId, boardName, recordId: o.recordId ?? null, recordName, field: null, label, yours, redo, now: null, deleted, conflict: false, unconfirmed: Boolean(failure.unconfirmed), reason });
       if (o.kind === "pin") {
         const row = live.get(`${this.idOf(o.boardId)}|${this.idOf(o.recordId)}`), label = o.pinned ? "Pin record" : "Unpin record", deleted = !row && gone(board, o.recordId);
-        if (waits(keys[0]) || (row && Boolean(row.pinned) === o.pinned)) continue;
+        const then = other?.get(`${o.boardId}|${o.recordId}`);
+        if (waits(keys[0]) || (row && Boolean(row.pinned) === o.pinned) || (then && Boolean(then.pinned) === o.pinned)) continue;
         add(row ? String(row.serial || "") || "Untitled" : o.recordName, label, label, deleted ? "The record has been deleted since." : `Open the record's menu and choose ${label}.`, deleted);
       } else if (o.kind === "delete") {
         const left = o.records.filter((r, i) => !waits(keys[i]) && !gone(board, r.id));
@@ -460,32 +459,39 @@ class BoardModel {
         const n = left.length, names = left.slice(0, 50).map((r) => r.name).join("\n") + (n > 50 ? `\nand ${n - 50} more` : "");
         add(n === 1 ? left[0].name : `${n} records`, n === 1 ? "Delete record" : "Delete records", names, `Check that ${n === 1 ? "it should" : "they should"} still be deleted, then ${n === 1 ? "open the record's menu" : "select them"} and choose Delete.`);
       } else {
-        const groups = board?.groups || [], made = !o.add || groups.includes(o.add), dropped = !o.remove || (board && !groups.includes(o.remove));
-        if (waits(keys[0]) || (made && dropped)) continue;
-        if (o.add && o.remove) add(`Group “${o.remove}”`, "Change group", `Change group “${o.remove}” to “${o.add}”`, `Open the group's menu to rename it, or add “${o.add}” with Add new group at the end of the board.`);
-        else if (o.add) add(`Group “${o.add}”`, "Add group", `Add group “${o.add}”`, `Choose Add new group at the end of the board and enter “${o.add}”.`);
-        else add(`Group “${o.remove}”`, "Delete group", `Delete group “${o.remove}”`, "Check that it should still be deleted, then open the group's menu and choose Delete group.");
+        const has = (b, g) => Boolean(b?.groups?.includes(g)), q = (list) => list.map((g) => `“${g}”`).join(", ");
+        const come = o.add.filter((g, i) => !waits(keys[i]) && !has(board, g) && !has(held, g)), went = o.remove.filter((g, i) => !waits(keys[o.add.length + i]) && (!board || has(board, g)) && (!held || has(held, g)));
+        if (!come.length && !went.length) continue;
+        // Groups both gone and new: a rename can't be told from a delete and an add, so neither is claimed.
+        if (o.add.length && o.remove.length) {
+          const single = o.add.length === 1 && o.remove.length === 1 && come.length && went.length;
+          add(went.length === 1 ? `Group ${q(went)}` : `Groups of ${boardName || "the board"}`, "Change groups", single ? `Change group ${q(went)} to ${q(come)}` : [went.length ? `Renamed or deleted: ${q(went)}` : "", come.length ? `New names: ${q(come)}` : ""].filter(Boolean).join("\n"), "Check the board's groups. Rename or delete a group from its menu; add one with Add new group at the end of the board.");
+        } else if (come.length) add(`${come.length === 1 ? "Group" : "Groups"} ${q(come)}`, "Add group", `Add ${q(come)}`, `Choose Add new group at the end of the board and enter ${q(come)}.`);
+        else add(`${went.length === 1 ? "Group" : "Groups"} ${q(went)}`, "Delete group", `Delete ${q(went)}`, `Check that ${went.length === 1 ? "it" : "they"} should still be deleted, then open the group's menu and choose Delete group.`);
       }
     }
     return out;
   }
   operationKeys(o) {
     const at = `${this.idOf(o.boardId)}|op`;
-    return o.kind === "pin" ? [`${at}|pin|${this.latestId(o.recordId)}`] : o.kind === "delete" ? o.records.map((r) => `${at}|delete|${this.latestId(r.id)}`) : [`${at}|group|${JSON.stringify([o.add, o.remove])}`];
+    return o.kind === "pin" ? [`${at}|pin|${this.latestId(o.recordId)}`] : o.kind === "delete" ? o.records.map((r) => `${at}|delete|${this.latestId(r.id)}`) : [...o.add.map((g) => `${at}|group|add|${g}`), ...o.remove.map((g) => `${at}|group|remove|${g}`)];
   }
   // A colleague's change (live update) replaced a record the failure holds (applyReconcile rewrote failure.text): its typed
   // values there would no longer be sent by Retry, so they are copied as a conflict and stop being pending. What Retry would
   // still send is worked out again (stateDiff): the failure stays, with Retry, while anything still differs from the last saved
   // state (another cell, a queued change, a new record, a column change); only a failure with nothing left goes.
   releaseReplacedCells() {
-    const failure = this.failure, cells = failure?.cells; if (!cells?.length) return;
-    const now = this.parsedState(failure.text), index = BoardModel.stateIndex(now);
+    // The same for pins, deletes and group changes it replaced (keptOperations): Retry would report "saved" without doing them.
+    const failure = this.failure, cells = failure?.cells || []; if (!cells.length && !failure?.ops?.length) return;
+    const now = this.parsedState(failure.text), index = BoardModel.stateIndex(now), base = this.parsedState(this.persisted.text), ops = BoardModel.stateOps(now, base);
     const replaced = cells.filter((c) => { const r = index.get(`${c.boardId}|${c.recordId}`); return !r || !BoardModel.sameValue(r[c.field], c.value); });
-    if (!replaced.length) return;
-    const diff = BoardModel.stateDiff(now, this.parsedState(this.persisted.text), failure.change);
+    const held = new Set(ops.flatMap((o) => this.operationKeys(o))), lost = (failure.ops || []).some((o) => this.operationKeys(o).some((k) => !held.has(k)));
+    if (!replaced.length && !lost) return;
+    const diff = BoardModel.stateDiff(now, base, failure.change);
     const kept = this.keptCellsOf({ cells: replaced, unconfirmed: failure.unconfirmed }, { reason: "live", conflict: true });
-    if (diff.cells.length || diff.other) this.failure = { ...failure, cells: diff.cells, other: diff.other, ops: BoardModel.stateOps(now, this.parsedState(this.persisted.text)) };
+    if (diff.cells.length || diff.other) this.failure = { ...failure, cells: diff.cells, other: diff.other, ops };
     else { this.failure = null; this.saveState = this.pendingSaves ? "saving" : "saved"; this.saveError = ""; }
+    if (lost) kept.push(...this.keptOperations(failure, "live"));
     window.dispatchEvent(new CustomEvent("jarc-save", {detail:this.saveState}));
     if (kept.length) window.dispatchEvent(new CustomEvent("jarc-kept-edits", { detail: { entries: kept } }));
   }
