@@ -208,7 +208,7 @@ class BoardModel {
   // restores it) and a failed save's (Retry restores it). A save already running stores no history when it succeeds (save()).
   clearUndoForRemote() {
     const had = this.history.length || this.future?.length || this.persisted?.history?.length || this.failure?.history?.length;
-    this.history = []; this.future = []; this.undoClears = (this.undoClears || 0) + 1;
+    this.history = []; this.future = []; this.linkedCells = []; this.undoClears = (this.undoClears || 0) + 1;
     if (this.persisted) this.persisted = { ...this.persisted, history: [] };
     if (this.failure) this.failure = { ...this.failure, history: [] };
     if (had) this.undoClearedByRemote = true;
@@ -769,7 +769,8 @@ class BoardModel {
     const marked = auto === true ? { auto: true } : {};
     if (!failure) return this.save({ op: "saveState", reason: "retry", ...marked });
     this.failure = null;
-    this.adoptState(failure.text); this.history = failure.history.slice();
+    const linked = this.linkedCellsShown(); // links added since it failed, still being saved: Retry goes back to before them
+    this.adoptState(failure.text); this.unlinkMissing(linked); this.history = failure.history.slice();
     const { auto: previous, ...change } = failure.change; // a failed automatic retry's mark never carries over to the next attempt
     return this.save({ ...change, retry: true, ...marked });
   }
@@ -979,7 +980,7 @@ class BoardModel {
     const fix = (text) => { const state = JSON.parse(text); clear(state.data.workspaces); return JSON.stringify(state); };
     const live = this.toStorageState(), manualSort = this.manualSort; clear(live.data.workspaces); this.adoptState(JSON.stringify(live)); this.manualSort = manualSort;
     this.persisted = { ...this.persisted, text: fix(this.persisted.text), history: [] };
-    this.history = []; this.future = [];
+    this.history = []; this.future = []; this.linkedCells = [];
     for (const id of ids) adapter.forgetRecords(id);
     for (const id of modelIds) { delete this.boardLoading[id]; this.selected.clear(); }
     this.evicted = (this.evicted || 0) + ids.length;
@@ -1007,7 +1008,30 @@ class BoardModel {
   groupHistory(label, fn) { if (this.historyGroup) return fn(); this.historyGroup = { label, taken: false }; try { return fn(); } finally { this.historyGroup = null; } }
   snapshot(label) { this.future = []; const group = this.historyGroup; if (group) { if (group.taken) return; group.taken = true; label = group.label || label; } this.history.push({ label, workspaces: JSON.stringify(this.workspaces), currentWorkspaceId: this.currentWorkspaceId, currentBoardId: this.currentBoardId, manualSort:this.manualSort, sortKey:this.sortKey, sortDirection:this.sortDirection }); this.history = this.history.slice(-30); }
   captureState(label) { return { label, workspaces: JSON.stringify(this.workspaces), currentWorkspaceId: this.currentWorkspaceId, currentBoardId: this.currentBoardId, manualSort:this.manualSort, sortKey:this.sortKey, sortDirection:this.sortDirection }; }
-  restoreEntry(entry, reason = "undo") { this.workspaces = JSON.parse(entry.workspaces); this.currentWorkspaceId = entry.currentWorkspaceId; this.currentBoardId = entry.currentBoardId; this.normalizeBoards(); this.manualSort=entry.manualSort??Boolean(this.board?.manualOrder); this.sortKey=entry.sortKey??this.sortKey;this.sortDirection=entry.sortDirection??this.sortDirection; this.save({op:"replaceAll",reason}); }
+  // Links this person added to an empty Connect cell, remembered while there is undo history. An undo step may hold that row without
+  // the cell (an imported record, or one older than the column), and a missing cell is never sent: the links would stay on the
+  // server, unseen. Undo, redo and Retry then go back to "no links", if the row on screen still has the cell (it goes
+  // when this person loses access to the linked board). Any other missing cell is left alone: it may have links this person can't see.
+  // Record IDs are followed to the current one (a new or re-created record gets its ID from the server).
+  noteLinked(row, column, value) { if (column.type === "connect" && !this.valueList(row?.[column.key]).length && this.valueList(value).length) (this.linkedCells ||= []).push([row.id, column.key]); }
+  latestId(id) { let text = String(id); for (let n = 0; n < 50 && this.idAliases.has(text); n += 1) text = String(this.idAliases.get(text)); return text; }
+  // visit(row, key, cell) for every Connect cell of every row; cell names it whatever ID the state holds for the record.
+  eachLinkCell(visit) {
+    for (const board of this.workspaces.flatMap((w) => w.boards)) {
+      const keys = board.columns.filter((c) => c.type === "connect").map((c) => c.key);
+      if (keys.length) for (const row of board.records) for (const key of keys) visit(row, key, `${this.latestId(row.id)}|${key}`);
+    }
+  }
+  // The remembered cells the rows on screen have now (asked before undo, redo or Retry replaces the rows).
+  linkedCellsShown() {
+    const shown = new Set();
+    if (!this.linkedCells?.length) return shown;
+    const linked = new Set(this.linkedCells.map(([id, key]) => `${this.latestId(id)}|${key}`));
+    this.eachLinkCell((row, key, cell) => { if (row[key] !== undefined && linked.has(cell)) shown.add(cell); });
+    return shown;
+  }
+  unlinkMissing(linked) { if (linked.size) this.eachLinkCell((row, key, cell) => { if (row[key] === undefined && linked.has(cell)) row[key] = []; }); }
+  restoreEntry(entry, reason = "undo") { const linked = this.linkedCellsShown(); this.workspaces = JSON.parse(entry.workspaces); this.currentWorkspaceId = entry.currentWorkspaceId; this.currentBoardId = entry.currentBoardId; this.normalizeBoards(); this.unlinkMissing(linked); this.manualSort=entry.manualSort??Boolean(this.board?.manualOrder); this.sortKey=entry.sortKey??this.sortKey;this.sortDirection=entry.sortDirection??this.sortDirection; this.save({op:"replaceAll",reason}); }
   // Undo / redo restore whole snapshots and save them like any change (version-checked: a colleague's newer change is
   // a conflict, never overwritten). A colleague's change arriving, a failed save or a new change clears redo.
   undo() { const entry = this.history.pop(); if (!entry) return "Nothing to undo"; (this.future ||= []).push(this.captureState(entry.label)); this.future = this.future.slice(-30); this.restoreEntry(entry); return entry.label; }
@@ -1040,13 +1064,12 @@ class BoardModel {
     const clean = { ...prior, ...record, id, createdAt:prior?.createdAt || at, updatedAt:at, activity:[...(prior?.activity||[]),{at,text:prior?"Record updated":"Record created",by:this.profile.name}].slice(-50) };
     // A column the server is converting (G4) gets no default here: the server fills its default when the conversion ends.
     this.board.columns.forEach((column)=>{ if(clean[column.key] === undefined && this.isConvertingColumn(column.key)) return; if(clean[column.key] === undefined) clean[column.key]=column.type==="checkbox"?false:this.isMultiColumn(column)?this.valueList(column.defaultValue):column.defaultValue; else if(this.isMultiColumn(column)) clean[column.key]=this.valueList(clean[column.key]); });
+    if (prior) this.board.columns.forEach((column) => this.noteLinked(prior, column, clean[column.key]));
     const index = this.rows.findIndex((row) => row.id === id);
     if (index >= 0) this.rows[index] = clean; else this.rows.unshift(clean);
     this.log(index >= 0 ? `Updated ${clean.serial}` : `Added ${clean.serial}`); this.save({op:index>=0?"updateRecord":"createRecord",boardId:this.board.id,recordId:id}); return clean;
   }
-  // FU-O2-CONNECT: an imported record has no key for a Connect cell. Before its first links are set the cell becomes "no links", so
-  // Undo puts that back and saves it (a missing key is never sent: the links would stay on the server, unseen).
-  updateCell(id, field, value) { const column = this.board.columns.find((item) => item.key === field); const row = this.rows.find((item) => item.id === this.idOf(id)); if (!column || !row) return; if (column.required && !this.hasValue(value)) return; if (column.type === "connect" && row[field] === undefined) row[field] = []; this.snapshot(`${column.label} change undone`); row[field] = column.type === "checkbox" ? Boolean(value) : this.isMultiColumn(column) ? this.valueList(value) : String(value); this.recordActivity(row, `Changed ${column.label}`); this.log(`Updated ${column.label} on ${row.serial}`); this.save({op:"updateRecord",boardId:this.board.id,recordId:row.id,fields:[field]}); }
+  updateCell(id, field, value) { const column = this.board.columns.find((item) => item.key === field); const row = this.rows.find((item) => item.id === this.idOf(id)); if (!column || !row) return; if (column.required && !this.hasValue(value)) return; this.snapshot(`${column.label} change undone`); this.noteLinked(row, column, value); row[field] = column.type === "checkbox" ? Boolean(value) : this.isMultiColumn(column) ? this.valueList(value) : String(value); this.recordActivity(row, `Changed ${column.label}`); this.log(`Updated ${column.label} on ${row.serial}`); this.save({op:"updateRecord",boardId:this.board.id,recordId:row.id,fields:[field]}); }
   moveRecord(id, updates) { const row = this.rows.find((item) => item.id === this.idOf(id)); if (!row) return; this.snapshot("Record move undone"); Object.assign(row, updates); this.log(`Moved ${row.serial} to ${updates.status || updates.group}`); this.save({op:"updateRecord",boardId:this.board.id,recordId:row.id,fields:Object.keys(updates)}); }
   remove(ids) { this.snapshot("Record deletion undone"); const removeIds = new Set(ids.map((id)=>this.idOf(id))); const names = this.rows.filter((row) => removeIds.has(row.id)).map((row) => row.serial); this.board.records = this.rows.filter((row) => !removeIds.has(row.id)); removeIds.forEach((id) => this.selected.delete(id)); this.log(`Deleted ${names.join(", ")}`); this.save({op:"deleteRecords",boardId:this.board.id,recordIds:[...removeIds]}); }
   duplicateRecord(id) { const source = this.rows.find((row) => row.id === this.idOf(id)); if (!source) return false; this.snapshot("Item duplication undone"); const copy = { ...source, id: Date.now()*1000+Math.floor(Math.random()*1000), serial: `${source.serial} copy`, archived:false }; this.rows.unshift(copy); this.manualSort=true; this.log(`Duplicated ${source.serial}`); this.save({op:"createRecord",boardId:this.board.id,recordId:copy.id}); return copy.id; }
