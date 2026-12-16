@@ -141,6 +141,30 @@ describe("Quick record creation (real app)", { skip: BROWSER ? false : "no Chrom
     assert.equal((await named(boards.main.id, "Only once please")).length, 1);
   });
 
+  // The next n record creations are refused by the server (429: a confirmed refusal).
+  const refuseNext = (n) => b.evaluate(`(() => { const real = window.fetch; let left = ${n}; window.fetch = function (url, init) { const m = String(init?.method || "GET").toUpperCase(); if (left > 0 && m === "POST" && /\\/records$/.test(String(url?.url || url))) { left -= 1; if (!left) window.fetch = real; return Promise.resolve(new Response(JSON.stringify({ error: { code: "RATE_LIMITED", message: "synthetic" } }), { status: 429, headers: { "Content-Type": "application/json" } })); } return real.apply(this, arguments); }; return true; })()`);
+  const refusedText = `/wasn't created/.test(document.querySelector("form.quick-create-modal .quick-create-error")?.textContent || "")`;
+  const keptShown = `!!document.querySelector('[data-action="retry-save"][data-state="kept"]')`;
+  test("refused twice, then created: one record, and Review doesn't call it unsaved", async () => {
+    await openQuickCreate(); await refuseNext(2); await type("Third time lucky");
+    for (let i = 0; i < 2; i += 1) { await b.evaluate(`document.querySelector("form.quick-create-modal").requestSubmit()`); assert.ok(await wait(refusedText, 15000), `try ${i + 1} is explained`); await new Promise((r) => setTimeout(r, 100)); }
+    await b.evaluate(`document.querySelector("form.quick-create-modal").requestSubmit()`);
+    assert.ok(await wait("!document.querySelector('form.quick-create-modal')", 15000), "the third try saves");
+    assert.equal((await named(boards.main.id, "Third time lucky")).length, 1);
+    await new Promise((r) => setTimeout(r, 400)); assert.equal(await b.evaluate(keptShown), false, "nothing is offered for Review");
+  });
+  test("refused, dialog closed, another record created: the first one is offered for Review", async () => {
+    await openQuickCreate(); await refuseNext(1); await type("Given up <b>on</b>"); await b.evaluate(`document.querySelector("form.quick-create-modal").requestSubmit()`);
+    assert.ok(await wait(refusedText, 15000)); await b.key("Escape"); assert.ok(await wait("!document.querySelector('form.quick-create-modal')", 5000));
+    await openQuickCreate(); await type("Saved instead"); await b.evaluate(`document.querySelector("form.quick-create-modal").requestSubmit()`);
+    assert.ok(await wait("!document.querySelector('form.quick-create-modal')", 15000));
+    assert.equal((await named(boards.main.id, "Saved instead")).length, 1); assert.equal((await named(boards.main.id, "Given up <b>on</b>")).length, 0);
+    assert.ok(await wait(keptShown, 5000), "the save status offers Review");
+    await b.evaluate(`document.querySelector('[data-action="retry-save"][data-state="kept"]').click()`);
+    assert.ok(await wait(`/Given up <b>on<\\/b>/.test(document.querySelector(".kept-edits")?.textContent || "")`, 5000), "its text is shown, as text");
+    await b.evaluate(`document.querySelector('[data-action="kept-edit-forget"]').click()`); assert.ok(await wait(`!${keptShown}`, 5000), "Forget removes it");
+    await b.evaluate(`document.querySelector("#overlay-root .modal [data-action='close-overlay'], #overlay-root .modal .icon-button")?.click()`); await wait("!document.querySelector('#overlay-root .modal')", 3000);
+  });
   test("when saving fails, the dialog says so and keeps the name; the record isn't left on the board; trying again works", async () => {
     await openQuickCreate();
     // The next record creation fails once at the network level, as a dropped connection would.

@@ -3056,10 +3056,14 @@ class AppController {
     // busy (as in runBusy): a failed save then leaves this dialog open with the reason, instead of the usual rollback redraw
     // (onRollback), which would close it and lose what was typed. The row itself is shown at once, as for any edit.
     this.busy=true; let ok=false;
-    let created=null;
+    let created=null; const boardId=m.board?.id;
+    // Earlier tries of this dialog that were refused aren't offered under Review as unsaved records: what was typed is still here.
+    const forgetTries=()=>{const tries=new Set((form.refusedTries||[]).map((id)=>`${boardId}|${id}|new`));if(tries.size&&this.keptEdits?.some((x)=>tries.has(x.id))){this.keptEdits=this.keptEdits.filter((x)=>!tries.has(x.id));this.saveFeedback();}};
     try{ created=m.upsert(record); const saving=m.lastSave; this.refreshBoard(); ok=await saving; }
     finally{ this.busy=false; }
+    forgetTries();
     if(!ok){
+      if(created)(form.refusedTries||=[]).push(String(created.id));
       // Rolled back by the model: show the board as it is again, and keep what was typed so it can be tried again.
       this.refreshBoard(); this.saveFeedback(); delete form.dataset.busy; form.removeAttribute("aria-busy");
       if(button){button.disabled=false;button.textContent="Create";}

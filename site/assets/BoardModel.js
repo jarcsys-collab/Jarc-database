@@ -414,7 +414,7 @@ class BoardModel {
       if (!this.serverBacked || BoardModel.isRecordId(id) || uncertain?.has(String(row.id)) || has(live, b.id, row.id) || has(live, b.id, id) || has(other, b.id, row.id) || has(other, b.id, id)) continue;
       const filled = (b.columns || []).filter((c) => !BoardModel.KEPT_SKIP_TYPES.has(c.type) && this.hasValue(row[c.key]));
       if (!filled.length) continue;
-      out.push({ id: `${b.id}|${id}|new`, newRecord: true, boardId: b.id, boardName: b.name || "", recordId: row.id, recordName: String(row.serial || "") || "Untitled", field: null, label: "New record", yours: filled.map((c) => `${c.label || c.key}: ${BoardModel.cellText(c, row[c.key])}`).join("\n"), now: null, deleted: false, conflict: false, unconfirmed: false, reason });
+      out.push({ id: `${b.id}|${id}|new`, newRecord: true, boardId: b.id, boardName: b.name || "", recordId: row.id, recordName: String(row.serial || "") || "Untitled", field: null, label: "New record", yours: filled.map((c) => `${c.label || c.key}: ${BoardModel.cellText(c, row[c.key])}`).join("\n"), now: null, deleted: false, conflict: false, unconfirmed: false, reason: reason === "conflict" ? "dropped" : reason });
     }
     return out;
   }
