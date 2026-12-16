@@ -70,9 +70,9 @@ describe("a refused or unconfirmed new record while a colleague changes the boar
 
   // A board with R-0, R-1 and R-2, open in Ana's browser; then the next record create is refused (a 429: confirmed, the server never gets it)
   // or really made with its answer lost. Counted in the page: writes, whole reads of the board's records, and whole replacements on screen.
-  async function start(name, mode) {
+  async function start(name, mode, count = 3) {
     const board = (await ben("POST", `/workspaces/${ws.id}/boards`, { name, columns: COLUMNS, groups: [{ name: "North" }, { name: "South" }] })).body.board;
-    const made = await ben("POST", `/boards/${board.id}/records/batch`, { records: [0, 1, 2].map((i) => ({ values: { serial: `R-${i}`, notes: "old" }, groupId: board.groups[0].id })) }); assert.equal(made.status, 201);
+    const made = await ben("POST", `/boards/${board.id}/records/batch`, { records: Array.from({ length: count }, (_, i) => i).map((i) => ({ values: { serial: `R-${i}`, notes: "old" }, groupId: board.groups[0].id })) }); assert.equal(made.status, 201);
     await openBoard(name);
     await b.evaluate(`(() => {
       StorageService.CHECK_DELAYS = [300, 300]; window.__holdLive = true;
@@ -184,6 +184,26 @@ describe("a refused or unconfirmed new record while a colleague changes the boar
     const said = await b.evaluate("window.__said");
     assert.deepEqual(said.filter((x) => NOT_SAVED.test(x)), [], "never called 'not saved'");
     assert.deepEqual(said.filter((x) => /wasn't created/.test(x)), [], "nor 'wasn't created'"); assert.ok(said.some((x) => /couldn't confirm whether the record was created/.test(x)), "the form said so");
+  });
+
+  test("25 records copied in one request, its answer lost: Review shows all 25, Copy all copies them, nothing is sent again, Lock clears them", async () => {
+    const board = await start("Lost batch", "lost", 25), names = Array.from({ length: 25 }, (_, i) => `R-${i} copy`);
+    await b.evaluate(`(() => { const box = document.querySelector('[data-action="select-all"]'); box.click(); })()`);
+    assert.ok(await b.waitFor("!!document.querySelector('[data-action=\"bulk-duplicate\"]')", 5000), "the selection bar"); await b.evaluate("document.querySelector('[data-action=\"bulk-duplicate\"]').click()");
+    assert.ok(await b.waitFor("window.__said.some((x) => /the 25 new records is kept/.test(x))", 10000), `the message counts them: ${JSON.stringify(await b.evaluate("window.__said"))}`);
+    await inState("the outcome is unknown", "unconfirmed"); await colleague(board, "update");
+    if ((await status()).state === "unconfirmed") { await b.evaluate("document.querySelector('.save-state').click()"); await inState("checked: Review offered", "kept", "conflict"); }
+    assert.match((await status()).text, /Unconfirmed new records/);
+    const open = await review(); for (const x of names) assert.ok(open.text.includes(x), `Review shows ${x}`);
+    assert.equal(await b.evaluate("document.querySelectorAll('#overlay-root .unsaved-create').length"), 25); assert.doesNotMatch(open.text, /Showing|Not all are kept/);
+    await b.evaluate("document.querySelector('#overlay-root [data-action=\"unsaved-copy-all\"]').click()"); assert.ok(await b.waitFor("window.__copied.length === 1", 5000), "Copy all");
+    const copied = (await b.evaluate("window.__copied"))[0]; for (const x of names) assert.ok(copied.includes(`Item: ${x}\n`), `${x} copied`);
+    await act({ action: "close-overlay" });
+    const said = await b.evaluate("window.__said"); assert.deepEqual(said.filter((x) => NOT_SAVED.test(x)), [], "never called 'not saved'");
+    const serials = (await onServer(board)).map((r) => r.values.serial); assert.equal(serials.length, 50, "each is on the server once"); assert.equal(new Set(serials).size, 50); assert.equal(await sentFromPage("R-7 copy"), 1, "one request");
+    await act({ action: "lock-session" }); assert.ok(await b.waitFor("!!document.querySelector('#overlay-root .confirm-modal')", 5000), "Lock asks first"); assert.match((await overlay()).text, /25 new records/);
+    await b.evaluate("document.querySelector('#overlay-root .confirm-modal .danger-button').click()"); assert.ok(await b.waitFor("!!document.querySelector('main.entra-login')", 5000), "locked"); assert.ok(!(await inPage()).includes("R-7 copy"), "nothing left in the page");
+    assert.equal(await signIn(), 201);
   });
 
   test("refused, then the colleague deletes a record: the delete stands, also after person 1 saves again; the typed values are kept", async () => {

@@ -150,6 +150,27 @@ describe("other ways the new record stops waiting", () => {
   });
 });
 
+describe("a new record made while a dialog's change is being sent, which the server then refuses", () => {
+  const during = async (fault, act, dialog) => {
+    const w = await world(), real = w.m.storage.adapter.commitState.bind(w.m.storage.adapter); let go; const gate = new Promise((r) => { go = r; });
+    w.m.storage.adapter.commitState = async (...a) => { await gate; return real(...a); };
+    w.net.faults.push(fault); const del = w.m.applyAfterSave(dialog ? () => dialog(w) : () => { w.m.remove([w.id("A")]); }); act(w); go(); const out = await del; await w.settle(); return { w, out };
+  };
+  for (const [fault, left] of [["busy", ["A:a", "B:b"]], ["unanswered", ["B:b"]]]) test(`delete ${fault}: the record was never sent, so it isn't shown as saved; Retry sends it once and never brings the deleted record back`, async () => {
+    const { w, out } = await during(fault, (x) => x.m.upsert({ serial: "Fresh", note: "typed" })); strict.equal(out.ok, false); strict.equal(w.creates().length, 0);
+    same([w.m.saveState, Boolean(w.m.failure), w.m.failure?.unconfirmed, w.m.rows.some((r) => r.serial === "Fresh")], ["error", true, false, false], "not saved, rolled back, offered by Retry"); same(await w.server(), left);
+    strict.equal(await w.m.retryFailedSave(), true); await w.settle(); if (fault === "unanswered") await w.reread(); await w.everywhere([...left, "Fresh:typed"], "after Retry"); strict.equal(w.creates().length, 1);
+  });
+  test("two changes made meanwhile: one Retry sends both, once", async () => {
+    const { w } = await during("busy", (x) => { x.m.upsert({ serial: "Fresh", note: "typed" }); x.m.updateCell(x.id("B"), "note", "mine"); });
+    strict.equal(w.m.saveState, "error"); strict.equal(await w.m.retryFailedSave(), true); await w.everywhere(["A:a", "B:mine", "Fresh:typed"], "after Retry"); strict.equal(w.creates().length, 1);
+  });
+  test("the board is read again before Retry: the record goes to Review", async () => {
+    const { w } = await during("busy", (x) => x.m.upsert({ serial: "Fresh", note: "typed" })); await w.theirs((m) => THEIRS["changes a record"][0](m, w)); await w.reread();
+    same(w.kept().map(brief), [FRESH]); strict.equal(w.m.failure, null); await w.everywhere(["A:theirs", "B:b"], "after"); strict.equal(w.creates().length, 0);
+  });
+});
+
 describe("another change is refused while the new record waits", () => {
   test("a dialog refused as a conflict that reads the board again: the new record is listed", async () => {
     const w = await world(["C"]); await w.create("busy"); await w.theirs((m) => THEIRS["changes a record"][0](m, w));
@@ -199,6 +220,50 @@ describe("Review, messages and the end of the session", () => {
       strict.ok(w.m.failure); c.model = w.m; c.saveFeedback(); strict.equal(c.button.dataset.state, state, `${first}, then ${then}`);
     }
   });
+  // Records copied together (bulk duplicate) go in one request: one lost answer leaves all of them unconfirmed.
+  const many = async (n, fault) => {
+    const w = await world(), c = controller(); Object.assign(c, { model: w.m, update() {}, syncPendingMarks() {}, flashCell() {} }); c.view.showConversionRefused = () => {};
+    const made = await call("POST", `/boards/${w.board.id}/records/batch`, { records: Array.from({ length: n - 2 }, (_, i) => ({ values: { serial: `R${i}`, note: `n${i}` }, groupId: w.board.groups[0].id })) }); strict.equal(made.status, 201); await w.reread();
+    w.net.faults.push(fault); const before = w.browser.events.length; w.m.bulkDuplicate(w.m.rows.map((r) => r.id)); await w.settle();
+    const deliver = (from) => { for (const e of w.browser.events.slice(from)) { if (e.type === "jarc-rollback") c.onRollback(e.detail); if (e.type === "jarc-kept-edits") c.onKeptEdits(e.detail); } return w.browser.events.length; };
+    const at = deliver(before); return { ...w, c, deliver, at, copies: ["A copy", "B copy", ...Array.from({ length: n - 2 }, (_, i) => `R${i} copy`)].sort() };
+  };
+  const count = (html, text) => html.split(text).length - 1;
+  for (const [fault, stored] of [["unanswered", true], ["unavailable", false]]) test(`25 records in one request, ${fault}: Review has all 25, says couldn't confirm, and nothing is sent again`, async () => {
+    const x = await many(25, fault), c = x.c; same(c.unsavedCreates.map((e) => e.prefill.serial).sort(), x.copies, "every record"); strict.ok(c.unsavedCreates.every((e) => e.lines.some((l) => l.label === "Note")), "with its values");
+    strict.match(c.toasts.at(-1)[0], /What you typed in the 25 new records is kept/); strict.doesNotMatch(c.toasts.at(-1)[0], /Not all are kept|wasn't saved|weren't saved/);
+    c.showUnsavedCreates(); strict.equal(count(c.html, "data-unsaved-id="), 25); strict.doesNotMatch(c.html, /Showing|Not all are kept/);
+    c.unsavedAction("unsaved-copy-all"); for (const s of x.copies) strict.ok(c.copied.at(-1).includes(`Item: ${s}\n`), s);
+    strict.equal(await x.m.retryFailedSave(), true); await x.reread(); strict.equal(x.creates().length, 1, "one request in all"); strict.equal((await x.server()).length, stored ? 50 : 25);
+    strict.match(c.pendingWarning("lock").text, /25 new records/); c.auth = { authenticated: false }; c.stopReconnect(); same(c.unsavedCreates, []);
+  });
+  test("25 records refused, then the board is read again: Review has all 25 as not saved; Copy all copies them", async () => {
+    const x = await many(25, "busy"), c = x.c; await x.theirs((m) => THEIRS["changes a record"][0](m, x)); await x.reread(); x.deliver(x.at);
+    same(c.keptEdits.map((e) => e.recordName).sort(), x.copies); strict.match(c.toasts.at(-1)[0], /^25 new records weren't saved/); c.showUnsavedCreates(); strict.equal(count(c.html, "data-kept-id="), 25);
+    c.keptEditAction("kept-edit-copy-all"); for (const s of x.copies) strict.ok(c.copied.at(-1).includes(`Item: ${s}\n`), s); strict.equal((await x.server()).length, 25); strict.equal(x.creates().length, 1);
+  });
+  // The limits, with a made-up failed state (no server): one full batch is kept; more than that is said, never silent.
+  const unsure = (n, text = "v", from = 0) => {
+    const ids = new Map(Array.from({ length: n }, (_, i) => [String(from + i), "b1"]));
+    return { constructor: vm.runInContext("BoardModel", context), failure: { unconfirmed: true, text: JSON.stringify({ data: { workspaces: [{ id: "w", boards: [{ id: "b1", name: "Board", columns: [...COLUMNS, { key: "links", label: "Links", type: "connect" }], records: [...ids.keys()].map((id) => ({ id, serial: `N${id}`, note: text, ...(id === "0" ? { links: ["x"] } : {}) })) }] }] } }) },
+      saveState: "error", storage: { unconfirmed: { create: true, kind: "record" }, adapter: { mode: "resource", uncertainIds: ids }, stopChecks() {} }, pendingSummary: () => null, pendingMark: () => null, idOf: (v) => v };
+  };
+  test("a full batch of 5,000 is kept whole: drawn in parts that say so, Copy all takes every one, what isn't kept is named", () => {
+    const c = controller(), max = context.AppController.UNSAVED_MAX; strict.equal(max, vm.runInContext("ResourceApiAdapter.BATCH_LIMIT", context)); c.model = unsure(max); strict.equal(c.keepUnsavedCreates(), true);
+    strict.equal(c.unsavedCreates.length, 5000); strict.ok(!c.unsavedDropped); c.showUnsavedCreates(); strict.equal(count(c.html, "data-unsaved-id="), 200); strict.match(c.html, /Showing 200 of 5,000/); strict.match(c.html, /Not kept here: Links/);
+    c.unsavedAction("unsaved-more", "400"); strict.equal(count(c.html, "data-unsaved-id="), 400); c.unsavedAction("unsaved-copy-all"); strict.equal(count(c.copied.at(-1), "Item: "), 5000); strict.match(c.copied.at(-1), /Not copied: Links/);
+  });
+  test("over the limits (records, or text): the oldest go, and Review and the message's text say how many", () => {
+    const c = controller(); c.model = unsure(5000); c.keepUnsavedCreates(); c.model = unsure(25, "v", 9000); c.keepUnsavedCreates(); strict.equal(c.unsavedCreates.length, 5000); strict.equal(c.unsavedDropped, 25);
+    strict.ok(c.unsavedCreates.some((x) => x.prefill.serial === "N9024") && !c.unsavedCreates.some((x) => x.prefill.serial === "N0")); c.showUnsavedCreates(); strict.match(c.html, /Not all are kept: JARC keeps up to 5,000 new records .*the values of 25 older ones were dropped/);
+    const d = controller(); d.model = unsure(30, "x".repeat(1e6)); d.keepUnsavedCreates(); strict.equal(d.unsavedCreates.length + d.unsavedDropped, 30); strict.ok(d.unsavedCreates.length === 19); strict.match(d.unsavedLimitText(d.unsavedNow.dropped), /11 older ones were dropped/);
+    d.unsavedAction("unsaved-forget-all"); same([d.unsavedCreates, d.unsavedDropped], [[], 0]);
+  });
+  test("refused new records have their own limit: 300 of them don't push out typed values, and are all kept", () => {
+    const c = controller(), entry = (i) => ({ id: `b|${i}|new`, newRecord: true, boardId: "b", boardName: "Board", recordId: i, recordName: `N${i}`, field: null, label: "New record", yours: `Item: N${i}`, now: null, deleted: false, conflict: false, unconfirmed: false, reason: "live" });
+    c.onKeptEdits({ entries: [{ ...entry(0), id: "cell", newRecord: undefined, label: "Note" }, ...Array.from({ length: 300 }, (_, i) => entry(i + 1))] }); strict.equal(c.keptEdits.length, 301);
+    c.onKeptEdits({ entries: Array.from({ length: 5000 }, (_, i) => entry(i + 1000)) }); strict.equal(c.keptEdits.length, 5001); strict.match(c.toasts.at(-1)[0], /Not all new records are kept: .*300 older ones were dropped/); c.showUnsavedCreates(); strict.match(c.html, /300 older ones were dropped/);
+  });
   const listed = async () => { const w = await world(); await w.create("busy"); await w.theirs((m) => THEIRS["changes a record"][0](m, w)); await w.reread(); return plain(w.kept()); };
   test("the message names the record and says it wasn't saved; Review shows and copies every value; only Copy and Forget are offered", async () => {
     const c = controller(), entries = await listed(); c.onKeptEdits({ entries }); c.showUnsavedCreates();
@@ -215,6 +280,8 @@ describe("Review, messages and the end of the session", () => {
   test("with a conflict on one record: the message counts only that record as changed", async () => {
     const c = controller(), entries = await listed(); c.onKeptEdits({ entries: [{ ...entries[0], newRecord: undefined, id: "x", recordId: "a", recordName: "A", label: "Note", yours: "mine", now: "", conflict: true, deleted: true }, ...entries] });
     strict.match(c.toasts[0][0], /^Conflict: someone else deleted A while your change was waiting to be saved\. Your 2 unsaved values are kept/);
+    const d = controller(); d.onKeptEdits({ entries: [...entries, { ...entries[0], newRecord: undefined, id: "x", recordId: "a", recordName: "A", label: "Note", yours: "mine", now: "", conflict: true, deleted: true }] });
+    strict.match(d.toasts[0][0], /^Conflict: someone else deleted A while/, "also when the new record comes first");
   });
   test("kept in memory only; cleared at Lock, Sign out and expiry (stopReconnect); nothing is added after the session ended", async () => {
     const c = controller(), entries = await listed(); c.onKeptEdits({ entries }); strict.equal(c.keptEdits.length, 1);

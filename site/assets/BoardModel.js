@@ -156,6 +156,7 @@ class BoardModel {
     this.pendingSaves += 1; this.saveState = "saving"; this.countDataSave(change);
     window.dispatchEvent(new CustomEvent("jarc-save", {detail:"saving"}));
     const shared = BoardModel.changesData(change); if (shared) this.pendingData = (this.pendingData || 0) + 1; // see retryFailedSave
+    const rolledBefore = this.rollbacks || 0;
     const done = this.storage.commit(change, state).then((result) => {
       this.pendingSaves -= 1; if (shared) this.pendingData -= 1;
       change = this.withLatestIds(change); // a new record may have got its server ID while this save waited
@@ -177,7 +178,11 @@ class BoardModel {
         return true;
       }
       if (!this.pendingSaves) this.loadLog = [];
-      if (result.code !== StorageError.CODES.CANCELLED) this.rollback(change, result);
+      // Cancelled (never sent) because the save before it was refused. After an optimistic save that refusal rolled this change back with
+      // it. A dialog's save (applyAfterSave) has nothing to roll back, so this change would stay on screen as if saved: it goes back
+      // now and waits for Retry by itself.
+      const queued = result.code === StorageError.CODES.CANCELLED && shared && (this.rollbacks || 0) === rolledBefore;
+      if (result.code !== StorageError.CODES.CANCELLED || queued) this.rollback(change, result);
       // Cancelled with the conflict before it, which left nothing to retry: no save is running any more.
       else if (!this.pendingSaves && !this.failure && this.saveState === "saving") { this.saveState = "saved"; window.dispatchEvent(new CustomEvent("jarc-save", {detail:"saved"})); }
       return false;
@@ -227,6 +232,7 @@ class BoardModel {
     if (had) this.undoClearedByRemote = true;
   }
   rollback(change, result) {
+    this.rollbacks = (this.rollbacks || 0) + 1;
     // O-1: cells / other: what Retry would send — every record cell that differs from the last saved state (this change's, and
     // any queued after it that was cancelled), and how many other differences there are (BoardModel.stateDiff).
     const previous = this.failure, state = this.toStorageState(), attempted = JSON.stringify(state), created = result.reconcile?.created || [];
@@ -422,6 +428,11 @@ class BoardModel {
     }
     return out.concat(fresh);
   }
+  // What a kept copy of a new record can't hold: linked records and files (named in Review, so it never looks complete). Mirrors and
+  // formulas are worked out again by themselves.
+  static omittedLabels(columns, row) {
+    return (columns || []).filter((c) => ["connect", "files"].includes(c.type) && (Array.isArray(row[c.key]) ? row[c.key].length : row[c.key] && typeof row[c.key] === "object" ? Object.keys(row[c.key]).length : row[c.key])).map((c) => c.label || c.key);
+  }
   // The same for new records a failed change held: one entry each, with everything filled in. Not those JARC couldn't confirm
   // (AppController.keepUnsavedCreates offers them), nor any that the newer save stored or that are on the board.
   keptNewRecords(failure, { against = null, reason } = {}) {
@@ -429,8 +440,9 @@ class BoardModel {
     const live = new Set(this.workspaces.flatMap((w) => w.boards || []).map((b) => String(b.id))), out = [];
     for (const { board: b, row, id } of this.newRecordsIn(failure.text, against)) {
       const filled = (b.columns || []).filter((c) => !BoardModel.KEPT_SKIP_TYPES.has(c.type) && this.hasValue(row[c.key]));
-      if (!filled.length) continue;
-      out.push({ id: `${b.id}|${id}|new`, newRecord: true, boardId: b.id, boardName: b.name || "", recordId: row.id, recordName: String(row.serial || "") || "Untitled", field: null, label: "New record", yours: filled.map((c) => `${c.label || c.key}: ${BoardModel.cellText(c, row[c.key])}`).join("\n"), now: null, deleted: false, boardGone: !live.has(String(b.id)), conflict: false, unconfirmed: false, reason: reason === "conflict" ? "dropped" : reason });
+      const omitted = BoardModel.omittedLabels(b.columns, row);
+      if (!filled.length && !omitted.length) continue;
+      out.push({ id: `${b.id}|${id}|new`, newRecord: true, boardId: b.id, boardName: b.name || "", recordId: row.id, recordName: String(row.serial || "") || "Untitled", field: null, label: "New record", yours: filled.map((c) => `${c.label || c.key}: ${BoardModel.cellText(c, row[c.key])}`).join("\n"), ...(omitted.length ? { omitted } : {}), now: null, deleted: false, boardGone: !live.has(String(b.id)), conflict: false, unconfirmed: false, reason: reason === "conflict" ? "dropped" : reason });
     }
     return out;
   }

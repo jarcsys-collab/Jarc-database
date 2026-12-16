@@ -171,7 +171,8 @@ describe("Quick record creation (real app)", { skip: BROWSER ? false : "no Chrom
     await b.evaluate(`(() => { const real = window.fetch; window.__failed = false; window.__calls = []; window.fetch = function (url, init) { const u = String(url?.url || url), m = String(init?.method || url?.method || "GET").toUpperCase(); window.__calls.push(m + " " + u.replace(location.origin, "")); if (!window.__failed && m === "POST" && /\\/boards\\/[0-9a-f]{24}\\/records(\\/batch)?(\\?|$)/.test(u)) { window.__failed = true; return Promise.reject(new TypeError("Failed to fetch")); } return real.apply(this, arguments); }; return true; })()`);
     await type("Network hiccup record");
     await b.key("Enter");
-    const explained = await wait(`/wasn't created/.test(document.querySelector("form.quick-create-modal .quick-create-error")?.textContent || "")`, 15000);
+    // The connection dropped after the request was sent: JARC can't know whether it was created, and says so.
+    const explained = await wait(`/couldn't confirm whether the record was created/.test(document.querySelector("form.quick-create-modal .quick-create-error")?.textContent || "")`, 15000);
     assert.ok(explained, `the failure is explained: ${JSON.stringify(await b.evaluate(`JSON.stringify({ error: document.querySelector("form.quick-create-modal .quick-create-error")?.textContent, open: !!document.querySelector("form.quick-create-modal"), failed: window.__failed, calls: window.__calls.slice(-8), connection: window.jarcStorage?.connection })`))}`);
     assert.equal(await b.evaluate(`document.querySelector("form.quick-create-modal").elements.serial.value`), "Network hiccup record", "what was typed is kept");
     assert.equal(await b.evaluate(`document.querySelector('[data-role="quick-create-submit"]').disabled`), false, "and it can be sent again");
