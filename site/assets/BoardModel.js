@@ -1401,7 +1401,17 @@ class BoardModel {
   // Board icon (shared): "icon:<name>", one emoji, or "" for the default. The server validates the value.
   setBoardIcon(id, value) { const board = this.workspaces.flatMap((w) => w.boards).find((b) => String(b.id) === String(this.idOf(id))); if (!board || board.source?.readOnly) return false; const v = String(value || "").trim().slice(0, 40); if ((board.icon || "") === v) return true; this.snapshot("Icon change undone"); board.icon = v; this.save({ op: "updateBoard", boardId: board.id }); return true; }
   renameBoard(id, name) { const board = this.workspace.boards.find((item) => item.id === id); if (board && name.trim()) { this.snapshot("Board rename undone"); board.name = name.trim(); this.log("Board renamed"); this.save({op:"updateBoard",boardId:id}); } }
-  duplicateBoard(id) { const source = this.workspace.boards.find((item) => item.id === id); if (!source) return; this.snapshot("Board duplication undone"); const copy = JSON.parse(JSON.stringify(source)); delete copy.source; copy.id = `board-${Date.now()}`; delete copy.publicId; copy.name = `${source.name} copy`; copy.activity = [{ id: Date.now(), text: `Duplicated from ${source.name}`, at: new Date().toISOString() }]; this.workspace.boards.push(copy); this.openBoard(copy.id); this.save({op:"createBoard",boardId:copy.id,workspaceId:this.workspace.id}); }
+  // The copy's rows and views are new records and views: each gets a new temporary ID of its own, as any new record does. Under their
+  // source's IDs, the server IDs the copy received replaced the source's own everywhere in this tab (one ID stands for one record or
+  // view), so until the page was loaded again no change on either board could be sent (ResourceApiAdapter.unsendable refused it).
+  duplicateBoard(id) {
+    const source = this.workspace.boards.find((item) => item.id === id); if (!source) return; this.snapshot("Board duplication undone"); const copy = JSON.parse(JSON.stringify(source)); delete copy.source; copy.id = `board-${Date.now()}`; delete copy.publicId; copy.name = `${source.name} copy`; copy.activity = [{ id: Date.now(), text: `Duplicated from ${source.name}`, at: new Date().toISOString() }];
+    const taken = new Set(); for (const w of this.workspaces) for (const b of w.boards || []) for (const x of [...(b.records || []), ...(b.savedViews || [])]) taken.add(String(x.id));
+    let next = Date.now() * 1000 + Math.floor(Math.random() * 1000); const fresh = () => { while (taken.has(String(next))) next += 1; taken.add(String(next)); return next; };
+    for (const row of copy.records || []) row.id = fresh();
+    for (const view of copy.savedViews || []) view.id = fresh();
+    this.workspace.boards.push(copy); this.openBoard(copy.id); this.save({op:"createBoard",boardId:copy.id,workspaceId:this.workspace.id});
+  }
   deleteBoard(id) {
     this.snapshot("Board deletion undone"); this.workspace.boards=this.workspace.boards.filter(b=>b.id!==id);
     if(this.currentBoardId===id){this.currentBoardId=this.workspace.boards.find(b=>!b.archived)?.id||"";this.screen="home";} this.save({op:"deleteBoard",boardId:id,workspaceId:this.workspace.id});
