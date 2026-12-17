@@ -6,6 +6,9 @@
 // nothing is generated or stored here. They are identifiers, not credentials: every request also needs a token that covers the board.
 // A new token exists here only as text in the one dialog that reveals it: it is never put in browser storage or the model, never in
 // an address or an example, and it is gone when that dialog closes. Everything else is read with the person's own session.
+// While the server keeps encrypted copies of new keys (the key list's keysViewable), a key's OWNER can also see their own key in
+// its Connection details: asked from the server on every open, held only as the value of that dialog's field, gone when it closes
+// (ApiKeyWizard.js loadShownKey). Still never in browser storage, the model, an address, an example or a log.
 class ApiTokensPanel {
   static STATUS = { active: ["Active", "ok"], rotating: ["Being replaced", "warn"], expired: ["Expired", "muted"], revoked: ["Revoked", "muted"], no_access: ["No access", "danger"], access_unknown: ["Access not visible to you", "warn"] };
   static GRACE = [[0, "End it immediately"], [1, "Keep working for 1 hour"], [24, "Keep working for 24 hours"], [168, "Keep working for 7 days"]];
@@ -34,7 +37,7 @@ class ApiTokensPanel {
   static NOT_PERMITTED = "Your account isn't permitted to create API keys. Ask the JARC Super Admin to allow it in Account Management.";
   static SECTIONS = [["overview", "Overview", "home"], ["tokens", "API Keys", "lock"], ["explorer", "API Explorer", "search"], ["directory", "Boards & Columns", "board"], ["docs", "Documentation", "records"], ["activity", "API Activity", "refresh"]];
   // Events that are part of a key's normal life, and events about a request that was refused (the Activity outcome filter).
-  static FAILURES = new Set(["token.auth_failed", "token.use_refused", "token.rate_limited", "api_token.write.refused"]);
+  static FAILURES = new Set(["token.auth_failed", "token.use_refused", "token.rate_limited", "api_token.write.refused", "token.secret_view_refused"]);
   // API keys are self-service: every signed-in employee who sees the Developer Center manages their OWN keys (API Keys → My keys,
   // and their keys' activity). JARC API administrators also see All keys (everyone's, revoke any, all activity) and the API
   // Explorer. The server enforces it (non-administrators only ever receive their own keys); this only hides what it would refuse.
@@ -47,7 +50,7 @@ class ApiTokensPanel {
   static ADMIN_LINKS = [["system-health", "System Health", "refresh", "Server, database and integration status, and the audit history."], ["employees", "People directory", "people", "The employee directory from Microsoft Entra ID, read-only."]];
   // The longest a token may last, in calendar years from its creation (services/api-token-service.js, the same rule).
   static MAX_YEARS = 5;
-  static EVENTS = { "token.created": "Created", "token.rotated": "Rotated", "token.revoked": "Revoked", "token.auth_failed": "Wrong secret", "token.use_refused": "Request refused", "token.rate_limited": "Rate limited", "api_token.write.record_created": "Record created", "api_token.write.record_updated": "Record updated", "api_token.write.record_archived": "Record archived", "api_token.write.refused": "Write refused" };
+  static EVENTS = { "token.created": "Created", "token.rotated": "Rotated", "token.revoked": "Revoked", "token.secret_viewed": "Key viewed by its owner", "token.secret_view_refused": "View by someone else refused", "token.auth_failed": "Wrong secret", "token.use_refused": "Request refused", "token.rate_limited": "Rate limited", "api_token.write.record_created": "Record created", "api_token.write.record_updated": "Record updated", "api_token.write.record_archived": "Record archived", "api_token.write.refused": "Write refused" };
   // [id, label, path after /boards/:boardId, which columns it takes, whether it is paged]
   static OPERATIONS = [["records", "List records", "/records", "many", true], ["values", "One column's values", "/columns/{column}/values", "one", true], ["column", "One column", "/columns/{column}", "one", false], ["columns", "All columns", "/columns", "none", false], ["groups", "Groups", "/groups", "none", false], ["board", "Board, with columns and groups", "", "none", false], ["record", "One record, by Record ID", "", "record", false]];
   static PAGE_MAX = 500;
@@ -125,7 +128,7 @@ class ApiTokensPanel {
     // The Explorer can use a key as its scope reference, so administrators load the key list there too.
     if (this.tab === "explorer") { if (this.admin() && !this.items && !this.loading && !this.error) setTimeout(() => this.load(), 0); return this.explorerHtml(); }
     if (this.tab === "directory") return this.directoryHtml();
-    if (this.tab === "docs") return ApiTokenDocs.html((v) => this.esc(v), window.location.origin, { connectOn: this.c.model.features?.connectBoards === true });
+    if (this.tab === "docs") return ApiTokenDocs.html((v) => this.esc(v), window.location.origin, { connectOn: this.c.model.features?.connectBoards === true, keysViewable: this.keysViewable === true });
     // Overview, API Keys and API Activity: everyone's own keys (administrators: everyone's too).
     if (!this.items && !this.loading && !this.error) setTimeout(() => this.load(), 0);
     if (this.tab === "activity") return this.activityHtml();
@@ -142,6 +145,8 @@ class ApiTokensPanel {
     try {
       const [list, options, activity] = await Promise.all([this.api("GET", ""), this.api("GET", "/options").catch(noCreate), this.api("GET", "/activity")]);
       this.items = list.items;
+      // keysViewable: the server keeps encrypted copies of new keys, so an owner can see their own key under Connection details.
+      this.keysViewable = list.keysViewable === true;
       this.readOptions({ ...(typeof list.isKeyAdmin === "boolean" ? { isKeyAdmin: list.isKeyAdmin } : {}), ...(typeof list.canCreateKeys === "boolean" ? { canCreateKeys: list.canCreateKeys } : {}), ...options });
       this.events = activity.items || []; this.error = "";
     }
@@ -200,7 +205,7 @@ class ApiTokensPanel {
     return `<div class="apitok-overview"><div class="apikey-hero"><p class="apitok-lead">Read JARC boards from Power BI, Power Automate, n8n, Excel or your own scripts, through a REST API. You create and manage your own API keys. One key can cover boards from several workspaces. Keys are Read only unless you choose Read and write records when you create them, and never reach further than you can yourself.</p>${create}</div>
       ${status}
       <h3>Getting started</h3>
-      <ol class="apitok-steps apikey-start">${step(1, "Create an API key", "Give it a name, its access (Read only unless you choose otherwise) and an expiry date.")}${step(2, "Select boards", "Pick boards from any shared workspace. Only the boards you select are readable.")}${step(3, "Copy the secret and endpoints", "The secret is shown once. Every board's endpoints are listed with copy buttons.")}${step(4, "Connect the external application", "Send the key in the Authorization header from Power BI, Power Automate, n8n or a script.")}</ol>
+      <ol class="apitok-steps apikey-start">${step(1, "Create an API key", "Give it a name, its access (Read only unless you choose otherwise) and an expiry date.")}${step(2, "Select boards", "Pick boards from any shared workspace. Only the boards you select are readable.")}${step(3, "Copy the secret and endpoints", this.keysViewable === true ? "The secret is shown when the key is created, and you can see your own key again under Connection details. Every board's endpoints are listed with copy buttons." : "The secret is shown once. Every board's endpoints are listed with copy buttons.")}${step(4, "Connect the external application", "Send the key in the Authorization header from Power BI, Power Automate, n8n or a script.")}</ol>
       ${recentHtml}
       <dl class="apitok-facts"><div><dt>Base URL</dt><dd><code>${this.esc(this.endpoint(""))}</code></dd></div><div><dt>Authentication</dt><dd><code>Authorization: Bearer YOUR_JARC_API_TOKEN</code></dd></div><div><dt>Format</dt><dd>JSON over HTTPS</dd></div></dl>
       <p class="account-note">IDs aren't secrets and knowing one grants nothing. Each request is checked against the key's boards and its owner's current access.</p></div>`;
@@ -316,7 +321,7 @@ class ApiTokensPanel {
   eventsCountText() { const shown = this.filteredEvents().length, all = (this.events || []).length; return shown === all ? `${all} event${all === 1 ? "" : "s"}` : `${shown} of ${all} events`; }
   eventRowsHtml() {
     const who = (p, fallback) => (p ? this.esc(p.name || "A former user") : fallback);
-    const rows = this.filteredEvents().map((e) => { const spaces = e.workspaces?.length ? e.workspaces : e.workspace ? [e.workspace] : []; return `<tr><td data-label="When">${this.dateTime(e.at)}</td><td data-label="Event"><span class="account-badge is-${ApiTokensPanel.FAILURES.has(e.action) ? "warn" : "ok"}">${this.esc(ApiTokensPanel.EVENTS[e.action] || e.action)}</span>${e.reason ? ` <small class="muted">(${this.esc(e.reason)})</small>` : ""}</td><td data-label="Key">${e.token ? `<strong>${this.esc(e.token.name || "Unknown key")}</strong>${e.token.prefix ? `<small><code>${this.esc(e.token.prefix)}…</code></small>` : ""}` : "—"}</td><td data-label="By">${who(e.actor, '<span class="muted">An integration</span>')}</td><td data-label="Owner">${who(e.owner, "—")}</td><td data-label="Workspace">${this.esc(spaces.filter((w) => w?.name).map((w) => w.name).join(", ") || "—")}</td></tr>`; }).join("");
+    const rows = this.filteredEvents().map((e) => { const spaces = e.workspaces?.length ? e.workspaces : e.workspace ? [e.workspace] : []; return `<tr><td data-label="When">${this.dateTime(e.at)}</td><td data-label="Event"><span class="account-badge is-${ApiTokensPanel.FAILURES.has(e.action) ? "warn" : "ok"}">${this.esc(ApiTokensPanel.EVENTS[e.action] || e.action)}</span>${e.count > 1 ? ` <small class="muted" data-view-count>(${Number(e.count)} times; latest shown)</small>` : ""}${e.reason ? ` <small class="muted">(${this.esc(e.reason)})</small>` : ""}</td><td data-label="Key">${e.token ? `<strong>${this.esc(e.token.name || "Unknown key")}</strong>${e.token.prefix ? `<small><code>${this.esc(e.token.prefix)}…</code></small>` : ""}` : "—"}</td><td data-label="By">${who(e.actor, '<span class="muted">An integration</span>')}</td><td data-label="Owner">${who(e.owner, "—")}</td><td data-label="Workspace">${this.esc(spaces.filter((w) => w?.name).map((w) => w.name).join(", ") || "—")}</td></tr>`; }).join("");
     return rows || `<tr><td colspan="6" class="muted">No events match these filters.</td></tr>`;
   }
   redrawEvents() {
@@ -380,7 +385,7 @@ class ApiTokensPanel {
   showRotate(t, error = "") {
     this.pending = t;
     this.view.overlay(`<form class="modal apitok-modal" data-action="apitok-rotate-form"><div class="modal-head"><div><div class="eyebrow">Rotate token</div><h2>${this.esc(t.name)}</h2></div>${this.view.closeButton()}</div>
-      <p>This creates a replacement with the same boards and the same access (${this.esc(ApiTokensPanel.accessLabel(t))}) and shows it once. Your other tokens aren't affected.</p>
+      <p>This creates a replacement with the same boards and the same access (${this.esc(ApiTokensPanel.accessLabel(t))}) and shows it${this.keysViewable === true ? "; you can see it again later under Connection details" : " once"}. Your other tokens aren't affected.</p>
       <div class="form-grid"><label class="full">The current token<select name="graceHours">${ApiTokensPanel.GRACE.map(([h, l]) => `<option value="${h}" ${h === 24 ? "selected" : ""}>${l}</option>`).join("")}</select></label>
       ${this.expiryField("The replacement expires on")}</div>
       <p class="account-empty apitok-error" role="alert">${this.esc(error)}</p>
@@ -709,7 +714,7 @@ class ApiTokensPanel {
     if (action === "apitok-refresh") { this.items = null; this.error = ""; this.redraw(); return; }
     if (action === "apitok-new") { if (this.mayCreateKeys()) this.showCreate(); else this.view.toast(ApiTokensPanel.NOT_PERMITTED); return; }
     if (action === "apitok-keys-view") { this.keysView = target.dataset.view === "all" && this.admin() ? "all" : "mine"; this.filters = { q: "", owner: "", status: "", workspace: "", board: "" }; this.redraw(); document.querySelector(`#apitok-root [data-action="apitok-keys-view"][data-view="${this.keysView}"]`)?.focus(); return; }
-    if (action.startsWith("apitok-wiz-") || action === "apitok-boards-retry" || action === "apitok-copy-all" || action === "apitok-conn-close") { this.onWizardAction(action, target); return; }
+    if (action.startsWith("apitok-wiz-") || action === "apitok-boards-retry" || action === "apitok-copy-all" || action === "apitok-conn-close" || action === "apitok-copy-key") { this.onWizardAction(action, target); return; }
     if (action === "apitok-copy-value") { this.copyText(target.dataset.copy, target.dataset.label); return; }
     if (action === "apitok-copy-board") { this.view.closeOverlay(); this.copyText(target.dataset.id, "Board ID"); return; }
     if (action === "apitok-copy-column") { this.view.closeOverlay(); this.copyText(target.dataset.key, "Column ID"); return; }

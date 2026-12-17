@@ -227,6 +227,37 @@ function previousKeySetting(env, name, currentName, current) {
   if (previous.equals(current)) throw new ConfigError(`${name} must differ from ${currentName} (it is the key being retired).`);
   return previous;
 }
+// The key's encrypted copy for its owner (auth/api-token-seal.js; services/api-token-service.js THE KEY'S ENCRYPTED COPY).
+//   JARC_API_TOKEN_REVEAL_KEY           optional: 32 random bytes, base64-encoded, of its OWN (same format and check as
+//                              JARC_API_TOKEN_KEY). While set, a key created or rotated from then on is also stored encrypted
+//                              (AES-256-GCM) so its owner, and only its owner, can see it again in the app. Unset or "": nothing is
+//                              stored, nothing can be viewed and every response is exactly as before. It never affects whether a
+//                              key works. It must NOT be JARC_API_TOKEN_KEY or its _PREVIOUS (nor another secret key of this
+//                              server: EMPLOYEE_ID_KEY, GOOGLE_DRIVE_TOKEN_KEY and its _PREVIOUS, MONDAY_TOKEN_KEY): the digest
+//                              key plus the database must stay unable to yield working keys. Needs JARC_API_TOKEN_KEY.
+//                              Changing or removing it never ends a key, but needs a separately reviewed migration plan (there
+//                              is no re-encryption tool): copies sealed with a key that is no longer configured can't be shown
+//                              any more ("unreadable"; not_configured while unset).
+//   JARC_API_TOKEN_REVEAL_KEY_PREVIOUS  optional, only as part of such a plan: the reveal key being retired (same format, must
+//                              differ from the current one and from the keys above, needs the current one). Copies sealed with
+//                              it can still be viewed while it stays set; new copies are always sealed with the current key;
+//                              nothing is re-sealed.
+// A malformed value, or one equal to another key, stops startup (fail closed), whether or not API tokens are on.
+const REVEAL_KEY_DISTINCT_FROM = Object.freeze(["JARC_API_TOKEN_KEY", "JARC_API_TOKEN_KEY_PREVIOUS", "EMPLOYEE_ID_KEY", "GOOGLE_DRIVE_TOKEN_KEY", "GOOGLE_DRIVE_TOKEN_KEY_PREVIOUS", "MONDAY_TOKEN_KEY"]);
+function loadApiTokenRevealKeys(env, key, previousKey) {
+  const revealKey = keySetting(env, "JARC_API_TOKEN_REVEAL_KEY");
+  const previousRevealKey = previousKeySetting(env, "JARC_API_TOKEN_REVEAL_KEY_PREVIOUS", "JARC_API_TOKEN_REVEAL_KEY", revealKey);
+  if (revealKey && !key) throw new ConfigError("JARC_API_TOKEN_REVEAL_KEY needs JARC_API_TOKEN_KEY.");
+  const sameBytes = (a, b) => Buffer.isBuffer(a) && Buffer.isBuffer(b) && a.length === b.length && a.equals(b);
+  for (const [name, value] of [["JARC_API_TOKEN_REVEAL_KEY", revealKey], ["JARC_API_TOKEN_REVEAL_KEY_PREVIOUS", previousRevealKey]]) {
+    if (!value) continue;
+    for (const other of REVEAL_KEY_DISTINCT_FROM) {
+      const taken = other === "JARC_API_TOKEN_KEY" ? key : other === "JARC_API_TOKEN_KEY_PREVIOUS" ? previousKey : env[other] ? Buffer.from(String(env[other]), "base64") : null;
+      if (sameBytes(value, taken)) throw new ConfigError(`${name} must be a key of its own: it can't be the same as ${other}.`);
+    }
+  }
+  return { revealKey, previousRevealKey };
+}
 function loadApiTokenConfig(env, authMode) {
   const value = env.JARC_FEATURE_API_TOKENS;
   if (value !== undefined && value !== "" && value !== "true" && value !== "false") throw new ConfigError("JARC_FEATURE_API_TOKENS must be true or false.");
@@ -235,9 +266,13 @@ function loadApiTokenConfig(env, authMode) {
   const previousKey = previousKeySetting(env, "JARC_API_TOKEN_KEY_PREVIOUS", "JARC_API_TOKEN_KEY", key);
   if (enabled && authMode !== "entra") throw new ConfigError("JARC_FEATURE_API_TOKENS=true needs AUTH_MODE=entra.");
   if (enabled && !key) throw new ConfigError("JARC_FEATURE_API_TOKENS=true needs JARC_API_TOKEN_KEY.");
+  const { revealKey, previousRevealKey } = loadApiTokenRevealKeys(env, key, previousKey);
   const config = { enabled, perMinute: wholeNumberSetting(env, "JARC_API_TOKEN_RATE_PER_MINUTE", 120, 10, 6000), adminObjectIds: loadApiAdminObjectIds(env) };
   Object.defineProperty(config, "key", { value: key, enumerable: false });
   Object.defineProperty(config, "previousKey", { value: previousKey, enumerable: false });
+  // Non-enumerable like the keys above: never in JSON, logs or configuration dumps (and whole-config comparisons keep their shape).
+  Object.defineProperty(config, "revealKey", { value: revealKey, enumerable: false });
+  Object.defineProperty(config, "previousRevealKey", { value: previousRevealKey, enumerable: false });
   // write: { enabled, ratePerMinute, maxBodyBytes, boardIds } (loadApiWriteConfig). Non-enumerable like key, only so the
   // existing whole-config comparisons in tests keep their shape; read it as config.apiTokens.write.
   Object.defineProperty(config, "write", { value: loadApiWriteConfig(env), enumerable: false });

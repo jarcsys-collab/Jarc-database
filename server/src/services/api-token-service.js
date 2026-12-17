@@ -38,6 +38,12 @@
 //   activity          an eligible owner: the audit entries of their own keys; an API administrator: every entry
 //   use               read access to the token's workspace, right now (a read-only key is never more than a VIEWER can do). It
 //                     doesn't depend on the owner being an API administrator.
+//   view the key      (viewSecret; owner decision 2026-12-17) ONLY the key's own owner, while they are an eligible owner, and only
+//                     for a key that has an encrypted copy (created or rotated while JARC_API_TOKEN_REVEAL_KEY is set) and is not
+//                     revoked. Managing a key never grants the ability to use it: an API administrator keeps list, revoke and
+//                     activity for everyone's keys but gets 403 API_KEY_OWNER_ONLY for another person's key (which they already
+//                     see in their list); for everyone else another person's key stays 404. Every view is audited
+//                     (token.secret_viewed: who, which key, when; never the value). See THE KEY'S ENCRYPTED COPY below.
 // Anyone else (not an eligible owner) gets 403 FORBIDDEN. The API Explorer stays for API administrators (403 API_ADMIN_REQUIRED).
 // MEMBERS-ONLY WORKSPACES (JARC_MEMBERS_ONLY_WORKSPACE_IDS, auth/access.js; owner decision, EM plan 53): shared organizational
 // access never applies to a listed workspace, so only the owner's REAL membership there gives a token read access (use, list,
@@ -56,8 +62,9 @@ const { Access } = require("../auth/access");
 const { accountOf } = require("../auth/accounts");
 const { allowOnly, parseId, requireBody, text, fail } = require("../validation/common");
 const { generateToken, digestOf, publicIdOf, sameDigest, displayPrefix, keyIdOf } = require("../auth/api-token");
+const { sealToken, openToken, SEALED_FIELD } = require("../auth/api-token-seal");
 const { hex, iso } = require("../api/serialize");
-const { FABRIC_PRODUCT } = require("../repositories/mongo/api-token-repository");
+const { FABRIC_PRODUCT, VIEW_ACTION, VIEW_REFUSED_ACTION } = require("../repositories/mongo/api-token-repository");
 const { TOKEN_WRITE_SCOPE } = require("../auth/capabilities");
 
 // The read-only scope list (every key issued before write access, and every new key unless write is chosen).
@@ -125,6 +132,8 @@ const latestExpiry = (createdAt) => addUtcYears(createdAt, LIMITS.maxLifetimeYea
 const ISO_DATE_TIME = /^(\d{4})-(\d{2})-(\d{2})T([01]\d|2[0-3]):[0-5]\d(?::[0-5]\d(?:\.\d{1,3})?)?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/;
 const USE_RECORD_INTERVAL_MS = 60 * 1000;
 const AUDIT_THROTTLE_MS = 10 * 60 * 1000;
+// API Activity: views of one key by one person within this time are one row; at most this many such rows (activityEntries).
+const VIEW_GROUP_MS = 60 * 60 * 1000, VIEW_ROWS = 50;
 
 // SCOPE, stored on the token document (additive and backward compatible):
 //   one workspace      { workspaceId, boardIds }                       every token issued before multi-workspace scopes, and every
@@ -169,7 +178,10 @@ class ApiTokenService {
   // administrators may create keys.
   // previousKey: JARC_API_TOKEN_KEY_PREVIOUS (key rotation, see verify); null = only the current key (behaviour of a03345c).
   // rehashSettleMs: see REHASH_SETTLE_MS (tests pass 0).
-  configure({ key, previousKey = null, access, tenantId, adminObjectIds = [], maxActive = LIMITS.activePerOwner, write = null, accountPermissions = null, rehashSettleMs = REHASH_SETTLE_MS }) {
+  // revealKey: JARC_API_TOKEN_REVEAL_KEY (THE KEY'S ENCRYPTED COPY, below); null = nothing is sealed and nothing can be viewed
+  // (exactly the behaviour before it existed). previousRevealKey: JARC_API_TOKEN_REVEAL_KEY_PREVIOUS (opens copies sealed with
+  // the key being retired; never seals). Neither may equal a digest key (key, previousKey): refused here as in the configuration.
+  configure({ key, previousKey = null, revealKey = null, previousRevealKey = null, access, tenantId, adminObjectIds = [], maxActive = LIMITS.activePerOwner, write = null, accountPermissions = null, rehashSettleMs = REHASH_SETTLE_MS }) {
     this.rehashAfter = Date.now() + rehashSettleMs;
     if (write !== null && (typeof write !== "object" || typeof write.enabled !== "boolean")) throw new Error("API tokens: write must be config.apiTokens.write.");
     if (accountPermissions !== null && typeof accountPermissions?.mayCreateApiKeys !== "function") throw new Error("API tokens: accountPermissions must offer mayCreateApiKeys(user).");
@@ -183,6 +195,12 @@ class ApiTokenService {
     if (previousKey !== null && (!Buffer.isBuffer(previousKey) || previousKey.length !== 32 || previousKey.equals(key))) throw new Error("API tokens: the previous key must be a different 32-byte key.");
     Object.defineProperty(this, "key", { value: key, enumerable: false, writable: true });
     Object.defineProperty(this, "previousKey", { value: previousKey, enumerable: false, writable: true });
+    const is32 = (k) => Buffer.isBuffer(k) && k.length === 32;
+    const digestKeys = [key, previousKey].filter(Boolean);
+    if (revealKey !== null && (!is32(revealKey) || digestKeys.some((k) => k.equals(revealKey)))) throw new Error("API tokens: the reveal key must be a 32-byte key of its own, different from the token key.");
+    if (previousRevealKey !== null && (revealKey === null || !is32(previousRevealKey) || previousRevealKey.equals(revealKey) || digestKeys.some((k) => k.equals(previousRevealKey)))) throw new Error("API tokens: the previous reveal key needs a reveal key and must be a different 32-byte key of its own.");
+    Object.defineProperty(this, "revealKey", { value: revealKey, enumerable: false, writable: true });
+    Object.defineProperty(this, "previousRevealKey", { value: previousRevealKey, enumerable: false, writable: true });
     this.access = access; this.tenantId = tenantId; this.maxActive = maxActive;
     this.adminObjectIds = Object.freeze([...new Set(adminObjectIds.map((id) => id.toLowerCase()))]);
     return this;
@@ -428,9 +446,11 @@ class ApiTokenService {
     const { actor, workspaceIds, boards } = workspaceId ? await this.oneWorkspaceScope(sessionActor, workspaceId, boardIds) : await this.boardScope(sessionActor, boardIds);
     if (writing) await this.requireWriteIssuance(actor, boards);
     if (await this.repos.apiTokens.countActive(actor.userId, now) >= this.maxActive) throw conflict("TOKEN_LIMIT_REACHED", `You can have ${this.maxActive} active tokens. Revoke one you no longer need.`);
-    const { doc, token } = this.newDocument({ name, description, ownerUserId: actor.userId, workspaceIds, boardIds: boards, expiresAt, now, scopes });
+    // sealed: the encrypted copy ({} while no reveal key is set). It is only ever part of what is INSERTED: `doc`, which is
+    // described and returned below, never carries it.
+    const { doc, token, sealed } = this.newDocument({ name, description, ownerUserId: actor.userId, workspaceIds, boardIds: boards, expiresAt, now, scopes });
     await this.connection.withTransaction(async (session) => {
-      await this.repos.apiTokens.insert(doc, { session });
+      await this.repos.apiTokens.insert({ ...doc, ...sealed }, { session });
       // scopes and access: what was issued (a write key is visible in API Activity as such).
       await this.repos.apiTokens.appendAudit({ action: "token.created", tokenId: doc._id, ownerUserId: actor.userId, actorUserId: actor.userId, actorName: actor.displayName, workspaceId: doc.workspaceId, workspaceIds: doc.workspaceIds, scopes: [...doc.scopes], access: accessOf(doc.scopes), at: now }, { session });
     });
@@ -463,7 +483,148 @@ class ApiTokenService {
   // scopes: ["read"] (default) or ["read", "records.write"], already validated (create) or copied exactly (rotate).
   newDocument({ name, description = "", ownerUserId, workspaceIds, boardIds, expiresAt, now, rotatedFromId = null, scopes = SCOPES }) {
     const { publicId, token, digest } = generateToken(this.key);
-    return { token, doc: { _id: new ObjectId(), publicId, digest, digestKeyId: keyIdOf(this.key), name, ...(description ? { description } : {}), ownerUserId, ...scopeFields(workspaceIds), boardIds, scopes: [...scopes], createdAt: now, expiresAt, revokedAt: null, lastUsedAt: null, requestCount: 0, rotatedFromId, rotatedToId: null } };
+    const _id = new ObjectId();
+    return { token, doc: { _id, publicId, digest, digestKeyId: keyIdOf(this.key), name, ...(description ? { description } : {}), ownerUserId, ...scopeFields(workspaceIds), boardIds, scopes: [...scopes], createdAt: now, expiresAt, revokedAt: null, lastUsedAt: null, requestCount: 0, rotatedFromId, rotatedToId: null }, sealed: this.sealedCopy(_id, publicId, ownerUserId, token) };
+  }
+
+  // ---- THE KEY'S ENCRYPTED COPY (owner decision 2026-12-17; auth/api-token-seal.js)
+  // While JARC_API_TOKEN_REVEAL_KEY is set, a key created or rotated from then on (board and Fabric) is also stored ENCRYPTED in
+  // its own document (sealedSecret: AES-256-GCM under that dedicated key, bound to the document's _id, publicId and owner), so its OWNER
+  // can see the full key again whenever they open its details. Nothing else changes: the digest is made, stored, verified and
+  // re-hashed exactly as before, and the sealed copy plays no part in using a key.
+  //   not set          nothing is sealed, nothing can be viewed, every response is as before (keysViewable is false).
+  //   older keys       (created before the setting, or while it was unset) have only their one-way digest. They keep working and
+  //                    can never be shown; they are never rotated, replaced or revoked by this.
+  //   revoked          the sealed copy is deleted in the same update that revokes (repository revoke / revokeAny / markRotated).
+  //                    A copy still on a revoked document (revoked by a build that didn't know the field, during a rollback)
+  //                    is deleted when its OWNER next lists their own keys (dropOwnRevokedCopies: opening API Keys or Fabric →
+  //                    API Management is enough), and when anyone revokes it again or its owner asks for it (dropRevokedCopy).
+  //                    There is no start-up sweep and no bulk cleanup: while its owner never opens those pages again, the
+  //                    copy stays at rest, as ciphertext of a key that no longer works, readable only with the reveal key,
+  //                    until a separately approved cleanup.
+  //   expired          the copy stays and can still be viewed by the owner, labelled expired (owner decision). Viewing changes
+  //                    nothing on the token: the key itself stays refused everywhere and its expiry is never extended. A key
+  //                    rotated WITH a grace period is not revoked (it expires when the grace ends), so its copy stays viewable
+  //                    by its owner after that; a rotation that ends the old key at once revokes it and deletes its copy.
+  //   key changed      a copy sealed with a key that is no longer configured (neither current nor _PREVIOUS), a changed copy, or
+  //                    one moved from another document can't be opened: "unreadable". Never an error with details, never
+  //                    another value; the key itself keeps authenticating (that needs only the digest).
+  // The opened value is checked against the stored digest before it is returned (a copy that opens but isn't this document's
+  // key is "unreadable" too). The value is never logged, never audited and never put in an error.
+  get keysViewable() { return Boolean(this.revealKey); }
+  // The field to add to a NEW token document: {} while no reveal key is configured.
+  sealedCopy(tokenId, publicId, ownerUserId, token) {
+    return this.revealKey ? { [SEALED_FIELD]: sealToken(this.revealKey, { tokenId, publicId, ownerUserId, token }) } : {};
+  }
+  // A refused view of ANOTHER person's key by someone who lists it (403 API_KEY_OWNER_ONLY): who and which key, at most one
+  // entry per person and key in 10 minutes (as auditOnce). Never the value (nothing was read), and never for a 404.
+  auditViewRefused(doc, sessionActor) {
+    const key = `${doc.publicId}:${VIEW_REFUSED_ACTION}:${hex(sessionActor.userId)}`, now = Date.now();
+    if (now - (this.audited.get(key) || 0) < AUDIT_THROTTLE_MS) return;
+    this.audited.set(key, now);
+    if (this.audited.size > 5000) this.audited.clear();
+    this.repos.apiTokens.appendAudit({ action: VIEW_REFUSED_ACTION, tokenId: doc._id, ownerUserId: doc.ownerUserId, actorUserId: sessionActor.userId, actorName: sessionActor.displayName ?? null, workspaceId: doc.workspaceId ?? null, workspaceIds: doc.workspaceIds ?? null, reason: "owner_only", ...(doc.product === FABRIC_PRODUCT ? { product: FABRIC_PRODUCT } : {}) }).catch((error) => this.logger?.error?.(`[api-tokens] couldn't record an audit entry: ${error.name}`));
+  }
+  // A revoked key never needs its copy. Revoking deletes it in the same update; this removes one that is still there (a revoke
+  // made by a build that didn't know the field, during a rollback). Never throws: the caller's answer doesn't depend on it.
+  async dropRevokedCopy(tokenId) {
+    if (typeof this.repos.apiTokens.dropSealedOfRevoked !== "function") return;
+    try { await this.repos.apiTokens.dropSealedOfRevoked(tokenId); }
+    catch (error) { this.logger?.error?.(`[api-tokens] couldn't delete a revoked key's stored copy: ${error.name}`); }
+  }
+  // The same when a person LISTS keys (list here, FabricTokenService.list): if the list holds a revoked key of their OWN (or is
+  // too long to tell), the
+  // copies still on their own revoked keys are deleted, in one statement (board and Fabric keys alike; a document without a
+  // copy isn't touched). This is what makes the cleanup happen from the pages: opening API Keys or Fabric → API Management is
+  // enough. Never another person's keys (an administrator listing everyone's cleans only their own), never a live or expired
+  // key. Never throws and never delays an answer by failing: the list doesn't depend on it. The lists never carry the copy, so
+  // whether one is still there isn't known here: the statement simply matches nothing when none is.
+  async dropOwnRevokedCopies(userId, docs) {
+    if (!userId || typeof this.repos.apiTokens.dropSealedOfRevokedOwnedBy !== "function") return;
+    // Nothing to do when the list is complete (under the 500 it is read with) and shows no revoked key of this person's.
+    if (docs.length < 500 && !docs.some((doc) => doc.revokedAt && doc.ownerUserId?.equals?.(userId))) return;
+    try { await this.repos.apiTokens.dropSealedOfRevokedOwnedBy(userId); }
+    catch (error) { this.logger?.error?.(`[api-tokens] couldn't delete the stored copies of a person's revoked keys: ${error.name}`); }
+  }
+  // API Activity's entries, newest first: up to 200 entries of every other action, exactly as before, PLUS the views and the
+  // refused views, each read with a budget of its own, so that neither opening key details nor someone repeatedly asking for
+  // another person's key can push created / rotated / revoked entries out of sight.
+  //   views (token.secret_viewed)           the newest 200; the same key by the same person within an hour is ONE row (the
+  //                                         newest, with count), at most 50 rows.
+  //   refused (token.secret_view_refused)   the newest 50, one row each (already at most one per person and key in 10 minutes).
+  // Every entry stays in the audit collection; only this listing groups and bounds them.
+  async activityEntries(filter) {
+    const [entries, views, refused] = await Promise.all([
+      this.repos.apiTokens.listAudit({ ...filter, limit: 200, exceptActions: [VIEW_ACTION, VIEW_REFUSED_ACTION] }),
+      this.repos.apiTokens.listAudit({ ...filter, limit: 200, actions: [VIEW_ACTION] }),
+      this.repos.apiTokens.listAudit({ ...filter, limit: VIEW_ROWS, actions: [VIEW_REFUSED_ACTION] })
+    ]);
+    if (!views.length && !refused.length) return entries;
+    const rows = [], open = new Map();
+    for (const view of views) {
+      const key = `${hex(view.tokenId)}:${hex(view.actorUserId)}`, row = open.get(key);
+      if (row && row.at.getTime() - view.at.getTime() <= VIEW_GROUP_MS) { row.count += 1; continue; }
+      const next = { ...view, count: 1 };
+      open.set(key, next); rows.push(next);
+    }
+    return [...entries, ...rows.slice(0, VIEW_ROWS), ...refused].sort((a, b) => b.at.getTime() - a.at.getTime());
+  }
+  // WHO MAY VIEW A BOARD KEY: its own owner, and nobody else (owner decision 2026-12-17). `owner` is the viewer as an ELIGIBLE
+  // owner (requireOwner: an active JARC user of this tenant, not blocked). This one function decides it for board keys.
+  mayViewSecret(owner, doc) {
+    return Boolean(owner?.actor?.userId && doc?.ownerUserId?.equals?.(owner.actor.userId));
+  }
+  // POST /me/api-tokens/:tokenId/secret → { available: true, secret } or { available: false, reason } (readSecret).
+  // 403 FORBIDDEN: not an eligible owner. 404 NOT_FOUND: unknown ID, a Fabric token's ID, or another person's key for anyone who
+  // doesn't already see it. 403 API_KEY_OWNER_ONLY: another person's key for an API administrator who sees it in their list
+  // (members-only privacy as in revoke: a key entirely in workspaces hidden from them is 404, as if it didn't exist); that
+  // refusal is audited (auditViewRefused), a 404 never is.
+  async viewSecret(sessionActor, tokenId) {
+    const owner = await this.requireOwner(sessionActor);
+    const notFound = () => new ApiError(404, "NOT_FOUND", "This token doesn't exist.");
+    const doc = await this.repos.apiTokens.findById(tokenId);
+    if (!doc) throw notFound();
+    if (!this.mayViewSecret(owner, doc)) {
+      if (!this.mayAdministerKeys(sessionActor)) throw notFound();
+      const listed = this.access.membersOnlyIds?.size > 0;
+      if (listed && ApiTokenService.allHidden(doc, await this.hiddenFrom(sessionActor, workspacesOf(doc)))) throw notFound();
+      this.auditViewRefused(doc, sessionActor);
+      throw new ApiError(403, "API_KEY_OWNER_ONLY", "Only the person who owns this API key can view it.");
+    }
+    return this.readSecret(doc, owner.actor);
+  }
+  // The key of a token the caller has ALREADY been allowed to view (viewSecret here, FabricTokenService.viewSecret): shared by
+  // both products. doc: the token as the lists read it (no sealed copy); viewer: { userId, displayName } of its owner.
+  //   { available: true, secret }                              the full key; a token.secret_viewed audit entry was written first
+  //   { available: false, reason: "revoked" }                  revoked. Its copy was deleted when it was revoked; one that is
+  //                                                            still there (revoked by a build that didn't know the field) is
+  //                                                            deleted now (dropRevokedCopy), and never opened
+  // An EXPIRED key that isn't revoked is answered like a live one (owner decision): viewing reads the document and writes one
+  // audit entry, and changes nothing on the token (not its expiry, use counters, digest or status), so it stays refused.
+  //   { available: false, reason: "not_configured" }           JARC_API_TOKEN_REVEAL_KEY isn't set on this server
+  //   { available: false, reason: "created_before_storage" }   the document has no sealed copy (only its digest was ever stored)
+  //   { available: false, reason: "unreadable" }               a copy exists but can't be opened with the configured key(s), or
+  //                                                            doesn't match this document's digest (logged, without values)
+  // The sealed copy is read here only, by a query that includes the owner. If the audit entry can't be written, nothing is returned.
+  async readSecret(doc, viewer, { product } = {}) {
+    const unavailable = (reason) => ({ available: false, reason });
+    if (!doc) return unavailable("revoked");
+    if (doc.revokedAt) { await this.dropRevokedCopy(doc._id); return unavailable("revoked"); }
+    if (!this.revealKey) return unavailable("not_configured");
+    const held = await this.repos.apiTokens.findSealedForOwner(doc._id, viewer?.userId, { product });
+    if (!held) return unavailable("revoked");
+    if (held.revokedAt) { await this.dropRevokedCopy(held._id); return unavailable("revoked"); }
+    const sealed = held[SEALED_FIELD];
+    if (sealed === undefined || sealed === null) return unavailable("created_before_storage");
+    const token = openToken([this.revealKey, this.previousRevealKey], { tokenId: held._id, publicId: held.publicId, ownerUserId: held.ownerUserId, sealed });
+    const genuine = typeof token === "string" && publicIdOf(token) === held.publicId
+      && (sameDigest(held.digest, digestOf(this.key, token)) || (this.previousKey ? sameDigest(held.digest, digestOf(this.previousKey, token)) : false));
+    if (!genuine) {
+      this.logger?.error?.(`[api-tokens] a stored key copy couldn't be read (${token === null ? "not opened with the configured reveal key" : "doesn't match its digest"}).`);
+      return unavailable("unreadable");
+    }
+    await this.repos.apiTokens.appendAudit({ action: VIEW_ACTION, tokenId: held._id, ownerUserId: held.ownerUserId, actorUserId: viewer.userId, actorName: viewer.displayName ?? null, workspaceId: held.workspaceId ?? null, workspaceIds: held.workspaceIds ?? null, ...(held.product === FABRIC_PRODUCT ? { product: FABRIC_PRODUCT } : {}) });
+    return { available: true, secret: token };
   }
 
   // An eligible owner's own keys, or every owner's keys for an API administrator (mayAdministerKeys). Each token's status and names
@@ -476,6 +637,7 @@ class ApiTokenService {
     const owner = await this.requireOwner(sessionActor);
     const admin = this.mayAdministerKeys(sessionActor);
     const docs = admin ? await this.repos.apiTokens.listAll() : await this.repos.apiTokens.listForOwner(owner.actor.userId, { limit: 500 });
+    await this.dropOwnRevokedCopies(owner.actor.userId, docs);
     const mayCreate = await this.creatorPermission(sessionActor, owner);
     const people = await this.peopleNamed(docs.flatMap((d) => [d.ownerUserId, d.revokedByUserId]));
     const owners = new Map(), roles = new Map();
@@ -510,10 +672,12 @@ class ApiTokenService {
       rotatedFromId: null, rotatedToId: null
     };
   }
-  // The list response: { items, isKeyAdmin, canCreateKeys } (routes/api-tokens.js).
+  // The list response: { items, isKeyAdmin, canCreateKeys } (routes/api-tokens.js), and keysViewable: true ONLY while
+  // JARC_API_TOKEN_REVEAL_KEY is set (absent otherwise, so the response is exactly as before): the page then offers each owner
+  // their own key under Connection details. It says nothing about any particular key.
   async listResponse(sessionActor) {
     const items = await this.list(sessionActor);
-    return { items, isKeyAdmin: this.mayAdministerKeys(sessionActor), canCreateKeys: await this.mayCreateKeys(sessionActor) };
+    return { items, isKeyAdmin: this.mayAdministerKeys(sessionActor), canCreateKeys: await this.mayCreateKeys(sessionActor), ...(this.keysViewable ? { keysViewable: true } : {}) };
   }
 
   // The workspaces and boards these tokens name, as they are now: { workspaces: Map(id → doc), boards: Map(id → summary) }.
@@ -611,12 +775,12 @@ class ApiTokenService {
     // The workspaces that still hold one of its boards, in the token's own order (never one it didn't have).
     const holding = new Set(current.map((b) => hex(b.workspaceId)));
     const remaining = workspacesOf(old).filter((w) => holding.has(hex(w)));
-    const { doc, token } = this.newDocument({ name: old.name, description: old.description || "", ownerUserId: actor.userId, workspaceIds: remaining, boardIds: boards, expiresAt, now, rotatedFromId: old._id, scopes });
+    const { doc, token, sealed } = this.newDocument({ name: old.name, description: old.description || "", ownerUserId: actor.userId, workspaceIds: remaining, boardIds: boards, expiresAt, now, rotatedFromId: old._id, scopes });
     const graceEnds = new Date(now.getTime() + graceHours * 60 * 60 * 1000);
     const change = { rotatedToId: doc._id, expiresAt: graceEnds < old.expiresAt ? graceEnds : old.expiresAt, ...(graceHours === 0 ? { revokedAt: now } : {}) };
     await this.connection.withTransaction(async (session) => {
       if (!await this.repos.apiTokens.markRotated(old._id, actor.userId, change, { session })) throw conflict("TOKEN_ALREADY_ROTATED", "This token was already rotated or revoked.");
-      await this.repos.apiTokens.insert(doc, { session });
+      await this.repos.apiTokens.insert({ ...doc, ...sealed }, { session });
       await this.repos.apiTokens.appendAudit({ action: "token.rotated", tokenId: old._id, ownerUserId: actor.userId, actorUserId: actor.userId, actorName: actor.displayName, workspaceId: old.workspaceId, workspaceIds: old.workspaceIds, scopes: [...doc.scopes], access: accessOf(doc.scopes), at: now }, { session });
     });
     return { token: await this.describe(doc, actor), secret: token, previous: await this.describe({ ...old, ...change }, actor) };
@@ -648,6 +812,8 @@ class ApiTokenService {
     if (revoked) await this.repos.apiTokens.appendAudit({ action: "token.revoked", tokenId, ownerUserId: revoked.ownerUserId, actorUserId: sessionActor.userId, actorName: sessionActor.displayName ?? null, workspaceId: revoked.workspaceId, workspaceIds: revoked.workspaceIds, at: now });
     const doc = revoked || await this.repos.apiTokens.findById(tokenId);
     if (!doc) throw new ApiError(404, "NOT_FOUND", "This token doesn't exist.");
+    // Revoked earlier (repeating changes nothing else): a stored copy that is still there is deleted now (dropRevokedCopy).
+    if (!revoked && doc.revokedAt) await this.dropRevokedCopy(doc._id);
     if (hiddenOwn) return { token: this.hiddenOwnKey(doc, await this.peopleNamed([doc.ownerUserId, doc.revokedByUserId])) };
     const context = await this.scopeContext([doc]);
     return { token: await this.describe(doc, await this.ownerActor(doc.ownerUserId), undefined, { viewerUserId: sessionActor.userId, context, hidden: await this.hiddenIn(sessionActor, [doc], context), restricted: await this.restrictedViewer(sessionActor) }) };
@@ -658,7 +824,7 @@ class ApiTokenService {
   // An eligible owner sees the entries about their own keys only; an API administrator every entry.
   async activity(sessionActor) {
     const owner = await this.requireOwner(sessionActor);
-    const entries = await this.repos.apiTokens.listAudit(this.mayAdministerKeys(sessionActor) ? { limit: 200, all: true } : { limit: 200, ownerUserId: owner.actor.userId });
+    const entries = await this.activityEntries(this.mayAdministerKeys(sessionActor) ? { all: true } : { ownerUserId: owner.actor.userId });
     const tokens = new Map((await this.repos.apiTokens.findManyByIds([...new Set(entries.map((e) => hex(e.tokenId)).filter(Boolean))].map((id) => new ObjectId(id)))).map((t) => [hex(t._id), t]));
     const people = await this.peopleNamed(entries.flatMap((e) => [e.ownerUserId, e.actorUserId]));
     const workspaces = new Map((await this.repos.workspaces.list()).map((w) => [hex(w._id), w.name]));
@@ -681,6 +847,8 @@ class ApiTokenService {
     return {
       items: entries.filter(shownEntry).map((e) => { const t = tokens.get(hex(e.tokenId)); const first = e.workspaceId && !shows(e.workspaceId) ? spacesOf(e).find(shows) ?? null : e.workspaceId; return {
         action: e.action, at: iso(e.at), reason: e.reason || null,
+        // count: only on a "token.secret_viewed" row that stands for several views (activityEntries); `at` is the newest of them.
+        ...(e.count > 1 ? { count: e.count } : {}),
         // Issuance entries (created, rotated) since write access: the scopes issued and "read" | "read_write"; absent on others.
         ...(Array.isArray(e.scopes) ? { scopes: [...e.scopes], access: accessOf(e.scopes) } : {}),
         // boardIds: the token's boards (identifiers, not secrets), so Activity can be filtered by board. Requests aren't logged per board.
@@ -860,10 +1028,13 @@ class ApiTokenService {
 // Authority never comes from workspace roles, open access (development_shared, beta open editing) or JARC.Admin. It comes from the
 // injected permissions, each given a verified Microsoft Entra identity { kind: "entra", tenantId, entraObjectId }:
 //   isApiAdmin(identity)         may issue Fabric tokens, and list, revoke and read the activity of THEIR OWN (FABRIC_API_ADMIN_OIDS
-//                                ∩ readers). Another person's token is "doesn't exist" (404) to them, and a token's secret never
-//                                exists anywhere after creation, whoever asks.
+//                                ∩ readers). Another person's token is "doesn't exist" (404) to them. A token's secret is
+//                                shown again ONLY to its own owner, and only for a token that has an encrypted copy (created
+//                                while JARC_API_TOKEN_REVEAL_KEY is set; THE KEY'S ENCRYPTED COPY above): viewSecret below.
+//                                Without that setting it never exists anywhere after creation, whoever asks (as before).
 //   isApiOversight(identity)     optional: may also list, revoke and read the activity of EVERY Fabric token (FABRIC_API_OVERSIGHT_OIDS
-//                                ∩ administrators). Not given: nobody has oversight (fails closed).
+//                                ∩ administrators). Not given: nobody has oversight (fails closed). Oversight never includes
+//                                viewing another person's key (403 API_KEY_OWNER_ONLY): managing a key isn't using it.
 //   isReader(identity)           may read both Fabric datasets (FABRIC_DATA_READER_OIDS)
 //   isSensitiveReader(identity)  may also read the sensitive fields (FABRIC_DATA_COST_READER_OIDS); isCostReader is accepted as
 //                                the earlier name of the same check
@@ -962,7 +1133,8 @@ class FabricTokenService {
     });
   }
 
-  // { name, description?, scopes, expiresAt } → { token, secret } (the secret this once; only its digest is stored).
+  // { name, description?, scopes, expiresAt } → { token, secret } (the secret in this answer; its digest is stored and, while
+  // JARC_API_TOKEN_REVEAL_KEY is set, an encrypted copy for its owner: viewSecret).
   async create(sessionActor, raw) {
     this.requireAdmin(sessionActor);
     const body = requireBody(raw);
@@ -987,9 +1159,13 @@ class FabricTokenService {
     const { maxActive } = this.tokens;
     if (await this.repos.apiTokens.countActive(actor.userId, now, { product: FABRIC_PRODUCT }) >= maxActive) throw conflict("TOKEN_LIMIT_REACHED", `You can have ${maxActive} active Fabric API tokens. Revoke one you no longer need.`);
     const { publicId, token, digest } = generateToken(this.tokens.key);
-    const doc = { _id: new ObjectId(), publicId, digest, digestKeyId: keyIdOf(this.tokens.key), name, ...(description ? { description } : {}), ownerUserId: actor.userId, product: FABRIC_PRODUCT, boardIds: [], scopes, createdAt: now, expiresAt, revokedAt: null, lastUsedAt: null, requestCount: 0 };
+    const _id = new ObjectId();
+    // sealed (sealedCopy): the encrypted copy for the owner, only while JARC_API_TOKEN_REVEAL_KEY is set ({} otherwise: the
+    // document as before). It is part of what is inserted only: `doc`, described below, never carries it.
+    const doc = { _id, publicId, digest, digestKeyId: keyIdOf(this.tokens.key), name, ...(description ? { description } : {}), ownerUserId: actor.userId, product: FABRIC_PRODUCT, boardIds: [], scopes, createdAt: now, expiresAt, revokedAt: null, lastUsedAt: null, requestCount: 0 };
+    const sealed = this.tokens.sealedCopy(_id, publicId, actor.userId, token);
     await this.tokens.connection.withTransaction(async (session) => {
-      await this.repos.apiTokens.insert(doc, { session });
+      await this.repos.apiTokens.insert({ ...doc, ...sealed }, { session });
       await this.repos.apiTokens.appendAudit({ action: "token.created", tokenId: doc._id, ownerUserId: actor.userId, actorUserId: actor.userId, actorName: actor.displayName, product: FABRIC_PRODUCT, at: now }, { session });
     });
     return { token: { ...(await this.describe(doc)), mine: true }, secret: token };
@@ -1031,6 +1207,7 @@ class FabricTokenService {
     const docs = this.hasOversight(sessionActor)
       ? await this.repos.apiTokens.listAll({ product: FABRIC_PRODUCT })
       : await this.repos.apiTokens.listForOwner(sessionActor.userId, { limit: 500, product: FABRIC_PRODUCT });
+    await this.tokens.dropOwnRevokedCopies(sessionActor.userId, docs);
     const people = await this.tokens.peopleNamed(docs.flatMap((d) => [d.ownerUserId, d.revokedByUserId]));
     const owners = new Map();
     await Promise.all([...new Set(docs.map((d) => hex(d.ownerUserId)))].map(async (id) => owners.set(id, await this.ownerAccess(new ObjectId(id)))));
@@ -1050,15 +1227,41 @@ class FabricTokenService {
     if (revoked) await this.repos.apiTokens.appendAudit({ action: "token.revoked", tokenId, ownerUserId: revoked.ownerUserId, actorUserId: sessionActor.userId, actorName: sessionActor.displayName ?? null, product: FABRIC_PRODUCT, at: now });
     const doc = revoked || await this.repos.apiTokens.findById(tokenId, { product: FABRIC_PRODUCT });
     if (!doc) throw new ApiError(404, "NOT_FOUND", "This token doesn't exist.");
+    if (!revoked && doc.revokedAt) await this.tokens.dropRevokedCopy(doc._id);
     return { token: { ...(await this.describe(doc)), mine: hex(doc.ownerUserId) === hex(sessionActor.userId) } };
   }
+
+  // WHO MAY VIEW A FABRIC KEY: its own owner, and nobody else (owner decision 2026-12-17), oversight included. This one function
+  // decides it for Fabric keys.
+  mayViewSecret(sessionActor, doc) {
+    return Boolean(doc && sessionActor?.userId && doc.ownerUserId && hex(doc.ownerUserId) === hex(sessionActor.userId));
+  }
+  // POST /fabric/api-tokens/:tokenId/secret → { available: true, secret } or { available: false, reason } (ApiTokenService
+  // readSecret: the same answers, audit and checks as board keys). The caller is a Fabric API administrator (as every route
+  // here) AND an eligible JARC owner now (owner decision 2026-12-17: ownership alone never bypasses the account restrictions.
+  // Active, this tenant, not blocked: what creating a Fabric key asks through ownerActor; 403 FORBIDDEN otherwise).
+  // 404 NOT_FOUND: unknown ID, a board token's ID, or another person's token without oversight (exactly as revoke).
+  // 403 API_KEY_OWNER_ONLY: another person's token for someone with oversight, who already sees it in their list (audited:
+  // auditViewRefused; a 404 never is).
+  async viewSecret(sessionActor, tokenId) {
+    this.requireAdmin(sessionActor);
+    const owner = await this.tokens.requireOwner(sessionActor);
+    const doc = await this.repos.apiTokens.findById(tokenId, { product: FABRIC_PRODUCT });
+    if (!this.mayManage(sessionActor, doc)) throw new ApiError(404, "NOT_FOUND", "This token doesn't exist.");
+    if (!this.mayViewSecret(sessionActor, doc)) {
+      this.tokens.auditViewRefused(doc, sessionActor);
+      throw new ApiError(403, "API_KEY_OWNER_ONLY", "Only the person who owns this API key can view it.");
+    }
+    return this.tokens.readSecret(doc, owner.actor, { product: FABRIC_PRODUCT });
+  }
+  get keysViewable() { return this.tokens.keysViewable; }
 
   // The newest audit entries about Fabric tokens only: about every token with oversight, otherwise only about this session's own
   // tokens (filtered in the query, so other people's entries are never read). Answers { items, scope: "all" | "own" }.
   async activity(sessionActor) {
     this.requireAdmin(sessionActor);
     const oversight = this.hasOversight(sessionActor);
-    const entries = await this.repos.apiTokens.listAudit({ limit: 200, product: FABRIC_PRODUCT, ...(oversight ? { all: true } : { ownerUserId: sessionActor.userId }) });
+    const entries = await this.tokens.activityEntries({ product: FABRIC_PRODUCT, ...(oversight ? { all: true } : { ownerUserId: sessionActor.userId }) });
     const tokens = new Map((await this.repos.apiTokens.findManyByIds([...new Set(entries.map((e) => hex(e.tokenId)).filter(Boolean))].map((id) => new ObjectId(id)))).map((t) => [hex(t._id), t]));
     const people = await this.tokens.peopleNamed(entries.flatMap((e) => [e.ownerUserId, e.actorUserId]));
     const person = (id, fallback = null) => (id ? { id: hex(id), name: people.get(hex(id)) ?? fallback } : null);
@@ -1066,6 +1269,7 @@ class FabricTokenService {
       scope: oversight ? "all" : "own",
       items: entries.map((e) => { const t = tokens.get(hex(e.tokenId)); return {
         action: e.action, at: iso(e.at), reason: e.reason || null,
+        ...(e.count > 1 ? { count: e.count } : {}),
         token: e.tokenId ? { id: hex(e.tokenId), name: t?.name ?? null, prefix: t ? displayPrefix(t.publicId) : null } : null,
         actor: person(e.actorUserId, e.actorName || null), owner: person(e.ownerUserId)
       }; })

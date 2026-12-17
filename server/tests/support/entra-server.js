@@ -4,7 +4,12 @@
 //   node tests/support/entra-server.js <port> [shared]   (sign-in redirect URI: http://localhost:<port>/)
 //   GET  /__test/id-token?oid=&name=&email=&admin=0|1&nonce=   → a test ID token (what Microsoft would issue)
 //   POST /__test/config { expireSessions, disableEmail, enableEmail, legacyActivity } → end every session / disable or
-//        enable a user / add an old-style activity entry without an actor (legacyActivity: workspace ID)
+//        enable a user / add an old-style activity entry without an actor (legacyActivity: workspace ID);
+//        { stripSealedCopy: tokenId } → make an API key look as stored before encrypted copies (JARC_TEST_API_REVEAL=1)
+//        { expireApiKey: tokenId } → put an API key's expiry in the past
+//        { damageSealedCopy | disownApiKey | removeApiKey: tokenId } → the stored copy no longer opens / the key belongs to
+//        someone else / the key is gone (what a page with a stale key list can meet)
+//   JARC_TEST_API_VIEW_LIMIT=n: views of a key per person per minute (default here 1000; production 10)
 //   POST /__test/members-only { workspaceIds } → restart the app with JARC_MEMBERS_ONLY_WORKSPACE_IDS (same data and sessions)
 //   GET  /__test/stats  → protected API requests (count and log: "METHOD /path"), and any that arrived without a session cookie
 //   JARC_TEST_BETA=1: JARC_BETA_OPEN_EDITING (beta open editing) on top of the access policy
@@ -70,9 +75,15 @@ const PUBLIC = new Set(["GET /health", "GET /health/ready", "GET /auth/config", 
   // (JARC_API_ADMIN_OIDS, comma-separated test object IDs; read through the real config parser).
   // JARC_TEST_SITE_DIR: serve another copy of site/ (benchmarks compare the committed frontend with the working copy).
   const apiAdmins = require("../../src/config").loadApiAdminObjectIds({ JARC_API_ADMIN_OIDS: process.env.JARC_TEST_API_ADMINS || "" });
+  // JARC_TEST_API_REVEAL=1 (with JARC_TEST_API_TOKENS=1): a reveal key made up for this run (JARC_API_TOKEN_REVEAL_KEY), so owners
+  // can view their own new keys. Unset: exactly as before.
+  const testRevealKey = process.env.JARC_TEST_API_REVEAL === "1" ? require("crypto").randomBytes(32) : null;
+  // JARC_TEST_API_VIEW_LIMIT=n: how many times a minute one person may ask for a key (the real limiter; production: 10).
+  // Unset: 1000, so tests that open details many times aren't slowed.
+  const testViewLimit = /^[1-9]\d{0,3}$/.test(process.env.JARC_TEST_API_VIEW_LIMIT || "") ? Number(process.env.JARC_TEST_API_VIEW_LIMIT) : 1000;
   // POST /__test/members-only { workspaceIds }: a RESTART with JARC_MEMBERS_ONLY_WORKSPACE_IDS on the same data and sessions (a new
   // app instance; the old one's live streams end, as when Railway replaces a deployment, so browsers reconnect to the new one).
-  const build = (membersOnly) => createApp({ /* D-35-1: Mirror columns are test fixtures here */ testOnly: { mirrorConfig: true }, ...(membersOnly ? { membersOnly } : {}), ...(process.env.JARC_TEST_SITE_DIR ? { siteDir: process.env.JARC_TEST_SITE_DIR } : {}), ...(process.env.JARC_TEST_API_TOKENS === "1" ? { apiTokens: { key: require("crypto").randomBytes(32), adminObjectIds: apiAdmins } } : {}), ...(process.env.JARC_TEST_FEATURES === "off" ? { features: { nativeForms: false, spreadsheetImports: false } } : {}), repository: new MemoryStateRepository(), environment: "test", dataLayer, auth: { mode: "entra", entra, verify }, accessPolicy, betaOpenEditing: process.env.JARC_TEST_BETA === "1", ...(process.env.JARC_TEST_ACCOUNTS ? { accounts: { mode: process.env.JARC_TEST_ACCOUNTS, superAdmin: process.env.JARC_TEST_SUPER_ADMIN_OID ? { tenantId: entra.tenantId, objectId: process.env.JARC_TEST_SUPER_ADMIN_OID.toLowerCase(), email: null } : null } } : {}), logger: { error() {} } });
+  const build = (membersOnly) => createApp({ /* D-35-1: Mirror columns are test fixtures here */ testOnly: { mirrorConfig: true }, ...(membersOnly ? { membersOnly } : {}), ...(process.env.JARC_TEST_SITE_DIR ? { siteDir: process.env.JARC_TEST_SITE_DIR } : {}), ...(process.env.JARC_TEST_API_TOKENS === "1" ? { apiTokens: { key: require("crypto").randomBytes(32), adminObjectIds: apiAdmins, ...(testRevealKey ? { revealKey: testRevealKey, viewPerMinute: testViewLimit } : {}) } } : {}), ...(process.env.JARC_TEST_FEATURES === "off" ? { features: { nativeForms: false, spreadsheetImports: false } } : {}), repository: new MemoryStateRepository(), environment: "test", dataLayer, auth: { mode: "entra", entra, verify }, accessPolicy, betaOpenEditing: process.env.JARC_TEST_BETA === "1", ...(process.env.JARC_TEST_ACCOUNTS ? { accounts: { mode: process.env.JARC_TEST_ACCOUNTS, superAdmin: process.env.JARC_TEST_SUPER_ADMIN_OID ? { tenantId: entra.tenantId, objectId: process.env.JARC_TEST_SUPER_ADMIN_OID.toLowerCase(), email: null } : null } } : {}), logger: { error() {} } });
   let app = build(null);
   const sim ={ protected: 0, withSession: 0, withoutSession: [], log: [] };
 
@@ -89,6 +100,26 @@ const PUBLIC = new Set(["GET /health", "GET /health/ready", "GET /auth/config", 
       if (req.body[field]) await connection.db.collection("users").updateOne({ emailNormalized: String(req.body[field]).toLowerCase() }, { $set: { status } });
     }
     // Boards as an older server stored them (no public number): the state right after deploying numbers, before the backfill.
+    // An API key as it was stored before encrypted copies existed (only its digest): stripSealedCopy = the token's ID.
+    if (req.body.stripSealedCopy) await connection.db.collection("apiTokens").updateOne({ _id: new ObjectId(String(req.body.stripSealedCopy)) }, { $unset: { sealedSecret: "" } });
+    // An API key whose expiry has passed: expireApiKey = the token's ID (only its expiresAt changes).
+    if (req.body.expireApiKey) await connection.db.collection("apiTokens").updateOne({ _id: new ObjectId(String(req.body.expireApiKey)) }, { $set: { expiresAt: new Date(Date.now() - 60 * 1000) } });
+    // What a page that still lists a key as its viewer's own can meet when it asks for the key (each is the token's ID):
+    //   damageSealedCopy  the stored copy no longer opens (its tag is replaced)        → 200 { available: false, "unreadable" }
+    //   disownApiKey      the key now belongs to someone else (toEmail's person)        → 403 API_KEY_OWNER_ONLY for an API
+    //                                                                                     administrator, 404 for anyone else
+    //   removeApiKey      the document is gone                                           → 404
+    if (req.body.damageSealedCopy) {
+      const tokens = connection.db.collection("apiTokens"), doc = await tokens.findOne({ _id: new ObjectId(String(req.body.damageSealedCopy)) });
+      if (doc?.sealedSecret) await tokens.updateOne({ _id: doc._id }, { $set: { sealedSecret: { ...doc.sealedSecret, tag: require("crypto").randomBytes(16).toString("base64") } } });
+    }
+    if (req.body.disownApiKey) {
+      // toEmail: the signed-up person it now belongs to; without one, a made-up person.
+      const to = req.body.toEmail ? await connection.db.collection("users").findOne({ emailNormalized: String(req.body.toEmail).toLowerCase() }) : null;
+      if (req.body.toEmail && !to) return res.status(400).json({ error: "unknown toEmail" });
+      await connection.db.collection("apiTokens").updateOne({ _id: new ObjectId(String(req.body.disownApiKey)) }, { $set: { ownerUserId: to ? to._id : new ObjectId() } });
+    }
+    if (req.body.removeApiKey) await connection.db.collection("apiTokens").deleteMany({ _id: new ObjectId(String(req.body.removeApiKey)) });
     if (req.body.stripBoardPublicIds) await connection.db.collection("boards").updateMany({ publicId: { $exists: true } }, { $unset: { publicId: "" } });
     if (req.body.legacyActivity) await connection.db.collection("activities").insertOne({ workspaceId: new ObjectId(String(req.body.legacyActivity)), boardId: null, recordId: null, actorUserId: null, action: "legacy.board.activity", entityType: "board", entityId: null, changes: [], summary: "Imported history", createdAt: new Date() });
     res.json({ ok: true });

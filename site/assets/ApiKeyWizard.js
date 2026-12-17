@@ -12,7 +12,9 @@
 //   3 Review     everything that will be created, and an explicit confirmation
 //   4 Created    the secret, ONCE (never stored in the browser, the model or an address), and every board's endpoints to copy
 //
-// Connection details show the same endpoints for an existing key, without its secret: the server never returns it again.
+// Connection details show the same endpoints for an existing key. Without encrypted copies on the server (the key list has no
+// keysViewable: JARC_API_TOKEN_REVEAL_KEY unset) they never show its secret: the server never returns it again. With them, the
+// key's OWNER sees their own key there in full, every time (see "The key itself, in Connection details" below); nobody else does.
 (() => {
   const P = window.ApiTokensPanel;
   if (!P) return;
@@ -335,7 +337,8 @@
     onWizardAction(action, target) {
       const w = this.wiz;
       if (action === "apitok-copy-all") { this.copyText(target.dataset.copy || this.endpointsText(this.revealed || this.connected), "Endpoints"); return; }
-      if (action === "apitok-conn-close") { this.connected = null; this.backToTab(this.tab); return; }
+      if (action === "apitok-conn-close") { this.forgetShownKey(); this.connected = null; this.backToTab(this.tab); return; }
+      if (action === "apitok-copy-key") { this.copyShownKey(target); return; }
       if (!w) return;
       if (action === "apitok-boards-retry") { w.loadError = ""; this.drawPicker(); this.refreshWizard(w.gen); return; }
       if (action === "apitok-wiz-back") { if (w.busy) return; const form = this.wizardForm(); if (w.step === 0 || !form) return; w.error = ""; w.step -= 1; this.renderWizard(); return; }
@@ -365,7 +368,9 @@
       this.secret = result.secret; this.revealed = result.token; this.wiz = null;
       const t = result.token, spaces = this.groupsOf(t);
       document.querySelector("#overlay-root").innerHTML = `<div class="overlay apitok-overlay apikey-overlay" data-keep-open="1"><div class="modal apitok-modal apikey-created" role="dialog" aria-modal="true" aria-labelledby="apitok-reveal-title"><div class="modal-head"><div><div class="eyebrow">${this.esc(t.name)}</div><h2 id="apitok-reveal-title">${this.esc(title)}</h2></div></div>
-        <div class="account-alert is-warn" role="status"><strong>Copy this API key now. You won't see it again.</strong><span>Keep it in a secure backend or approved secret store, never in public JavaScript, an address or a shared file. Closing this window forgets it; after that, only a new or rotated key gives a secret.</span></div>
+        ${this.keysViewable === true
+          ? `<div class="account-alert is-warn" role="status" data-key-note="viewable"><strong>Copy this API key now.</strong><span>Keep it in a secure backend or approved secret store, never in public JavaScript, an address or a shared file. Closing this window forgets it here. You, and only you, can see it again under Connection details on the key's card until the key is revoked.</span></div>`
+          : `<div class="account-alert is-warn" role="status"><strong>Copy this API key now. You won't see it again.</strong><span>Keep it in a secure backend or approved secret store, never in public JavaScript, an address or a shared file. Closing this window forgets it; after that, only a new or rotated key gives a secret.</span></div>`}
         <div class="apitok-secret"><input id="apitok-secret" type="text" readonly spellcheck="false" autocomplete="off" aria-label="Your API key" value="${this.esc(result.secret)}"><button type="button" class="button primary" data-action="apitok-copy">Copy API key</button></div>
         <dl class="apikey-review"><div><dt>API key name</dt><dd>${this.esc(t.name)}</dd></div><div><dt>Expires</dt><dd>${this.dateTime(t.expiresAt)}</dd></div><div><dt>Access</dt><dd>${this.accessBadge(t)}</dd></div><div><dt>Boards</dt><dd>${(n => `${n} board${n === 1 ? "" : "s"}`)(spaces.reduce((sum, g) => sum + g.boards.length, 0))} in ${spaces.length} workspace${spaces.length === 1 ? "" : "s"}</dd></div></dl>
         ${this.connectionHtml(t)}
@@ -380,9 +385,93 @@
       const own = t.mine && t.canRotate ? "rotate it (Rotate on the key's card) or create a new key" : "create a new key (only its owner can rotate it)";
       this.view.overlay(`<div class="modal apitok-modal apikey-created apikey-details" role="dialog" aria-modal="true" aria-labelledby="apikey-details-title"><div class="modal-head"><div><div class="eyebrow">Connection details</div><h2 id="apikey-details-title">${this.esc(t.name)}</h2></div>${this.view.closeButton()}</div>
         <dl class="apikey-review"><div><dt>Key</dt><dd><code>${this.esc(t.prefix)}…</code> <span class="account-badge is-${tone}">${label}</span></dd></div><div><dt>Owner</dt><dd>${this.esc(this.ownerName(t))}</dd></div><div><dt>Expires</dt><dd>${t.status === "revoked" ? "Revoked" : this.dateTime(t.expiresAt)}</dd></div><div><dt>Access</dt><dd>${this.accessBadge(t)}</dd></div></dl>
-        <div class="account-alert is-ok" role="note"><strong>The secret isn't shown again.</strong><span>It was shown once, when the key was created. Use the copy you stored then. If it's lost, ${own}.</span></div>
+        ${this.keyNoteHtml(t, own)}
         ${this.connectionHtml(t)}
         <div class="modal-actions"><button type="button" class="button secondary" data-action="apitok-key-activity" data-id="${this.esc(t.id)}">View activity</button><button type="button" class="button secondary" data-action="apitok-key-explorer" data-id="${this.esc(t.id)}">Open in API Explorer</button><span class="modal-spacer"></span><button type="button" class="button primary" data-action="apitok-conn-close">Done</button></div></div>`, "apitok-overlay apikey-overlay");
+      if (this.viewsKey(t)) this.loadShownKey(t);
+    },
+
+    // ---- The key itself, in Connection details (only while the server keeps encrypted copies: the key list's keysViewable).
+    // Shown to the key's OWNER only, in full and unmasked, every time the details open: it is asked for again on each open
+    // (POST /me/api-tokens/:id/secret, audited by the server) and exists only as the value of #apikey-shown-secret. It is never
+    // kept on this object, in the model, in browser storage, in an address or in the page's HTML text, never logged, and it is
+    // cleared however the window goes (Done, ✕, Escape, a click outside, another window: watchShownKey). An answer that arrives
+    // after the window closed is dropped. An expired key is shown with an Expired label: viewing never makes it usable.
+    viewsKey(t) { return this.keysViewable === true && t?.mine === true && t.status !== "revoked"; },
+    keyAlert(kind, tone, title, text) { return `<div class="account-alert is-${tone}" role="note" data-key-note="${kind}"><strong>${title}</strong><span>${text}</span></div>`; },
+    // What Connection details say about the key's value. Without encrypted copies: exactly the text there has always been.
+    keyNoteHtml(t, own) {
+      const once = `<div class="account-alert is-ok" role="note"><strong>The secret isn't shown again.</strong><span>It was shown once, when the key was created. Use the copy you stored then. If it's lost, ${own}.</span></div>`;
+      if (this.keysViewable !== true) return once;
+      if (!t.mine) return this.keyAlert("owner-only", "ok", "Only its owner can view this key.", `You can see what it reaches${this.admin() ? " and revoke it" : ""}, but the key itself is shown only to ${this.esc(t.owner?.name || "the person who created it")}.`);
+      if (t.status === "revoked") return this.keyAlert("revoked", "ok", "This key was revoked, so it can't be shown.", "It no longer works.");
+      const id = this.esc(t.id);
+      const expired = t.status === "expired" ? `<p class="account-note" data-key-expired><span class="account-badge is-muted">Expired</span> This key has expired: requests with it are refused, and viewing it doesn't change that.</p>` : "";
+      return `<div class="apikey-shown" id="apikey-shown" data-id="${id}">${expired}<div class="apitok-secret"><input id="apikey-shown-secret" type="text" readonly spellcheck="false" autocomplete="off" autocapitalize="off" aria-label="Your API key" aria-describedby="apikey-shown-note" value="" placeholder="Loading your key…"><button type="button" class="button primary" data-action="apitok-copy-key" disabled>Copy API key</button></div><p class="account-note" id="apikey-shown-note" role="status" aria-live="polite"></p></div>`;
+    },
+    keyUnavailableHtml(t, reason) {
+      const choice = t.mine && t.canRotate && t.status === "active" ? "rotate this one (Rotate on the key's card) or create a new key" : "create a new key";
+      if (reason === "created_before_storage") return this.keyAlert("created_before_storage", "ok", "This key can't be shown.", `It was created before JARC kept an encrypted copy of new keys: only a one-way digest of it was stored, so nobody can show it again. It keeps working exactly as before. If you'd like a key you can view here later, you can ${choice}. That's your choice: nothing changes unless you do.`);
+      if (reason === "revoked") return this.keyAlert("revoked", "ok", "This key was revoked, so it can't be shown.", "It no longer works.");
+      if (reason === "unreadable") return this.keyAlert("unreadable", "warn", "JARC couldn't open the stored copy of this key.", "The key itself keeps working. Use the copy you stored when it was created, and tell a JARC administrator that this key can't be shown.");
+      if (reason === "owner-only") return this.keyAlert("owner-only", "ok", "Only its owner can view this key.", "The key itself is shown only to the person who created it.");
+      if (reason === "not_configured") return this.keyAlert("not_configured", "ok", "The secret isn't shown again.", "It was shown once, when the key was created. Use the copy you stored then.");
+      // The request itself was refused or never arrived (keyFailure): say which, so nobody takes a busy minute for a lost key.
+      if (reason === "rate_limited") return this.keyAlert("rate_limited", "warn", "Too many views in the last minute.", "A key can be shown only a few times a minute. Try again in a minute: close this window, wait, then open Connection details again. The key itself isn't affected.");
+      if (reason === "not_found") return this.keyAlert("not_found", "warn", "This key can't be shown.", "It no longer exists, or it isn't one of your keys. Close this window and refresh the list to see your current keys.");
+      if (reason === "signed_out") return this.keyAlert("signed_out", "warn", "Your session has ended.", "Sign in to JARC again, then open Connection details once more. The key itself isn't affected.");
+      if (reason === "forbidden") return this.keyAlert("forbidden", "warn", "Your JARC account can't view API keys right now.", "Nothing was shown. If you think this is a mistake, ask a JARC administrator.");
+      if (reason === "offline") return this.keyAlert("offline", "warn", "Can't reach the JARC server.", "Check your connection, then close this window and open Connection details again. The key itself isn't affected.");
+      return this.keyAlert("error", "warn", "The key couldn't be loaded just now.", "Close this window and open Connection details again to try once more. The key itself isn't affected.");
+    },
+    // Why a request for the key failed, from the server's own code (ApiTokensPanel.serverCode) or the HTTP client's: which note
+    // keyUnavailableHtml shows. Anything unrecognised is the general "couldn't be loaded just now".
+    keyFailure(error) {
+      const code = P.serverCode(error), plain = error?.code, is = (...codes) => codes.includes(code) || codes.includes(plain);
+      if (code === "API_KEY_OWNER_ONLY") return "owner-only";
+      if (is("RATE_LIMITED")) return "rate_limited";
+      if (is("NOT_FOUND")) return "not_found";
+      if (is("UNAUTHENTICATED", "CSRF_INVALID")) return "signed_out";
+      if (is("FORBIDDEN", "ACCOUNT_DISABLED", "ACCOUNT_PENDING")) return "forbidden";
+      if (is("OFFLINE")) return "offline";
+      return "error";
+    },
+    // Every open starts from an empty field (keyNoteHtml) and asks again: a key shown earlier was cleared when its window went
+    // (forgetShownKey, watchShownKey), so a request that fails now leaves no earlier value anywhere: the field is replaced by
+    // the note for that failure.
+    async loadShownKey(t) {
+      const box = () => { const el = document.querySelector("#apikey-shown"); return el && el.dataset.id === t.id && this.connected === t ? el : null; };
+      let answer = null, reason = "error";
+      try { answer = await this.api("POST", `/${encodeURIComponent(t.id)}/secret`, {}); }
+      catch (error) { reason = this.keyFailure(error); }
+      const el = box();
+      if (!el) return; // closed (or another key opened) meanwhile: the answer is dropped
+      const input = el.querySelector("#apikey-shown-secret"), button = el.querySelector('[data-action="apitok-copy-key"]'), note = el.querySelector("#apikey-shown-note");
+      if (answer?.available === true && typeof answer.secret === "string" && answer.secret && input) {
+        input.value = answer.secret; input.removeAttribute("placeholder");
+        this.watchShownKey(input);
+        if (button) button.disabled = false;
+        if (note) note.textContent = `${t.status === "expired" ? "This key has expired, so it no longer works. " : ""}Shown because you own this key; each time it is shown is recorded in API Activity. Keep it in a secure backend or approved secret store, never in an address, a web page or a shared file.`;
+        return;
+      }
+      el.outerHTML = this.keyUnavailableHtml(t, answer && answer.available === false && typeof answer.reason === "string" ? answer.reason : reason);
+    },
+    async copyShownKey(button) {
+      const input = document.querySelector("#apikey-shown-secret"), value = input?.value || "";
+      if (!value) return;
+      try { await navigator.clipboard.writeText(value); }
+      catch { input.select(); try { document.execCommand("copy"); } catch { this.view.toast("Select the key and copy it"); return; } }
+      button.textContent = "Copied";
+      this.view.toast("API key copied");
+    },
+    // Leaving Connection details: the shown key is cleared before the window goes.
+    forgetShownKey() { const input = document.querySelector("#apikey-shown-secret"); if (input) input.value = ""; },
+    // Every other way the window can go (✕, Escape, a click outside, another window replacing it, the app redrawing): the
+    // field's value is cleared as soon as the field leaves the page, so the key isn't left on a detached element.
+    watchShownKey(input) {
+      if (typeof MutationObserver !== "function" || !document.body) return;
+      const watcher = new MutationObserver(() => { if (input.isConnected) return; input.value = ""; watcher.disconnect(); });
+      watcher.observe(document.body, { childList: true, subtree: true });
     },
 
     // The key's boards grouped by workspace, for display and copying: only the boards and workspaces the server returns visibly

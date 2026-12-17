@@ -5,11 +5,13 @@
 //
 // A new key's secret exists only as text in the one dialog that reveals it: never in this object, browser storage, the model, an
 // address or an example. It is gone when that dialog closes (its input is cleared first) or the session ends.
+// While the server keeps encrypted copies of new keys (the list's keysViewable), a key's OWNER can also see their own key in its
+// details, under the same rules (see "The key itself, in a key's details" below). Oversight never shows another person's key.
 class FabricApiPanel {
   static TABS = [["tokens", "Keys"], ["activity", "Activity"], ["docs", "Documentation"]];
   static STATUS = { active: ["Active", "ok"], expired: ["Expired", "muted"], revoked: ["Revoked", "muted"], no_access: ["No access", "danger"] };
-  static EVENTS = { "token.created": "Created", "token.revoked": "Revoked", "token.auth_failed": "Wrong secret", "token.use_refused": "Request refused", "token.rate_limited": "Rate limited", "token.access_revoked": "Owner lost access" };
-  static FAILURES = new Set(["token.auth_failed", "token.use_refused", "token.rate_limited", "token.access_revoked"]);
+  static EVENTS = { "token.created": "Created", "token.revoked": "Revoked", "token.secret_viewed": "Key viewed by its owner", "token.secret_view_refused": "View by someone else refused", "token.auth_failed": "Wrong secret", "token.use_refused": "Request refused", "token.rate_limited": "Rate limited", "token.access_revoked": "Owner lost access" };
+  static FAILURES = new Set(["token.auth_failed", "token.use_refused", "token.rate_limited", "token.access_revoked", "token.secret_view_refused"]);
   // Dataset scopes (at least one per key) and the sensitive-fields scope (only with Sales or Inventory, only from sensitive
   // readers). The Customer Ledger has its own scope (only from ledger readers) and its own sensitive scope (only with the ledger,
   // only from ledger-sensitive readers); neither sensitive scope ever covers the other's fields.
@@ -36,9 +38,11 @@ class FabricApiPanel {
   constructor(fabric) { this.f = fabric; this.forget(); }
   // Also on sign-out / session end: an open one-time-key dialog loses its value. (`secret` stays null: kept for older callers.)
   forget() {
-    this.tab = "tokens"; this.items = null; this.events = null; this.listScope = ""; this.issuable = null; this.loading = false; this.error = ""; this.activityLoading = false; this.activityError = ""; this.pending = null; this.secret = null; this.seq = (this.seq || 0) + 1;
-    const input = typeof document !== "undefined" ? document.querySelector?.("#fabric-api-secret") : null;
-    if (input) { input.value = ""; input.setAttribute?.("value", ""); }
+    this.tab = "tokens"; this.items = null; this.events = null; this.listScope = ""; this.issuable = null; this.loading = false; this.error = ""; this.activityLoading = false; this.activityError = ""; this.pending = null; this.secret = null; this.keysViewable = false; this.seq = (this.seq || 0) + 1;
+    for (const id of ["#fabric-api-secret", "#fabric-api-shown-secret"]) {
+      const input = typeof document !== "undefined" ? document.querySelector?.(id) : null;
+      if (input) { input.value = ""; input.setAttribute?.("value", ""); }
+    }
   }
   get c() { return this.f.c; }
   get view() { return this.c.view; }
@@ -108,6 +112,8 @@ class FabricApiPanel {
       this.items = Array.isArray(list?.tokens) ? list.tokens : [];
       this.listScope = list?.scope === "all" || list?.scope === "own" ? list.scope : "";
       this.issuable = list?.issuable && typeof list.issuable === "object" ? list.issuable : null;
+      // keysViewable: the server keeps encrypted copies of new keys, so an owner can see their own key in its details.
+      this.keysViewable = list?.keysViewable === true;
       this.events = Array.isArray(activity?.items) ? activity.items : []; this.error = "";
     } catch (error) { if (seq !== this.seq) return; this.error = this.message(error); }
     finally { if (seq === this.seq) this.loading = false; }
@@ -182,7 +188,7 @@ class FabricApiPanel {
     const note = `<p class="fx-status fx-status--info fx-api__intro" role="note"><span class="fx-status__msg">${scope}: created, revoked, and refused or failed requests. It doesn't update by itself: use Refresh to see the newest entries.</span></p>`;
     if (!events.length) return `${note}${error}<div class="fx-grid__empty fx-api__empty"><span>No Fabric API key events yet.</span></div>`;
     const who = (p) => (p ? this.esc(p.name || "A former user") : `<span class="fx-null" title="No value" aria-label="No value">—</span>`);
-    const rows = events.map((e) => `<tr><th class="fx-grid__frozen" scope="row" data-label="When">${this.dateTime(e.at, "—")}</th><td data-label="Event"><span class="account-badge is-${FabricApiPanel.FAILURES.has(e.action) ? "warn" : "ok"}">${this.esc(FabricApiPanel.EVENTS[e.action] || e.action)}</span>${e.reason ? ` <small class="fx-api__sub">(${this.esc(e.reason)})</small>` : ""}</td><td data-label="Key">${e.token ? `<strong>${this.esc(e.token.name || "Unknown key")}</strong>${e.token.prefix ? ` <code class="fx-api__mono">${this.esc(e.token.prefix)}…</code>` : ""}` : "—"}</td><td data-label="By">${who(e.actor || (e.actorName ? { name: e.actorName } : null))}</td><td data-label="Owner">${who(e.owner)}</td></tr>`).join("");
+    const rows = events.map((e) => `<tr><th class="fx-grid__frozen" scope="row" data-label="When">${this.dateTime(e.at, "—")}</th><td data-label="Event"><span class="account-badge is-${FabricApiPanel.FAILURES.has(e.action) ? "warn" : "ok"}">${this.esc(FabricApiPanel.EVENTS[e.action] || e.action)}</span>${e.count > 1 ? ` <small class="fx-api__sub" data-view-count>(${Number(e.count)} times; latest shown)</small>` : ""}${e.reason ? ` <small class="fx-api__sub">(${this.esc(e.reason)})</small>` : ""}</td><td data-label="Key">${e.token ? `<strong>${this.esc(e.token.name || "Unknown key")}</strong>${e.token.prefix ? ` <code class="fx-api__mono">${this.esc(e.token.prefix)}…</code>` : ""}` : "—"}</td><td data-label="By">${who(e.actor || (e.actorName ? { name: e.actorName } : null))}</td><td data-label="Owner">${who(e.owner)}</td></tr>`).join("");
     return `${note}${error}<div class="fx-grid fx-api__grid" role="region" aria-label="Fabric API activity" tabindex="0" ${this.activityLoading ? 'aria-busy="true"' : ""}><table class="fx-grid__table fabric-api-activity"><thead><tr><th class="fx-grid__frozen">When</th><th>Event</th><th>Key</th><th>By</th><th>Owner</th></tr></thead><tbody>${rows}</tbody></table></div>`;
   }
 
@@ -247,7 +253,9 @@ class FabricApiPanel {
     const t = result?.token || {};
     const root = this.overlayRoot(); if (!root) return;
     root.innerHTML = `<div class="overlay apitok-overlay fx-api-overlay" data-keep-open="1"><div class="fx-dialog fx-api-dialog apitok-modal" role="dialog" aria-modal="true" aria-labelledby="fabric-api-reveal-title">${this.dialogHead("fabric-api-reveal-title", "API key created", { close: false })}
-      <div class="fx-dialog__body"><div class="fx-status fx-status--warn" role="status"><span class="fx-status__msg"><strong>Copy this key now. It is shown once: you won't see it again.</strong> Keep it in a secure backend or an approved secret store, never in public JavaScript, an address or a shared file. Closing this window forgets it.</span></div>
+      <div class="fx-dialog__body">${this.keysViewable === true
+        ? `<div class="fx-status fx-status--warn" role="status" data-key-note="viewable"><span class="fx-status__msg"><strong>Copy this key now.</strong> Keep it in a secure backend or an approved secret store, never in public JavaScript, an address or a shared file. Closing this window forgets it here. You, and only you, can see it again in the key's details until the key is revoked.</span></div>`
+        : `<div class="fx-status fx-status--warn" role="status"><span class="fx-status__msg"><strong>Copy this key now. It is shown once: you won't see it again.</strong> Keep it in a secure backend or an approved secret store, never in public JavaScript, an address or a shared file. Closing this window forgets it.</span></div>`}
       <div class="fx-api__secret apitok-secret"><input id="fabric-api-secret" class="fx-field__value fx-field__value--key" type="text" readonly spellcheck="false" autocomplete="off" aria-label="Your Fabric API key" value="${this.esc(secret)}"><button type="button" class="fx-btn" data-action="fabric-api-copy">${icon("copy")}<span>Copy key</span></button></div>
       <dl class="fx-api__review apikey-review"><div><dt>Name</dt><dd>${this.esc(t.name)}</dd></div><div><dt>Expires</dt><dd>${this.dateTime(t.expiresAt, "—")}</dd></div><div><dt>Datasets</dt><dd>Read-only · ${this.scopeBadges(t.scopes)}</dd></div></dl>
       ${this.connectionHtml(t)}</div>
@@ -336,10 +344,90 @@ class FabricApiPanel {
     const ended = t.status !== "active" ? `<div class="fx-status fx-status--warn" role="note"><span class="fx-status__msg"><strong>This key no longer works (${this.esc(label)}).</strong> Requests with it are refused. Create a new key to connect again.</span></div>` : "";
     this.view.overlay(`<div class="fx-dialog fx-api-dialog fx-api-dialog--wide" role="dialog" aria-modal="true" aria-labelledby="fabric-api-details-title">${this.dialogHead("fabric-api-details-title", t.name || "API key")}
       <div class="fx-dialog__body"><dl class="fx-api__review apikey-review"><div><dt>Key</dt><dd><code>${this.esc(t.prefix)}…</code> <span class="account-badge fx-api__status is-${tone}">${this.esc(label)}</span></dd></div><div><dt>Owner</dt><dd>${this.ownerHtml(t)}</dd></div><div><dt>Expires</dt><dd>${t.status === "revoked" ? "Revoked" : this.dateTime(t.expiresAt, "—")}</dd></div><div><dt>Datasets</dt><dd>Read-only · ${this.scopeBadges(t.scopes)}</dd></div></dl>
-      ${ended}<div class="fx-status fx-status--info fx-api-conn__secret" role="note"><span class="fx-status__msg"><strong>The secret isn't shown again.</strong> It was shown once, when the key was created: use the copy stored then. If it's lost, create a new key and revoke this one.</span></div>
+      ${ended}${this.keyNoteHtml(t)}
       ${this.connectionHtml(t)}</div>
       <div class="fx-dialog__foot"><button type="button" class="fx-btn fx-btn--primary" data-action="close-overlay">Done</button></div></div>`, "apitok-overlay fx-api-overlay");
     this.focus('.fx-api-overlay .fx-dialog__foot [data-action="close-overlay"]');
+    if (this.viewsKey(t)) this.loadShownKey(t);
+  }
+  // ---- The key itself, in a key's details (only while the server keeps encrypted copies: the list's keysViewable). Shown to the
+  // key's OWNER only (never through oversight), in full and unmasked, every time the details open: asked from the server on each
+  // open (POST /fabric/api-tokens/:id/secret, audited there) and held only as the value of #fabric-api-shown-secret. Never on this
+  // object, in the model, in browser storage, in an address or in the page's HTML text, never logged; cleared however the dialog
+  // goes (Done, ✕, Escape, a click outside, another window: watchShownKey) or the session ends (forget). An answer that arrives
+  // after the dialog closed is dropped. An expired key is shown with an Expired label: viewing never makes it usable.
+  viewsKey(t) { return this.keysViewable === true && this.mine(t) && t.status !== "revoked"; }
+  keyStatus(kind, tone, title, text) { return `<div class="fx-status fx-status--${tone} fx-api-conn__secret" role="note" data-key-note="${kind}"><span class="fx-status__msg"><strong>${title}</strong> ${text}</span></div>`; }
+  // What the details say about the key's value. Without encrypted copies: exactly the text there has always been.
+  keyNoteHtml(t) {
+    if (this.keysViewable !== true) return `<div class="fx-status fx-status--info fx-api-conn__secret" role="note"><span class="fx-status__msg"><strong>The secret isn't shown again.</strong> It was shown once, when the key was created: use the copy stored then. If it's lost, create a new key and revoke this one.</span></div>`;
+    if (!this.mine(t)) return this.keyStatus("owner-only", "info", "Only its owner can view this key.", `The key itself is shown only to ${this.esc(t.owner?.name || "the person who created it")}.`);
+    if (t.status === "revoked") return this.keyStatus("revoked", "info", "This key was revoked, so it can't be shown.", "It no longer works.");
+    const expired = t.status === "expired" ? `<p class="fx-api-conn__prefix" data-key-expired><span class="account-badge is-muted">Expired</span> This key has expired: requests with it are refused, and viewing it doesn't change that.</p>` : "";
+    return `<div class="fx-api__shown" id="fabric-api-shown" data-id="${this.esc(t.id)}">${expired}<div class="fx-api__secret apitok-secret"><input id="fabric-api-shown-secret" class="fx-field__value fx-field__value--key" type="text" readonly spellcheck="false" autocomplete="off" autocapitalize="off" aria-label="Your Fabric API key" aria-describedby="fabric-api-shown-note" value="" placeholder="Loading your key…"><button type="button" class="fx-btn" data-action="fabric-api-copy-key" disabled>${icon("copy")}<span>Copy key</span></button></div><p class="fx-api-conn__prefix" id="fabric-api-shown-note" role="status" aria-live="polite"></p></div>`;
+  }
+  keyUnavailableHtml(reason) {
+    if (reason === "created_before_storage") return this.keyStatus("created_before_storage", "info", "This key can't be shown.", "It was created before JARC kept an encrypted copy of new keys: only a one-way digest of it was stored, so nobody can show it again. It keeps working exactly as before. If you'd like a key you can view here later, you can create a new key. That's your choice: nothing changes unless you do.");
+    if (reason === "revoked") return this.keyStatus("revoked", "info", "This key was revoked, so it can't be shown.", "It no longer works.");
+    if (reason === "unreadable") return this.keyStatus("unreadable", "warn", "JARC couldn't open the stored copy of this key.", "The key itself keeps working. Use the copy stored when it was created, and tell a JARC administrator that this key can't be shown.");
+    if (reason === "owner-only") return this.keyStatus("owner-only", "info", "Only its owner can view this key.", "The key itself is shown only to the person who created it.");
+    if (reason === "not_configured") return this.keyStatus("not_configured", "info", "The secret isn't shown again.", "It was shown once, when the key was created: use the copy stored then.");
+    // The request itself was refused or never arrived (keyFailure): say which, so nobody takes a busy minute for a lost key.
+    if (reason === "rate_limited") return this.keyStatus("rate_limited", "warn", "Too many views in the last minute.", "A key can be shown only a few times a minute. Try again in a minute: close this window, wait, then open the key's details again. The key itself isn't affected.");
+    if (reason === "not_found") return this.keyStatus("not_found", "warn", "This key can't be shown.", "It no longer exists, or it isn't one of your keys. Close this window and refresh the list to see your current keys.");
+    if (reason === "signed_out") return this.keyStatus("signed_out", "warn", "Your session has ended.", "Sign in to JARC again, then open the key's details once more. The key itself isn't affected.");
+    if (reason === "forbidden") return this.keyStatus("forbidden", "warn", "Your JARC account can't view Fabric API keys right now.", "Nothing was shown. If you think this is a mistake, ask a JARC administrator.");
+    if (reason === "offline") return this.keyStatus("offline", "warn", "Can't reach the JARC server.", "Check your connection, then close this window and open the key's details again. The key itself isn't affected.");
+    return this.keyStatus("error", "warn", "The key couldn't be loaded just now.", "Close this window and open the key's details again to try once more. The key itself isn't affected.");
+  }
+  // Why a request for the key failed, from the server's own code (cause.serverCode) or the HTTP client's: which note
+  // keyUnavailableHtml shows. Anything unrecognised is the general "couldn't be loaded just now".
+  keyFailure(error) {
+    const code = error?.cause?.serverCode || null, plain = error?.code || null, is = (...codes) => codes.includes(code) || codes.includes(plain);
+    if (is("API_KEY_OWNER_ONLY")) return "owner-only";
+    if (is("RATE_LIMITED")) return "rate_limited";
+    if (is("NOT_FOUND")) return "not_found";
+    if (is("UNAUTHENTICATED", "CSRF_INVALID")) return "signed_out";
+    if (is("FORBIDDEN", "ACCOUNT_DISABLED", "ACCOUNT_PENDING")) return "forbidden";
+    if (is("OFFLINE")) return "offline";
+    return "error";
+  }
+  // Every open starts from an empty field (keyNoteHtml) and asks again: a key shown earlier was cleared when its dialog went
+  // (watchShownKey), so a request that fails now leaves no earlier value anywhere: the field is replaced by the note for that
+  // failure.
+  async loadShownKey(t) {
+    const seq = this.seq;
+    const box = () => { const el = typeof document !== "undefined" ? document.querySelector("#fabric-api-shown") : null; return el && el.dataset.id === t.id && seq === this.seq ? el : null; };
+    let answer = null, reason = "error";
+    try { answer = await this.api("POST", `/${encodeURIComponent(t.id)}/secret`, {}); }
+    catch (error) { reason = this.keyFailure(error); }
+    const el = box();
+    if (!el) return; // closed, another key opened, or the session ended meanwhile: the answer is dropped
+    const input = el.querySelector("#fabric-api-shown-secret"), button = el.querySelector('[data-action="fabric-api-copy-key"]'), note = el.querySelector("#fabric-api-shown-note");
+    if (answer?.available === true && typeof answer.secret === "string" && answer.secret && input) {
+      input.value = answer.secret; input.removeAttribute("placeholder");
+      this.watchShownKey(input);
+      if (button) button.disabled = false;
+      if (note) note.textContent = `${t.status === "expired" ? "This key has expired, so it no longer works. " : ""}Shown because you own this key; each time it is shown is recorded in Activity. Keep it in a secure backend or an approved secret store, never in an address, a web page or a shared file.`;
+      return;
+    }
+    el.outerHTML = this.keyUnavailableHtml(answer && answer.available === false && typeof answer.reason === "string" ? answer.reason : reason);
+  }
+  // The field's value is cleared as soon as the field leaves the page, whatever removed it (✕, Escape, a click outside, another
+  // window, a redraw), so the key isn't left on a detached element.
+  watchShownKey(input) {
+    if (typeof MutationObserver !== "function" || typeof document === "undefined" || !document.body) return;
+    const watcher = new MutationObserver(() => { if (input.isConnected) return; input.value = ""; watcher.disconnect(); });
+    watcher.observe(document.body, { childList: true, subtree: true });
+  }
+  async copyShownKey(button) {
+    const input = typeof document !== "undefined" ? document.querySelector("#fabric-api-shown-secret") : null;
+    const value = input?.value || "";
+    if (!value) return;
+    try { await navigator.clipboard.writeText(value); }
+    catch { input.select(); try { document.execCommand("copy"); } catch { this.view.toast("Select the key and copy it"); return; } }
+    const label = button?.querySelector?.("span"); if (label) label.textContent = "Copied"; else if (button) button.textContent = "Copied";
+    this.view.toast("Fabric API key copied");
   }
   async copyText(text, label) {
     if (!text) return;
@@ -375,6 +463,7 @@ class FabricApiPanel {
     if (action === "fabric-api-copy-value") { this.copyText(target.dataset.copy, target.dataset.label || "Value"); return; }
     if (action === "fabric-api-copy-conn") { this.copyText(target.dataset.copy, "Connection details"); return; }
     if (action === "fabric-api-copy") { this.copySecret(target); return; }
+    if (action === "fabric-api-copy-key") { this.copyShownKey(target); return; }
     if (action === "fabric-api-done") { this.done(); return; }
     if (action === "fabric-api-copy-example") { const el = document.querySelector(`#fabric-api-example-${CSS.escape(target.dataset.example || "")}`); if (el) navigator.clipboard?.writeText(el.textContent).then(() => this.view.toast("Example copied"), () => this.view.toast("Select the example and copy it")); }
   }

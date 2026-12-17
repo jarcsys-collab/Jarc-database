@@ -359,7 +359,9 @@ tail -n 1 board.ndjson | grep -q '^{"type":"end","complete":true' \\
     return { m, automate, n8n, apps, jsExport, python, postman, curlExport };
   },
   // connectOn: Connect is switched on (/features connectBoards); off: the text is exactly as before Connect.
-  html(esc, base, { connectOn = false } = {}) {
+  // keysViewable: the server keeps encrypted copies of new keys (the key list's keysViewable), so an owner can see their own key
+  // again; off: the text is exactly as before.
+  html(esc, base, { connectOn = false, keysViewable = false } = {}) {
     const api = `${base}/api/v1/external`;
     const code = (id, label, text) => `<figure class="apitok-code"><figcaption><span>${esc(label)}</span><button type="button" class="button secondary" data-action="apitok-copy-example" data-example="${id}">Copy</button></figcaption><pre id="apitok-example-${id}" tabindex="0"><code>${esc(text)}</code></pre></figure>`;
     const row = (cells) => `<tr>${cells.map((c, i) => `<td${i === 0 ? ' class="apitok-nowrap"' : ""}>${c}</td>`).join("")}</tr>`;
@@ -401,8 +403,8 @@ tail -n 1 board.ndjson | grep -q '^{"type":"end","complete":true' \\
       <h3>One key for several boards and workspaces</h3>
       <ol><li>Open <strong>Developer → API Keys → Create API key</strong>, and give the key a name, its access (<strong>Read only</strong>, preselected, or <strong>Read and write records</strong>) and an expiry date.</li>
       <li>Select boards: expand any workspace, search by workspace or board name, and tick the boards (or <em>Select all</em> for a workspace). Boards from different workspaces can go in the same key, up to 100.</li>
-      <li>Review the list and create the key. The next screen shows the secret <strong>once</strong>, and every board's endpoints with copy buttons, including <em>Copy all endpoints</em>.</li></ol>
-      <p>Later, <strong>Connection details</strong> on the key's card lists the same boards and endpoints again, without the secret. Each board is read with its own address, such as ${c("GET /boards/:boardId/records/export")}: there is no single request that returns the records of several boards, so an integration makes one export (or, Advanced, one paged series) per board, all with the same key. ${c("GET /workspaces")} lists every workspace of the key, and ${c("GET /workspaces/:workspaceId/boards")} the key's boards in one of them.</p>
+      <li>Review the list and create the key. The next screen shows the secret${keysViewable ? "" : " <strong>once</strong>"}, and every board's endpoints with copy buttons, including <em>Copy all endpoints</em>.</li></ol>
+      <p>Later, <strong>Connection details</strong> on the key's card lists the same boards and endpoints again, ${keysViewable ? "and shows the key itself to its owner (and to nobody else)" : "without the secret"}. Each board is read with its own address, such as ${c("GET /boards/:boardId/records/export")}: there is no single request that returns the records of several boards, so an integration makes one export (or, Advanced, one paged series) per board, all with the same key. ${c("GET /workspaces")} lists every workspace of the key, and ${c("GET /workspaces/:workspaceId/boards")} the key's boards in one of them.</p>
       <p>JARC checks the owner's access on every request. If the owner loses access to the workspace or their JARC account is suspended or disabled, their tokens stop working from the next request. You can always revoke your own keys; an API administrator can revoke anyone's, and JARC records who did it.</p>
       <p>Every request checks that the key is still valid (not expired or revoked) and that its owner is still active in JARC. A key with <strong>Read and write records</strong> is also checked before every write against the owner's current permission: they must still be able to edit records on that board, or the write is refused (reads are unaffected).</p>
       <p id="apitok-offboarding"><strong>When someone leaves:</strong> Disabling someone in Microsoft Entra does not by itself stop their JARC API keys. When someone leaves, also block or suspend them in JARC (Account Management or Employee Management → Manage access) or revoke their keys; each of these stops the keys on their next request.</p>
@@ -541,7 +543,10 @@ tail -n 1 board.ndjson | grep -q '^{"type":"end","complete":true' \\
       <ul><li>Every token has an expiry date, at most 5 years after it is created (any shorter date can be chosen; no token lasts forever). After it, requests get ${c("TOKEN_EXPIRED")}. A revoked token is refused at once, whatever its expiry date.</li>
       <li><strong>Rotate</strong> creates a replacement with the same boards and the same access (Read only, or Read and write records). The old token keeps working for the overlap you choose (24 hours unless you choose otherwise: immediately, 1 hour, 24 hours or 7 days), so you can update the integration without an outage. Only a key's owner can rotate it. Your other tokens aren't affected.</li>
       <li><strong>Revoke</strong> ends a token immediately and can't be undone. You can always revoke your own keys (even if you may no longer create keys), and an API administrator can revoke anyone's.</li>
-      <li>The full token is shown once, when it is created. JARC stores only a keyed digest, so nobody can show it again. If you lose it, rotate.</li></ul>
+      ${keysViewable
+        ? `<li>The full token is shown when it is created, and its owner can see it again at any time under <strong>Connection details</strong> on the key's card, until the key is revoked (an expired key is still shown to its owner, marked Expired; that never makes it work again). Only the owner: API administrators can list and revoke other people's keys but can't view them. JARC keeps an encrypted copy for this, next to the keyed digest it checks requests with, and records each time a key is shown in API Activity.</li>
+      <li>A key created before JARC kept encrypted copies has only its one-way digest: it keeps working, but nobody can show it again. Getting a key you can view (a new key, or a rotation) is your own choice; nothing replaces such a key for you.</li>`
+        : `<li>The full token is shown once, when it is created. JARC stores only a keyed digest, so nobody can show it again. If you lose it, rotate.</li>`}</ul>
       <h4>Rotating credentials securely</h4>
       <ol><li>Rotate the key (its owner) with an overlap, such as 24 hours, or create a new key with the same boards.</li>
       <li>Copy the new secret straight into the integration's secure credential store. Don't paste it into chat, email or a document.</li>
