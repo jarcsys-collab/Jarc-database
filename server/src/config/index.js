@@ -367,8 +367,9 @@ function loadObjectIdList(env, name, max) {
   return unique;
 }
 
-// Fabric Data (src/fabric/): read-only access to three collections of a SEPARATE MongoDB (Microsoft Fabric's mirror): the datasets
-// "sales" (FactSales), "inventory" (FactInventory) and "customerLedger" (FactDetailedCustLedgerEntry), named only in
+// Fabric Data (src/fabric/): read-only access to four collections of a SEPARATE MongoDB (Microsoft Fabric's mirror): the datasets
+// "sales" (FactSales), "inventory" (FactInventory), "customerLedger" (FactDetailedCustLedgerEntry) and "purchaseOrders"
+// (FactPurchaseOrders), named only in
 // src/fabric/datasets.js. No other collection is ever read.
 //   JARC_FEATURE_FABRIC_DATA       true or false (anything else stops startup). Unset: off in every environment. While off, none of
 //                                  the FABRIC_* variables below are looked at (production holds them with the switch off), the
@@ -391,6 +392,12 @@ function loadObjectIdList(env, name, max) {
 //                                  most 50, each must be in FABRIC_CUSTOMER_LEDGER_READER_OIDS). FABRIC_DATA_COST_READER_OIDS does
 //                                  NOT grant them. Empty or unset: nobody. Tokens: only with fabric.customerLedger.sensitive.read
 //                                  (never fabric.sensitive.read), from and while the owner is on this list.
+//   FABRIC_PURCHASE_ORDERS_SENSITIVE_OIDS   who sees the Purchase Orders dataset's sensitive fields (datasets.js
+//                                  purchaseOrders.sensitive: vendor contacts, staff logins, vendor addresses; at most 50, each
+//                                  must be in FABRIC_DATA_READER_OIDS). Every reader reads the dataset itself; these fields need
+//                                  this list. FABRIC_DATA_COST_READER_OIDS and the ledger lists do NOT grant them. Empty or
+//                                  unset: nobody (fails closed). Tokens: only with fabric.purchaseOrders.sensitive.read (never
+//                                  fabric.sensitive.read), from and while the owner is on this list.
 //   FABRIC_API_RATE_PER_MINUTE (1–600, 60), FABRIC_QUERY_TIME_MS (1000–30000, 8000), FABRIC_POOL_SIZE (1–10, 5),
 //   FABRIC_MAX_WINDOW_ROWS (1000–200000, 50000): the most source rows one invoice list may group or one search may cover.
 //   FABRIC_UNINDEXED_SCAN_MAX (0–50000, 20000): a dataset with at most this many documents (estimatedDocumentCount) may be
@@ -432,10 +439,12 @@ function loadFabricDataConfig(env, authMode) {
   if (customerLedgerReaderObjectIds.some((id) => !readerObjectIds.includes(id))) throw new ConfigError("Everyone in FABRIC_CUSTOMER_LEDGER_READER_OIDS must also be in FABRIC_DATA_READER_OIDS.");
   const customerLedgerSensitiveObjectIds = loadObjectIdList(env, "FABRIC_CUSTOMER_LEDGER_SENSITIVE_OIDS", 50);
   if (customerLedgerSensitiveObjectIds.some((id) => !customerLedgerReaderObjectIds.includes(id))) throw new ConfigError("Everyone in FABRIC_CUSTOMER_LEDGER_SENSITIVE_OIDS must also be in FABRIC_CUSTOMER_LEDGER_READER_OIDS.");
+  const purchaseOrdersSensitiveObjectIds = loadObjectIdList(env, "FABRIC_PURCHASE_ORDERS_SENSITIVE_OIDS", 50);
+  if (purchaseOrdersSensitiveObjectIds.some((id) => !readerObjectIds.includes(id))) throw new ConfigError("Everyone in FABRIC_PURCHASE_ORDERS_SENSITIVE_OIDS must also be in FABRIC_DATA_READER_OIDS.");
   const invoiceViews = env.FABRIC_INVOICE_VIEWS;
   if (invoiceViews !== undefined && invoiceViews !== "" && invoiceViews !== "true" && invoiceViews !== "false") throw new ConfigError("FABRIC_INVOICE_VIEWS must be true or false.");
   return hide({
-    enabled: true, dbName, readerObjectIds, costReaderObjectIds, apiAdminObjectIds, apiOversightObjectIds, customerLedgerReaderObjectIds, customerLedgerSensitiveObjectIds,
+    enabled: true, dbName, readerObjectIds, costReaderObjectIds, apiAdminObjectIds, apiOversightObjectIds, customerLedgerReaderObjectIds, customerLedgerSensitiveObjectIds, purchaseOrdersSensitiveObjectIds,
     apiRatePerMinute: wholeNumberSetting(env, "FABRIC_API_RATE_PER_MINUTE", 60, 1, 600),
     queryTimeMs: wholeNumberSetting(env, "FABRIC_QUERY_TIME_MS", 8000, 1000, 30000),
     poolSize: wholeNumberSetting(env, "FABRIC_POOL_SIZE", 5, 1, 10),
@@ -492,7 +501,7 @@ function loadEmployeeConfig(env, authMode) {
   if (missing.length) throw new ConfigError(`JARC_FEATURE_EMPLOYEES=true needs ${missing.join(", ")}.`);
   const collection = env.EMPLOYEE_DIRECTORY_COLLECTION;
   if (!EMPLOYEE_COLLECTION.test(collection) || collection.toLowerCase().startsWith("system.")) throw new ConfigError("EMPLOYEE_DIRECTORY_COLLECTION must be 1 to 64 letters, digits, \"_\", \".\" or \"-\" (not a system collection).");
-  if (["factsales", "factinventory", "factdetailedcustledgerentry"].includes(collection.toLowerCase())) throw new ConfigError("EMPLOYEE_DIRECTORY_COLLECTION must not be a Fabric Data collection.");
+  if (["factsales", "factinventory", "factdetailedcustledgerentry", "factpurchaseorders"].includes(collection.toLowerCase())) throw new ConfigError("EMPLOYEE_DIRECTORY_COLLECTION must not be a Fabric Data collection.");
   const dbName = env.FABRIC_MONGODB_DB_NAME;
   if (!FABRIC_DB_NAME.test(dbName)) throw new ConfigError("FABRIC_MONGODB_DB_NAME must be 1 to 64 letters, digits, \"_\" or \"-\".");
   if ([JARC_DB_NAME, env.MONGODB_DB_NAME].filter(Boolean).some((name) => name.toLowerCase() === dbName.toLowerCase())) throw new ConfigError("FABRIC_MONGODB_DB_NAME must not be JARC's own database.");

@@ -1,7 +1,7 @@
 // The Fabric Data routes, shared by the session API (/api/v1/fabric, access.js requireFabricDataRead) and the Fabric API tokens
 // (/api/v1/external/fabric). Who is asking is decided before this router: it only reads req.fabricAccess
-//   { datasets: Set (or array) of "sales" / "inventory" / "customerLedger", sensitive: boolean, customerLedgerSensitive?: boolean,
-//     via: "session" | "token", actorId | tokenId }
+//   { datasets: Set (or array) of "sales" / "inventory" / "customerLedger" / "purchaseOrders", sensitive: boolean,
+//     customerLedgerSensitive?: boolean, purchaseOrdersSensitive?: boolean, via: "session" | "token", actorId | tokenId }
 // (`cost` is accepted as the earlier name of `sensitive` when `sensitive` is absent) and never looks at sessions or tokens
 // itself. GET and HEAD only; nothing is cached.
 //   GET /status
@@ -43,7 +43,8 @@ function accessOf(raw) {
   // via and the caller id bind cursors to the caller who received them (service.listRecords).
   const via = raw?.via === "session" || raw?.via === "token" ? raw.via : null;
   // customerLedgerSensitive: the customer ledger's own sensitive flag (access.js); never implied by `sensitive`.
-  return { datasets: new Set(DATASET_NAMES.filter((n) => list.includes(n))), sensitive, cost: sensitive, customerLedgerSensitive: raw?.customerLedgerSensitive === true, via, actorId: via === "session" ? String(raw.actorId) : undefined, tokenId: via === "token" ? String(raw.tokenId) : undefined };
+  // purchaseOrdersSensitive: Purchase Orders' own sensitive flag, likewise never implied by any other.
+  return { datasets: new Set(DATASET_NAMES.filter((n) => list.includes(n))), sensitive, cost: sensitive, customerLedgerSensitive: raw?.customerLedgerSensitive === true, purchaseOrdersSensitive: raw?.purchaseOrdersSensitive === true, via, actorId: via === "session" ? String(raw.actorId) : undefined, tokenId: via === "token" ? String(raw.tokenId) : undefined };
 }
 
 // invoiceViews: mount the v1 invoice endpoints (the session API only, and only with FABRIC_INVOICE_VIEWS=true).

@@ -1,7 +1,8 @@
-// The Fabric Data datasets: the ONLY place a Fabric collection is named. Three datasets, a constant allow-list:
+// The Fabric Data datasets: the ONLY place a Fabric collection is named. Four datasets, a constant allow-list:
 //   sales          → FactSales                     audience "readers"
 //   inventory      → FactInventory                 audience "readers"
 //   customerLedger → FactDetailedCustLedgerEntry   audience "customerLedgerReaders"
+//   purchaseOrders → FactPurchaseOrders            audience "readers" (its sensitive fields: its own list, see sensitiveFor)
 // audience: who a JARC session may read the dataset as (access.js AUDIENCES). "readers" = every FABRIC_DATA_READER_OIDS member;
 // "customerLedgerReaders" = only the readers also in FABRIC_CUSTOMER_LEDGER_READER_OIDS (unset or empty: nobody). Fabric API
 // tokens read a dataset only through its scope in api-token-service.js FABRIC_DATASET_SCOPES; the ledger's scope
@@ -43,6 +44,49 @@ const CUSTOMER_LEDGER_FIELDS = Object.freeze([
 ]);
 if (CUSTOMER_LEDGER_FIELDS.length !== 26 || new Set(CUSTOMER_LEDGER_FIELDS).size !== 26) throw new Error("fabric/datasets: the verified customer ledger field list must have 26 distinct names.");
 
+// FactPurchaseOrders: 116 of the source's 282 names after _id, in the source's own order (read-only discovery 2026-12-17,
+// Fabric-Data-Plan/phase9-purchase-orders/01-DISCOVERY.md; every source field and why it is or isn't served:
+// 02-FIELD-ACCESS-MATRIX.md). One row per purchase-order LINE with the order header repeated on it. Left out: fields that are
+// blank, null or one constant value on every sampled row (job, sustainability / emission, remit-to, prepayment, fixed-asset,
+// shortcut dimensions 3-8, ETag, the header totals that are always 0, Document_Type) and the exact duplicates (No, Company_line,
+// Document_Type_line). Record key (Company, Document_No, Line_No): Document_No + Line_No alone repeats across companies.
+const PURCHASE_ORDER_FIELDS = Object.freeze([
+  "Buy_from_Vendor_No", "Buy_from_Vendor_Name", "Posting_Description", "Buy_from_Address", "Buy_from_Address_2", "Buy_from_City", "Buy_from_County",
+  "Buy_from_Post_Code", "Buy_from_Country_Region_Code", "Buy_from_Contact_No", "BuyFromContactPhoneNo", "BuyFromContactMobilePhoneNo", "BuyFromContactEmail",
+  "Buy_from_Contact", "Document_Date", "Posting_Date", "VAT_Reporting_Date", "Due_Date", "Vendor_Invoice_No", "Your_Reference", "Purchaser_Code",
+  "No_of_Archived_Versions", "Order_Date", "Vendor_Order_No", "PR_Doc_No_NDPH", "Responsibility_Center", "Assigned_User_ID", "Posting_No", "Receiving_No",
+  "Status", "Language_Code", "Currency_Code", "Prices_Including_VAT", "VAT_Bus_Posting_Group", "Vendor_Posting_Group", "Payment_Terms_Code",
+  "Payment_Method_Code", "Shortcut_Dimension_2_Code", "Pmt_Discount_Date", "ShippingOptionWithLocation", "Location_Code", "Ship_to_Name", "Ship_to_Address",
+  "Ship_to_City", "Ship_to_County", "Ship_to_Post_Code", "Ship_to_Country_Region_Code", "Ship_to_Phone_No", "Ship_to_Contact", "PayToOptions", "Pay_to_Name",
+  "Pay_to_Address", "Pay_to_Address_2", "Pay_to_City", "Pay_to_County", "Pay_to_Post_Code", "Pay_to_Country_Region_Code", "Pay_to_Contact_No", "Pay_to_Contact",
+  "PayToContactPhoneNo", "PayToContactMobilePhoneNo", "PayToContactEmail", "Company", "Document_No", "Line_No", "Type", "Gen_Bus_Posting_Group",
+  "Gen_Prod_Posting_Group", "VAT_Prod_Posting_Group", "WHT_Bus_Posting_Group_NDPH", "WHT_Product_Posting_Group_NDPH", "Gen_Prod_Posting_Group_NDPH",
+  "Vendor_Item_No", "Description", "Quantity", "Reserved_Quantity", "Unit_of_Measure_Code", "Unit_of_Measure", "Direct_Unit_Cost", "Unit_Cost_LCY",
+  "Line_Discount_Percent", "Line_Amount", "Line_Discount_Amount", "Allow_Invoice_Disc", "Qty_to_Receive", "Cancelled", "Quantity_Received", "Qty_to_Invoice",
+  "Quantity_Invoiced", "Planned_Receipt_Date", "Whse_Outstanding_Qty_Base", "No_line", "VAT_Bus_Posting_Group_line", "Location_Code_line",
+  "Requested_Receipt_Date_line", "Expected_Receipt_Date_line", "Order_Date_line", "Lead_Time_Calculation_line", "Shortcut_Dimension_1_Code_line",
+  "Shortcut_Dimension_2_Code_line", "warehouse_company", "warehouse_code", "warehouse_name", "warehouse_address", "warehouse_post_code", "warehouse_city",
+  "warehouse_country_region_code", "join_key_warehouse_company_code", "warehouse_sales_group", "new_product_id", "uom", "pulse_id_product_db",
+  "new_main_product_database_v2", "pulse_id_new_main_product_db", "new_main_product_database", "main_product_pulse_id"
+]);
+if (PURCHASE_ORDER_FIELDS.length !== 116 || new Set(PURCHASE_ORDER_FIELDS).size !== 116) throw new Error("fabric/datasets: the purchase orders field list must have 116 distinct names.");
+// Purchase Orders sensitive fields (owner decisions 2026-12-17). Seen only through this dataset's own permission
+// (FABRIC_PURCHASE_ORDERS_SENSITIVE_OIDS; tokens: fabric.purchaseOrders.sensitive.read), never through another dataset's.
+// Each group is one line, so reclassifying a group is a one-line change. Supplier prices, unit costs and line amounts are NOT
+// sensitive here: every Fabric reader sees them (owner decision).
+const PURCHASE_ORDER_SENSITIVE = Object.freeze([
+  // Vendor and pay-to contact people: names, emails, phones, mobiles.
+  "Buy_from_Contact", "BuyFromContactEmail", "BuyFromContactPhoneNo", "BuyFromContactMobilePhoneNo", "Pay_to_Contact", "PayToContactEmail", "PayToContactPhoneNo", "PayToContactMobilePhoneNo",
+  // Staff: the assigned Business Central user and the purchaser code.
+  "Assigned_User_ID", "Purchaser_Code",
+  // Contact record numbers and the delivery contact (name, phone).
+  "Buy_from_Contact_No", "Pay_to_Contact_No", "Ship_to_Contact", "Ship_to_Phone_No",
+  // CLASSIFICATION UNCERTAIN: vendor and pay-to street addresses are not positively confirmed as business locations, so they stay
+  // sensitive for now (remove this line to make them ordinary reader fields). The 2-letter country codes are ordinary.
+  "Buy_from_Address", "Buy_from_Address_2", "Buy_from_City", "Buy_from_County", "Buy_from_Post_Code", "Pay_to_Address", "Pay_to_Address_2", "Pay_to_City", "Pay_to_County", "Pay_to_Post_Code"
+]);
+if (new Set(PURCHASE_ORDER_SENSITIVE).size !== PURCHASE_ORDER_SENSITIVE.length || PURCHASE_ORDER_SENSITIVE.some((f) => !PURCHASE_ORDER_FIELDS.includes(f))) throw new Error("fabric/datasets: every purchase orders sensitive field must be one served field, listed once.");
+
 // Main BSON type per field (schema only; values are always typed from what the document holds). Unlisted fields are "string".
 const SALES_TYPES = Object.freeze({
   invoice_due_date: "date", invoice_date: "date", invoice_date_month_start: "date", is_invoice_cancelled: "bool", is_invoice_closed: "bool",
@@ -65,6 +109,14 @@ const CUSTOMER_LEDGER_TYPES = Object.freeze({
   Posting_Date: "date", Initial_Entry_Due_Date: "date",
   ...Object.fromEntries(["Amount", "Amount_LCY", "Debit_Amount", "Debit_Amount_LCY", "Credit_Amount", "Credit_Amount_LCY"].map((f) => [f, "decimal"])),
   Unapplied: "bool"
+});
+const PURCHASE_ORDER_TYPES = Object.freeze({
+  Line_No: "number", No_of_Archived_Versions: "number",
+  ...Object.fromEntries(["Document_Date", "Posting_Date", "VAT_Reporting_Date", "Due_Date", "Order_Date", "Pmt_Discount_Date", "Planned_Receipt_Date",
+    "Requested_Receipt_Date_line", "Expected_Receipt_Date_line", "Order_Date_line"].map((f) => [f, "date"])),
+  ...Object.fromEntries(["Quantity", "Reserved_Quantity", "Direct_Unit_Cost", "Unit_Cost_LCY", "Line_Discount_Percent", "Line_Amount", "Line_Discount_Amount",
+    "Qty_to_Receive", "Quantity_Received", "Qty_to_Invoice", "Quantity_Invoiced", "Whse_Outstanding_Qty_Base"].map((f) => [f, "decimal"])),
+  Prices_Including_VAT: "bool", Allow_Invoice_Disc: "bool", Cancelled: "bool"
 });
 // Who a JARC session may read a dataset as (access.js): every reader, or only the customer ledger readers.
 const AUDIENCES = Object.freeze(["readers", "customerLedgerReaders"]);
@@ -174,6 +226,74 @@ const DATASETS = freezeDeep(Object.assign(Object.create(null), {
       // ETag is always null; Reason_Code was constant in the discovery sample.
       disabled: ["ETag", "Reason_Code"]
     }
+  },
+  purchaseOrders: {
+    // Every Fabric reader reads it (owner decision): prices, unit costs and line amounts included. Read directly from the
+    // source; nothing is copied into JARC. Cancelled orders and lines are INCLUDED (no baseFilter): Status and Cancelled are
+    // default columns and filters, so they are labelled and can be filtered in or out.
+    name: "purchaseOrders", label: "Purchase Orders", collection: "FactPurchaseOrders", audience: "readers",
+    fields: PURCHASE_ORDER_FIELDS, types: PURCHASE_ORDER_TYPES,
+    // In the source's field order, as every dataset's list is (the schema and the documentation list them that way).
+    sensitive: PURCHASE_ORDER_FIELDS.filter((f) => PURCHASE_ORDER_SENSITIVE.includes(f)),
+    // Its sensitive fields have their OWN permission (sensitiveFor below): access.purchaseOrdersSensitive, never access.sensitive
+    // (FABRIC_DATA_COST_READER_OIDS / fabric.sensitive.read) and never the customer ledger's.
+    sensitiveFlag: "purchaseOrdersSensitive",
+    dateField: "Order_Date", companyField: "Company",
+    // No sensitive field is ever searched (the self-check below refuses one), so q can't find a hidden contact, login or address.
+    searchFields: [["Document_No", "prefix"], ["Buy_from_Vendor_No", "prefix"], ["Buy_from_Vendor_Name", "contains"], ["No_line", "prefix"], ["Description", "contains"], ["Vendor_Item_No", "prefix"], ["Your_Reference", "contains"]],
+    filters: {
+      company: { field: "Company", type: "company" }, status: { field: "Status", type: "string" }, cancelled: { field: "Cancelled", type: "bool" },
+      documentNo: { field: "Document_No", type: "string" }, vendorNo: { field: "Buy_from_Vendor_No", type: "string" }, itemNo: { field: "No_line", type: "string" },
+      locationCode: { field: "Location_Code_line", type: "string" }, currencyCode: { field: "Currency_Code", type: "string" }, vendorPostingGroup: { field: "Vendor_Posting_Group", type: "string" }
+    },
+    sorts: {
+      date: { lead: "Order_Date", keys: [["Order_Date", -1], ["Company", 1], ["Document_No", 1], ["Line_No", 1], ["_id", 1]] },
+      // As the ledger's entry order: one company (required), no date window, in order-number then line order.
+      docNo: { lead: "Document_No", keys: [["Company", 1], ["Document_No", 1], ["Line_No", 1], ["_id", 1]], requiresCompany: true, noDateWindow: true }
+    },
+    defaultSort: "date",
+    // The initial table view: 46 columns (02-FIELD-ACCESS-MATRIX.md). Column choice never limits rows: /export returns every
+    // matching row.
+    defaultColumns: ["Order_Date", "Company", "Document_No", "Line_No", "Status", "Cancelled", "Buy_from_Vendor_No", "Buy_from_Vendor_Name", "Vendor_Posting_Group", "Type", "No_line",
+      "Description", "Vendor_Item_No", "Quantity", "Unit_of_Measure_Code", "Direct_Unit_Cost", "Currency_Code", "Line_Discount_Percent", "Line_Discount_Amount", "Line_Amount", "Unit_Cost_LCY",
+      "Prices_Including_VAT", "Quantity_Received", "Quantity_Invoiced", "Qty_to_Receive", "Qty_to_Invoice", "Location_Code_line", "Location_Code", "Order_Date_line",
+      "Expected_Receipt_Date_line", "Requested_Receipt_Date_line", "Planned_Receipt_Date", "Posting_Date", "Document_Date", "Due_Date", "Payment_Terms_Code", "Payment_Method_Code",
+      "Your_Reference", "Vendor_Invoice_No", "PR_Doc_No_NDPH", "Pay_to_Name", "Ship_to_Name", "Buy_from_Country_Region_Code", "Gen_Prod_Posting_Group", "warehouse_name",
+      "new_main_product_database_v2"],
+    recordKey: ["Company", "Document_No", "Line_No"],
+    // Neither exists in the source yet (only _id_), and the collection is above FABRIC_UNINDEXED_SCAN_MAX: until the date index is
+    // created, records, value lists and exports answer 503 FABRIC_INDEX_REQUIRED (the schema needs no index). BOTH are needed for a
+    // healthy status: with only the date index the data is served (only sort=docNo answers 503), but index health (health.js)
+    // still reports the dataset as index_missing and System Health shows Fabric Data as degraded, because a sort has no index.
+    // JARC never creates an index.
+    indexes: {
+      date: { name: "fabric_purchaseorders_date", keys: { Order_Date: -1, Company: 1, Document_No: 1, Line_No: 1, _id: 1 } },
+      docNo: { name: "fabric_purchaseorders_doc", keys: { Company: 1, Document_No: 1, Line_No: 1, _id: 1 } }
+    },
+    // The default window is the 30 days ending at the source's LATEST Order_Date (validation.js resolveWindow), never "today": the
+    // source can be behind, and /status reports that latest date as it is.
+    maxDays: 92, windowOptionalWhenSmall: true,
+    // A future-dated order must not move the first view into the future: the DEFAULT window (no dates given) never ends after
+    // today (as the ledger's). Unlike the ledger's it then ends at the latest order date that is NOT after today
+    // (defaultWindowAtLatestPast, service.js listRecords), so a source that is behind still opens on its most recent orders
+    // instead of an empty month; /status reports that date as latestDateNotAfterToday next to the unchanged latestDate.
+    // Explicit dates reach every future-dated row.
+    defaultWindowEndsByToday: true, defaultWindowAtLatestPast: true,
+    // Business Central writes 0001-01-01 for "no date": returned as null. Order_Date is listed too although it is never blank
+    // today: if one ever is, it shows as blank, the "is blank" filter finds it and /status doesn't report year 1 as the earliest
+    // date (source.js shownBounds). Its row is still sorted, paged and exported by the stored value (the index key is untouched).
+    // Posting_Date (never blank) is not listed.
+    blankDateFields: ["Order_Date", "Document_Date", "VAT_Reporting_Date", "Due_Date", "Pmt_Discount_Date", "Planned_Receipt_Date", "Requested_Receipt_Date_line", "Expected_Receipt_Date_line", "Order_Date_line"],
+    filtering: {
+      categories: ["Company", "Status", "Type", "Currency_Code", "Vendor_Posting_Group", "Gen_Bus_Posting_Group", "Gen_Prod_Posting_Group", "Gen_Prod_Posting_Group_NDPH",
+        "VAT_Bus_Posting_Group", "VAT_Bus_Posting_Group_line", "VAT_Prod_Posting_Group", "WHT_Bus_Posting_Group_NDPH", "WHT_Product_Posting_Group_NDPH", "Payment_Terms_Code",
+        "Payment_Method_Code", "PayToOptions", "ShippingOptionWithLocation", "Location_Code", "Location_Code_line", "Unit_of_Measure_Code", "Unit_of_Measure", "uom",
+        "Buy_from_Country_Region_Code", "Pay_to_Country_Region_Code", "Ship_to_Country_Region_Code", "Responsibility_Center", "Language_Code", "Shortcut_Dimension_2_Code",
+        "Shortcut_Dimension_1_Code_line", "Shortcut_Dimension_2_Code_line", "Lead_Time_Calculation_line", "warehouse_company", "warehouse_code", "warehouse_name", "warehouse_sales_group"],
+      valueSearch: ["Document_No", "Buy_from_Vendor_No", "Buy_from_Vendor_Name", "Pay_to_Name", "No_line", "Description", "Vendor_Item_No", "Your_Reference", "Vendor_Invoice_No", "PR_Doc_No_NDPH", "new_product_id"],
+      // Constant and always-blank source fields are not served at all, so nothing is left to disable.
+      disabled: []
+    }
   }
 }));
 
@@ -186,8 +306,12 @@ const READER_DATASET_NAMES = Object.freeze(DATASET_NAMES.filter((n) => DATASETS[
 const datasetNamed = (name) => (typeof name === "string" && Object.hasOwn(DATASETS, name) ? DATASETS[name] : null);
 // Whether an access object sees a dataset's sensitive fields: "readers" datasets use access.sensitive (FABRIC_DATA_COST_READER_OIDS);
 // the customer ledger only access.customerLedgerSensitive (FABRIC_CUSTOMER_LEDGER_SENSITIVE_OIDS). Anything else: no.
+// A dataset that names its own flag (sensitiveFlag: purchaseOrders → access.purchaseOrdersSensitive,
+// FABRIC_PURCHASE_ORDERS_SENSITIVE_OIDS) uses ONLY that flag, whatever its audience: no other dataset's permission unlocks it.
 const SENSITIVE_FLAG = Object.freeze({ readers: "sensitive", customerLedgerReaders: "customerLedgerSensitive" });
-const sensitiveFor = (access, ds) => Boolean(ds && Object.hasOwn(SENSITIVE_FLAG, ds.audience) && access?.[SENSITIVE_FLAG[ds.audience]] === true);
+const OWN_SENSITIVE_FLAGS = Object.freeze(["purchaseOrdersSensitive"]);
+const sensitiveFlagOf = (ds) => (ds && Object.hasOwn(ds, "sensitiveFlag") ? (OWN_SENSITIVE_FLAGS.includes(ds.sensitiveFlag) ? ds.sensitiveFlag : null) : ds && Object.hasOwn(SENSITIVE_FLAG, ds.audience) ? SENSITIVE_FLAG[ds.audience] : null);
+const sensitiveFor = (access, ds) => { const flag = sensitiveFlagOf(ds); return Boolean(flag && access?.[flag] === true); };
 // The fields a caller may see, in the verified order.
 const permittedFields = (ds, sensitive) => ds.fields.filter((f) => sensitive || !ds.sensitive.includes(f));
 const typeOfField = (ds, field) => ds.types[field] || "string";
@@ -196,6 +320,8 @@ const typeOfField = (ds, field) => ds.types[field] || "string";
 // every name refers to an allow-listed field.
 for (const ds of Object.values(DATASETS)) {
   if (!AUDIENCES.includes(ds.audience)) throw new Error(`fabric/datasets: ${ds.name} needs a known audience.`);
+  // A dataset's own sensitive flag is a known one, and never another dataset's (or the shared readers') flag.
+  if (Object.hasOwn(ds, "sensitiveFlag") && (!OWN_SENSITIVE_FLAGS.includes(ds.sensitiveFlag) || Object.values(SENSITIVE_FLAG).includes(ds.sensitiveFlag) || Object.values(DATASETS).some((o) => o !== ds && o.sensitiveFlag === ds.sensitiveFlag))) throw new Error(`fabric/datasets: ${ds.name} needs its own sensitive flag.`);
   // A base filter is constant equality-style data on allow-listed, non-sensitive fields only (never client text).
   if (ds.baseFilter !== undefined) for (const f of Object.keys(ds.baseFilter)) if (!ds.fields.includes(f) || ds.sensitive.includes(f) || f.startsWith("$")) throw new Error(`fabric/datasets: ${ds.name} base filter names a field it may not.`);
   for (const f of ds.blankDateFields) if (ds.types[f] !== "date") throw new Error(`fabric/datasets: ${ds.name} blank date field is not a date.`);
@@ -219,4 +345,4 @@ for (const ds of Object.values(DATASETS)) {
   }
 }
 
-module.exports = { DATASETS, DATASET_NAMES, READER_DATASET_NAMES, AUDIENCES, sensitiveFor, COLLECTIONS, datasetNamed, permittedFields, typeOfField, INVENTORY_FIELDS, CUSTOMER_LEDGER_FIELDS };
+module.exports = { DATASETS, DATASET_NAMES, READER_DATASET_NAMES, AUDIENCES, sensitiveFor, COLLECTIONS, datasetNamed, permittedFields, typeOfField, INVENTORY_FIELDS, CUSTOMER_LEDGER_FIELDS, PURCHASE_ORDER_FIELDS, PURCHASE_ORDER_SENSITIVE };

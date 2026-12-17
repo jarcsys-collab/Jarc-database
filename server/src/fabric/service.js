@@ -1,5 +1,5 @@
 // Fabric Data, read only: the dataset explorers (sales → FactSales, inventory → FactInventory, customerLedger →
-// FactDetailedCustLedgerEntry; datasets.js) and the v1 invoice
+// FactDetailedCustLedgerEntry, purchaseOrders → FactPurchaseOrders; datasets.js) and the v1 invoice
 // views over FactSales (FABRIC_INVOICE_VIEWS). Dataset access = { datasets: Set, sensitive: boolean }: sensitive fields are
 // never projected or returned without it. Invoice access = { cost: boolean } (= sensitive): landed cost, profit and margin are
 // computed only for it. Output values: JS numbers stay numbers, Decimal128 becomes an exact string, dates ISO strings,
@@ -157,6 +157,13 @@ class FabricService {
     return out;
   }
 
+  // The latest date that is not after now: `latest` itself unless it is in the future, then the source's (null when unknown).
+  async latestPast(source, latest) {
+    const now = this.now();
+    if (!(latest instanceof Date) || latest <= now) return latest instanceof Date ? latest : null;
+    return source.latestNotAfter(now);
+  }
+
   async datasetStatus(name) {
     const ds = datasetNamed(name), source = this.source(name);
     const window = (small) => ({ field: ds.dateField, defaultDays: LIMITS.defaultDays, maxDays: ds.windowOptionalWhenSmall && small ? null : ds.maxDays, optional: Boolean(ds.windowOptionalWhenSmall && small) });
@@ -164,7 +171,7 @@ class FabricService {
       // Fresh: MongoDB counts a missing collection as 0 documents, and listIndexes says it's gone (FABRIC_SOURCE_MISSING).
       source.invalidate();
       const info = await source.info();
-      const bounds = await source.bounds();
+      const bounds = await source.shownBounds(); // bounds(), minus a blank (0001-01-01) date where the date field can be blank
       const mode = DatasetSource.modeOf(info, ds);
       // undated (P12, additive): rows no date window reaches exist (true), don't (false) or can't be checked without a scan
       // (null). Window-by-window clients use it to know /export is needed for every row; one indexed count, limit 1.
@@ -175,7 +182,10 @@ class FabricService {
         // A dataset with a base filter (the customer ledger) reports no estimate: collection metadata counts the excluded rows
         // too, and the difference to an export's count would reveal how many there are (P12 review MINOR-5).
         estimate: ds.baseFilter ? null : info.estimate, missingIndexes: info.missingIndexes, earliestDate: plain(bounds.earliestDate), latestDate: plain(bounds.latestDate),
-        undated, sorts: sortModes(ds, info), window: window(mode === "small")
+        undated, sorts: sortModes(ds, info), window: window(mode === "small"),
+        // Only for a dataset whose default view must not follow a future-dated row (purchase orders): the latest date that is
+        // not after today, which is where the default window ends and what the browser states as the source's latest date.
+        ...(ds.defaultWindowAtLatestPast === true ? { latestDateNotAfterToday: plain(await this.latestPast(source, bounds.latestDate)) } : {})
       };
     } catch (error) {
       if (!isFabricError(error)) throw error;
@@ -252,7 +262,9 @@ class FabricService {
     // A dataset with future-dated outliers (datasets.js defaultWindowEndsByToday: the customer ledger): with no dates given, the
     // default window ends at the latest date or today (UTC), whichever is earlier. With dateFrom alone the latest date is kept,
     // so an explicit future dateFrom still reaches the outliers (as does any explicit dateTo).
-    if (ds.defaultWindowEndsByToday === true && !query.from && !query.to && latest instanceof Date && latest > now) latest = now;
+    // defaultWindowAtLatestPast (purchase orders): then at the latest date that is not after today rather than at today, so a
+    // source that is behind still opens on its most recent rows (today when that date can't be read).
+    if (ds.defaultWindowEndsByToday === true && !query.from && !query.to && latest instanceof Date && latest > now) latest = ds.defaultWindowAtLatestPast === true ? (await source.latestNotAfter(now)) || now : now;
     const window = sortDef.noDateWindow || undated ? null : resolveWindow(query, { latest, now, maxDays: optional ? null : ds.maxDays, optional });
     // Session API (advanced): bound to everything that shaped the list: window, filters, search, order, the filter model, the
     // access level and the caller. External token API: exactly the efbfdf4 binding (window, filters, search, sort, direction)

@@ -33,6 +33,9 @@ const docs = () => [
 ];
 const SALES = "fabric.sales.read", INVENTORY = "fabric.inventory.read", SENSITIVE = "fabric.sensitive.read";
 const BOTH = ["sales", "inventory"];
+// What a signed-in reader is granted: every "readers" dataset, Purchase Orders included. A token still reads only the datasets
+// its scopes name (BOTH for these tokens).
+const READER = ["sales", "inventory", "purchaseOrders"];
 const INV_SENSITIVE = "fields=Item_No,Cost_Amount_Actual";
 
 let issuer, people;
@@ -45,7 +48,7 @@ const fabricEnv = (overrides = {}) => entraEnv({
   FABRIC_API_ADMIN_OIDS: oids(people.fabAdmin, people.fabAdminNoCost),
   ...overrides
 });
-const flags = (read, sensitive, apiAdmin, apiTokens = true, apiOversight = false) => ({ read, sensitive, cost: sensitive, apiAdmin, apiOversight, canGrantSensitive: apiAdmin && sensitive, datasets: read ? BOTH : [], invoiceViews: read, apiTokens });
+const flags = (read, sensitive, apiAdmin, apiTokens = true, apiOversight = false) => ({ read, sensitive, cost: sensitive, apiAdmin, apiOversight, canGrantSensitive: apiAdmin && sensitive, datasets: read ? READER : [], invoiceViews: read, apiTokens });
 
 // The real app over a (shareable) fake JARC database, so an app can be rebuilt with new configuration over the same tokens.
 async function boot({ fake = new FakeMongoClient(), env = fabricEnv(), apiTokens = true, custLedger = undefined } = {}) {
@@ -127,7 +130,7 @@ describe("Fabric Data on, API tokens on (development_shared + beta open editing)
     const status = await env.as(people.reader, "GET", "/api/v1/fabric/status");
     assert.equal(status.status, 200, status.text);
     assert.equal(status.body.available, true);
-    assert.deepEqual(status.body.access, { datasets: BOTH, sensitive: false });
+    assert.deepEqual(status.body.access, { datasets: READER, sensitive: false });
     for (const path of ["/sales/records", "/inventory/records", `/invoices?${Q}`]) {
       const res = await env.as(people.reader, "GET", `/api/v1/fabric${path}`);
       assert.equal(res.status, 200, `${path} ${res.text}`);

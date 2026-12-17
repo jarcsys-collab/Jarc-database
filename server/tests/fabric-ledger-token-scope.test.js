@@ -48,7 +48,7 @@ describe("Scopes (service)", () => {
   test("the scope names and map; stored order is deterministic whatever the request order", () => {
     assert.equal(FABRIC_SCOPES.customerLedger, LEDGER);
     assert.equal(FABRIC_SCOPES.customerLedgerSensitive, LEDGER_SENSITIVE);
-    assert.deepEqual(FABRIC_DATASET_SCOPES, { [SALES]: "sales", [INVENTORY]: "inventory", [LEDGER]: "customerLedger" });
+    assert.deepEqual(FABRIC_DATASET_SCOPES, { [SALES]: "sales", [INVENTORY]: "inventory", [LEDGER]: "customerLedger", "fabric.purchaseOrders.read": "purchaseOrders" });
     const { fabric } = serviceWith({});
     assert.deepEqual(fabric.parseScopes([LEDGER_SENSITIVE, SENSITIVE, LEDGER, INVENTORY, SALES]), [SALES, INVENTORY, SENSITIVE, LEDGER, LEDGER_SENSITIVE]);
     assert.deepEqual(fabric.parseScopes([LEDGER_SENSITIVE, LEDGER]), [LEDGER, LEDGER_SENSITIVE]);
@@ -109,7 +109,7 @@ describe("Scopes (service)", () => {
   test("without the injected ledger checks (an app that doesn't wire them): nobody may issue or use the ledger (fails closed)", async () => {
     const { fabric } = serviceWith({});
     const actor = { kind: "entra", tenantId: "t", entraObjectId: "o", userId: new ObjectId() };
-    assert.deepEqual({ ...fabric.issuable(actor) }, { sensitive: true, customerLedger: false, customerLedgerSensitive: false });
+    assert.deepEqual({ ...fabric.issuable(actor) }, { sensitive: true, customerLedger: false, customerLedgerSensitive: false, purchaseOrders: true, purchaseOrdersSensitive: false });
     await assert.rejects(fabric.create(actor, { name: "x", scopes: [LEDGER], expiresAt: inDays(5) }), (e) => e.status === 403 && e.code === "FABRIC_CUSTOMER_LEDGER_ACCESS_REQUIRED");
     fabric.tokens.ownerRecord = async () => ({ user: { tenantId: "t", entraObjectId: "o" } });
     const out = await fabric.authorize({ _id: "t", publicId: "p", product: "fabric", ownerUserId: "u", scopes: [SALES, LEDGER, LEDGER_SENSITIVE] });
@@ -185,9 +185,12 @@ after(async () => { await app.close(); });
 describe("Issuing ledger tokens", () => {
   test("the list says what each administrator may issue; the panel offers only that", async () => {
     const issuable = async (p) => (await app.as(p, "GET", "/api/v1/fabric/api-tokens")).body.issuable;
-    assert.deepEqual(await issuable(people.full), { sensitive: true, customerLedger: true, customerLedgerSensitive: true });
-    assert.deepEqual(await issuable(people.ledgerOnly), { sensitive: true, customerLedger: true, customerLedgerSensitive: false });
-    assert.deepEqual(await issuable(people.plain), { sensitive: true, customerLedger: false, customerLedgerSensitive: false });
+    // purchaseOrders: every administrator who is a reader may issue its scope; purchaseOrdersSensitive: nobody here (this app
+    // wires no Purchase Orders sensitive check, so it fails closed).
+    const PO = { purchaseOrders: true, purchaseOrdersSensitive: false };
+    assert.deepEqual(await issuable(people.full), { sensitive: true, customerLedger: true, customerLedgerSensitive: true, ...PO });
+    assert.deepEqual(await issuable(people.ledgerOnly), { sensitive: true, customerLedger: true, customerLedgerSensitive: false, ...PO });
+    assert.deepEqual(await issuable(people.plain), { sensitive: true, customerLedger: false, customerLedgerSensitive: false, ...PO });
   });
 
   test("not on the ledger reader list: 403 FABRIC_CUSTOMER_LEDGER_ACCESS_REQUIRED, nothing stored", async () => {

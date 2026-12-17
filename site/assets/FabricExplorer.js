@@ -36,7 +36,11 @@
 // input. FabricSavedFilters: the builder's "Save filter" applies the draft, then calls FabricSavedFilters.onAction(explorer,
 // "fabric-s-save"); fabric-s-* actions, submits and keys are handed to it.
 class FabricExplorer {
-  static DATASETS = { inventory: "Inventory", sales: "Sales", customerLedger: "Customer Ledger" };
+  static DATASETS = { inventory: "Inventory", sales: "Sales", customerLedger: "Customer Ledger", purchaseOrders: "Purchase Orders" };
+  // Datasets whose view states how recent the source is: the label of the line built from /status latestDate, or from its
+  // latestDateNotAfterToday when the server reports one (freshnessHtml).
+  // The date is always the server's, never written here. Other datasets show nothing extra.
+  static LATEST_DATE_LABELS = { purchaseOrders: "Latest order date in the source" };
   static PAGE_SIZES = [50, 100, 200];
   static DEFAULT_LIMIT = 100;
   static RESERVED = new Set(["dateFrom", "dateTo", "q", "sort", "dir", "limit", "cursor", "fields", "filter", "orderBy", "searchField"]);
@@ -871,6 +875,22 @@ class FabricExplorer {
     if (from && to) return `Showing ${this.esc(from)} – ${this.esc(to)} (UTC)`;
     return "Showing all dates";
   }
+  // "Latest order date in the source: 1 Jan 2030 (UTC)": how recent the source itself is, from /status (the newest date it
+  // holds, which can be well before today). When the server also reports latestDateNotAfterToday (a dataset that can hold
+  // future-dated rows) that date is the one stated, so a single future-dated row never moves the line into the future; null
+  // there means no line. "" for a dataset without a label, or while the server hasn't reported a date.
+  freshnessText() {
+    const label = Object.hasOwn(FabricExplorer.LATEST_DATE_LABELS, this.ds) ? FabricExplorer.LATEST_DATE_LABELS[this.ds] : "";
+    const info = this.statusInfo;
+    const v = info && typeof info === "object" && Object.hasOwn(info, "latestDateNotAfterToday") ? info.latestDateNotAfterToday : info?.latestDate;
+    if (!label || typeof v !== "string" || !/^\d{4}-\d{2}-\d{2}/.test(v)) return "";
+    const d = new Date(`${v.slice(0, 10)}T00:00:00Z`);
+    if (Number.isNaN(d.getTime())) return "";
+    let day = v.slice(0, 10);
+    try { day = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeZone: "UTC" }).format(d); } catch { /* keep the ISO day */ }
+    return `${label}: ${day} (UTC)`;
+  }
+  freshnessHtml() { const t = this.freshnessText(); return t ? `<span class="fabric-freshness" data-latest-date>${this.esc(t)}</span>` : ""; }
   colCountText() { return `${this.columns.length} of ${this.info.fields.length} columns shown.`; }
   chooserHtml() {
     const ds = this.ds, term = this.columnFilter.trim().toLowerCase();
@@ -908,7 +928,7 @@ class FabricExplorer {
     else if (s.data && Array.isArray(s.data.items) && s.data.items.length) results = this.tableHtml(s.data, s.loading) + this.pagerHtml(s.data, s.loading);
     else if (stale && stale.items.length) results = this.tableHtml(stale, true) + this.pagerHtml(stale, true);
     else if (!s.data) results = this.p.skeleton(Math.min(this.columns.length, 8));
-    else results = `<div class="fx-grid__empty quiet-empty fabric-empty">${icon("search")}<span><strong>No rows match</strong><small>${this.hasDateWindow ? "Try other dates, another filter or different search text." : "Try another filter or different search text."}</small></span><button type="button" class="fx-btn" data-action="fabric-x-clear" data-ds="${ds}" data-focus-key="clear">Clear filters</button></div>`;
+    else results = `<div class="fx-grid__empty quiet-empty fabric-empty">${icon("search")}<span><strong>No rows match</strong><small>${this.hasDateWindow ? "Try other dates, another filter or different search text." : "Try another filter or different search text."}</small>${this.freshnessText() ? `<small class="fabric-freshness" data-latest-date>${this.esc(this.freshnessText())}. Nothing in the source is newer; Clear filters returns to the most recent 30 days of data.</small>` : ""}</span><button type="button" class="fx-btn" data-action="fabric-x-clear" data-ds="${ds}" data-focus-key="clear">Clear filters</button></div>`;
     const notice = this.notice ? `<p class="fx-status fx-status--info fabric-notice" role="status">${this.esc(this.notice)}</p>` : "";
     if (this.fb.open && this.fb.values) setTimeout(() => this.builder()?.syncPicker?.(this), 0); // mount the value picker once drawn
     if (this.fb.open) setTimeout(() => this.builder()?.place?.(this), 0); // keep the filter popover inside the viewport once drawn
@@ -962,7 +982,7 @@ class FabricExplorer {
     const more = Boolean(d.pagination?.hasMore && d.pagination?.nextCursor);
     const chips = this.activeFilters(), summary = chips.length ? chips.slice(0, 2).map((c) => `${c.label}: ${c.text.length > 32 ? `${c.text.slice(0, 31)}…` : c.text}`).join(" · ") + (chips.length > 2 ? ` · +${chips.length - 2}` : "") : "No filters";
     const range = busy ? "Loading…" : `Page ${n.toLocaleString()} · Rows ${start.toLocaleString()}–${end.toLocaleString()}${more ? " · more available" : ""}`;
-    return `<div class="fx-gridfoot fabric-pager"><span class="fx-gridfoot__range" role="status">${range}</span><span class="fx-gridfoot__ctx">${this.hasDateWindow ? `<span class="fabric-window">${this.windowText()}</span>` : ""}<span class="fx-gridfoot__filters">${this.esc(summary)}</span></span><span class="fx-gridfoot__page fabric-pager-buttons"><button type="button" class="fx-btn" data-action="fabric-x-page" data-ds="${this.ds}" data-dir="prev" data-focus-key="prev" ${this.page.stack.length && !busy ? "" : "disabled"}>${icon("left")}<span>Previous</span></button><button type="button" class="fx-btn" data-action="fabric-x-page" data-ds="${this.ds}" data-dir="next" data-focus-key="next" ${more && !busy ? "" : "disabled"}><span>Next</span>${icon("right")}</button></span></div>`;
+    return `<div class="fx-gridfoot fabric-pager"><span class="fx-gridfoot__range" role="status">${range}</span><span class="fx-gridfoot__ctx">${this.hasDateWindow ? `<span class="fabric-window">${this.windowText()}</span>` : ""}${this.freshnessHtml()}<span class="fx-gridfoot__filters">${this.esc(summary)}</span></span><span class="fx-gridfoot__page fabric-pager-buttons"><button type="button" class="fx-btn" data-action="fabric-x-page" data-ds="${this.ds}" data-dir="prev" data-focus-key="prev" ${this.page.stack.length && !busy ? "" : "disabled"}>${icon("left")}<span>Previous</span></button><button type="button" class="fx-btn" data-action="fabric-x-page" data-ds="${this.ds}" data-dir="next" data-focus-key="next" ${more && !busy ? "" : "disabled"}><span>Next</span>${icon("right")}</button></span></div>`;
   }
   recordHtml() {
     const ds = this.ds, crumb = `<nav class="fabric-breadcrumb" aria-label="Breadcrumb"><a href="${this.attr(this.listHref())}" data-action="fabric-x-back" data-ds="${ds}">${icon("left")} ${this.esc(this.label)}</a><span aria-hidden="true">/</span><span aria-current="page">Record</span></nav>`;

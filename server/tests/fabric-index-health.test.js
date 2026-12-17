@@ -77,7 +77,7 @@ describe("FabricIndexHealth.snapshot (unit, fake Fabric)", () => {
       assert.equal(overallStatus(snap), "healthy");
       assertOnlySafeOps(s.client);
       const probes = s.client.calls.filter((c) => c.op === "aggregate" && c.options.hint === "_id_");
-      assert.equal(probes.length, 6, "one key each way, per dataset (sales, inventory, customerLedger)");
+      assert.equal(probes.length, 8, "one key each way, per dataset (sales, inventory, customerLedger, purchaseOrders)");
       for (const p of s.client.pipelines.filter((pl) => pl[1]?.$sort?._id)) assert.deepEqual(p.slice(2), [{ $limit: 1 }, { $project: { _id: 1 } }]);
       assert.ok(!/[0-9a-f]{24}/i.test(JSON.stringify(snap)), "no _id leaves health");
       assert.deepEqual(s.healthLines(), [], "first observation: logs only when not ok; small mode is a state of its own");
@@ -165,7 +165,7 @@ describe("Failure modes degrade to unavailable", () => {
       assert.ok(verified);
       s.client.connectError = Object.assign(new Error("getaddrinfo ENOTFOUND cluster0.fabric.invalid"), { name: "MongoServerSelectionError" });
       await s.connection.close(); s.connection.state = "idle";
-      s.health.sources.sales.invalidate(); s.health.sources.inventory.invalidate(); s.health.sources.customerLedger.invalidate();
+      s.health.sources.sales.invalidate(); s.health.sources.inventory.invalidate(); s.health.sources.customerLedger.invalidate(); s.health.sources.purchaseOrders.invalidate();
       const snap = await s.health.snapshot();
       assert.equal(snap.datasets.sales.state, "unavailable"); assert.equal(snap.datasets.sales.reason, "FABRIC_UNAVAILABLE");
       assert.equal(snap.datasets.sales.requiredIndexes[0].present, null);
@@ -241,7 +241,7 @@ describe("Background check (5 minutes, metadata only)", () => {
       const a = s.health.tick(), b = s.health.tick();
       assert.equal(a, b);
       await a;
-      assert.equal(s.client.calls.filter((c) => c.op === "listIndexes").length, 3, "one per dataset");
+      assert.equal(s.client.calls.filter((c) => c.op === "listIndexes").length, 4, "one per dataset");
     } finally { await s.close(); }
   });
 

@@ -369,7 +369,7 @@ describe("Fabric API Management: documentation", () => {
   test("restricted fields per dataset match the server's lists, with the sensitive-scope AND owner-permission rule", () => {
     const env = load();
     const { datasetNamed } = require("../src/fabric/datasets");
-    for (const ds of ["sales", "inventory", "customerLedger"]) assert.deepEqual([...env.FabricApiDocs.RESTRICTED[ds]], [...datasetNamed(ds).sensitive], ds);
+    for (const ds of ["sales", "inventory", "customerLedger", "purchaseOrders"]) assert.deepEqual([...env.FabricApiDocs.RESTRICTED[ds]], [...datasetNamed(ds).sensitive], ds);
     assert.deepEqual([...env.FabricApiDocs.RESTRICTED.sales], ["landed_cost", "Text", "Custom", "custom_1", "Custom.2"]);
     assert.deepEqual([...env.FabricApiDocs.RESTRICTED.inventory], ["Cost_Amount_Expected", "Cost_Amount_Actual", "Cost_Amount_Non_Invtbl", "Cost_Amount_Expected_ACY", "Cost_Amount_Actual_ACY", "Cost_Amount_Non_Invtbl_ACY", "landed_cost", "distributors_price", "trade_price"]);
     const html = docs(env);

@@ -8,7 +8,8 @@
 //
 //   GET    /fabric/api-tokens                   { tokens, scope: "own" | "all", issuable }: own tokens, or every owner's with
 //                                               oversight (never the digest or the token; each token has mine: boolean).
-//                                               issuable = { sensitive, customerLedger, customerLedgerSensitive }: which optional
+//                                               issuable = { sensitive, customerLedger, customerLedgerSensitive, purchaseOrders,
+//                                               purchaseOrdersSensitive }: which optional
 //                                               scopes this session may put on a new token now (POST enforces it again)
 //   GET    /fabric/api-tokens/activity          { items, scope }: audit entries about own tokens, or every Fabric token with oversight
 //   POST   /fabric/api-tokens                   { name, description?, scopes, expiresAt } → the token, and its secret this once

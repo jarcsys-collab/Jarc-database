@@ -56,7 +56,8 @@ const VALUE_LIMITS = Object.freeze({ defaultLimit: 100, maxLimit: 1000, maxQ: 10
 const PREFIX_FIELDS = Object.freeze({
   sales: Object.freeze(["customer_id", "invoice_item_id", "Order_No"]),
   inventory: Object.freeze(["Item_No", "Document_No", "Lot_No", "Serial_No", "Source_No"]),
-  customerLedger: Object.freeze(["Document_No"])
+  customerLedger: Object.freeze(["Document_No"]),
+  purchaseOrders: Object.freeze(["Document_No", "Buy_from_Vendor_No", "No_line", "Vendor_Item_No", "Vendor_Invoice_No", "PR_Doc_No_NDPH", "new_product_id"])
 });
 const VALUE_FIELDS = Object.freeze(Object.fromEntries(DATASET_NAMES.map((name) => {
   const ds = datasetNamed(name);

@@ -28,6 +28,9 @@ const { FabricFakeClient, row, inventoryRows, ledgerRows, DEFAULT_INDEXES, INVEN
 
 const KEY = crypto.randomBytes(32);
 const LEDGER = "customerLedger";
+// Purchase Orders (fabric-purchase-orders.test.js): an every-reader dataset, so it is in each reader's lists below, after the
+// ledger (the registry order). Nothing here reads it: its fake collection is empty (small mode, healthy).
+const PO = "purchaseOrders";
 const inDays = (n) => new Date(Date.now() + n * 86400000).toISOString();
 const code = (res) => res.body?.error?.code;
 const guid = (n) => `00000000-0000-4000-8000-${String(n).padStart(12, "0")}`;
@@ -36,8 +39,8 @@ const baseEnv = (extra = {}) => entraEnv({ JARC_FEATURE_FABRIC_DATA: "true", FAB
 describe("The registry entry", () => {
   test("26 fields after _id, typed; audience customerLedgerReaders; record key, sorts and their recommended indexes; nothing sensitive outside the projection", () => {
     const ds = DATASETS[LEDGER];
-    assert.deepEqual(DATASET_NAMES, ["sales", "inventory", LEDGER]);
-    assert.deepEqual(READER_DATASET_NAMES, ["sales", "inventory"], "the ledger is not a every-reader dataset");
+    assert.deepEqual(DATASET_NAMES, ["sales", "inventory", LEDGER, PO]);
+    assert.deepEqual(READER_DATASET_NAMES, ["sales", "inventory", PO], "the ledger is not a every-reader dataset");
     assert.equal(ds.collection, "FactDetailedCustLedgerEntry");
     assert.equal(ds.label, "Customer Ledger");
     assert.equal(ds.audience, "customerLedgerReaders");
@@ -100,15 +103,15 @@ describe("Configuration", () => {
     const tenantId = "11111111-1111-4111-8111-111111111111";
     const cfg = { readerObjectIds: [R1, R2, R3], costReaderObjectIds: [R1, R2], customerLedgerReaderObjectIds: [R2, R3], customerLedgerSensitiveObjectIds: [R3] };
     const id = (oid, tid = tenantId) => ({ tenantId: tid, objectId: oid });
-    assert.deepEqual(fabricSessionGrants(id(R1), cfg, tenantId), { datasets: ["sales", "inventory"], customerLedgerSensitive: false });
-    assert.deepEqual(fabricSessionGrants(id(R2), cfg, tenantId), { datasets: ["sales", "inventory", LEDGER], customerLedgerSensitive: false }, "a cost reader is not ledger-sensitive");
-    assert.deepEqual(fabricSessionGrants(id(R3), cfg, tenantId), { datasets: ["sales", "inventory", LEDGER], customerLedgerSensitive: true });
-    assert.deepEqual(fabricSessionGrants(id(OUT), cfg, tenantId), { datasets: [], customerLedgerSensitive: false });
+    assert.deepEqual(fabricSessionGrants(id(R1), cfg, tenantId), { datasets: ["sales", "inventory", PO], customerLedgerSensitive: false, purchaseOrdersSensitive: false });
+    assert.deepEqual(fabricSessionGrants(id(R2), cfg, tenantId), { datasets: ["sales", "inventory", LEDGER, PO], customerLedgerSensitive: false, purchaseOrdersSensitive: false }, "a cost reader is not ledger-sensitive");
+    assert.deepEqual(fabricSessionGrants(id(R3), cfg, tenantId), { datasets: ["sales", "inventory", LEDGER, PO], customerLedgerSensitive: true, purchaseOrdersSensitive: false });
+    assert.deepEqual(fabricSessionGrants(id(OUT), cfg, tenantId), { datasets: [], customerLedgerSensitive: false, purchaseOrdersSensitive: false });
     assert.deepEqual(fabricSessionGrants(id(R3, "22222222-2222-4222-8222-222222222222"), cfg, tenantId).datasets, [], "another tenant: nothing");
     // A ledger list member who isn't (or no longer is) a reader: nothing.
     assert.deepEqual(fabricSessionGrants(id(R3), { ...cfg, readerObjectIds: [R1] }, tenantId).datasets, []);
     // Lists missing from the config (older configs, tests): fail closed.
-    assert.deepEqual(fabricSessionGrants(id(R3), { readerObjectIds: [R3] }, tenantId), { datasets: ["sales", "inventory"], customerLedgerSensitive: false });
+    assert.deepEqual(fabricSessionGrants(id(R3), { readerObjectIds: [R3] }, tenantId), { datasets: ["sales", "inventory", PO], customerLedgerSensitive: false, purchaseOrdersSensitive: false });
   });
 });
 
@@ -181,10 +184,10 @@ describe("Session access (small mode: the ledger has only _id and few rows)", ()
     assert.deepEqual([unknown.status, unknown.body], [404, (await get(env, people.reader, "/customerLedger/schema")).body], "the same answer as a name that doesn't exist");
     const status = await get(env, people.reader, "/status");
     assert.equal(status.status, 200);
-    assert.deepEqual(Object.keys(status.body.datasets), ["sales", "inventory"]);
-    assert.deepEqual(status.body.access.datasets, ["sales", "inventory"]);
+    assert.deepEqual(Object.keys(status.body.datasets), ["sales", "inventory", PO]);
+    assert.deepEqual(status.body.access.datasets, ["sales", "inventory", PO]);
     const features = await env.as(people.reader, "GET", "/api/v1/features");
-    assert.deepEqual(features.body.features.fabricData.datasets, ["sales", "inventory"]);
+    assert.deepEqual(features.body.features.fabricData.datasets, ["sales", "inventory", PO]);
     assert.equal(env.fabricClient.queries("FactDetailedCustLedgerEntry").length, before, "nothing was read for them");
     // Sales and inventory are unchanged for them.
     assert.equal((await get(env, people.reader, "/inventory/schema")).status, 200);
@@ -199,10 +202,10 @@ describe("Session access (small mode: the ledger has only _id and few rows)", ()
 
   test("a ledger reader: listed in /status and /features; schema 200 without User_ID; a sales cost reader is NOT ledger-sensitive", async () => {
     const status = await get(env, people.ledger, "/status");
-    assert.deepEqual(Object.keys(status.body.datasets), ["sales", "inventory", LEDGER]);
+    assert.deepEqual(Object.keys(status.body.datasets), ["sales", "inventory", LEDGER, PO]);
     assert.equal(status.body.datasets.customerLedger.label, "Customer Ledger");
     assert.equal(status.body.datasets.customerLedger.mode, "small");
-    assert.deepEqual((await env.as(people.ledger, "GET", "/api/v1/features")).body.features.fabricData.datasets, ["sales", "inventory", LEDGER]);
+    assert.deepEqual((await env.as(people.ledger, "GET", "/api/v1/features")).body.features.fabricData.datasets, ["sales", "inventory", LEDGER, PO]);
     for (const person of [people.ledger, people.costReader]) {
       const schema = await get(env, person, "/customerLedger/schema");
       assert.equal(schema.status, 200);
@@ -329,7 +332,7 @@ describe("Without its index (more rows than FABRIC_UNINDEXED_SCAN_MAX, only _id,
     assert.equal(env.fabricClient.calls.some((c) => /createIndex/i.test(c.op)), false);
     // A reader without the ledger never sees any of it, and their status stays available.
     const plain = await get(env, people.reader, "/status");
-    assert.deepEqual(Object.keys(plain.body.datasets), ["sales", "inventory"]);
+    assert.deepEqual(Object.keys(plain.body.datasets), ["sales", "inventory", PO]);
     assert.equal(plain.body.available, true);
   });
 
@@ -351,19 +354,19 @@ describe("Without its index (more rows than FABRIC_UNINDEXED_SCAN_MAX, only _id,
     assert.equal(plainAdmin.status, "healthy", "the ledger is not counted in the general status");
     const readerAdmin = await health(people.apiAdmin); // a reader, not a ledger reader
     assert.equal(readerAdmin.detail, true);
-    assert.deepEqual(Object.keys(readerAdmin.datasets), ["sales", "inventory"]);
+    assert.deepEqual(Object.keys(readerAdmin.datasets), ["sales", "inventory", PO]);
     assert.equal(readerAdmin.status, "healthy");
     assert.equal(JSON.stringify(readerAdmin).includes("custledger") || JSON.stringify(readerAdmin).includes("Ledger"), false);
     const ledgerAdmin = await health(people.adminLedger);
-    assert.deepEqual(Object.keys(ledgerAdmin.datasets), ["sales", "inventory", LEDGER]);
+    assert.deepEqual(Object.keys(ledgerAdmin.datasets), ["sales", "inventory", LEDGER, PO]);
     assert.equal(ledgerAdmin.datasets.customerLedger.state, "index_missing");
     assert.equal(ledgerAdmin.status, "degraded");
   });
 
   test("health views (unit): detailedView defaults to the readers' datasets; generalView ignores the ledger", () => {
     const d = (state) => ({ label: "x", state, mode: state === "ok" ? "indexed" : "unavailable", requiredIndexes: [] });
-    const snap = { checkedAt: "2026-11-27T03:00:00.000Z", datasets: { sales: d("ok"), inventory: d("ok"), customerLedger: d("index_missing") } };
-    assert.deepEqual(Object.keys(detailedView(snap).datasets), ["sales", "inventory"]);
+    const snap = { checkedAt: "2026-11-27T03:00:00.000Z", datasets: { sales: d("ok"), inventory: d("ok"), customerLedger: d("index_missing"), purchaseOrders: d("ok") } };
+    assert.deepEqual(Object.keys(detailedView(snap).datasets), ["sales", "inventory", PO]);
     assert.equal(detailedView(snap).status, "healthy");
     assert.deepEqual(Object.keys(detailedView(snap, { datasets: DATASET_NAMES }).datasets), DATASET_NAMES);
     assert.equal(detailedView(snap, { datasets: DATASET_NAMES }).status, "degraded");
@@ -378,7 +381,7 @@ describe("Fabric API tokens read the customer ledger only with its explicit scop
   after(() => env.close());
 
   test("the scope map: sales, inventory and the explicit ledger scope (fabric.customerLedger.read)", () => {
-    assert.deepEqual(FABRIC_DATASET_SCOPES, { "fabric.sales.read": "sales", "fabric.inventory.read": "inventory", "fabric.customerLedger.read": "customerLedger" });
+    assert.deepEqual(FABRIC_DATASET_SCOPES, { "fabric.sales.read": "sales", "fabric.inventory.read": "inventory", "fabric.customerLedger.read": "customerLedger", "fabric.purchaseOrders.read": "purchaseOrders" });
   });
 
   test("issuing: ledger-like names are 400, the ledger scope is 403 for a non-ledger reader; a token with every earlier scope gets 404 on every ledger path", async () => {
@@ -722,8 +725,9 @@ describe("Release audit: the ledger over the service (fixed clock, synthetic row
     assert.deepEqual(await lines([guid(1)]), ["[fabric] index health: customerLedger index_missing (mode unavailable; missing fabric_custledger_date, fabric_custledger_entry)"]);
   });
 
-  test("registry: the default-window rule is the ledger's only; the index requirements are exactly the two documented ones", () => {
-    assert.deepEqual(DATASET_NAMES.filter((n) => DATASETS[n].defaultWindowEndsByToday === true), [LEDGER]);
+  test("registry: the default-window rule is the ledger's (and Purchase Orders', which ends at its latest past date), never sales' or inventory's; the index requirements are exactly the two documented ones", () => {
+    assert.deepEqual(DATASET_NAMES.filter((n) => DATASETS[n].defaultWindowEndsByToday === true), [LEDGER, PO]);
+    assert.notEqual(DATASETS[LEDGER].defaultWindowAtLatestPast, true, "the ledger's default window still ends at today when its latest date is in the future");
     const { requiredFor } = require("../src/fabric/health");
     assert.deepEqual(requiredFor(LEDGER, true), [
       { name: "fabric_custledger_date", keys: { Posting_Date: -1, Company: 1, Entry_No: 1, _id: 1 }, neededFor: ["sort:date"] },

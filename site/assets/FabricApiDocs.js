@@ -1,7 +1,7 @@
 // Fabric Data → API Management → Documentation. Text only: placeholders stand in for every key and value (never real data), and
 // the base URL is this server's own. Paths, response shapes and error codes are the ones the server actually sends
 // (server/src/routes/external-fabric.js, external-api.js readOnlyGuard/bearerToken, ApiTokenService.verify,
-// FabricTokenService.authorize, fabric/router.js, fabric/errors.js, fabric/validation.js): the Sales, Inventory and (with its own scope) Customer Ledger datasets. The export endpoint
+// FabricTokenService.authorize, fabric/router.js, fabric/errors.js, fabric/validation.js): the Sales, Inventory and (each with its own scope) Customer Ledger and Purchase Orders datasets. The export endpoint
 // (/{dataset}/export, NDJSON) and the pagination.complete / window fields follow the P12 complete-retrieval contract. The export
 // with no dates is the PRIMARY way documented everywhere; paging through /records (windows) is labelled Advanced.
 const FabricApiDocs = {
@@ -12,7 +12,15 @@ const FabricApiDocs = {
     inventory: Object.freeze(["Cost_Amount_Expected", "Cost_Amount_Actual", "Cost_Amount_Non_Invtbl", "Cost_Amount_Expected_ACY", "Cost_Amount_Actual_ACY", "Cost_Amount_Non_Invtbl_ACY", "landed_cost", "distributors_price", "trade_price"]),
     // Customer Ledger: only with fabric.customerLedger.sensitive.read AND the owner's ledger sensitive-fields permission
     // (fabric.sensitive.read does not unlock it).
-    customerLedger: Object.freeze(["User_ID"])
+    customerLedger: Object.freeze(["User_ID"]),
+    // Purchase Orders: only with fabric.purchaseOrders.sensitive.read AND the owner's own Purchase Orders permission (no other
+    // scope unlocks them). Contacts, staff logins and, until confirmed as business locations, vendor addresses.
+    purchaseOrders: Object.freeze([
+      "Buy_from_Address", "Buy_from_Address_2", "Buy_from_City", "Buy_from_County", "Buy_from_Post_Code", "Buy_from_Contact_No",
+      "BuyFromContactPhoneNo", "BuyFromContactMobilePhoneNo", "BuyFromContactEmail", "Buy_from_Contact", "Purchaser_Code", "Assigned_User_ID",
+      "Ship_to_Phone_No", "Ship_to_Contact", "Pay_to_Address", "Pay_to_Address_2", "Pay_to_City", "Pay_to_County",
+      "Pay_to_Post_Code", "Pay_to_Contact_No", "Pay_to_Contact", "PayToContactPhoneNo", "PayToContactMobilePhoneNo", "PayToContactEmail"
+    ])
   }),
   // [status, code(s), meaning]: every refusal the external Fabric API can answer, in the order they are checked.
   ERRORS: Object.freeze([
@@ -52,7 +60,7 @@ const FabricApiDocs = {
 # What the key can read, and each dataset's state (earliestDate, latestDate):
 curl -s -H "Authorization: Bearer $FABRIC_API_KEY" "${base}/status"
 
-# The fields, filters and sorts of a dataset (sales, inventory or customerLedger):
+# The fields, filters and sorts of a dataset (sales, inventory, customerLedger or purchaseOrders):
 curl -s -H "Authorization: Bearer $FABRIC_API_KEY" "${base}/inventory/schema"
 
 # QUICK CHECK (detects an incomplete export; doesn't continue, retry or de-duplicate: to retrieve everything use the
@@ -403,26 +411,29 @@ if (typeof module !== "undefined" && require.main === module) {
 
     return `<article class="fx-api-docs apitok-docs fabric-docs">
       <section class="fx-api-docs__section"><h3>Getting started</h3>
-      <p>The Fabric API lets Power BI, Power Automate, n8n and your own scripts read the <strong>Sales</strong>, <strong>Inventory</strong> and <strong>Customer Ledger</strong> datasets a key was given. It is <strong>read-only</strong>: there is nothing it can create, change or delete.</p>
-      <dl class="fx-api-docs__facts"><div><dt>Base URL (prefix)</dt><dd>${c(base)}: not callable by itself (it answers 404). Add ${c("/{dataset}/export")} (primary: every row, the full history), for example ${c(`${base}/sales/export`)}; also ${c("/{dataset}/schema")}, and ${c("/{dataset}/records")} (Advanced: one page).</dd></div><div><dt>Authentication</dt><dd>${c("Authorization: Bearer <FABRIC_API_KEY>")}</dd></div><div><dt>Format</dt><dd>JSON over HTTPS, GET only (the export: NDJSON)</dd></div><div><dt>Datasets</dt><dd>${c("sales")}, ${c("inventory")}, ${c("customerLedger")}</dd></div></dl>
+      <p>The Fabric API lets Power BI, Power Automate, n8n and your own scripts read the <strong>Sales</strong>, <strong>Inventory</strong>, <strong>Customer Ledger</strong> and <strong>Purchase Orders</strong> datasets a key was given. It is <strong>read-only</strong>: there is nothing it can create, change or delete.</p>
+      <dl class="fx-api-docs__facts"><div><dt>Base URL (prefix)</dt><dd>${c(base)}: not callable by itself (it answers 404). Add ${c("/{dataset}/export")} (primary: every row, the full history), for example ${c(`${base}/sales/export`)}; also ${c("/{dataset}/schema")}, and ${c("/{dataset}/records")} (Advanced: one page).</dd></div><div><dt>Authentication</dt><dd>${c("Authorization: Bearer <FABRIC_API_KEY>")}</dd></div><div><dt>Format</dt><dd>JSON over HTTPS, GET only (the export: NDJSON)</dd></div><div><dt>Datasets</dt><dd>${c("sales")}, ${c("inventory")}, ${c("customerLedger")}, ${c("purchaseOrders")}</dd></div></dl>
       <p>Send the key only in the ${c("Authorization")} header: a key in the URL is refused (${c("400 TOKEN_IN_QUERY")}). Fabric keys can't read boards, and board keys can't read Fabric Data. A key stops working as soon as its owner loses Fabric Data access.</p></section>
 
       <section class="fx-api-docs__section"><h3>Scopes</h3>
       ${table("Scopes", ["Scope", "What it allows"], [
         [c("fabric.sales.read"), `Read the ${c("sales")} dataset.`],
         [c("fabric.inventory.read"), `Read the ${c("inventory")} dataset.`],
-        [c("fabric.sensitive.read"), "Also return the restricted fields (below) of the Sales and Inventory datasets. Only together with a dataset scope, and granted only by an administrator who may see those fields. It never unlocks Customer Ledger fields."],
+        [c("fabric.sensitive.read"), "Also return the restricted fields (below) of the Sales and Inventory datasets. Only together with a dataset scope, and granted only by an administrator who may see those fields. It never unlocks Customer Ledger or Purchase Orders fields."],
         [c("fabric.customerLedger.read"), `Read the ${c("customerLedger")} dataset. An explicit scope of its own: existing keys never gain it. It can be given only to a key whose owner may read the Customer Ledger, and every request checks again that the owner still may.`],
-        [c("fabric.customerLedger.sensitive.read"), `Also return the Customer Ledger's restricted fields (below). Only together with ${c("fabric.customerLedger.read")}, and only while the owner may see those fields.`]
+        [c("fabric.customerLedger.sensitive.read"), `Also return the Customer Ledger's restricted fields (below). Only together with ${c("fabric.customerLedger.read")}, and only while the owner may see those fields.`],
+        [c("fabric.purchaseOrders.read"), `Read the ${c("purchaseOrders")} dataset: one row per purchase-order line, cancelled orders and lines included (${c("Status")}, ${c("Cancelled")}). An explicit scope of its own: existing keys never gain it, and no other scope includes it.`],
+        [c("fabric.purchaseOrders.sensitive.read"), `Also return the Purchase Orders restricted fields (below). Only together with ${c("fabric.purchaseOrders.read")}, granted only by an administrator who may see those fields, and only while the key's owner still may.`]
       ])}
-      <p>A request for a dataset the key wasn't given answers ${c("403 INSUFFICIENT_SCOPE")}; the Customer Ledger answers ${c("404")} to a key without its scope, as if it did not exist. Rows of the staff-receivables posting group are never returned from the Customer Ledger, to any key or person.</p></section>
+      <p>A request for a dataset the key wasn't given answers ${c("403 INSUFFICIENT_SCOPE")}; the Customer Ledger answers ${c("404")} to a key without its scope, as if it did not exist. For Purchase Orders, ${c("/status")} reports the newest order date the source holds (${c("latestDate")}): it can be well before today, and nothing newer exists to read. Rows of the staff-receivables posting group are never returned from the Customer Ledger, to any key or person.</p></section>
 
       <section class="fx-api-docs__section"><h3>Restricted fields</h3>
       <p>These fields are returned <strong>only</strong> when the key has ${c("fabric.sensitive.read")} <strong>and</strong> the key's owner still has the sensitive-fields permission at the time of the request. Otherwise they are absent from the schema, the rows and the records, and naming one as a field, filter, sort or search answers ${c("400 VALIDATION_ERROR")}, exactly like a field that doesn't exist.</p>
       ${table("Restricted fields", ["Dataset", "Restricted fields"], [
         [c("sales"), fieldList(FabricApiDocs.RESTRICTED.sales)],
         [c("inventory"), fieldList(FabricApiDocs.RESTRICTED.inventory)],
-        [c("customerLedger"), `${fieldList(FabricApiDocs.RESTRICTED.customerLedger)}: hidden unless the key has ${c("fabric.customerLedger.sensitive.read")} and its owner may see them (${c("fabric.sensitive.read")} does not unlock them)`]
+        [c("customerLedger"), `${fieldList(FabricApiDocs.RESTRICTED.customerLedger)}: hidden unless the key has ${c("fabric.customerLedger.sensitive.read")} and its owner may see them (${c("fabric.sensitive.read")} does not unlock them)`],
+        [c("purchaseOrders"), `${fieldList(FabricApiDocs.RESTRICTED.purchaseOrders)}: hidden unless the key has ${c("fabric.purchaseOrders.sensitive.read")} and its owner may see them (${c("fabric.sensitive.read")} does not unlock them). Prices, unit costs and line amounts are not restricted.`]
       ])}</section>
 
       <section class="fx-api-docs__section"><h3>Endpoints</h3>
@@ -435,7 +446,7 @@ if (typeof module !== "undefined" && require.main === module) {
       ])}</section>
 
       <section class="fx-api-docs__section"><h3>Complete export (primary)</h3>
-      <p><strong>To get a dataset's data, use the export with no dates:</strong> ${c("GET /{dataset}/export")} (${c("sales")}, ${c("inventory")} or ${c("customerLedger")}). It streams every row the key may read, with the same fields and restricted-field rules as ${c("/records")}, as ${c("application/x-ndjson")}: one JSON object per line. Without dates it reads the full history in consecutive partitions of at most 92 days, then the rows without a date.</p>
+      <p><strong>To get a dataset's data, use the export with no dates:</strong> ${c("GET /{dataset}/export")} (${c("sales")}, ${c("inventory")}, ${c("customerLedger")} or ${c("purchaseOrders")}). It streams every row the key may read, with the same fields and restricted-field rules as ${c("/records")}, as ${c("application/x-ndjson")}: one JSON object per line. Without dates it reads the full history in consecutive partitions of at most 92 days, then the rows without a date.</p>
       ${table("Export lines", ["Line", "Meaning"], [
         [c('{"type":"start","dataset":"…","dateFrom":"…","dateTo":"…","fullHistory":true,"undated":true,"partitioning":{…},"complete":false}'), `The export has started: the date range, whether it is the full history and whether a final partition of rows without a date follows (${c("undated")}).`],
         [c('{"type":"record","record":{ id, values }}'), `One row, exactly as in ${c("/records")} ${c("items")}.`],
@@ -484,7 +495,7 @@ if (typeof module !== "undefined" && require.main === module) {
       <section class="fx-api-docs__section"><h3>Examples</h3>
       <p><strong>Primary:</strong> the export examples (Python, Node.js, Power BI) read the full history with ${c("GET /{dataset}/export")} and no dates, and succeed only when the last line is ${c('{"type":"end","complete":true}')}. A response without that line is a failure (the scripts exit with code 1), never success. Each follows ${c('"complete":false')} end lines to their cursor (or ${c("resumeFrom")}), keeps each row once (by ${c("id")}), and waits ${c("Retry-After")} on ${c("429")} and ${c("503")}.</p>
       <p><strong>Quick check (detects an incomplete export; doesn't continue):</strong> the curl example saves one export response and exits with code 1 unless its last line is ${c('{"type":"end","complete":true}')}. It doesn't continue, retry or de-duplicate, so it is not a way to retrieve everything.</p>
-      <p><strong>Advanced:</strong> the window examples (Power Automate, n8n, Apps Script) page through ${c("/records")} in explicit 92-day windows from ${c("/status")}'s earliest to latest date, for tools that can't read a streamed response. A finished window is only that window; they fail unless every window reached its last page and the rows without a date were read or don't exist. Change ${c("sales")} to ${c("inventory")} or ${c("customerLedger")} (with its scope) as needed.</p>
+      <p><strong>Advanced:</strong> the window examples (Power Automate, n8n, Apps Script) page through ${c("/records")} in explicit 92-day windows from ${c("/status")}'s earliest to latest date, for tools that can't read a streamed response. A finished window is only that window; they fail unless every window reached its last page and the rows without a date were read or don't exist. Change ${c("sales")} to ${c("inventory")} or ${c("customerLedger")} or ${c("purchaseOrders")} (each with its scope) as needed.</p>
       ${code("python", "Primary: Python (requests), the full history with the export endpoint", python)}
       ${code("js", "Primary: Node.js 18+ (fetch), the full history with the export endpoint", js)}
       ${code("m", "Primary: Power BI (Power Query M), the full history with the export endpoint (List.Generate over continuations), the key in a parameter", m)}

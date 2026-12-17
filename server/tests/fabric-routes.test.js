@@ -24,6 +24,9 @@ const Q = "dateFrom=2026-03-01&dateTo=2026-03-31";
 const fabricEnv = (people, overrides = {}) => entraEnv({ JARC_FEATURE_FABRIC_DATA: "true", FABRIC_MONGODB_URI: "mongodb://fabric.invalid", FABRIC_MONGODB_DB_NAME: "FabricTestDb", FABRIC_DATA_READER_OIDS: [people.reader, people.cost, people.admin].map((p) => p.oid).join(","), FABRIC_DATA_COST_READER_OIDS: people.cost.oid, FABRIC_API_ADMIN_OIDS: people.admin.oid, ...overrides });
 const generous = () => fabricLimiter({ perWindow: 10000 });
 const DATASETS = ["sales", "inventory"];
+// Every dataset a reader is granted (/features, /status): the "readers" datasets, Purchase Orders included (its own tests:
+// fabric-purchase-orders.test.js). The route loops below stay on sales and inventory.
+const GRANTED = [...DATASETS, "purchaseOrders"];
 
 let issuer, people;
 before(async () => {
@@ -79,9 +82,9 @@ describe("Fabric Data permissions (open access and JARC.Admin on: neither grants
 
   test("/features: fabricData for this caller (read, sensitive + its cost alias, apiAdmin, datasets, invoiceViews), apiTokens false while API tokens are off", async () => {
     const flags = async (c) => (await c.request("GET", "/api/v1/features")).body.features.fabricData;
-    assert.deepEqual(await flags(reader), { read: true, sensitive: false, cost: false, apiAdmin: false, apiOversight: false, canGrantSensitive: false, datasets: DATASETS, invoiceViews: true, apiTokens: false });
-    assert.deepEqual(await flags(cost), { read: true, sensitive: true, cost: true, apiAdmin: false, apiOversight: false, canGrantSensitive: false, datasets: DATASETS, invoiceViews: true, apiTokens: false });
-    assert.deepEqual(await flags(admin), { read: true, sensitive: false, cost: false, apiAdmin: true, apiOversight: false, canGrantSensitive: false, datasets: DATASETS, invoiceViews: true, apiTokens: false });
+    assert.deepEqual(await flags(reader), { read: true, sensitive: false, cost: false, apiAdmin: false, apiOversight: false, canGrantSensitive: false, datasets: GRANTED, invoiceViews: true, apiTokens: false });
+    assert.deepEqual(await flags(cost), { read: true, sensitive: true, cost: true, apiAdmin: false, apiOversight: false, canGrantSensitive: false, datasets: GRANTED, invoiceViews: true, apiTokens: false });
+    assert.deepEqual(await flags(admin), { read: true, sensitive: false, cost: false, apiAdmin: true, apiOversight: false, canGrantSensitive: false, datasets: GRANTED, invoiceViews: true, apiTokens: false });
     assert.deepEqual(await flags(outsider), { read: false, sensitive: false, cost: false, apiAdmin: false, apiOversight: false, canGrantSensitive: false, datasets: [], invoiceViews: false, apiTokens: false });
   });
 
@@ -90,11 +93,11 @@ describe("Fabric Data permissions (open access and JARC.Admin on: neither grants
     assert.equal(res.status, 200);
     assert.equal(res.headers.get("cache-control"), "no-store");
     assert.equal(res.body.available, true);
-    assert.deepEqual(Object.keys(res.body.datasets), DATASETS);
+    assert.deepEqual(Object.keys(res.body.datasets), GRANTED);
     assert.deepEqual([res.body.datasets.sales.mode, res.body.datasets.inventory.mode], ["indexed", "small"]);
     assert.equal(res.body.datasets.inventory.estimate, 300);
     assert.match(res.body.datasets.inventory.latestDate, /^2026-0[45]-\d\dT/);
-    assert.deepEqual(res.body.access, { datasets: DATASETS, sensitive: false });
+    assert.deepEqual(res.body.access, { datasets: GRANTED, sensitive: false });
     assert.deepEqual(res.body.invoiceViews.capabilities, { invoiceList: true, invoiceDetail: true });
     assert.equal((await reader.request("HEAD", "/api/v1/fabric/status")).status, 200);
     assert.equal(/\b[A-Z][a-z]+User\b/.test(res.text), false, "no other collection is named");
@@ -132,7 +135,8 @@ describe("Fabric Data permissions (open access and JARC.Admin on: neither grants
 
   test("unknown datasets are one 404 that never echoes the name (other collections, case variants, collection names, traversal)", async () => {
     const answers = new Set();
-    for (const name of ["EmployeeData", "employeedata", "OtherCollection", "FactSales", "FactInventory", "Sales", "INVENTORY", "..%2Fx", "..%2F..%2Fboards", "constructor", "__proto__", "x".repeat(300)]) {
+    const openedBefore = new Set(env.client.collectionNames);
+    for (const name of ["EmployeeData", "employeedata", "OtherCollection", "FactSales", "FactInventory", "FactPurchaseOrders", "PurchaseOrders", "Sales", "INVENTORY", "..%2Fx", "..%2F..%2Fboards", "constructor", "__proto__", "x".repeat(300)]) {
       for (const suffix of ["/schema", "/records", "/records/0123456789abcdef01234567"]) {
         const res = await reader.request("GET", `/api/v1/fabric/${name}${suffix}`);
         assert.equal(res.status, 404, `${name}${suffix}`);
@@ -144,7 +148,11 @@ describe("Fabric Data permissions (open access and JARC.Admin on: neither grants
     // ("%2E%2E" never reaches the router: URL parsing resolves it as "..".)
     assert.equal(answers.size, 1, "the same answer for every unknown name");
     assert.equal(env.client.listCollectionsCalls, 0);
-    assert.ok(env.client.collectionNames.every((n) => ["FactSales", "FactInventory"].includes(n)));
+    // FactPurchaseOrders: opened by the earlier tests' GET /status, which reports every dataset the reader has (Purchase Orders
+    // is an every-reader dataset), never by an unknown name: no name above resolves to a dataset, so each is refused before
+    // any collection is opened (the customer ledger's collection stays unopened: nobody here is a ledger reader).
+    assert.ok(env.client.collectionNames.every((n) => ["FactSales", "FactInventory", "FactPurchaseOrders"].includes(n)));
+    assert.deepEqual([...new Set(env.client.collectionNames)].filter((n) => !openedBefore.has(n)), [], "the unknown names opened no further collection");
   });
 
   test("invoice views (FABRIC_INVOICE_VIEWS=true): cost fields absent for a reader, present for a sensitive reader", async () => {
@@ -316,7 +324,7 @@ describe("Fabric Data failures and the switch", () => {
     try {
       const admin = await signedIn(env.app, people.admin);
       const features = (await admin.request("GET", "/api/v1/features")).body.features;
-      assert.deepEqual(features.fabricData, { read: true, sensitive: false, cost: false, apiAdmin: true, apiOversight: false, canGrantSensitive: false, datasets: DATASETS, invoiceViews: false, apiTokens: true });
+      assert.deepEqual(features.fabricData, { read: true, sensitive: false, cost: false, apiAdmin: true, apiOversight: false, canGrantSensitive: false, datasets: GRANTED, invoiceViews: false, apiTokens: true });
       assert.equal(features.apiTokens, true);
     } finally { await env.close(); }
   });

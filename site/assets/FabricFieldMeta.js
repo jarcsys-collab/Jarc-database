@@ -1,5 +1,5 @@
 // Fabric Data field metadata (presentation only): friendly labels, Overview groups, value formatting and record-key flags for
-// the verified Fabric datasets (FactSales: 85 fields, FactInventory: 87 fields, FactDetailedCustLedgerEntry: 26 fields;
+// the verified Fabric datasets (FactSales: 85 fields, FactInventory: 87 fields, FactDetailedCustLedgerEntry: 26 fields, FactPurchaseOrders: 116 fields;
 // server/src/fabric/fields.js and datasets.js). Customer ledger amounts are shown money-like (sign kept, at least 2 decimals).
 // API field names are never changed: labels are shown next to them, and every request still uses the original names.
 // Pure: no DOM, no requests, no storage. Which fields a person actually sees is decided by the server (restricted fields are left
@@ -33,15 +33,27 @@ class FabricFieldMeta {
       ["amounts", "Amounts", ["Amount", "Amount_LCY", "Debit_Amount", "Debit_Amount_LCY", "Credit_Amount", "Credit_Amount_LCY", "Currency_Code"]],
       ["posting", "Posting", ["Posting_Group", "Source_Code", "Reason_Code", "Initial_Entry_Global_Dim_1", "Initial_Entry_Global_Dim_2", "User_ID"]],
       ["technical", "Technical identifiers", ["ETag"]]
+    ]),
+    purchaseOrders: Object.freeze([
+      ["order", "Order", ["Company", "Document_No", "Order_Date", "Status", "Document_Date", "Posting_Date", "VAT_Reporting_Date", "Due_Date", "Pmt_Discount_Date", "Posting_Description", "Your_Reference", "Vendor_Order_No", "Vendor_Invoice_No", "PR_Doc_No_NDPH", "Posting_No", "Receiving_No", "No_of_Archived_Versions", "Responsibility_Center", "Language_Code", "Purchaser_Code", "Assigned_User_ID"]],
+      ["vendor", "Vendor", ["Buy_from_Vendor_No", "Buy_from_Vendor_Name", "Buy_from_Address", "Buy_from_Address_2", "Buy_from_City", "Buy_from_County", "Buy_from_Post_Code", "Buy_from_Country_Region_Code", "Buy_from_Contact_No", "Buy_from_Contact", "BuyFromContactPhoneNo", "BuyFromContactMobilePhoneNo", "BuyFromContactEmail", "Vendor_Posting_Group"]],
+      ["payTo", "Pay-to", ["PayToOptions", "Pay_to_Name", "Pay_to_Address", "Pay_to_Address_2", "Pay_to_City", "Pay_to_County", "Pay_to_Post_Code", "Pay_to_Country_Region_Code", "Pay_to_Contact_No", "Pay_to_Contact", "PayToContactPhoneNo", "PayToContactMobilePhoneNo", "PayToContactEmail"]],
+      ["line", "Order line", ["Line_No", "Type", "No_line", "Description", "Vendor_Item_No", "Cancelled", "Order_Date_line", "Requested_Receipt_Date_line", "Expected_Receipt_Date_line", "Planned_Receipt_Date", "Lead_Time_Calculation_line"]],
+      ["quantities", "Quantities", ["Quantity", "Unit_of_Measure_Code", "Unit_of_Measure", "uom", "Reserved_Quantity", "Qty_to_Receive", "Quantity_Received", "Qty_to_Invoice", "Quantity_Invoiced", "Whse_Outstanding_Qty_Base"]],
+      ["amounts", "Prices & amounts", ["Currency_Code", "Prices_Including_VAT", "Direct_Unit_Cost", "Unit_Cost_LCY", "Line_Discount_Percent", "Line_Discount_Amount", "Line_Amount", "Allow_Invoice_Disc", "Payment_Terms_Code", "Payment_Method_Code"]],
+      ["delivery", "Delivery & warehouse", ["ShippingOptionWithLocation", "Location_Code", "Location_Code_line", "Ship_to_Name", "Ship_to_Address", "Ship_to_City", "Ship_to_County", "Ship_to_Post_Code", "Ship_to_Country_Region_Code", "Ship_to_Contact", "Ship_to_Phone_No", "warehouse_company", "warehouse_code", "warehouse_name", "warehouse_address", "warehouse_post_code", "warehouse_city", "warehouse_country_region_code", "warehouse_sales_group"]],
+      ["posting", "Posting groups & dimensions", ["Gen_Bus_Posting_Group", "Gen_Prod_Posting_Group", "Gen_Prod_Posting_Group_NDPH", "VAT_Bus_Posting_Group", "VAT_Bus_Posting_Group_line", "VAT_Prod_Posting_Group", "WHT_Bus_Posting_Group_NDPH", "WHT_Product_Posting_Group_NDPH", "Shortcut_Dimension_2_Code", "Shortcut_Dimension_1_Code_line", "Shortcut_Dimension_2_Code_line"]],
+      ["technical", "Product & technical identifiers", ["new_product_id", "new_main_product_database", "new_main_product_database_v2", "join_key_warehouse_company_code", "pulse_id_product_db", "pulse_id_new_main_product_db", "main_product_pulse_id"]]
     ])
   });
   static OTHER = Object.freeze({ id: "other", title: "Other" });
   // The display record key (datasets.js recordKey) and the join/connect keys shown on the Keys tab.
-  static RECORD_KEYS = Object.freeze({ sales: Object.freeze(["Company", "invoice_id", "Line_No"]), inventory: Object.freeze(["Company", "Entry_No"]), customerLedger: Object.freeze(["Company", "Entry_No"]) });
+  static RECORD_KEYS = Object.freeze({ sales: Object.freeze(["Company", "invoice_id", "Line_No"]), inventory: Object.freeze(["Company", "Entry_No"]), customerLedger: Object.freeze(["Company", "Entry_No"]), purchaseOrders: Object.freeze(["Company", "Document_No", "Line_No"]) });
   static JOIN_KEYS = Object.freeze({
     sales: Object.freeze(["join_key_Company_Invoice", "join_key_Invoice_CustLedger", "join_key_bc_company_item_uom", "join_key_bc_valueEntries_Sales_Invoice", "join_key_company_salesperson_code", "connect_to_rmr", "connect_to_salescreditmemo", "Ref"]),
     inventory: Object.freeze(["join_key_bc_company_item_uom", "join_key_warehouse_company_code"]),
-    customerLedger: Object.freeze([])
+    customerLedger: Object.freeze([]),
+    purchaseOrders: Object.freeze(["join_key_warehouse_company_code"])
   });
   // Identifier-like values: shown in the mono font.
   static MONO = /^(join_key_|connect_to_|pulse_id_)|^(Ref|ETag|Dimension_Set_ID)$/;
@@ -100,6 +112,35 @@ class FabricFieldMeta {
       Posting_Group: "Posting group", Source_Code: "Source code", Initial_Entry_Global_Dim_1: "Global dimension 1 (initial entry)",
       Initial_Entry_Global_Dim_2: "Global dimension 2 (initial entry)", Unapplied: "Unapplied", Unapplied_by_Entry_No: "Unapplied by entry no.",
       User_ID: "User ID", Reason_Code: "Reason code", ETag: "ETag"
+    }),
+    purchaseOrders: Object.freeze({
+      Document_No: "Order no.", Line_No: "Line no.", Order_Date: "Order date", Status: "Status", Cancelled: "Line cancelled", Type: "Line type", No_line: "Item no.",
+      Buy_from_Vendor_No: "Vendor no.", Buy_from_Vendor_Name: "Vendor name", Buy_from_Address: "Vendor address", Buy_from_Address_2: "Vendor address 2", Buy_from_City: "Vendor city",
+      Buy_from_County: "Vendor county", Buy_from_Post_Code: "Vendor post code", Buy_from_Country_Region_Code: "Vendor country/region", Buy_from_Contact_No: "Vendor contact no.",
+      Buy_from_Contact: "Vendor contact", BuyFromContactPhoneNo: "Vendor contact phone", BuyFromContactMobilePhoneNo: "Vendor contact mobile", BuyFromContactEmail: "Vendor contact email",
+      PayToOptions: "Pay-to option", Pay_to_Name: "Pay-to name", Pay_to_Address: "Pay-to address", Pay_to_Address_2: "Pay-to address 2", Pay_to_City: "Pay-to city", Pay_to_County: "Pay-to county",
+      Pay_to_Post_Code: "Pay-to post code", Pay_to_Country_Region_Code: "Pay-to country/region", Pay_to_Contact_No: "Pay-to contact no.", Pay_to_Contact: "Pay-to contact",
+      PayToContactPhoneNo: "Pay-to contact phone", PayToContactMobilePhoneNo: "Pay-to contact mobile", PayToContactEmail: "Pay-to contact email",
+      ShippingOptionWithLocation: "Shipping option", Location_Code_line: "Location code (line)", Ship_to_Name: "Ship-to name", Ship_to_Address: "Ship-to address", Ship_to_City: "Ship-to city",
+      Ship_to_County: "Ship-to county", Ship_to_Post_Code: "Ship-to post code", Ship_to_Country_Region_Code: "Ship-to country/region", Ship_to_Contact: "Ship-to contact", Ship_to_Phone_No: "Ship-to phone",
+      Document_Date: "Document date", Posting_Date: "Posting date", VAT_Reporting_Date: "VAT reporting date", Due_Date: "Due date", Pmt_Discount_Date: "Payment discount date",
+      Order_Date_line: "Order date (line)", Requested_Receipt_Date_line: "Requested receipt date (line)", Expected_Receipt_Date_line: "Expected receipt date (line)",
+      Planned_Receipt_Date: "Planned receipt date", Lead_Time_Calculation_line: "Lead time calculation (line)", Posting_Description: "Posting description", Your_Reference: "Your reference",
+      Vendor_Order_No: "Vendor order no.", Vendor_Invoice_No: "Vendor invoice no.", Vendor_Item_No: "Vendor item no.", PR_Doc_No_NDPH: "Purchase request no.", Posting_No: "Posting no.",
+      Receiving_No: "Receiving no.", No_of_Archived_Versions: "Archived versions", Responsibility_Center: "Responsibility center", Language_Code: "Language code",
+      Purchaser_Code: "Purchaser code", Assigned_User_ID: "Assigned user ID", Description: "Description", Unit_of_Measure_Code: "Unit of measure code", Unit_of_Measure: "Unit of measure name",
+      Reserved_Quantity: "Reserved quantity", Qty_to_Receive: "Quantity to receive", Quantity_Received: "Quantity received", Qty_to_Invoice: "Quantity to invoice",
+      Quantity_Invoiced: "Quantity invoiced", Whse_Outstanding_Qty_Base: "Warehouse outstanding quantity (base)", Currency_Code: "Currency code", Prices_Including_VAT: "Prices including VAT",
+      Direct_Unit_Cost: "Direct unit cost", Unit_Cost_LCY: "Unit cost (LCY)", Line_Discount_Percent: "Line discount %", Line_Discount_Amount: "Line discount amount", Line_Amount: "Line amount",
+      Allow_Invoice_Disc: "Allow invoice discount", Payment_Terms_Code: "Payment terms code", Payment_Method_Code: "Payment method code", Vendor_Posting_Group: "Vendor posting group",
+      Gen_Bus_Posting_Group: "General business posting group", Gen_Prod_Posting_Group: "General product posting group", Gen_Prod_Posting_Group_NDPH: "General product posting group (NDPH)",
+      VAT_Bus_Posting_Group: "VAT business posting group", VAT_Bus_Posting_Group_line: "VAT business posting group (line)", VAT_Prod_Posting_Group: "VAT product posting group",
+      WHT_Bus_Posting_Group_NDPH: "WHT business posting group", WHT_Product_Posting_Group_NDPH: "WHT product posting group", Shortcut_Dimension_2_Code: "Shortcut dimension 2",
+      Shortcut_Dimension_1_Code_line: "Shortcut dimension 1 (line)", Shortcut_Dimension_2_Code_line: "Shortcut dimension 2 (line)",
+      warehouse_company: "Warehouse company", warehouse_code: "Warehouse code", warehouse_name: "Warehouse name", warehouse_address: "Warehouse address",
+      warehouse_post_code: "Warehouse post code", warehouse_city: "Warehouse city", warehouse_country_region_code: "Warehouse country/region", warehouse_sales_group: "Warehouse sales group",
+      join_key_warehouse_company_code: "Join key: warehouse company · code", new_product_id: "New product ID", new_main_product_database: "New main product database",
+      main_product_pulse_id: "Pulse ID: main product"
     })
   });
 

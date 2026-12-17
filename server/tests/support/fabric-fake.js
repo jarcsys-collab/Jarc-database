@@ -234,6 +234,12 @@ const LEDGER_INDEXES = Object.freeze([
   { v: 2, key: { Posting_Date: -1, Company: 1, Entry_No: 1, _id: 1 }, name: "fabric_custledger_date" },
   { v: 2, key: { Company: 1, Entry_No: 1, _id: 1 }, name: "fabric_custledger_entry" }
 ]);
+// FactPurchaseOrders: the source has only _id; PO_INDEXES: the recommended ones (datasets.js).
+const PO_INDEXES = Object.freeze([
+  ID_ONLY[0],
+  { v: 2, key: { Order_Date: -1, Company: 1, Document_No: 1, Line_No: 1, _id: 1 }, name: "fabric_purchaseorders_date" },
+  { v: 2, key: { Company: 1, Document_No: 1, Line_No: 1, _id: 1 }, name: "fabric_purchaseorders_doc" }
+]);
 
 class FabricFakeCollection {
   // shared: { calls, pipelines, failures } for the whole client; store: this collection's { name, docs, indexes, missing }.
@@ -269,13 +275,15 @@ class FabricFakeCollection {
 // (default: read@<db> with read actions only). listCollections is counted (listCollectionsCalls) and always fails: nothing in
 // src/fabric may ever call it.
 class FabricFakeClient {
-  constructor({ docs = [], indexes = DEFAULT_INDEXES, connectError = null, authInfo = null, missing = false, inventory = {}, custLedger = {} } = {}) {
+  constructor({ docs = [], indexes = DEFAULT_INDEXES, connectError = null, authInfo = null, missing = false, inventory = {}, custLedger = {}, purchaseOrders = {} } = {}) {
     this.shared = { calls: [], pipelines: [], failures: [] };
     this.store = { name: "FactSales", docs, indexes: indexes.map((i) => ({ ...i })), missing };
     this.inventory = { name: "FactInventory", docs: inventory.docs || [], indexes: (inventory.indexes || ID_ONLY).map((i) => ({ ...i })), missing: inventory.missing ?? missing };
     // FactDetailedCustLedgerEntry (custLedger: { docs, indexes, missing }; default empty with only _id).
     this.custLedger = { name: "FactDetailedCustLedgerEntry", docs: custLedger.docs || [], indexes: (custLedger.indexes || ID_ONLY).map((i) => ({ ...i })), missing: custLedger.missing ?? missing };
-    this.stores = { FactSales: this.store, FactInventory: this.inventory, FactDetailedCustLedgerEntry: this.custLedger };
+    // FactPurchaseOrders (purchaseOrders: { docs, indexes, missing }; default empty with only _id).
+    this.purchaseOrders = { name: "FactPurchaseOrders", docs: purchaseOrders.docs || [], indexes: (purchaseOrders.indexes || ID_ONLY).map((i) => ({ ...i })), missing: purchaseOrders.missing ?? missing };
+    this.stores = { FactSales: this.store, FactInventory: this.inventory, FactDetailedCustLedgerEntry: this.custLedger, FactPurchaseOrders: this.purchaseOrders };
     this.connectError = connectError;
     this.authInfo = authInfo;
     this.connectCalls = 0; this.closeCalls = 0; this.created = [];
@@ -390,6 +398,59 @@ function ledgerRows(n = 300, { days = 120 } = {}) {
   return rows;
 }
 
+// ---- Synthetic FactPurchaseOrders rows (a purchase-order-line look-alike; invented values; never real data) ----
+function poRow(fields = {}) {
+  const { PURCHASE_ORDER_FIELDS } = require("../../src/fabric/datasets");
+  const doc = { _id: oid() };
+  for (const name of PURCHASE_ORDER_FIELDS) doc[name] = null;
+  return Object.assign(doc, fields);
+}
+const PO_STATUSES = Object.freeze(["Released", "Cancelled", "Open", "Pending Approval", "Pending Prepayment"]);
+// The marker every sensitive field of a synthetic purchase order row carries (emails in lower case on example.invalid), so a
+// leak shows in any response, log line or cursor: search the text for PO_SENSITIVE_MARKER, case-insensitively.
+const PO_SENSITIVE_MARKER = "ZZSENS";
+// n lines, deterministic: order k = floor(i / 9) exists in TESTCO1..TESTCO3 under the SAME Document_No with 3 lines each (the
+// record key is Company + Document_No + Line_No); one Order_Date (5 days apart, wrapping at `days`, so 300 lines already span
+// more than one 92-day export partition) and one Status per order number (every status, Cancelled included, in turn); every 13th line has the line flag Cancelled; every 7th has BC's blank Due_Date and every 5th a blank
+// expected receipt date (0001-01-01); every sensitive field is filled with the marker.
+function purchaseOrderRows(n = 300, { days = 120 } = {}) {
+  const { PURCHASE_ORDER_SENSITIVE } = require("../../src/fabric/datasets");
+  const companies = ["TESTCO1", "TESTCO2", "TESTCO3"], blank = () => new Date("0001-01-01T00:00:00Z");
+  const rows = [];
+  for (let i = 0; i < n; i += 1) {
+    const order = Math.floor(i / 9), company = companies[i % 3], line = Math.floor((i % 9) / 3) + 1;
+    const orderDate = new Date(Date.UTC(2026, 0, 1) + ((order * 5) % days) * 86400000), qty = 1 + (i % 12), cost = (10 + (i % 17) * 1.5).toFixed(2);
+    const vendor = 1 + (order % 7), item = `ITEM-${String(1 + (i % 15)).padStart(3, "0")}`;
+    const sensitive = Object.fromEntries(PURCHASE_ORDER_SENSITIVE.map((f) => [f, /Email$/.test(f) ? `${PO_SENSITIVE_MARKER.toLowerCase()}.${f.toLowerCase()}.${i % 4}@example.invalid` : `${PO_SENSITIVE_MARKER}-${f}-${i % 4}`]));
+    rows.push(poRow({
+      ...sensitive,
+      Company: company, Document_No: `PO-${String(order).padStart(5, "0")}`, Line_No: line * 10000, Order_Date: orderDate, Status: PO_STATUSES[order % 5], Cancelled: i % 13 === 0,
+      Buy_from_Vendor_No: `VEND${String(vendor).padStart(3, "0")}`, Buy_from_Vendor_Name: `Synthetic Vendor ${vendor}`, Buy_from_Country_Region_Code: "ZZ",
+      Pay_to_Name: `Synthetic Vendor ${vendor}`, Pay_to_Country_Region_Code: "ZZ", PayToOptions: "TEST-OPTION-A", Vendor_Posting_Group: order % 2 ? "TESTGRP-A" : "TESTGRP-B",
+      Posting_Description: `Order PO-${String(order).padStart(5, "0")}`, Your_Reference: order % 4 ? "" : `REF-${order}`, Vendor_Order_No: "", Vendor_Invoice_No: order % 3 ? "" : `VINV-${order}`,
+      PR_Doc_No_NDPH: `PR-${String(order).padStart(5, "0")}`, Posting_No: "", Receiving_No: "", No_of_Archived_Versions: order % 3, Responsibility_Center: "", Language_Code: "",
+      Document_Date: orderDate, Posting_Date: orderDate, VAT_Reporting_Date: orderDate, Due_Date: i % 7 === 0 ? blank() : new Date(orderDate.getTime() + 30 * 86400000),
+      Pmt_Discount_Date: blank(), Planned_Receipt_Date: new Date(orderDate.getTime() + 7 * 86400000), Order_Date_line: orderDate,
+      Requested_Receipt_Date_line: blank(), Expected_Receipt_Date_line: i % 5 === 0 ? blank() : new Date(orderDate.getTime() + 10 * 86400000), Lead_Time_Calculation_line: "",
+      Currency_Code: order % 5 ? "" : "USD", Prices_Including_VAT: false, Payment_Terms_Code: "TEST-TERMS", Payment_Method_Code: "TEST-METHOD", Shortcut_Dimension_2_Code: "",
+      VAT_Bus_Posting_Group: "TESTVAT", VAT_Bus_Posting_Group_line: "TESTVAT", VAT_Prod_Posting_Group: "TESTVAT12", Gen_Bus_Posting_Group: "TESTBUS", Gen_Prod_Posting_Group: "TESTPROD",
+      Gen_Prod_Posting_Group_NDPH: "TESTPROD", WHT_Bus_Posting_Group_NDPH: "", WHT_Product_Posting_Group_NDPH: "", Shortcut_Dimension_1_Code_line: "", Shortcut_Dimension_2_Code_line: "",
+      ShippingOptionWithLocation: "TEST-OPTION-L", Location_Code: `WH${1 + (order % 2)}`, Location_Code_line: `WH${1 + (i % 3)}`, Ship_to_Name: `Synthetic Warehouse ${1 + (order % 2)}`,
+      Ship_to_Address: "1 Example Street", Ship_to_City: "Testville", Ship_to_County: "", Ship_to_Post_Code: "0000", Ship_to_Country_Region_Code: "ZZ",
+      Type: i % 10 === 9 ? "G/L Account" : "Item", No_line: item, Description: `Synthetic item ${item.slice(-3)}`, Vendor_Item_No: `V-${item}`,
+      Quantity: dec(qty), Reserved_Quantity: dec(0), Unit_of_Measure_Code: "PCS", Unit_of_Measure: "Piece", uom: "PCS", Direct_Unit_Cost: dec(cost), Unit_Cost_LCY: dec(cost),
+      Line_Discount_Percent: dec(0), Line_Discount_Amount: dec(0), Line_Amount: dec((qty * Number(cost)).toFixed(2)), Allow_Invoice_Disc: true,
+      Qty_to_Receive: dec(qty), Quantity_Received: dec(0), Qty_to_Invoice: dec(qty), Quantity_Invoiced: dec(0), Whse_Outstanding_Qty_Base: dec(0),
+      warehouse_company: company, warehouse_code: `WH${1 + (i % 3)}`, warehouse_name: `Synthetic Warehouse ${1 + (i % 3)}`, warehouse_address: "1 Example Street", warehouse_post_code: "0000",
+      warehouse_city: "Testville", warehouse_country_region_code: "ZZ", join_key_warehouse_company_code: `${company}-WH${1 + (i % 3)}`, warehouse_sales_group: "",
+      new_product_id: `NP-${item.slice(-3)}`, pulse_id_product_db: `P${1000 + (i % 15)}`, new_main_product_database_v2: `Synthetic product ${item.slice(-3)}`,
+      pulse_id_new_main_product_db: `M${2000 + (i % 15)}`, new_main_product_database: `Synthetic product ${item.slice(-3)}`, main_product_pulse_id: `M${2000 + (i % 15)}`,
+      upstream_new_field: "never returned"
+    }));
+  }
+  return rows;
+}
+
 // The JARC app with Microsoft Entra sign-in (on JARC's own fake MongoDB) and an optional Fabric Data stack.
 // systemHealth: { viewerObjectIds } (SYSTEM_HEALTH_VIEWER_OIDS), optional.
 async function startFabricApp({ issuer, fabricData = null, accessPolicy, betaOpenEditing = false, apiTokens = null, siteDir, systemHealth = null } = {}) {
@@ -408,4 +469,4 @@ async function startFabricApp({ issuer, fabricData = null, accessPolicy, betaOpe
   return { url, app, logger, dataLayer, close: () => { app.locals.realtime?.closeAll(); return new Promise((resolve) => server.close(resolve)); } };
 }
 
-module.exports = { FabricFakeClient, row, invRow, inventoryRows, ledRow, ledgerRows, oid, startFabricApp, DEFAULT_INDEXES, INVENTORY_INDEXES, LEDGER_INDEXES, ID_ONLY, serverError, dec };
+module.exports = { FabricFakeClient, row, invRow, inventoryRows, ledRow, ledgerRows, poRow, purchaseOrderRows, PO_STATUSES, PO_SENSITIVE_MARKER, oid, startFabricApp, DEFAULT_INDEXES, INVENTORY_INDEXES, LEDGER_INDEXES, PO_INDEXES, ID_ONLY, serverError, dec };

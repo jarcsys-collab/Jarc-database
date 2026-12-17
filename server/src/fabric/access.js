@@ -2,7 +2,9 @@
 // JARC's own tenant, and only with a JARC session. Nothing else grants it: not JARC.Admin, isSystemAdmin, workspace roles,
 // ACCESS_POLICY=development_shared, JARC_BETA_OPEN_EDITING or account roles. Empty lists mean nobody (fails closed).
 // Which datasets a reader reads is decided per dataset by its audience (datasets.js):
-//   "readers"                every reader: sales and inventory (as before)
+//   "readers"                every reader: sales and inventory (as before) and purchaseOrders. Purchase Orders' sensitive fields
+//                            (vendor contacts, staff logins, vendor addresses) need FABRIC_PURCHASE_ORDERS_SENSITIVE_OIDS
+//                            (purchaseOrdersSensitive), never FABRIC_DATA_COST_READER_OIDS or a ledger list.
 //   "customerLedgerReaders"  only readers also in FABRIC_CUSTOMER_LEDGER_READER_OIDS (config.customerLedgerReaderObjectIds);
 //                            unset or empty: nobody. Its sensitive fields need FABRIC_CUSTOMER_LEDGER_SENSITIVE_OIDS
 //                            (customerLedgerSensitive), never FABRIC_DATA_COST_READER_OIDS.
@@ -42,12 +44,15 @@ function inAudience(audience, identity, cfg, tenantId) {
 }
 // The dataset names a verified identity's JARC session may read (DATASET_NAMES order), and whether it sees the customer
 // ledger's sensitive fields. Not readers: nothing.
+// purchaseOrdersSensitive: the Purchase Orders dataset's own sensitive fields (FABRIC_PURCHASE_ORDERS_SENSITIVE_OIDS; unset or
+// empty: nobody). Never implied by FABRIC_DATA_COST_READER_OIDS or by the customer ledger's lists.
 function fabricSessionGrants(identity, cfg, tenantId) {
   const read = listed(identity, cfg?.readerObjectIds, tenantId);
-  if (!read) return { datasets: [], customerLedgerSensitive: false };
+  if (!read) return { datasets: [], customerLedgerSensitive: false, purchaseOrdersSensitive: false };
   const datasets = DATASET_NAMES.filter((n) => inAudience(DATASETS[n].audience, identity, cfg, tenantId));
   const customerLedgerSensitive = datasets.includes("customerLedger") && listed(identity, cfg?.customerLedgerSensitiveObjectIds, tenantId);
-  return { datasets, customerLedgerSensitive };
+  const purchaseOrdersSensitive = datasets.includes("purchaseOrders") && listed(identity, cfg?.purchaseOrdersSensitiveObjectIds, tenantId);
+  return { datasets, customerLedgerSensitive, purchaseOrdersSensitive };
 }
 const identityOf = (actor) => (actor?.kind === "entra" ? { tenantId: actor.tenantId, objectId: actor.entraObjectId } : null);
 const canReadFabric = (actor, cfg, tenantId) => fabricIdentityAccess(identityOf(actor), cfg, tenantId).read;
@@ -70,7 +75,7 @@ function requireFabricDataRead({ config, tenantId }) {
       const a = fabricIdentityAccess(identityOf(req.actor), config, tenantId);
       if (!a.read) throw new ApiError(403, "FABRIC_DATA_FORBIDDEN", "You don't have access to Fabric Data.");
       const grants = fabricSessionGrants(identityOf(req.actor), config, tenantId);
-      return Object.freeze({ datasets: new Set(grants.datasets), sensitive: a.sensitive, cost: a.sensitive, customerLedgerSensitive: grants.customerLedgerSensitive, via: "session", actorId: String(req.actor.userId) });
+      return Object.freeze({ datasets: new Set(grants.datasets), sensitive: a.sensitive, cost: a.sensitive, customerLedgerSensitive: grants.customerLedgerSensitive, purchaseOrdersSensitive: grants.purchaseOrdersSensitive, via: "session", actorId: String(req.actor.userId) });
     };
     req.fabricAccess = accessNow();
     // P12 exports (fabric/export.js): the reader and ledger lists checked again during a long response.

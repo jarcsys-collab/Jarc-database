@@ -1,8 +1,9 @@
 // The read-only Fabric Data API for other systems, authenticated ONLY by a Fabric API token (product "fabric"):
 //
 //   Authorization: Bearer jarc_...
-//   GET /external/fabric/status | /:dataset/schema | /:dataset/records | /:dataset/records/:id   (dataset: sales, inventory, or customerLedger with
-//                                                                                                 fabric.customerLedger.read)
+//   GET /external/fabric/status | /:dataset/schema | /:dataset/records | /:dataset/records/:id   (dataset: sales, inventory, customerLedger with
+//                                                                                                 fabric.customerLedger.read, or purchaseOrders
+//                                                                                                 with fabric.purchaseOrders.read)
 //
 // Mounted on the `external` router BEFORE the board token API, so /external/fabric/* never reaches it, and ending in its own JSON
 // 404. The paths and responses are the session Fabric routes' (the same injected fabricDataRouter); only the caller differs.
@@ -26,6 +27,8 @@ const FABRIC_RATE = Object.freeze({ perWindow: 60, windowMs: 60 * 1000 });
 // req.fabricAccess = { datasets: Set of "sales"/"inventory"/"customerLedger", sensitive, cost (= sensitive, for one release),
 // customerLedgerSensitive, via: "token", tokenId }. sensitive covers the sales/inventory sensitive fields only (fabric.sensitive.read);
 // customerLedgerSensitive the ledger's only (fabric.customerLedger.sensitive.read); neither ever implies the other.
+// purchaseOrders (fabric.purchaseOrders.read) and purchaseOrdersSensitive (fabric.purchaseOrders.sensitive.read) likewise: a
+// token without the purchase-orders scope gets 403 INSUFFICIENT_SCOPE there, and no other scope unlocks its sensitive fields.
 // rate: { perWindow, windowMs } per token (FABRIC_API_RATE_PER_MINUTE). failures: optionally the board API's failed-attempt limiter.
 function externalFabricRoutes({ tokens, fabricPermissions, fabricDataRouter, environment = "development", rate = FABRIC_RATE, failedAuth = FAILED_AUTH, failures = windowLimiter(failedAuth) }) {
   if (typeof fabricDataRouter !== "function") throw new Error("The Fabric token API needs the Fabric data router.");
@@ -38,9 +41,9 @@ function externalFabricRoutes({ tokens, fabricPermissions, fabricDataRouter, env
     const doc = await verifiedToken(req, res, { tokens, failures });
     if (!doc) return undefined;
     if (!withinTokenLimit(res, { limiter, tokens, doc })) return undefined;
-    const accessOf = ({ datasets, sensitive, customerLedgerSensitive }, d) => {
+    const accessOf = ({ datasets, sensitive, customerLedgerSensitive, purchaseOrdersSensitive }, d) => {
       const allowed = sensitive === true;
-      return Object.freeze({ datasets, sensitive: allowed, cost: allowed, customerLedgerSensitive: customerLedgerSensitive === true && datasets.has("customerLedger"), via: "token", tokenId: hex(d._id) });
+      return Object.freeze({ datasets, sensitive: allowed, cost: allowed, customerLedgerSensitive: customerLedgerSensitive === true && datasets.has("customerLedger"), purchaseOrdersSensitive: purchaseOrdersSensitive === true && datasets.has("purchaseOrders"), via: "token", tokenId: hex(d._id) });
     };
     req.fabricAccess = accessOf(await fabric.authorize(doc), doc);
     await tokens.recordUse(doc);

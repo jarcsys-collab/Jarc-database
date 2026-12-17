@@ -74,7 +74,7 @@ const BOARD_LINK_PATH = /^\/boards\/[^/]{1,200}\/?$/;
 // /fabric/inventory, /fabric/sales, /fabric/api and /fabric/{inventory|sales}/records/{id}; the invoice pages only with
 // FABRIC_INVOICE_VIEWS.
 // /fabric/customerLedger too: the page is the same for everyone; the app shows the tab only to people granted it (/features).
-const FABRIC_LINK_PATH = /^\/fabric\/((inventory|sales|customerLedger)(\/records\/[^/]{1,64})?|api)\/?$/;
+const FABRIC_LINK_PATH = /^\/fabric\/((inventory|sales|customerLedger|purchaseOrders)(\/records\/[^/]{1,64})?|api)\/?$/;
 const FABRIC_INVOICE_LINK_PATH = /^\/fabric\/invoices(\/[^/]{1,400}\/[^/]{1,400})?\/?$/;
 // People directory (Employee Management) links: the screen itself asks the server what this person may see. …/records/{id}/access
 // is the profile's JARC access tab (P2; the page shows it only to Employee Management admins).
@@ -290,6 +290,9 @@ function createApp({ mirrorColumns: mirrorColumnsOption = null, testOnly = null,
       // (and _SENSITIVE_OIDS for User_ID) may issue them, re-checked for the token's owner on every request.
       isCustomerLedgerReader: (identity) => fabricDatasetsFor(identity, fabric.config, auth.entra.tenantId).includes("customerLedger"),
       isCustomerLedgerSensitiveReader: (identity) => identity?.kind === "entra" && fabricSessionGrants({ tenantId: identity.tenantId, objectId: identity.entraObjectId }, fabric.config, auth.entra.tenantId).customerLedgerSensitive === true,
+      // Purchase Orders sensitive scope (fabric.purchaseOrders.sensitive.read): only FABRIC_PURCHASE_ORDERS_SENSITIVE_OIDS may
+      // issue it, re-checked for the token's owner on every request. No other list implies it.
+      isPurchaseOrdersSensitiveReader: (identity) => identity?.kind === "entra" && fabricSessionGrants({ tenantId: identity.tenantId, objectId: identity.entraObjectId }, fabric.config, auth.entra.tenantId).purchaseOrdersSensitive === true,
       // The earlier name of the same check (the token service accepts either; remove once nothing reads it).
       isCostReader: (identity) => canReadFabricSensitive(identity, fabric.config, auth.entra.tenantId) }, failures: windowLimiter(apiTokens.failedAuth || FAILED_AUTH) } : null;
     if (tokenService) {

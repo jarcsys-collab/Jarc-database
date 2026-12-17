@@ -13,7 +13,7 @@
 class FabricRecordView {
   static TABS = [["overview", "Overview"], ["fields", "All fields"], ["keys", "Keys"]];
   static ID = /^[A-Fa-f0-9]{24}$/;
-  static DATASET_TITLES = { sales: "Sales record", inventory: "Inventory entry", customerLedger: "Customer ledger entry" };
+  static DATASET_TITLES = { sales: "Sales record", inventory: "Inventory entry", customerLedger: "Customer ledger entry", purchaseOrders: "Purchase order line" };
   // Per-explorer view state (tab, field filter, object list open), kept outside the explorer object.
   static states = new WeakMap();
   static state(explorer) {

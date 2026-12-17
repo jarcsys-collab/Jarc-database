@@ -249,12 +249,12 @@ describe("The Fabric token API (/external/fabric)", () => {
     const plain = (await issue(people.admin)).body, sensitive = (await issue(people.admin, { scopes: [SALES, INVENTORY, SENSITIVE] })).body;
     const res = await call(app, plain.secret, "/fabric/status");
     assert.equal(res.status, 200, res.text);
-    assert.deepEqual(res.body.access, { datasets: ["sales"], sensitive: false, cost: false, customerLedgerSensitive: false, via: "token", tokenId: plain.token.id });
+    assert.deepEqual(res.body.access, { datasets: ["sales"], sensitive: false, cost: false, customerLedgerSensitive: false, purchaseOrdersSensitive: false, via: "token", tokenId: plain.token.id });
     assert.equal(res.headers.get("cache-control"), "no-store");
     assert.ok(res.headers.get("x-ratelimit-limit") && res.headers.get("x-ratelimit-remaining") && res.headers.get("x-ratelimit-reset"));
     assert.equal(res.headers.get("www-authenticate"), null);
     const full = await call(app, sensitive.secret, "/fabric/status");
-    assert.deepEqual(full.body.access, { datasets: ["sales", "inventory"], sensitive: true, cost: true, customerLedgerSensitive: false, via: "token", tokenId: sensitive.token.id });
+    assert.deepEqual(full.body.access, { datasets: ["sales", "inventory"], sensitive: true, cost: true, customerLedgerSensitive: false, purchaseOrdersSensitive: false, via: "token", tokenId: sensitive.token.id });
     const stored = await app.db.collection(COLLECTIONS.apiTokens).findOne({ _id: new ObjectId(plain.token.id) });
     assert.ok(stored.lastUsedAt instanceof Date && stored.requestCount >= 1);
     // Unknown Fabric paths answer a JSON 404 and never reach the board API.
@@ -369,7 +369,7 @@ describe("The Fabric token API (/external/fabric)", () => {
     await app.browserOf(owner);
     const made = (await issue(owner, { scopes: [SALES, SENSITIVE] })).body;
     const accessNow = async () => (await call(app, made.secret, "/fabric/status")).body.access;
-    assert.deepEqual(await accessNow(), { datasets: ["sales"], sensitive: true, cost: true, customerLedgerSensitive: false, via: "token", tokenId: made.token.id });
+    assert.deepEqual(await accessNow(), { datasets: ["sales"], sensitive: true, cost: true, customerLedgerSensitive: false, purchaseOrdersSensitive: false, via: "token", tokenId: made.token.id });
 
     revokeFrom("sensitiveReaders", owner);
     const noSensitive = await call(app, made.secret, "/fabric/status");

@@ -13,13 +13,14 @@ const { DATASETS, DATASET_NAMES, COLLECTIONS, datasetNamed, permittedFields, INV
 const { FIELD_NAMES } = require("../src/fabric/fields");
 const { loadConfig } = require("../src/config");
 const { entraEnv } = require("./helpers");
-const { FabricFakeClient, row, invRow, inventoryRows, ledgerRows, DEFAULT_INDEXES, INVENTORY_INDEXES, ID_ONLY } = require("./support/fabric-fake");
+const { FabricFakeClient, row, invRow, inventoryRows, ledgerRows, purchaseOrderRows, DEFAULT_INDEXES, INVENTORY_INDEXES, ID_ONLY } = require("./support/fabric-fake");
 
 const baseConfig = loadConfig(entraEnv({ JARC_FEATURE_FABRIC_DATA: "true", FABRIC_MONGODB_URI: "mongodb://fabric.invalid", FABRIC_MONGODB_DB_NAME: "FabricTestDb" })).fabricData;
 const withConfig = (overrides) => Object.defineProperty({ ...baseConfig, ...overrides }, "uri", { value: baseConfig.uri });
 const BOTH = Object.freeze({ datasets: new Set(DATASET_NAMES), sensitive: false });
 // customerLedgerSensitive: the customer ledger's own sensitive flag (FABRIC_CUSTOMER_LEDGER_SENSITIVE_OIDS).
-const SENSITIVE = Object.freeze({ datasets: new Set(DATASET_NAMES), sensitive: true, customerLedgerSensitive: true });
+// purchaseOrdersSensitive: Purchase Orders' own sensitive flag (FABRIC_PURCHASE_ORDERS_SENSITIVE_OIDS).
+const SENSITIVE = Object.freeze({ datasets: new Set(DATASET_NAMES), sensitive: true, customerLedgerSensitive: true, purchaseOrdersSensitive: true });
 const NOW = new Date("2026-11-24T10:00:00Z");
 const rejects = (promise, code) => assert.rejects(promise, (e) => { assert.equal(e.code, code); return true; });
 const salesDocs = () => [
@@ -27,8 +28,8 @@ const salesDocs = () => [
   row({ Company: "BETA", invoice_id: null, invoice_date: new Date("2026-03-12T08:00:00Z"), customer_name: "Example Customer Two" }),
   row({ Company: "ALPHA", invoice_id: "0999", invoice_date: new Date("2026-01-02T00:00:00Z") })
 ];
-function stack({ inventory = inventoryRows(400), inventoryIndexes = ID_ONLY, sales = salesDocs(), salesIndexes = DEFAULT_INDEXES, ledger = ledgerRows(60), config = baseConfig } = {}) {
-  const client = new FabricFakeClient({ docs: sales, indexes: salesIndexes, inventory: { docs: inventory, indexes: inventoryIndexes }, custLedger: { docs: ledger } });
+function stack({ inventory = inventoryRows(400), inventoryIndexes = ID_ONLY, sales = salesDocs(), salesIndexes = DEFAULT_INDEXES, ledger = ledgerRows(60), purchaseOrders = purchaseOrderRows(60), config = baseConfig } = {}) {
+  const client = new FabricFakeClient({ docs: sales, indexes: salesIndexes, inventory: { docs: inventory, indexes: inventoryIndexes }, custLedger: { docs: ledger }, purchaseOrders: { docs: purchaseOrders } });
   const fabric = createFabricData({ config, logger: { warn() {}, error() {} }, createClient: () => client, now: () => NOW });
   return { ...fabric, client, inventory };
 }
@@ -48,9 +49,9 @@ const cmp = (a, b) => (a instanceof Date ? a - b : typeof a === "number" ? a - b
 const order = (keys) => (x, y) => { for (const [f, d] of keys) { const c = cmp(x[f], y[f]); if (c) return c * d; } return 0; };
 
 describe("The dataset allow-list", () => {
-  test("exactly three datasets with constant collection names; field lists in the verified order; nothing else resolves", () => {
-    assert.deepEqual(DATASET_NAMES, ["sales", "inventory", "customerLedger"]);
-    assert.deepEqual(COLLECTIONS, ["FactSales", "FactInventory", "FactDetailedCustLedgerEntry"]);
+  test("exactly four datasets with constant collection names; field lists in the verified order; nothing else resolves", () => {
+    assert.deepEqual(DATASET_NAMES, ["sales", "inventory", "customerLedger", "purchaseOrders"]);
+    assert.deepEqual(COLLECTIONS, ["FactSales", "FactInventory", "FactDetailedCustLedgerEntry", "FactPurchaseOrders"]);
     assert.equal(DATASETS.sales.fields, FIELD_NAMES);
     assert.equal(DATASETS.sales.fields.length, 85);
     assert.equal(INVENTORY_FIELDS.length, 87);
@@ -71,15 +72,15 @@ describe("The dataset allow-list", () => {
     await s.service.status(BOTH);
     await inv(s);
     await s.service.listRecords("sales", {}, BOTH);
-    assert.deepEqual([...new Set(s.client.collectionNames)].sort(), ["FactDetailedCustLedgerEntry", "FactInventory", "FactSales"]);
+    assert.deepEqual([...new Set(s.client.collectionNames)].sort(), ["FactDetailedCustLedgerEntry", "FactInventory", "FactPurchaseOrders", "FactSales"]);
     assert.equal(s.client.listCollectionsCalls, 0);
     assert.ok(!s.client.commands.includes("listCollections"));
     const dir = path.join(__dirname, "..", "src", "fabric");
     for (const file of fs.readdirSync(dir).filter((f) => f.endsWith(".js"))) {
       const text = fs.readFileSync(path.join(dir, file), "utf8");
       assert.doesNotMatch(text, /listCollections\s*\(|listCollections\s*:|collectionNames\s*\(/, file);
-      // Only the three dataset collections are ever named, and no "…User"-style collection identifier.
-      for (const m of text.matchAll(/["'`](Fact[A-Za-z]*)["'`]/g)) assert.ok(["FactSales", "FactInventory", "FactDetailedCustLedgerEntry"].includes(m[1]), `${file}: ${m[1]}`);
+      // Only the four dataset collections are ever named, and no "…User"-style collection identifier.
+      for (const m of text.matchAll(/["'`](Fact[A-Za-z]*)["'`]/g)) assert.ok(["FactSales", "FactInventory", "FactDetailedCustLedgerEntry", "FactPurchaseOrders"].includes(m[1]), `${file}: ${m[1]}`);
       assert.doesNotMatch(text, /\b[A-Z][a-z]+User\b/, file);
     }
   });
@@ -274,7 +275,7 @@ describe("Sensitive fields", () => {
       assert.deepEqual(fullDetail.record.fields.map((f) => f.name), ds.fields);
       assert.equal(JSON.stringify(fullDetail).includes("never returned"), false, "unknown upstream fields are never returned");
       // Non-sensitive pipelines never project a sensitive field.
-      const s2 = stack({ inventory: s.inventory, sales: s.client.store.docs, ledger: s.client.custLedger.docs });
+      const s2 = stack({ inventory: s.inventory, sales: s.client.store.docs, ledger: s.client.custLedger.docs, purchaseOrders: s.client.purchaseOrders.docs });
       await s2.service.listRecords(name, name === "sales" ? { dateFrom: "2026-03-01", dateTo: "2026-03-31" } : {}, BOTH);
       await s2.service.getRecord(name, id, BOTH);
       const text = JSON.stringify(s2.client.pipelines);

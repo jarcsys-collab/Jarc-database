@@ -44,6 +44,7 @@ test("on: bad values stop startup", () => {
   fails(on({ EMPLOYEE_DIRECTORY_COLLECTION: "system.users" }), /EMPLOYEE_DIRECTORY_COLLECTION must be/);
   fails(on({ EMPLOYEE_DIRECTORY_COLLECTION: "FactSales" }), /must not be a Fabric Data collection/);
   fails(on({ EMPLOYEE_DIRECTORY_COLLECTION: "factinventory" }), /must not be a Fabric Data collection/);
+  fails(on({ EMPLOYEE_DIRECTORY_COLLECTION: "FactPurchaseOrders" }), /must not be a Fabric Data collection/);
   fails(on({ EMPLOYEE_VIEWER_OIDS: "not-a-guid" }), /EMPLOYEE_VIEWER_OIDS must list/);
   fails(on({ EMPLOYEE_ADMIN_OIDS: "not-a-guid" }), /EMPLOYEE_ADMIN_OIDS must list/);
   fails(on({ JARC_API_TOKEN_KEY: Buffer.alloc(8).toString("base64") }), /JARC_API_TOKEN_KEY must be 32/);

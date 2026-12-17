@@ -14,6 +14,9 @@ const { scoped } = require("./repository");
 // The earliest date BSON can hold that JS can too: { field: { $gte: MIN_DATE } } keeps dates only (type bracketing) and gives an
 // index bound.
 const MIN_DATE = new Date(-8.64e15);
+// Business Central's "no date" is 0001-01-01: a date before 1900 in a blankDateFields field is blank (filter-model.js
+// BLANK_DATE_BEFORE, service.js outValue).
+const BLANK_BEFORE = new Date(Date.UTC(1900, 0, 1));
 
 class DatasetSource {
   // dataset: a datasets.js entry. repository: FabricRepository. scanMax: config.unindexedScanMax.
@@ -100,6 +103,61 @@ class DatasetSource {
       return value;
     })().finally(() => { this.boundsLoading = null; });
     return this.boundsLoading;
+  }
+
+  // The latest date that is not after `now` (Date or null): for a dataset whose default window must not follow a future-dated
+  // row (datasets.js defaultWindowAtLatestPast). One query, hinted with the date index (or the small-mode scan); only asked for
+  // while the latest date is in the future. Null when there is none, or it can't be read without a scan or in time.
+  async latestNotAfter(now) {
+    const ds = this.dataset, field = ds.dateField;
+    const info = await this.info();
+    const hint = info.hints[ds.defaultSort];
+    const match = { $match: scoped(ds, { [field]: { $gte: MIN_DATE, $lte: now } }) };
+    try {
+      if (hint) {
+        const [doc] = await this.repository.aggregate([match, { $sort: { [field]: -1 } }, { $limit: 1 }, { $project: { _id: 0, [field]: 1 } }], { collection: ds.collection, hint });
+        return doc?.[field] instanceof Date ? doc[field] : null;
+      }
+      if (info.small && await this.stillSmall()) {
+        const [doc] = await this.repository.aggregate([match, { $limit: this.scanMax + 1 }, { $project: { _id: 0, d: "$" + field } }, { $group: { _id: null, max: { $max: "$d" } } }], { collection: ds.collection, unindexed: true });
+        return doc?.max instanceof Date ? doc.max : null;
+      }
+    } catch (error) {
+      if (!isFabricError(error) || ["FABRIC_SOURCE_MISSING", "FABRIC_UNSAFE_CREDENTIALS", "FABRIC_UNAVAILABLE"].includes(error.code)) throw error;
+    }
+    return null;
+  }
+
+  // bounds() as /status SHOWS them. The same object for every dataset but one whose date field itself is listed in
+  // blankDateFields (purchase orders): there Business Central's "no date" (0001-01-01, anything before 1900) is not a date to
+  // report, so the earliest date is the earliest REAL one and a latest date before 1900 is null. One more query (hinted, or the
+  // small-mode scan), only while such a row exists; kept for as long as the bounds it was worked out from. Display only:
+  // windows, sorts, cursors and the export keep using bounds(), so a blank-dated row is still paged and exported.
+  async shownBounds() {
+    const b = await this.bounds();
+    const ds = this.dataset, field = ds.dateField;
+    const blank = (d) => d instanceof Date && d < BLANK_BEFORE;
+    if (!ds.blankDateFields.includes(field) || !blank(b.earliestDate)) return b;
+    if (this.shownCache && this.shownCache.of === b) return this.shownCache.value;
+    const value = { earliestDate: null, latestDate: blank(b.latestDate) ? null : b.latestDate };
+    if (value.latestDate) {
+      try {
+        const info = await this.info();
+        const hint = info.hints[ds.defaultSort];
+        const match = { $match: scoped(ds, { [field]: { $gte: BLANK_BEFORE } }) };
+        if (hint) {
+          const [doc] = await this.repository.aggregate([match, { $sort: { [field]: 1 } }, { $limit: 1 }, { $project: { _id: 0, [field]: 1 } }], { collection: ds.collection, hint });
+          value.earliestDate = doc?.[field] instanceof Date ? doc[field] : null;
+        } else if (info.small && await this.stillSmall()) {
+          const [doc] = await this.repository.aggregate([match, { $limit: this.scanMax + 1 }, { $project: { _id: 0, d: "$" + field } }, { $group: { _id: null, min: { $min: "$d" } } }], { collection: ds.collection, unindexed: true });
+          value.earliestDate = doc?.min instanceof Date ? doc.min : null;
+        }
+      } catch (error) {
+        if (!isFabricError(error) || ["FABRIC_SOURCE_MISSING", "FABRIC_UNSAFE_CREDENTIALS", "FABRIC_UNAVAILABLE"].includes(error.code)) throw error;
+      }
+    }
+    this.shownCache = { of: b, value };
+    return value;
   }
 
   // The rows no date window can ever match: the date field null, missing, of another type, or a date before MIN_DATE (the
