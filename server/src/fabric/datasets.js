@@ -299,11 +299,11 @@ const DATASETS = freezeDeep(Object.assign(Object.create(null), {
       "Vendor_Invoice_No", "PR_Doc_No_NDPH", "Pay_to_Name", "Ship_to_Name", "Buy_from_Country_Region_Code", "Gen_Prod_Posting_Group", "warehouse_name",
       "new_main_product_database_v2"],
     recordKey: ["Company", "Document_No", "Line_No"],
-    // Neither exists in the source yet (only _id_), and the collection is above FABRIC_UNINDEXED_SCAN_MAX: until the date index is
-    // created, records, value lists and exports answer 503 FABRIC_INDEX_REQUIRED (the schema needs no index). BOTH are needed for a
-    // healthy status: with only the date index the data is served (only sort=docNo answers 503), but index health (health.js)
-    // still reports the dataset as index_missing and System Health shows Fabric Data as degraded, because a sort has no index.
-    // JARC never creates an index.
+    // The data owner has created both in the source, so the dataset runs in indexed mode. The collection is above
+    // FABRIC_UNINDEXED_SCAN_MAX: were the date index ever missing (an upstream reload can drop it), records, value lists and
+    // exports would answer 503 FABRIC_INDEX_REQUIRED (the schema needs no index). BOTH are needed for a healthy status: with
+    // only the date index the data is served (only sort=docNo answers 503), but index health (health.js) reports the dataset
+    // as index_missing and System Health shows Fabric Data as degraded, because a sort has no index. JARC never creates an index.
     indexes: {
       date: { name: "fabric_purchaseorders_date", keys: { Order_Date: -1, Company: 1, Document_No: 1, Line_No: 1, _id: 1 } },
       docNo: { name: "fabric_purchaseorders_doc", keys: { Company: 1, Document_No: 1, Line_No: 1, _id: 1 } }
@@ -367,9 +367,10 @@ const DATASETS = freezeDeep(Object.assign(Object.create(null), {
     // many) and nothing in the source numbers them. A row is identified by its _id alone (the record's id), which
     // the source replaces whenever it reloads the collection, so a link to one row can stop working after a reload.
     recordKey: ["company", "so_order_id"], recordKeyUnique: false,
-    // Neither exists in the source yet (only _id_), and the collection is far above FABRIC_UNINDEXED_SCAN_MAX: until the date
-    // index is created, record lists, value lists and exports answer 503 FABRIC_INDEX_REQUIRED. BOTH are needed for a healthy
-    // status (health.js reports index_missing while any sort has no index). JARC never creates an index.
+    // The data owner has created both in the source, so the dataset runs in indexed mode. The collection is far above
+    // FABRIC_UNINDEXED_SCAN_MAX: were the date index ever missing (an upstream reload can drop it), record lists, value lists
+    // and exports would answer 503 FABRIC_INDEX_REQUIRED. BOTH are needed for a healthy status (health.js reports
+    // index_missing while any sort has no index). JARC never creates an index.
     indexes: {
       date: { name: "fabric_salesorders_date", keys: { so_posting_date: -1, company: 1, so_order_id: 1, _id: 1 } },
       orderNo: { name: "fabric_salesorders_order", keys: { company: 1, so_order_id: 1, _id: 1 } }
@@ -412,10 +413,12 @@ const DATASETS = freezeDeep(Object.assign(Object.create(null), {
     defaultSort: "date",
     defaultColumns: ["Posting_Date", "Company", "No", "Document_Status", "Whse_Receipt_No", "Reference_Document_No", "Buy_from_Vendor_Name", "Location_Code", "Assignment_Date"],
     recordKey: ["Company", "No"],
-    // Neither exists in the source yet (only _id_). The collection is UNDER FABRIC_UNINDEXED_SCAN_MAX today, so it is served in
-    // small mode without them (as Inventory was): every row, no date window needed. Once it grows past the limit, record lists,
-    // value lists and exports answer 503 FABRIC_INDEX_REQUIRED until the date index exists; BOTH are needed for a healthy
-    // status then (health.js). JARC never creates an index.
+    // The data owner has created both in the source, so the dataset runs in INDEXED mode: a list has a date window (the
+    // default one, or at most maxDays), sort=no needs a company, and an arbitrary orderBy is refused. The collection is under
+    // FABRIC_UNINDEXED_SCAN_MAX, so the small-mode fallback still applies if the indexes are ever missing (an upstream reload
+    // can drop them): it is then served without them (every row, no date window needed) and health reports small_mode. Above
+    // the limit without the date index, record lists, value lists and exports answer 503 FABRIC_INDEX_REQUIRED; BOTH indexes
+    // are needed for a healthy status then (health.js). JARC never creates an index.
     indexes: {
       date: { name: "fabric_receivingreport_date", keys: { Posting_Date: -1, Company: 1, No: 1, _id: 1 } },
       no: { name: "fabric_receivingreport_no", keys: { Company: 1, No: 1, _id: 1 } }

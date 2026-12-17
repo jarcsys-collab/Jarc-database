@@ -326,7 +326,13 @@ class FabricService {
     // A company-bound sort led by the company key: that key is fixed by the company filter (and the signed cursor matches it).
     const pinned = sortDef.requiresCompany && keys[0][0] === ds.companyField ? 1 : 0;
     // Small-mode orderBy sorts in memory over any orderable keys (nullable, either direction): one $expr keyset, no index bound.
-    const keyset = query.orderBy && plan.mode !== "indexed" ? keysetExpr(keys, cursorValues) : afterInOrder(keys, cursorValues, pinned, { typedBound: !undated });
+    // The lead key's continuation bound. A date window holds the date field to one BSON type (dates in the window), so a
+    // date-led read with a window keeps the plain typed bound, exactly as before. Every other read (a company-bound sort
+    // led by a number / document-number key, which never has a window; a date sort read without a window in small mode)
+    // uses the open bound (repository.js afterInOrder): rows whose lead key is null, missing or of another BSON type are
+    // reached on the later pages too, in both directions.
+    const leadWindowed = Boolean(window) && keys[pinned][0] === ds.dateField;
+    const keyset = query.orderBy && plan.mode !== "indexed" ? keysetExpr(keys, cursorValues) : afterInOrder(keys, cursorValues, pinned, { typedBound: !undated, openBound: !leadWindowed });
     const match = and(...base, ...others, search, compiled, keyset);
     const docs = await this.repository.records(ds, { match, keys, limit: query.limit, fields: query.fields, hint: plan.hint });
     if (!docs.length) { source.invalidate(); await source.plan(sortName); } // a dropped collection answers with nothing

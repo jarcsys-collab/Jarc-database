@@ -87,7 +87,16 @@ const field = (name) => ({ $ifNull: ["$" + name, null] });
 // $gte/$lte matches only the lead value's own BSON type (type bracketing), and the undated rows' date field can hold several
 // types (null, numbers, strings, booleans, objects…): only the $expr keyset, which compares across types in BSON order, is kept.
 // That read is already index-bounded by DatasetSource.undatedMatch.
-function afterInOrder(allKeys, allValues, pinned = 0, { typedBound = true } = {}) {
+// openBound true (service.js: every dataset read whose lead key is NOT held to one BSON type by a date window, i.e. the
+// company-bound sorts led by a number / document-number key, and a date sort read without a window in small mode): the lead
+// bound is written as the complement, { lead: { $not: { $lt: v } } } going up and { lead: { $not: { $gt: v } } } going down.
+// A plain $gte / $lte would keep only values of the cursor value's own BSON type, so the rows whose lead key is null, missing
+// or of another type (a number among strings, …) would never be reached from the second page on, and the last page would
+// still say it is complete. The complement keeps exactly what the plain bound keeps PLUS every value of another type (and
+// null / missing); the $expr keyset, which compares across types in BSON order, then decides precisely. On an index the
+// complement is still bounds on that one key of the one hinted index (the same-type interval from the cursor's position, plus
+// the other-type intervals, which are empty when every key has one type): a single IXSCAN in index order, no $or branches.
+function afterInOrder(allKeys, allValues, pinned = 0, { typedBound = true, openBound = false } = {}) {
   if (!allValues) return null;
   const keys = allKeys.slice(pinned), values = allValues.slice(pinned);
   const branches = keys.map(([name, dir], i) => {
@@ -96,7 +105,9 @@ function afterInOrder(allKeys, allValues, pinned = 0, { typedBound = true } = {}
   });
   const [[lead, dir]] = keys;
   // After a null lead value: going up, anything; going down, only the other null (or missing) ones.
-  const bound = !typedBound ? {} : values[0] === null ? (dir === 1 ? {} : { [lead]: null }) :{ [lead]: { [dir === 1 ? "$gte" : "$lte"]: values[0] } };
+  const bound = !typedBound ? {} : values[0] === null ? (dir === 1 ? {} : { [lead]: null })
+    : openBound ? { [lead]: { $not: { [dir === 1 ? "$lt" : "$gt"]: values[0] } } }
+      : { [lead]: { [dir === 1 ? "$gte" : "$lte"]: values[0] } };
   return and(bound, { $expr: { $or: branches } });
 }
 
