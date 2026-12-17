@@ -25,6 +25,7 @@ async function openTab(boardId) {
     const method = init.method || "GET"; if (method === "GET") return fetch(url, init);
     const fault = net.faults.shift() || null; net.writes.push({ method, path: new URL(String(url)).pathname, body: String(init.body || ""), fault });
     if (ANSWERS[fault]) return answer(...ANSWERS[fault]);
+    if (fault === "lost") throw new TypeError("synthetic network failure"); // never reached the server
     const response = await fetch(url, init);
     if (fault === "unanswered") { await response.text(); throw new TypeError("synthetic network failure"); }
     return response;
@@ -200,6 +201,27 @@ describe("a new record made while a dialog's change is being sent, which the ser
     const w = await stale(changeA, (x) => { strict.equal(Boolean(x.m.board.manualOrder), false); strict.ok(x.m.reorderRecord(x.id("D"), x.id("C"), "before") || x.m.reorderRecord(x.id("D"), x.id("C"), "after")); }, deleteAB), from = w.net.writes.length;
     same(w.kept().map((e) => e.label), ["Row order"]); same([w.m.failure, w.m.saveState, Boolean(w.m.board.manualOrder)], [null, "saved", false]); await w.settle(); strict.equal(w.net.writes.length, from);
   });
+  const SETTINGS = {
+    "a group moved up": [(m) => m.moveGroup("South", -1), "Group order"], "a group's colour": [(m) => m.setGroupColor("South", m.constructor.GROUP_COLORS.find((c) => c.value !== m.board.groupMeta?.South?.color).value), "Group colour"],
+    "a group archived": [(m) => m.archiveGroup("South"), "Archive group"], "a saved view": [(m) => m.saveView("My view"), "Saved views"]
+  };
+  for (const [what, [act, label]] of Object.entries(SETTINGS)) test(`${what} is refused, a colleague changes the board and it is read again: it is in Review, and Retry isn't offered`, async () => {
+    const w = await world(); w.m.addGroup("South"); await w.settle(); w.net.faults.push("busy"); strict.notEqual(act(w.m), false); await w.settle(); strict.ok(w.m.failure, "refused"); same(w.kept(), []);
+    await w.them.live({ action: "board.updated", boardId: w.board.id, workspaceId: null }); await w.theirs((m) => m.renameBoard(w.board.id, "Theirs")); const from = w.net.writes.length; await w.reread();
+    same(w.kept().map((e) => [e.label, e.operation]), [[label, true]]); same([w.m.failure, w.m.saveState, w.net.writes.length], [null, "saved", from]);
+  });
+  test("a refused workspace rename, which a colleague also renames, is in Review", async () => {
+    const w = await world(), id = (await call("POST", "/workspaces", { name: "Second" })).body.workspace.id, t = await openTab(w.board.id); t.net.faults.push("busy"); t.m.workspaces.find((x) => x.id === id).name = "Mine"; t.m.save({ op: "updateWorkspace", workspaceId: id }); await t.settle(); strict.ok(t.m.failure);
+    const now = (await call("GET", `/workspaces/${id}`)).body.workspace; strict.equal((await call("PATCH", `/workspaces/${id}`, { expectedVersion: now.version, name: "Theirs" })).status, 200); await t.live({ action: "workspace.updated", boardId: null, workspaceId: id });
+    same(t.kept().map((e) => [e.recordName, e.label, e.yours]), [["Theirs", "Workspace name", "Mine"]]); strict.equal(t.m.failure, null);
+  });
+  test("2,000 rows: a refused drag left behind by a newer save doesn't freeze the page", async () => {
+    const w = await world(), groupId = w.board.groups[0].id;
+    for (let i = 0; i < 2; i += 1) strict.equal((await call("POST", `/boards/${w.board.id}/records/batch`, { records: Array.from({ length: 1000 }, (_, k) => ({ values: { serial: `R${i}-${k}`, note: "n" }, groupId })) })).status, 201);
+    const t = await openTab(w.board.id); for (let n = -1; n !== t.m.rows.length && t.m.rows.length < 2002;) { n = t.m.rows.length; await t.m.ensureBoardRecords(w.board.id, { more: true }); await t.settle(); } strict.equal(t.m.rows.length, 2002, "TEST SETUP: every row is loaded");
+    const seen = t.m.visibleRows; t.net.faults.push("busy"); strict.ok(t.m.reorderRecord(seen[5].id, seen[2].id, "before")); await t.settle(); strict.ok(t.m.failure);
+    const at = performance.now(); t.m.keptOperations({ ...t.m.failure }, "replaced"); const took = performance.now() - at; strict.ok(took < 1500, `${Math.round(took)} ms (it was 12,500 ms when every row was compared with every other)`);
+  });
   test("a refused archive waits, then the board is read again (no dialog): it is in Review, and Retry isn't offered", async () => {
     const w = await world(["C"]); w.net.faults.push("busy"); w.m.archiveItem(w.id("C")); await w.settle(); strict.ok(w.m.failure); await changeA(w); await w.reread();
     same(w.kept().map((e) => [e.recordName, e.label]), [["C", "Archive record"]]); same([w.m.failure, w.m.saveState], [null, "saved"]);
@@ -214,8 +236,8 @@ describe("a new record made while a dialog's change is being sent, which the ser
   });
   test("a delete and a cell wait together, which Retry can't send: they go to Review, nothing is deleted, and Retry isn't offered again", async () => {
     const { w } = await during("busy", (x) => { x.m.remove([x.id("B")]); x.m.updateCell(x.id("A"), "note", "mine"); }, (x) => { x.m.remove([x.id("A")]); }); const from = w.net.writes.length;
-    strict.equal(await w.m.retryFailedSave(), false); await w.settle(); strict.equal(w.net.writes.length, from); same(w.kept().map((e) => [e.recordName, e.label, e.yours, e.unconfirmed]), [["A", "Note", "mine", true], ["B", "Delete record", "B", true]]); same([w.m.failure, w.m.saveState], [null, "saved"]);
-    await w.everywhere(["A:a", "B:b"], "after"); const c = Object.assign(controller2(), { update() {} }); c.onRollback({ ...w.browser.events.filter((e) => e.type === "jarc-rollback").at(-1).detail }); strict.match(c.toasts[0][0], /^JARC couldn't send the waiting changes together, so Retry no longer has them\./); strict.equal(c.toasts[0][1], "Review"); strict.doesNotMatch(c.toasts[0][0], /wasn't saved|weren't saved/);
+    strict.equal(await w.m.retryFailedSave(), false); await w.settle(); strict.equal(w.net.writes.length, from); same(w.kept().map((e) => [e.recordName, e.label, e.yours, e.unconfirmed]), [["A", "Note", "mine", false], ["B", "Delete record", "B", false]]); same([w.m.failure, w.m.saveState], [null, "saved"]);
+    await w.everywhere(["A:a", "B:b"], "after"); const c = Object.assign(controller2(), { update() {} }); c.onRollback({ ...w.browser.events.filter((e) => e.type === "jarc-rollback").at(-1).detail }); strict.match(c.toasts[0][0], /^JARC couldn't send the waiting changes together, so Retry no longer has them\./); strict.equal(c.toasts[0][1], "Review"); strict.match(c.toasts[0][0], /2 earlier changes weren't saved/); // nothing of them was sent
   });
   test("two changes made meanwhile: one Retry sends both, once", async () => {
     const { w } = await during("busy", (x) => { x.m.upsert({ serial: "Fresh", note: "typed" }); x.m.updateCell(x.id("B"), "note", "mine"); });
@@ -352,5 +374,173 @@ describe("Review, messages and the end of the session", () => {
     const c = controller(), entries = await listed(); c.onKeptEdits({ entries }); strict.equal(c.keptEdits.length, 1);
     const gone = [], all = context.document.querySelectorAll; context.document.querySelectorAll = (q) => (/save-error/.test(q) ? [{ remove: () => gone.push(q) }] : []);
     c.auth = { authenticated: false }; try { c.stopReconnect(); } finally { context.document.querySelectorAll = all; } strict.equal(gone.length, 1, "the message naming the record goes too"); same(c.keptEdits, []); c.onKeptEdits({ entries }); same(c.keptEdits, []);
+  });
+});
+
+// A move to another board is a copy there and a delete here. Sent in part it loses the record, or doubles it.
+describe("a record moved to another board: never lost and never doubled by Retry", () => {
+  async function pair() {
+    const make = async (name, list) => { const board = (await call("POST", `/workspaces/${ws}/boards`, { name: `${name} ${Math.random()}`, columns: COLUMNS, groups: [{ name: "North" }] })).body.board, records = []; for (const s of list) records.push((await call("POST", `/boards/${board.id}/records`, { values: { serial: s, note: s.toLowerCase() }, groupId: board.groups[0].id })).body.record); return { board, records }; };
+    const x = await make("From", ["A", "B", "C"]), y = await make("To", ["D"]), t = await openTab(y.board.id); t.m.openBoard(x.board.id, ws); await t.settle();
+    const list = async (id) => (await call("GET", `/boards/${id}/records?limit=50`)).body.items.map((r) => `${r.values.serial}:${r.values.note || ""}`).sort();
+    return { ...t, x, y, server: async () => [await list(x.board.id), await list(y.board.id)], screen: () => [x, y].map((b) => t.m.workspaces.flatMap((w) => w.boards).find((z) => z.id === b.board.id).records.map((r) => `${r.serial}:${r.note || ""}`).sort()),
+      move: async () => { t.m.bulkMove([x.records[0].id], y.board.id); await t.settle(); },
+      colleague: async (b, i) => { const r = b.records[i]; strict.equal((await call("PATCH", `/records/${r.id}`, { expectedVersion: r.version, values: { note: "theirs" } })).status, 200); await t.live({ action: "board.updated", boardId: b.board.id, workspaceId: null }); } };
+  }
+  const HERE = [["A:a", "B:b", "C:c"], ["D:d"]], THERE = [["B:b", "C:c"], ["A:a", "D:d"]];
+  test("refused, nobody else changes anything: Retry moves it, once", async () => {
+    const w = await pair(); w.net.faults.push("busy"); await w.move(); same(await w.server(), HERE); strict.equal(await w.m.retryFailedSave(), true); await w.settle(); same(await w.server(), THERE); same(w.screen(), THERE);
+  });
+  for (const undo of [false, true]) for (const fault of ["lost", "unanswered"]) for (const auto of [false, true]) test(`${undo ? "undo of a move" : "a move"}, ${fault === "lost" ? "the connection drops before it reaches the server" : "stored, its answer lost"}, then ${auto ? "the automatic retry" : "Retry"}: nothing is deleted, and it is in Review as unconfirmed`, async () => {
+    const w = await pair(); if (undo) await w.move(); const start = undo ? THERE : HERE, goal = undo ? HERE : THERE; same(await w.server(), start);
+    w.net.faults.push(fault); if (undo) { w.m.undo(); await w.settle(); } else await w.move();
+    const from = w.net.writes.length, stored = await w.server(); strict.equal(await w.m.retryFailedSave({ auto }), false); await w.settle();
+    same(w.net.writes.slice(from), [], "Retry sent nothing"); same(await w.server(), stored);
+    same(stored, fault === "lost" ? start : [0, 1].map((i) => [...new Set([...start[i], ...goal[i]])].sort()), "the original is still there"); same(w.screen(), start);
+    same(w.kept().filter((e) => e.operation).map((e) => [e.recordName, e.label, e.unconfirmed]), [["A", "Move to board", true]]); strict.equal(w.m.failure, null);
+  });
+  for (const [who, expected] of [["the target board", [["A:a", "B:b", "C:c"], ["D:theirs"]]], ["the source board", [["A:a", "B:theirs", "C:c"], ["D:d"]]], ["both boards", [["A:a", "B:theirs", "C:c"], ["D:theirs"]]]]) test(`refused, then a colleague changes ${who} and JARC reads it again: the move is in Review, the record stays where it was, and Retry isn't offered`, async () => {
+    const w = await pair(); w.net.faults.push("busy"); await w.move(); strict.ok(w.m.failure); const from = w.net.writes.length;
+    if (who !== "the source board") await w.colleague(w.y, 0); if (who !== "the target board") await w.colleague(w.x, 1);
+    same(w.kept().map((e) => [e.recordName, e.label, e.unconfirmed]), [["A", "Move to board", false]]); same([w.m.failure, w.m.saveState], [null, "saved"]); await w.m.retryFailedSave(); await w.settle(); strict.equal(w.net.writes.length, from); same(await w.server(), expected); same(w.screen(), expected);
+  });
+  test("refused with a value typed in it, then the target board is read again: the move is in Review and Retry still saves the value", async () => {
+    const w = await pair(); w.net.faults.push("busy"); w.m.updateCell(w.x.records[0].id, "note", "mine"); w.m.bulkMove([w.x.records[0].id], w.y.board.id); await w.settle(); strict.ok(w.m.failure); await w.colleague(w.y, 0);
+    same(w.kept().map((e) => e.label), ["Move to board"]); strict.equal(await w.m.retryFailedSave(), true); await w.settle(); same(await w.server(), [["A:mine", "B:b", "C:c"], ["D:theirs"]]);
+  });
+  test("a half move that still reaches the save is refused before anything is sent", async () => {
+    for (const half of ["only the delete", "only the copy"]) {
+      const w = await pair(); w.net.faults.push("busy"); await w.move(); const state = JSON.parse(w.m.failure.text), boards = state.data.workspaces.flatMap((z) => z.boards), from = boards.find((b) => b.id === w.x.board.id), to = boards.find((b) => b.id === w.y.board.id), row = to.records.find((r) => r.serial === "A");
+      if (half === "only the delete") to.records = to.records.filter((r) => r !== row); else from.records.push(row);
+      w.m.failure = { ...w.m.failure, text: JSON.stringify(state) }; const n = w.net.writes.length; strict.equal(await w.m.retryFailedSave(), false, half); await w.settle(); strict.equal(w.net.writes.length, n); same(await w.server(), HERE, half);
+    }
+  });
+  // The copy is stored, then the delete of the original fails. A confirmed copy is taken back only while the original is confirmed still there.
+  const BOTH = [["A:a", "B:b", "C:c"], ["A:a", "D:d"]], TWO = [["C:c"], ["A:a", "B:b", "D:d"]], TWO_BOTH = [["A:a", "B:b", "C:c"], ["A:a", "B:b", "D:d"]];
+  const sent = (w, from = 0) => w.net.writes.slice(from).map((x) => `${x.method} ${x.path.replace(/^\/api\/v1/, "").replace(/[0-9a-f]{24}/g, "#")}`);
+  const moves = (w) => w.kept().filter((e) => e.operation).map((e) => [e.recordName, e.label, e.unconfirmed]);
+  const moveTwo = async (w) => { w.m.bulkMove([w.x.records[0].id, w.x.records[1].id], w.y.board.id); await w.settle(); };
+  const inParts = async (w, run) => { const A = w.m.storage.adapter.constructor, limit = A.BATCH_LIMIT; A.BATCH_LIMIT = 1; try { await run(); } finally { A.BATCH_LIMIT = limit; } }; // 1 stands for the 5,000 of a real request
+  const reread = (w, b) => w.live({ action: "board.updated", boardId: b.board.id, workspaceId: null });
+  const copyOf = async (w) => (await call("GET", `/boards/${w.y.board.id}/records?limit=50`)).body.items.find((r) => r.values.serial === "A");
+  for (const undo of [false, true]) for (const fault of ["unanswered", "lost"]) test(`${undo ? "undo of a move" : "a move"}, the copy stored and the delete of the original ${fault === "lost" ? "never reaching the server" : "done, its answer lost"}: the copy is not taken back, nothing of the move is sent again, and Review lists it as unconfirmed`, async () => {
+    const w = await pair(); if (undo) await w.move(); const start = undo ? THERE : HERE, goal = undo ? HERE : THERE, stored = fault === "lost" ? BOTH : goal; same(await w.server(), start);
+    const from = w.net.writes.length; w.net.faults.push(null, fault); if (undo) { w.m.undo(); await w.settle(); } else await w.move();
+    same(sent(w, from), ["POST /boards/#/records", "DELETE /records/#"], "nothing is sent to take the copy back");
+    same(await w.server(), stored, "never on neither board"); same([w.m.saveState, w.m.failure.unconfirmed], ["error", true], "not called saved");
+    // Retry, then Undo, then Retry again: nothing is sent, so the record can neither be lost nor doubled.
+    for (let i = 0; i < 3; i++) { const n = w.net.writes.length; if (i === 1 && !undo) { w.m.undo(); await w.settle(); } await w.m.retryFailedSave(); await w.settle(); same(sent(w, n), [], `Retry ${i + 1} sends nothing`); same(await w.server(), stored); same([w.m.failure, w.m.saveState], [null, "saved"]); same(moves(w), [["A", "Move to board", true]]); }
+    await reread(w, w.x); await reread(w, w.y); same(w.screen(), stored, "both boards read again: the screen shows what the server has"); same(await w.server(), stored);
+  });
+  test("the delete of the original refused (busy): the copy is taken back as before, and Retry moves the record once", async () => {
+    const w = await pair(), from = w.net.writes.length; w.net.faults.push(null, "busy"); await w.move();
+    same(sent(w, from), ["POST /boards/#/records", "DELETE /records/#", "DELETE /records/#"]); same(await w.server(), HERE); same(w.screen(), HERE); same([w.m.saveState, w.m.failure.unconfirmed], ["error", false]);
+    strict.equal(await w.m.retryFailedSave(), true); await w.settle(); same(await w.server(), THERE); same(w.screen(), THERE);
+  });
+  test("the delete of the original refused as a conflict (a colleague changed it): the copy is taken back and the original stays, with their value", async () => {
+    const w = await pair(), r = w.x.records[0], theirs = [["A:theirs", "B:b", "C:c"], ["D:d"]]; strict.equal((await call("PATCH", `/records/${r.id}`, { expectedVersion: r.version, values: { note: "theirs" } })).status, 200);
+    const from = w.net.writes.length; await w.move(); same(sent(w, from), ["POST /boards/#/records", "DELETE /records/#", "DELETE /records/#"]); same(await w.server(), theirs); same(w.screen(), theirs); strict.equal(w.m.failure, null);
+  });
+  test("the delete of the original refused and the delete that takes the copy back lost: the copy stays on the server, Retry sends nothing, and the move is in Review as unconfirmed", async () => {
+    const w = await pair(); w.net.faults.push(null, "busy", "lost"); await w.move(); same(await w.server(), BOTH); strict.ok(w.m.failure);
+    const n = w.net.writes.length; strict.equal(await w.m.retryFailedSave(), false); await w.settle(); same(sent(w, n), []); same(await w.server(), BOTH); same(moves(w), [["A", "Move to board", true]]); strict.equal(w.m.failure, null);
+    await reread(w, w.y); same(w.screen(), BOTH, "the other board read again: both are shown");
+    strict.match(w.kept().find((e) => e.operation).redo, /^Check both boards first\. If the record is still only here, reload the page, then move it to “.+” again\.$/, "this tab won't send that move again before it has read everything again");
+  });
+  test("the delete of the original lost and Retry refused; the person deletes the original, then Undo: the record is created on its board again", async () => {
+    const w = await pair(); w.net.faults.push(null, "lost"); await w.move(); strict.equal(await w.m.retryFailedSave(), false); await w.settle(); same(await w.server(), BOTH);
+    let n = w.net.writes.length; w.m.remove([w.x.records[0].id]); await w.settle(); same(sent(w, n), ["DELETE /records/#"]); same(await w.server(), THERE);
+    n = w.net.writes.length; w.m.undo(); await w.settle(); same(sent(w, n), ["POST /boards/#/records"], "Undo sends the record again"); same(await w.server(), BOTH); same([w.m.failure, w.m.saveState], [null, "saved"]);
+  });
+  test("a delete sent in parts whose second part is refused, then another edit instead of Retry: no deleted record is created again", async () => {
+    const w = await pair();
+    await inParts(w, async () => {
+      w.net.faults.push(null, "busy"); w.m.remove([w.x.records[0].id, w.x.records[1].id]); await w.settle(); strict.ok(w.m.failure); strict.equal((await w.server())[0].length, 2, "the first part was deleted");
+      const n = w.net.writes.length; w.m.updateCell(w.x.records[2].id, "note", "later"); await w.settle(); same(sent(w, n), ["PATCH /records/#"], "only the edit is sent");
+      const stored = (await w.server())[0]; strict.equal(stored.length, 2, "nothing was created again"); strict.ok(stored.includes("C:later")); same([w.m.failure, w.m.saveState], [null, "saved"]);
+    });
+  });
+  for (const fault of ["unanswered", "lost", "busy"]) test(`two records, the delete of the originals ${fault}: ${fault === "busy" ? "both copies are taken back, and Retry moves both once" : "no copy is taken back, and nothing of the move is sent again"}`, async () => {
+    const w = await pair(), from = w.net.writes.length; w.net.faults.push(null, fault); await moveTwo(w);
+    same(sent(w, from), ["POST /boards/#/records/batch", "POST /boards/#/records/delete", ...(fault === "busy" ? ["POST /boards/#/records/delete"] : [])]);
+    const stored = fault === "busy" ? HERE : fault === "lost" ? TWO_BOTH : TWO, after = fault === "busy" ? TWO : stored; same(await w.server(), stored);
+    for (let i = 0; i < 2; i++) { const n = w.net.writes.length; await w.m.retryFailedSave(); await w.settle(); same(sent(w, n), !i && fault === "busy" ? ["POST /boards/#/records/batch", "POST /boards/#/records/delete"] : []); same(await w.server(), after); same([w.m.failure, w.m.saveState], [null, "saved"]); }
+    same(moves(w), fault === "busy" ? [] : [["2 records", "Move to board", true]]); await reread(w, w.x); await reread(w, w.y); same(w.screen(), after);
+  });
+  for (const fault of ["busy", "unanswered", "lost"]) test(`two records moved in two parts, the second delete ${fault}: the record whose original is gone keeps its copy`, async () => {
+    const w = await pair(), on = (state, s) => state.map((b) => b.includes(s)).join(), count = (state) => ["A:a", "B:b"].map((s) => on(state, s)).sort();
+    await inParts(w, async () => {
+      w.net.faults.push(null, null, null, fault); await moveTwo(w); const stored = await w.server(); // which original went first isn't fixed
+      same(count(stored), fault === "busy" ? ["false,true", "true,false"] : fault === "lost" ? ["false,true", "true,true"] : ["false,true", "false,true"], "each record is on a board: the one whose original is gone is on the other board");
+      same(count(w.screen()), ["false,true", "true,false"], "the record whose original is gone is shown on the other board, the other one where it was: no record on neither board");
+      const n = w.net.writes.length, again = await w.m.retryFailedSave(); await w.settle();
+      if (fault === "busy") { strict.equal(again, true); same(sent(w, n), ["POST /boards/#/records", "DELETE /records/#"]); same(await w.server(), TWO); same(w.screen(), TWO); return; }
+      strict.equal(again, false); same(sent(w, n), [], "nothing of the move is sent again"); same(await w.server(), stored); same(moves(w).map((e) => e.slice(1)), [["Move to board", true]]);
+      await reread(w, w.x); await reread(w, w.y); same(w.screen(), stored, "both boards read again: the screen shows what the server has");
+    });
+  });
+  test("two records moved in two parts, the second delete refused, Retry finishes the move; Undo whose copy back never reaches the server, then Retry: nothing is sent again and no record is lost", async () => {
+    const w = await pair();
+    await inParts(w, async () => {
+      w.net.faults.push(null, null, null, "busy"); await moveTwo(w); strict.equal(await w.m.retryFailedSave(), true); await w.settle(); same(await w.server(), TWO); same(w.screen(), TWO);
+      let n = w.net.writes.length; w.net.faults.push("lost"); w.m.undo(); await w.settle(); same(sent(w, n), ["POST /boards/#/records"]); strict.equal(w.m.failure.unconfirmed, true); same(await w.server(), TWO);
+      n = w.net.writes.length; strict.equal(await w.m.retryFailedSave(), false); await w.settle(); same(sent(w, n), [], "nothing is deleted while the copy back is unconfirmed"); same(await w.server(), TWO); same(w.screen(), TWO); same(moves(w), [["2 records", "Move to board", true]]);
+    });
+  });
+  test("two records copied in two parts, the second copy refused: the first copy is taken back, and Retry moves both once", async () => {
+    const w = await pair(), from = w.net.writes.length;
+    await inParts(w, async () => { w.net.faults.push(null, "busy"); await moveTwo(w); same(sent(w, from), ["POST /boards/#/records", "POST /boards/#/records", "DELETE /records/#"]); same(await w.server(), HERE); same(w.screen(), HERE); strict.equal(await w.m.retryFailedSave(), true); await w.settle(); same(await w.server(), TWO); same(w.screen(), TWO); });
+  });
+  test("two records copied in two parts, the second copy never reaching the server: the first copy is taken back, the move is in Review, and later changes are still saved", async () => {
+    const w = await pair();
+    await inParts(w, async () => { w.net.faults.push(null, "lost"); await moveTwo(w); same(await w.server(), HERE); same(w.screen(), HERE); const n = w.net.writes.length; strict.equal(await w.m.retryFailedSave(), false); await w.settle(); same(sent(w, n), []); });
+    same(moves(w), [["2 records", "Move to board", true]]); w.m.updateCell(w.x.records[2].id, "note", "later"); await w.settle(); await reread(w, w.x); await reread(w, w.y); w.m.updateCell(w.x.records[1].id, "note", "again"); await w.settle();
+    same([w.m.failure, w.m.saveState], [null, "saved"]); same(await w.server(), [["A:a", "B:again", "C:later"], ["D:d"]]);
+  });
+  test("the copy never reached the server and Retry sent nothing; once the other board has been read again, the record can be moved again", async () => {
+    const w = await pair(); w.net.faults.push("lost"); await w.move(); strict.equal(await w.m.retryFailedSave(), false); await w.settle(); await reread(w, w.y);
+    const n = w.net.writes.length; await w.move(); same(sent(w, n), ["POST /boards/#/records", "DELETE /records/#"]); same([w.m.failure, w.m.saveState], [null, "saved"]); same(await w.server(), THERE); same(w.screen(), THERE);
+  });
+  test("the copy stored with its answer lost, the other board read again before Retry: Retry of that move sends nothing, so there is no second copy", async () => {
+    const w = await pair(); w.net.faults.push("unanswered"); await w.move(); await reread(w, w.y); const n = w.net.writes.length; await w.m.retryFailedSave(); await w.settle(); same(sent(w, n), []); same(await w.server(), BOTH); same(w.screen(), BOTH); same(moves(w), [["A", "Move to board", true]]);
+  });
+  test("Retry stored part of what waited and was then refused; a Retry that can't be sent lists it as unconfirmed, never as not saved", async () => {
+    const w = await pair(); w.net.faults.push("busy"); w.m.updateCell(w.x.records[0].id, "note", "mineA"); w.m.openBoard(w.y.board.id, ws); w.m.updateCell(w.y.records[0].id, "note", "mineD"); await w.settle(); strict.ok(w.m.failure);
+    w.net.faults.push(null, "busy"); const first = w.m.retryFailedSave(); w.m.openBoard(w.x.board.id, ws); w.m.remove([w.x.records[1].id]); strict.equal(await first, false); await w.settle(); same((await w.server())[0], ["A:mineA", "B:b", "C:c"], "the first edit is stored");
+    const n = w.net.writes.length; strict.equal(await w.m.retryFailedSave(), false); await w.settle(); same(sent(w, n), []); strict.equal(w.m.failure, null);
+    same(w.kept().map((e) => [e.recordName, e.label, e.unconfirmed]).sort(), [["A", "Note", true], ["B", "Delete record", true], ["D", "Note", true]]);
+  });
+  test("refused, then a colleague deletes the original and JARC reads its board again: the record stays with Retry, which stores it on the other board", async () => {
+    const w = await pair(), r = w.x.records[0]; w.net.faults.push("busy"); await w.move(); strict.equal((await call("DELETE", `/records/${r.id}?expectedVersion=${r.version}`)).status, 200); await reread(w, w.x);
+    strict.ok(w.m.failure, "Retry still has the record"); strict.equal(await w.m.retryFailedSave(), true); await w.settle(); same(await w.server(), THERE); same(w.screen(), THERE);
+  });
+  test("the delete of the original lost, then a colleague deletes the copy: Retry sends nothing, the original stays, and the move is in Review", async () => {
+    const w = await pair(); w.net.faults.push(null, "lost"); await w.move(); const copy = await copyOf(w); strict.equal((await call("DELETE", `/records/${copy.id}?expectedVersion=${copy.version}`)).status, 200);
+    const n = w.net.writes.length; strict.equal(await w.m.retryFailedSave(), false); await w.settle(); same(sent(w, n), [], "the original is not deleted without its copy"); same(await w.server(), HERE); same(w.screen(), HERE); same(moves(w), [["A", "Move to board", true]]); strict.equal(w.m.failure, null);
+  });
+  // The copy the unconfirmed move left never stands in for the original later: a record moved again is copied again, with its values now.
+  test("the delete of the original lost, then the person edits the original and moves it again: the edit is saved and never replaced by the old copy", async () => {
+    const w = await pair(), edited = [["A:edited", "B:b", "C:c"], ["A:a", "D:d"]]; w.net.faults.push(null, "lost"); await w.move();
+    let n = w.net.writes.length; w.m.updateCell(w.x.records[0].id, "note", "edited"); await w.settle(); same(sent(w, n), ["PATCH /records/#"]); same([w.m.failure, w.m.saveState], [null, "saved"]); same(await w.server(), edited); same(moves(w), [["A", "Move to board", true]]);
+    n = w.net.writes.length; await w.move(); await w.m.retryFailedSave(); await w.settle(); same(sent(w, n), [], "not moved again before the other board has been read again"); same(await w.server(), edited); strict.equal(w.m.failure, null);
+    await reread(w, w.y); same(w.screen(), edited, "both are shown"); n = w.net.writes.length; await w.move(); same(sent(w, n), ["POST /boards/#/records", "DELETE /records/#"]);
+    same(await w.server(), [["B:b", "C:c"], ["A:a", "A:edited", "D:d"]], "the record goes with the edit; the earlier copy stays as a record of its own"); same(w.screen(), await w.server());
+  });
+  test("the delete of the original lost, then a colleague edits the original and the person moves it again: their edit is never replaced by the old copy", async () => {
+    const w = await pair(), theirs = [["A:theirs", "B:b", "C:c"], ["A:a", "D:d"]]; w.net.faults.push(null, "lost"); await w.move(); await w.colleague(w.x, 0);
+    let n = w.net.writes.length; await w.m.retryFailedSave(); await w.settle(); same(sent(w, n), [], "Retry sends nothing"); same(await w.server(), theirs); same(moves(w), [["A", "Move to board", true]]); same([w.m.failure, w.m.saveState], [null, "saved"]);
+    n = w.net.writes.length; await w.move(); await w.m.retryFailedSave(); await w.settle(); same(sent(w, n), [], "not moved again before the other board has been read again"); same(await w.server(), theirs);
+    await reread(w, w.y); same(w.screen(), theirs, "both are shown"); n = w.net.writes.length; await w.move(); same(sent(w, n), ["POST /boards/#/records", "DELETE /records/#"]);
+    same(await w.server(), [["B:b", "C:c"], ["A:a", "A:theirs", "D:d"]]); same(w.screen(), await w.server());
+  });
+  test("the delete of the original done with its answer lost, then the live updates of both records arrive: the board shows the move, and Retry creates and deletes nothing", async () => {
+    const w = await pair(); w.net.faults.push(null, "unanswered"); await w.move(); const copy = await copyOf(w);
+    await w.live({ action: "record.created", boardId: w.y.board.id, recordId: copy.id, workspaceId: null }, { action: "record.deleted", boardId: w.x.board.id, recordId: w.x.records[0].id, workspaceId: null });
+    same(w.screen(), THERE); const n = w.net.writes.length; await w.m.retryFailedSave(); await w.settle(); same(sent(w, n).filter((x) => !/^PATCH /.test(x)), [], "at most the copy's place in the order is sent"); same([w.m.failure, w.m.saveState], [null, "saved"]); same(w.screen(), THERE); same(await w.server(), THERE);
+  });
+  test("the delete of the original lost, then a colleague changes another record there and JARC reads the board again: Retry sends nothing, and the move is in Review as unconfirmed", async () => {
+    const w = await pair(), both = [["A:a", "B:theirs", "C:c"], ["A:a", "D:d"]]; w.net.faults.push(null, "lost"); await w.move(); await w.colleague(w.x, 1);
+    const n = w.net.writes.length; await w.m.retryFailedSave(); await w.settle(); same(sent(w, n), []); same(moves(w), [["A", "Move to board", true]]); same([w.m.failure, w.m.saveState], [null, "saved"]); same(await w.server(), both);
+    await reread(w, w.y); same(w.screen(), both);
   });
 });

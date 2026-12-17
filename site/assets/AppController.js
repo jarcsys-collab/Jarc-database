@@ -2047,7 +2047,7 @@ class AppController {
     // and offered (Review) — never applied by themselves. O-1: an earlier failure this one replaced: its typed values are named.
     let action=info.retryable?{label:"Retry",onClick:()=>this.retrySave()}:false;
     if(keptEdits.length&&detail?.refreshed&&keptEdits.some((x)=>x.conflict)){ info={...info,message:this.keptEditsMessage(keptEdits)}; action=this.keptReviewAction(keptEdits); }
-    else if(detail?.unsendable){ info={...info,message:`JARC couldn't send the waiting changes together, so Retry no longer has them.${keptEdits.length?` ${this.keptEditsMessage(keptEdits)}`:""}`}; action=keptEdits.length?this.keptReviewAction(keptEdits):false; }
+    else if(detail?.unsendable){ this.unsendableRetry=true; info={...info,message:`${detail.unconfirmed?"JARC couldn't confirm whether your change was saved, and sending it again could lose or double a record, so it wasn't sent again.":"JARC couldn't send the waiting changes together, so Retry no longer has them."}${keptEdits.length?` ${this.keptEditsMessage(keptEdits)}`:""}`}; action=keptEdits.length?this.keptReviewAction(keptEdits):false; }
     else if(keptEdits.length)info={...info,message:`${info.message} ${this.keptEditsMessage(keptEdits)}`};
     // One save-error toast at a time: a newer failure replaces the previous message instead of stacking.
     document.querySelectorAll('.toast[data-kind="save-error"]').forEach((toast)=>toast.remove());
@@ -2078,12 +2078,13 @@ class AppController {
     // The automatic retry fires 2–60 s after the connection returns, whatever the person is doing: an open cell editor, field or
     // dialog is never redrawn under them (refreshWhenIdle draws once they leave it). A manual Retry is a click: drawn at once.
     // retrySending: this retry's save is on its way (Lock / Sign out say they don't cancel it; no second retry starts meanwhile).
-    const done=this.model.retryFailedSave({auto}); this.retrySending=done; Promise.resolve(done).finally(()=>{ if(this.retrySending===done)this.retrySending=null; }).catch(()=>{});
+    this.unsendableRetry=false; const moveTo=this.model.failure?.change?.op==="moveRecord"?this.model.failure.change.targetBoardId??null:null; const done=this.model.retryFailedSave({auto}); this.retrySending=done; Promise.resolve(done).finally(()=>{ if(this.retrySending===done)this.retrySending=null; }).catch(()=>{});
     if(auto)this.refreshWhenIdle(); else this.update();
     if(pending?.create){
-      if(!await done)return; // failed again: that failure is reported as usual
+      // A move JARC didn't send again: Review says to check both boards, so the board it was going to is read again too.
+      if(!await done){ if(this.unsendableRetry&&this.signedIn){ this.reloadAfterUncertainCreate(pending); if(moveTo!=null)this.revalidateBoard(moveTo); } return; } // failed again: reported as usual (onRollback)
       if(!this.signedIn)return; // locked or signed out meanwhile: no notice on the sign-in screen (the board is read at sign-in)
-      this.reloadAfterUncertainCreate(pending);
+      this.reloadAfterUncertainCreate(pending); if(moveTo!=null)this.revalidateBoard(moveTo);
       const what={board:"new board",workspace:"new workspace"}[pending.kind]||"new record";
       const where=pending.kind==="board"||pending.kind==="workspace"?"Your workspaces are being reloaded":"The board is being reloaded";
       const t=this.view.toast(`JARC couldn't confirm whether the ${what} was created, so it wasn't sent again. ${where}: check whether it's there before creating it again.`,false); if(t)t.dataset.kind="save-error";
@@ -2216,7 +2217,7 @@ class AppController {
     if(x.newRecord&&x.reason==="queued")return "A change made just before it was refused, so this new record was never sent.";
     if(x.newRecord&&x.reason==="dropped")return "The board, or another record in the same save, had been changed or deleted, so JARC loaded the latest version and this new record is no longer waiting for Retry.";
     if(x.newRecord&&x.reason==="live")return "JARC loaded the board again from the server while this new record was waiting, so Retry no longer has it.";
-    if(x.reason==="unsendable")return unsure+"JARC couldn't send these changes together, so Retry no longer has them.";
+    if(x.reason==="unsendable")return x.unconfirmed?"JARC couldn't confirm whether this was saved, and sending it again could lose or double a record, so it wasn't sent again.":"JARC couldn't send these changes together, so Retry no longer has them.";
     if(x.reason==="queued")return "A change made just before it was refused, so this was never sent.";
     if(x.reason==="live"&&!x.conflict)return unsure+"JARC loaded the board again from the server while this was waiting, so Retry no longer has it.";
     if(x.conflict)return unsure+(x.deleted?(x.unconfirmed?"Someone else deleted this record.":"Someone else deleted this record before your change was saved."):(x.unconfirmed?"Someone else changed this record, so their version is shown.":"Someone else changed this record before your change was saved, so their version is shown."));

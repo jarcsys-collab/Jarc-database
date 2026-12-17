@@ -132,7 +132,9 @@ describe("what is listed, and what isn't", () => {
   test("a record moved to another board is not called deleted", async () => {
     const w = await world(), other = (await call("POST", `/workspaces/${ws}/boards`, { name: "Target", columns: COLUMNS })).body.board.id;
     const a = { id: "x", records: [{ id: "r1", serial: "R" }], groups: [] }, state = (one, two) => ({ data: { workspaces: [{ boards: [{ ...a, records: one }, { id: other, records: two, groups: [] }] }] } });
-    const Model = w.m.constructor; same(Model.stateOps(state([], [{ id: "r1", serial: "R" }]), state([{ id: "r1", serial: "R" }], [])), []);
+    // It is a move to that board (listed as one, so Retry can never send half of it), and nothing else: above all not a delete.
+    const Model = w.m.constructor, ops = Model.stateOps(state([], [{ id: "r1", serial: "R" }]), state([{ id: "r1", serial: "R" }], []));
+    same(ops.map((o) => [o.kind, o.boardId, o.toId, o.records]), [["boardMove", "x", other, [{ id: "r1", name: "R" }]]]); strict.ok(!ops.some((o) => o.kind === "delete"), "never called deleted");
     same(Model.stateOps(state([], []), state([{ id: "r1", serial: "R" }], [])).map((o) => o.kind), ["delete"]);
   });
   test("a group deleted and another added at the same place: both names are given", async () => {

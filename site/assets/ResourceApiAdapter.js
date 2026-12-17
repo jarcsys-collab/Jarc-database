@@ -206,6 +206,9 @@ class ResourceApiAdapter {
     // PE-1: new records whose create was sent but never answered (temporary ID → board): the server may have created them, so no
     // later save (Retry) sends them again; the board lets go of them and shows the server's copy once it's read again.
     this.uncertainIds = new Map();
+    // A board this tab created whose first records (a duplicate's rows, under its source's IDs) aren't all stored yet: board → row IDs.
+    // Retry still has to create them; they are not half of a move (unsendable).
+    this.boardSeeds = new Map();
   }
   // Taken with a save's state (StorageService.commit): records added after it were never in that state.
   recordMark() { return this.recordSeq || 0; }
@@ -321,7 +324,7 @@ class ResourceApiAdapter {
   // MINOR-4: while an AUTOMATIC save retry is committed (commitState, change.auto), its requests are marked background: the server
   // still authenticates them (and refuses them once the session has expired) but doesn't count them as activity.
   async request(method, path, body, context = null) {
-    try { return await this.http.request(method, path, body === undefined ? undefined : JSON.stringify(body), this.autoCommit ? { background: true } : undefined); }
+    try { const out = await this.http.request(method, path, body === undefined ? undefined : JSON.stringify(body), this.autoCommit ? { background: true } : undefined); if (method !== "GET" && this.syncWrites != null) this.syncWrites += 1; return out; }
     catch (error) { if (context && error && typeof error === "object") error.context = context; throw error; }
   }
   // A write that may carry column display settings (G3). After a rollback to a release without them, a page loaded before
@@ -873,6 +876,9 @@ class ResourceApiAdapter {
         const before = new Map(this.boardRecords(boardId).map((r) => [r.id, r.version]));
         const same = before.size === records.items.length && records.items.every((r) => before.get(r.id) === r.version);
         const older = records.items.some((r) => before.has(r.id) && r.version < before.get(r.id)); // fetched before a newer save here
+        // A move's copy whose create got no answer (uncertainIds: the original's ID → this board): the whole board has now been read
+        // again, so a copy that was stored is here as a record of its own, and the original can be moved again.
+        if (!records.partial && !older) for (const [id, at] of this.uncertainIds) if (at === boardId && this.records.has(id)) this.uncertainIds.delete(id);
         // A saved copy (state "cached") is always replaced by the server's records, even when they match: that ends the
         // "saved copy" state and brings each record's history. Records deleted since are dropped; none is ever brought back.
         const fromCopy = this.boards.get(boardId).load.state === "cached";
@@ -1065,12 +1071,37 @@ class ResourceApiAdapter {
     }
     return target;
   }
-  // blocked: refused here, so trying the same again can't succeed (BoardModel.rollback).
-  blocked() { return Object.assign(new StorageError(StorageError.CODES.INTERNAL_ERROR, "This change would have removed shared data unexpectedly, so it wasn't saved. Reload to see the latest data."), { blocked: true }); }
+  // unsent: refused here before anything was sent, so trying the same again can't succeed (BoardModel.rollback).
+  blocked(unsent = false) { return Object.assign(new StorageError(StorageError.CODES.INTERNAL_ERROR, "This change would have removed shared data unexpectedly, so it wasn't saved. Reload to see the latest data."), unsent ? { blocked: true } : {}); }
+  // Asked before the first request of a save, so a change JARC can't send whole is refused whole. Two things are never sent:
+  // records missing from the state when the change isn't one that removes records, and a move between boards that isn't whole. A move
+  // is a copy there and a delete here: with only one half left in the state (a board was read again while it waited), or with a copy whose
+  // create got no answer (syncRecords leaves it out), the delete alone would lose the record and the copy alone would double it.
+  unsendable(change, target) {
+    const homes = new Map(), removes = ResourceApiAdapter.DELETE_OPS.records.includes(change.op), mark = this.syncMark;
+    const moved = change.op === "moveRecord" ? new Set([change.recordId, ...(change.recordIds || [])].filter((id) => id != null).map((id) => String(this.resolve(id)))) : new Set();
+    for (const w of target) for (const b of w.boards || []) for (const r of b.records || []) { const id = String(r.id); (homes.get(id) || homes.set(id, []).get(id)).push(String(b.id)); }
+    for (const w of target) for (const b of w.boards || []) {
+      if (!this.boards.has(String(b.id))) continue;
+      const here = String(b.id);
+      for (const r of this.boardRecords(b.id)) {
+        // elsewhere: on another board the server has. A duplicated board holds new records under its source's IDs: not when this save
+        // creates the board, nor while an earlier save that created it left those records to Retry (boardSeeds).
+        const id = String(r.id), at = homes.get(id) || [], stays = at.includes(here), elsewhere = at.some((x) => x !== here && this.boards.has(x) && !this.boardSeeds.get(x)?.has(id));
+        if (elsewhere && (stays || this.uncertainIds.has(id))) return true;
+        if (stays || (mark !== null && (this.recordAddedAt.get(id) ?? 0) > mark)) continue;
+        if (!removes || (moved.has(id) && !elsewhere)) return true;
+      }
+    }
+    return false;
+  }
 
   async sync(change, data, reconcile, mark = null) {
-    this.syncCreated = change.op === "moveRecord" ? [] : null;
-    this.syncStored = [];          // new records this save stored, except a move's copies (undoCreated)
+    this.syncCreated = [];         // a move's copies this save stored (and, in a moveRecord save, its other new records): settleCopies
+    this.syncMove = change.op === "moveRecord";
+    this.syncWrites = 0;           // writes of this save the server answered as done (request)
+    this.syncCopyWrites = 0;       // of those, the requests that created only records settleCopies can remove again (createRecords)
+    this.syncStored = [];          // new records this save stored, except a move's copies (settleCopies)
     this.serverMoved = change.op === "moveRecord" && this.serverMove === true ? new Set() : null;
     this.syncMark = Number.isFinite(mark) ? mark : null;
     this.syncVanished = new Map(); // id → board: shown records a re-read in this save found gone (refreshBoardRecords)
@@ -1078,7 +1109,7 @@ class ResourceApiAdapter {
     this.syncSchema = new Map();   // board → column / group changes this save already made on the server (schemaCall)
     this.syncMerges = [];          // cells those changes rewrote on the server (refreshBoardRecords)
     this.syncDeleted = new Set();  // records this save deleted (deleteRecords): counted as deletedHere only if the save succeeds
-    try { const out = await this.syncChange(change, data, reconcile); for (const id of this.syncDeleted) this.deletedHere.add(id); return out; }
+    try { const out = await this.syncChange(change, data, reconcile); for (const id of this.syncDeleted) this.deletedHere.add(id); this.boardSeeds.clear(); return out; }
     catch (error) {
       // The save failed after changing a board's columns or groups on the server: only those changes (and the cells they
       // rewrote, where the board still shows the old value) are taken into the board, so the next save never undoes them
@@ -1088,6 +1119,12 @@ class ResourceApiAdapter {
         const s = this.boards.get(id); if (s) reconcile.keepSchema(id, steps, s.columns, s.columnState ?? null);
       }
       for (const { boardId, id, cells } of this.syncMerges) reconcile.mergeCells(boardId, id, cells);
+      // Part of this save is stored: what it held is never called "not saved" (BoardModel.rollback). Only writes of this save the
+      // server answered as done count, and not a move's copies that were removed again (settleCopies), nor the requests removing them.
+      const answered = this.syncWrites, undone = this.syncCreated.length ? await this.settleCopies(error, reconcile) : false;
+      if (answered - (undone ? this.syncCopyWrites : 0) > 0) reconcile.partial = true;
+      // The failing request was answered by a server error, which may come after the write (BoardModel.rollback: unsure).
+      if (Number(error?.cause?.status) >= 500) reconcile.unsure = true;
       // New records it had stored stay on the server: the board keeps them, and Retry sends only the rest.
       for (const { boardId, id } of this.syncStored) {
         const record = this.records.get(String(id)), board = this.boards.get(String(boardId));
@@ -1097,14 +1134,46 @@ class ResourceApiAdapter {
     } finally {
       // Records someone else deleted or moved meanwhile leave the board, whether or not this save went through.
       for (const [id, boardId] of this.syncVanished) reconcile.removeRecord(boardId, id);
-      this.syncCreated = null; this.syncStored = null; this.serverMoved = null; this.syncMark = null; this.syncVanished = null; this.syncKept = null; this.syncSchema = null; this.syncMerges = null; this.syncDeleted = null;
+      this.syncCreated = null; this.syncMove = false; this.syncTarget = null; this.syncKeptIds = null; this.syncWrites = null; this.syncCopyWrites = null; this.syncStored = null; this.serverMoved = null; this.syncMark = null; this.syncVanished = null; this.syncKept = null; this.syncSchema = null; this.syncMerges = null; this.syncDeleted = null;
     }
   }
-  async undoCreated(created, reconcile) {
-    const byBoard = new Map();
-    for (const c of created) (byBoard.get(c.boardId) || byBoard.set(c.boardId, []).get(c.boardId)).push(c);
-    for (const [boardId, list] of byBoard) { try { await this.deleteRecords(boardId, list.map(({ id, expectedVersion }) => ({ id, expectedVersion }))); } catch { /* the original error is reported */ } }
-    for (const c of created) { this.aliases.delete(String(c.from)); reconcile?.ids?.delete(String(c.from)); }
+  // A save that had stored a move's copies failed. A move copies records to the other board first, then removes the originals. The
+  // rule, per record: the original is never removed without a confirmed copy, and a confirmed copy is never taken back unless the
+  // original is confirmed still there. Nothing about a move is remembered afterwards, and no later save finishes one.
+  // - Original confirmed removed (its delete was answered, before a later one failed): that record's move is done, as in a save that
+  //   succeeded. The copy stays and keeps standing for the original everywhere (the ID mapping stays, also in the undo history); the
+  //   original leaves its board.
+  // - The delete of the originals got no answer (error.unknownDelete): the original may be gone, so the copy stays on the server. This
+  //   tab lets go of it exactly as of a copy whose create got no answer (uncertainIds): nothing of the move is sent again (unsendable),
+  //   Review lists the move as unconfirmed, and the copy comes with the next read of its board, as a record of its own.
+  // - Anything else (the delete was refused, e.g. a colleague changed the original, or the save failed before any delete): the
+  //   original is still there, so the copy is removed again and its ID forgotten; the move leaves nothing behind. A copy whose own
+  //   removal fails may still exist: this tab lets go of it in the same way.
+  // Other new records of a moveRecord save (Retry sends several changes at once) are removed with the copies, or stay as stored.
+  // Returns whether everything it had created was removed again.
+  async settleCopies(error, reconcile) {
+    let undone = true;
+    const stored = (c) => { undone = false; this.syncStored.push({ boardId: c.boardId, id: c.id }); };
+    const moved = (c) => { stored(c); this.deletedHere.add(String(c.from)); reconcile.removeRecord(c.home, c.from); reconcile.removeRecord(c.home, c.id); };
+    const letGo = (c) => {
+      if (!c.copy) { stored(c); return; }
+      undone = false;
+      const r = this.records.get(String(c.id)), board = this.boards.get(String(c.boardId));
+      if (r) { if (!r.archived && board) board.recordCount = Math.max(0, board.recordCount - 1); this.records.delete(String(c.id)); this.recordAddedAt.delete(String(c.id)); }
+      this.aliases.delete(String(c.from)); reconcile.ids.delete(String(c.from)); this.uncertainIds.set(String(c.from), c.boardId);
+      if (error && typeof error === "object") { error.unconfirmedCreate = true; error.unconfirmedKind ||= "record"; }
+    };
+    const back = new Map();
+    for (const c of this.syncCreated) {
+      if (c.copy && !this.records.has(String(c.from))) moved(c);
+      else if (error?.unknownDelete) letGo(c);
+      else (back.get(c.boardId) || back.set(c.boardId, []).get(c.boardId)).push(c);
+    }
+    for (const [boardId, list] of back) {
+      try { await this.deleteRecords(boardId, list.map(({ id, expectedVersion }) => ({ id, expectedVersion }))); } catch { /* the original error is reported */ }
+      for (const c of list) { if (this.records.has(String(c.id))) letGo(c); else { this.aliases.delete(String(c.from)); reconcile.ids.delete(String(c.from)); } }
+    }
+    return undone;
   }
   async syncChange(change, data, reconcile) {
     // A per-user change has nothing to send. Comparing its snapshot with the server copy anyway could only misfire:
@@ -1124,7 +1193,9 @@ class ResourceApiAdapter {
     const targetBoardIds = new Set(target.flatMap((w) => (w.boards || []).map((b) => String(b.id))));
     const goneWorkspaces = [...this.workspaces.keys()].filter((id) => !target.some((w) => String(w.id) === id));
     const goneBoards = [...this.boards.values()].filter((b) => !targetBoardIds.has(b.id) && !goneWorkspaces.includes(b.workspaceId)).map((b) => b.id);
-    if ((goneWorkspaces.length && !allowed("workspaces")) || (goneBoards.length && !allowed("boards"))) throw this.blocked();
+    if ((goneWorkspaces.length && !allowed("workspaces")) || (goneBoards.length && !allowed("boards"))) throw this.blocked(true);
+    if (this.unsendable(change, target)) throw this.blocked(true);
+    this.syncTarget = target; // for createRecords: which records the state takes off their board (leavingBoard)
 
     for (const w of target) if (!this.workspaces.has(String(w.id))) await this.createWorkspace(w, reconcile);
     const created = new Set();
@@ -1141,10 +1212,13 @@ class ResourceApiAdapter {
     for (const d of deletions) if (!this.serverMoved?.has(String(d.id))) (byBoard.get(d.boardId) || byBoard.set(d.boardId, []).get(d.boardId)).push(d);
     try { for (const [boardId, list] of byBoard) await this.deleteRecords(boardId, list); }
     catch (error) {
-      // A move copies records to the target board first, then removes the originals. If removing the originals is
-      // refused (e.g. a colleague changed one), the copies are removed again and their IDs forgotten: the move leaves
-      // nothing behind, and the originals stay where they were with their current values.
-      if (change.op === "moveRecord" && this.syncCreated?.length) await this.undoCreated(this.syncCreated, reconcile);
+      // No answer (or a server failure, which may come after the write): the records of that request may be gone. A move's copies
+      // are then never taken back (settleCopies, called by sync for every failure), and the save's outcome is unknown. Only a save that
+      // stored a move's copy is classified this way: any other delete keeps its outcome exactly as the server answered it.
+      if (this.syncCreated.some((c) => c.copy) && error && typeof error === "object" && (error.unconfirmed || Number(error.cause?.status) >= 500)) {
+        if (!error.unconfirmed) { error.unconfirmed = true; error.message = "The JARC server reported an error after receiving this, so JARC can't tell whether the records were moved."; }
+        error.unknownDelete = true;
+      }
       throw error;
     }
     for (const id of goneBoards) await this.deleteBoard(id);
@@ -1229,7 +1303,9 @@ class ResourceApiAdapter {
       await this.ensureGroups(b, reconcile);
       const s = this.boards.get(board.id);
       const prep = this.recordPrep(s);
+      this.boardSeeds.set(board.id, new Set(b.records.map((row) => String(row.id))));
       await this.createRecords(board.id, b.records.map((row, i) => ({ row, ...this.recordFields(row, null, prep).full, position: (i + 1) * 1000 })), reconcile);
+      this.boardSeeds.delete(board.id);
     }
   }
   async moveBoard(boardId, workspaceId) {
@@ -1540,7 +1616,8 @@ class ResourceApiAdapter {
       if (!current && this.vanishedIds.has(key)) { reconcile.removeRecord(b.id, key); continue; }
       // PE-1: a new record whose earlier create got no answer: possibly created already, so never sent again (no duplicate). The
       // board lets go of it; the server's copy, if any, comes with the next read of the board (live update / re-check).
-      if (!current && this.uncertainIds.has(key)) { reconcile.removeRecord(b.id, key); continue; }
+      // Only on the board that create was sent to: the same ID created on another board is another record (Undo of a delete there).
+      if (!current && this.uncertainIds.has(key) && String(this.uncertainIds.get(key)) === String(b.id)) { reconcile.removeRecord(b.id, key); continue; }
       if (!current) { creates.push({ row, ...full, position: positions.get(key) ?? 0 }); continue; }
       // A record the re-read kept at the board's version (someone else changed it too): nothing of this save's own column / group
       // rewrite is sent for it (the server already wrote those); the live update brings the record.
@@ -1621,6 +1698,13 @@ class ResourceApiAdapter {
       }
     }
   }
+  // The board a record is on here when it isn't `boardId` and the state being saved (syncTarget) no longer has it there; else null.
+  leavingBoard(id, boardId) {
+    const r = this.records.get(String(id)); if (!r || String(r.boardId) === String(boardId) || !this.syncTarget) return null;
+    let kept = (this.syncKeptIds ||= new Map()).get(String(r.boardId));
+    if (!kept) { kept = new Set(); for (const w of this.syncTarget) for (const b of w.boards || []) if (String(b.id) === String(r.boardId)) for (const row of b.records || []) kept.add(String(row.id)); this.syncKeptIds.set(String(r.boardId), kept); }
+    return kept.has(String(id)) ? null : r.boardId;
+  }
   async createRecords(boardId, items, reconcile) {
     const board = this.boards.get(boardId);
     for (let i = 0; i < items.length; i += ResourceApiAdapter.BATCH_LIMIT) {
@@ -1638,9 +1722,12 @@ class ResourceApiAdapter {
       }
       this.noteDropped(response);
       const created = chunk.length === 1 ? [response.record] : response.items;
-      const copied = chunk.map(({ row }) => this.records.has(String(row.id))); // undo of a move: the record is still on the other board
-      created.forEach((record, n) => { this.records.set(record.id, this.recordFrom(record)); this.keepRecordKnown(record.id); this.alias(chunk[n].row.id, record.id, reconcile); this.syncCreated?.push({ boardId, id: record.id, expectedVersion: record.version, from: chunk[n].row.id }); });
-      if (!this.syncCreated) created.forEach((record, n) => { if (!copied[n]) this.syncStored?.push({ boardId, id: record.id }); });
+      const copied = chunk.map(({ row }) => this.records.has(String(row.id))); // the record is still on another board (a move or its undo; a duplicated board's rows)
+      // A move's copy (also when the move is undone or redone, sent as replaceAll): the record is on another board here, and the state
+      // being saved no longer has it there. A duplicated board's rows stay on their board: new records like any other.
+      const home = chunk.map(({ row }) => this.leavingBoard(row.id, boardId));
+      created.forEach((record, n) => { this.records.set(record.id, this.recordFrom(record)); this.keepRecordKnown(record.id); this.alias(chunk[n].row.id, record.id, reconcile); if (this.syncMove || home[n] !== null) this.syncCreated?.push({ boardId, id: record.id, expectedVersion: record.version, from: chunk[n].row.id, copy: home[n] !== null, home: home[n] }); else if (!copied[n]) this.syncStored?.push({ boardId, id: record.id }); });
+      if (this.syncCopyWrites != null && (this.syncMove || home.every((h) => h !== null))) this.syncCopyWrites += 1;
       board.recordCount += created.filter((r) => !r.archived).length;
     }
   }
@@ -1671,26 +1758,31 @@ class ResourceApiAdapter {
   }
   async deleteRecords(boardId, list) {
     const board = this.boards.get(boardId);
-    // ours: records this request deleted itself. One someone else had already deleted (a 404; in a batch, the server skips it and
+    // mine: records this request deleted itself. One someone else had already deleted (a 404; in a batch, the server skips it and
     // only counts it, alreadyDeleted) is not this tab's delete: their live update still clears undo. A batch that skipped any marks
     // none of its records, as the server doesn't say which.
-    const ours = [];
+    // In a save that stored a move's copy, each request's records leave this copy as soon as it is answered: when a later part fails,
+    // the adapter still knows which originals are gone (a move never takes back the copy of one that was removed: settleCopies). In
+    // any other save they leave it only once every part was answered, so a failed delete changes nothing here.
+    // Counted as deleted here (mine) only once the whole save succeeded (sync): a save that fails later is rolled back and shows these
+    // rows again, and their live update must then take them off the board.
+    const eager = Boolean(this.syncCreated?.some((c) => c.copy)), later = [];
+    const done = (part, mine, now = eager) => { if (!now) { later.push([part, mine]); return; } for (const { id } of part) { const r = this.records.get(id); if (r && !r.archived && board) board.recordCount = Math.max(0, board.recordCount - 1); this.records.delete(id); if (mine) (this.syncDeleted ?? this.deletedHere).add(String(id)); } };
     if (list.length === 1) {
       const [{ id, expectedVersion }] = list;
-      try { this.noteLinksRemoved(await this.request("DELETE", `/records/${id}?expectedVersion=${expectedVersion}`, undefined, { kind: "record", id, boardId })); ours.push(String(id)); }
-      catch (error) { if (error.code !== StorageError.CODES.NOT_FOUND) throw error; } // already gone (someone else deleted it)
+      let mine = true;
+      try { this.noteLinksRemoved(await this.request("DELETE", `/records/${id}?expectedVersion=${expectedVersion}`, undefined, { kind: "record", id, boardId })); }
+      catch (error) { if (error.code !== StorageError.CODES.NOT_FOUND) throw error; mine = false; } // already gone (someone else deleted it)
+      done(list, mine);
     } else {
       for (let i = 0; i < list.length; i += ResourceApiAdapter.BATCH_LIMIT) {
         const chunk = list.slice(i, i + ResourceApiAdapter.BATCH_LIMIT);
         const response = await this.request("POST", `/boards/${boardId}/records/delete`, { records: chunk.map(({ id, expectedVersion }) => ({ id, expectedVersion })) }, { kind: "records", boardId });
         this.noteLinksRemoved(response);
-        if (!(Number(response?.alreadyDeleted) > 0)) ours.push(...chunk.map(({ id }) => String(id)));
+        done(chunk, !(Number(response?.alreadyDeleted) > 0));
       }
     }
-    for (const { id } of list) { const r = this.records.get(id); if (r && !r.archived && board) board.recordCount = Math.max(0, board.recordCount - 1); this.records.delete(id); }
-    // Counted as deleted here only once the whole save succeeded (sync): a save that fails later is rolled back and shows these
-    // rows again, and their live update must then take them off the board.
-    for (const id of ours) (this.syncDeleted ?? this.deletedHere).add(id);
+    for (const [part, mine] of later) done(part, mine, true);
   }
 
   // ---- Order of workspaces and boards (positions), sent only for items whose place changed.
