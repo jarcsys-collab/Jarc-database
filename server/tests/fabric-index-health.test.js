@@ -77,7 +77,7 @@ describe("FabricIndexHealth.snapshot (unit, fake Fabric)", () => {
       assert.equal(overallStatus(snap), "healthy");
       assertOnlySafeOps(s.client);
       const probes = s.client.calls.filter((c) => c.op === "aggregate" && c.options.hint === "_id_");
-      assert.equal(probes.length, 12, "one key each way, per dataset (sales, inventory, customerLedger, purchaseOrders, salesOrders, receivingReport)");
+      assert.equal(probes.length, 14, "one key each way, per dataset (sales, inventory, customerLedger, purchaseOrders, salesOrders, receivingReport, issuance)");
       for (const p of s.client.pipelines.filter((pl) => pl[1]?.$sort?._id)) assert.deepEqual(p.slice(2), [{ $limit: 1 }, { $project: { _id: 1 } }]);
       assert.ok(!/[0-9a-f]{24}/i.test(JSON.stringify(snap)), "no _id leaves health");
       assert.deepEqual(s.healthLines(), [], "first observation: logs only when not ok; small mode is a state of its own");
@@ -241,7 +241,7 @@ describe("Background check (5 minutes, metadata only)", () => {
       const a = s.health.tick(), b = s.health.tick();
       assert.equal(a, b);
       await a;
-      assert.equal(s.client.calls.filter((c) => c.op === "listIndexes").length, 6, "one per dataset");
+      assert.equal(s.client.calls.filter((c) => c.op === "listIndexes").length, 7, "one per dataset");
     } finally { await s.close(); }
   });
 

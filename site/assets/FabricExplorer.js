@@ -36,13 +36,18 @@
 // input. FabricSavedFilters: the builder's "Save filter" applies the draft, then calls FabricSavedFilters.onAction(explorer,
 // "fabric-s-save"); fabric-s-* actions, submits and keys are handed to it.
 class FabricExplorer {
-  static DATASETS = { inventory: "Inventory", sales: "Sales", customerLedger: "Customer Ledger", purchaseOrders: "Purchase Orders", salesOrders: "Sales Orders", receivingReport: "Receiving Report" };
+  static DATASETS = { inventory: "Inventory", sales: "Sales", customerLedger: "Customer Ledger", purchaseOrders: "Purchase Orders", salesOrders: "Sales Orders", receivingReport: "Receiving Report", issuance: "Issuance" };
   // Datasets whose view states how recent the source is: the label of the line built from /status latestDate, or from its
   // latestDateNotAfterToday when the server reports one (freshnessHtml).
   // The date is always the server's, never written here. Other datasets show nothing extra.
   // Sales Orders: the source has no "loaded on" value, so the line states the newest BUSINESS date only and says so: it never
   // reads as "the data is current up to today".
-  static LATEST_DATE_LABELS = { purchaseOrders: "Latest order date in the source", salesOrders: "Latest posting date in the source (a business date, not a load time)", receivingReport: "Latest posting date in the source (a business date, not a load time)" };
+  static LATEST_DATE_LABELS = { purchaseOrders: "Latest order date in the source", salesOrders: "Latest posting date in the source (a business date, not a load time)", receivingReport: "Latest posting date in the source (a business date, not a load time)", issuance: "Latest issuance date in the source (a business date, not a load time)" };
+  // A row whose date is not a real date (the server's item.dateStatus; issuance only): what the date cell shows instead of a
+  // blank, so "the source has no date" and "the source holds a placeholder, the real date is unknown" are told apart.
+  static DATE_STATUS_LABELS = { undated: { text: "No date", title: "The source has no date for this row" }, placeholder: { text: "Placeholder date (unknown)", title: "The source holds a placeholder date for this row: the real date is unknown" } };
+  // The label for a row's date field, or null: only for the dataset's own date field, and only for a status listed above.
+  static dateStatusLabel(status, field, dateField) { return typeof status === "string" && field && field === dateField && Object.hasOwn(FabricExplorer.DATE_STATUS_LABELS, status) ? FabricExplorer.DATE_STATUS_LABELS[status] : null; }
   // A schema filter of type "present" (sales orders itemLines: the line has an item number, or has none) is a toolbar choice,
   // sent as its own parameter (itemLines=true|false). The wording per filter name; any other name gets a generic wording.
   static PRESENT_FILTERS = { itemLines: { label: "Lines", all: "All lines", yes: "Item lines only", no: "Non-item lines only" } };
@@ -53,7 +58,10 @@ class FabricExplorer {
   static SEARCH_DELAY = 300;
   static MAX_ORDER = 3;
   static NAME = /^[A-Za-z][A-Za-z0-9_]{0,63}$/;
-  static FIELD = /^[A-Za-z_][A-Za-z0-9_.]{0,127}$/;
+  // A field name as a source spells it: letters, digits, "_" and ".", and also "#", "/" and "'" (the Issuance source's own
+  // names, never renamed). Names are only ever compared with the schema's list, shown through escape()/attr() and sent through
+  // URLSearchParams / encodeURIComponent; none becomes an element id or a selector.
+  static FIELD = /^[A-Za-z_][A-Za-z0-9_.#/']{0,127}$/;
   static ID = /^[A-Fa-f0-9]{24}$/;
   static DAY = /^\d{4}-\d{2}-\d{2}$/;
   static STORAGE_PREFIX = "jarc.fabric.columns.";
@@ -70,7 +78,7 @@ class FabricExplorer {
     if (typeof text !== "string" || !text) return [];
     const out = [];
     for (const part of text.split(",").slice(0, FabricExplorer.MAX_ORDER + 1)) {
-      const m = /^([A-Za-z_][A-Za-z0-9_]{0,127}):(asc|desc)$/.exec(part);
+      const m = /^([A-Za-z_][A-Za-z0-9_#/']{0,127}):(asc|desc)$/.exec(part); // also "#", "/" and "'" (see FIELD)
       if (!m || out.some(([f]) => f === m[1])) return [];
       out.push([m[1], m[2]]);
     }
@@ -911,7 +919,18 @@ class FabricExplorer {
     try { day = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeZone: "UTC" }).format(d); } catch { /* keep the ISO day */ }
     return `${label}: ${day} (UTC)`;
   }
-  freshnessHtml() { const t = this.freshnessText(); return t ? `<span class="fabric-freshness" data-latest-date>${this.esc(t)}</span>` : ""; }
+  freshnessHtml() { const t = this.freshnessText(), c = this.rowCountsText(); return `${t ? `<span class="fabric-freshness" data-latest-date>${this.esc(t)}</span>` : ""}${c ? `<span class="fabric-freshness fabric-rowcounts" data-row-counts>${this.esc(c)}</span>` : ""}`; }
+  // "Source rows: about 1,000 · shown here: 40 · without any value (left out): about 960": only for a dataset whose /status
+  // reports rowCounts (issuance: the source holds rows that carry nothing, which are never shown). The three numbers are the
+  // server's, stated separately; the source total is collection metadata (an estimate), so it and the difference say "about".
+  // A number the server couldn't read is left out; "" when there is nothing to state.
+  rowCountsText() {
+    const c = this.statusInfo?.rowCounts;
+    if (!c || typeof c !== "object") return "";
+    const n = (v) => (Number.isInteger(v) && v >= 0 ? v.toLocaleString() : null), about = c.rawIsEstimate === false ? "" : "about ";
+    const raw = n(c.raw), included = n(c.included), excluded = n(c.excluded);
+    return [raw !== null ? `Source rows: ${about}${raw}` : "", included !== null ? `shown here: ${included}` : "", excluded !== null ? `without any value (left out): ${about}${excluded}` : ""].filter(Boolean).join(" · ");
+  }
   colCountText() { return `${this.columns.length} of ${this.info.fields.length} columns shown.`; }
   chooserHtml() {
     const ds = this.ds, term = this.columnFilter.trim().toLowerCase();
@@ -989,8 +1008,11 @@ class FabricExplorer {
       const values = item && typeof item.values === "object" && item.values ? item.values : {}, id = this.validId(item?.id) ? item.id : "";
       const on = Boolean(id) && id === this.selectedId;
       return `<tr${id ? ` data-action="fabric-x-select" data-ds="${ds}" data-id="${id}"` : ""}${on ? ' class="is-selected" aria-selected="true"' : ""}>${meta.map((c, i) => {
-        const v = Object.hasOwn(values, c.name) ? values[c.name] : null, empty = v === null || v === undefined || v === "", shown = this.gridCell(v, c.type, c.name);
-        const inner = i === 0 && id ? `<a class="fx-link fabric-link" href="${this.attr(this.recordHref(id))}" data-action="fabric-x-open" data-ds="${ds}" data-id="${id}">${empty ? "Open" : shown.html}</a>` : shown.html;
+        const v = Object.hasOwn(values, c.name) ? values[c.name] : null, empty = v === null || v === undefined || v === "";
+        // A date the source doesn't have, or holds only as a placeholder (item.dateStatus), is labelled instead of left blank.
+        const dated = empty ? FabricExplorer.dateStatusLabel(item?.dateStatus, c.name, this.info.dateField) : null;
+        const shown = dated ? { html: this.esc(dated.text), cls: "fx-null fx-blank-label", title: dated.title } : this.gridCell(v, c.type, c.name);
+        const inner = i === 0 && id ? `<a class="fx-link fabric-link" href="${this.attr(this.recordHref(id))}" data-action="fabric-x-open" data-ds="${ds}" data-id="${id}">${empty && !dated ? "Open" : shown.html}</a>` : shown.html;
         const cls = [i === 0 ? "fx-grid__frozen" : "", c.num, shown.cls].filter(Boolean).join(" "), title = shown.title ? ` title="${this.attr(shown.title)}"` : "";
         return i === 0 ? `<th scope="row" class="${this.attr(cls)}" data-label="${c.label}"${title}>${inner}</th>` : `<td data-label="${c.label}"${cls ? ` class="${this.attr(cls)}"` : ""}${title}>${inner}</td>`;
       }).join("")}</tr>`;

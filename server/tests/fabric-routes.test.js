@@ -26,7 +26,7 @@ const generous = () => fabricLimiter({ perWindow: 10000 });
 const DATASETS = ["sales", "inventory"];
 // Every dataset a reader is granted (/features, /status): the "readers" datasets, Purchase Orders and Sales Orders included
 // (their own tests: fabric-purchase-orders.test.js, fabric-sales-orders.test.js). The route loops below stay on sales and inventory.
-const GRANTED = [...DATASETS, "purchaseOrders", "salesOrders", "receivingReport"];
+const GRANTED = [...DATASETS, "purchaseOrders", "salesOrders", "receivingReport", "issuance"];
 
 let issuer, people;
 before(async () => {
@@ -136,7 +136,7 @@ describe("Fabric Data permissions (open access and JARC.Admin on: neither grants
   test("unknown datasets are one 404 that never echoes the name (other collections, case variants, collection names, traversal)", async () => {
     const answers = new Set();
     const openedBefore = new Set(env.client.collectionNames);
-    for (const name of ["EmployeeData", "employeedata", "OtherCollection", "FactSales", "FactInventory", "FactPurchaseOrders", "PurchaseOrders", "FactSalesOrders", "SalesOrders", "salesorders", "FactReceivingReport", "ReceivingReport", "receivingreport", "Sales", "INVENTORY", "..%2Fx", "..%2F..%2Fboards", "constructor", "__proto__", "x".repeat(300)]) {
+    for (const name of ["EmployeeData", "employeedata", "OtherCollection", "FactSales", "FactInventory", "FactPurchaseOrders", "PurchaseOrders", "FactSalesOrders", "SalesOrders", "salesorders", "FactReceivingReport", "ReceivingReport", "receivingreport", "FactIssuance", "Issuance", "ISSUANCE", "Sales", "INVENTORY", "..%2Fx", "..%2F..%2Fboards", "constructor", "__proto__", "x".repeat(300)]) {
       for (const suffix of ["/schema", "/records", "/records/0123456789abcdef01234567"]) {
         const res = await reader.request("GET", `/api/v1/fabric/${name}${suffix}`);
         assert.equal(res.status, 404, `${name}${suffix}`);
@@ -151,7 +151,7 @@ describe("Fabric Data permissions (open access and JARC.Admin on: neither grants
     // FactPurchaseOrders and FactSalesOrders: opened by the earlier tests' GET /status, which reports every dataset the reader
     // has (both are every-reader datasets), never by an unknown name: no name above resolves to a dataset, so each is refused
     // before any collection is opened (the customer ledger's collection stays unopened: nobody here is a ledger reader).
-    assert.ok(env.client.collectionNames.every((n) => ["FactSales", "FactInventory", "FactPurchaseOrders", "FactSalesOrders", "FactReceivingReport"].includes(n)));
+    assert.ok(env.client.collectionNames.every((n) => ["FactSales", "FactInventory", "FactPurchaseOrders", "FactSalesOrders", "FactReceivingReport", "FactIssuance"].includes(n)));
     assert.deepEqual([...new Set(env.client.collectionNames)].filter((n) => !openedBefore.has(n)), [], "the unknown names opened no further collection");
   });
 

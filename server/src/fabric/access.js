@@ -7,6 +7,7 @@
 //                            (purchaseOrdersSensitive), never FABRIC_DATA_COST_READER_OIDS or a ledger list. salesOrders too
 //                            (every reader; it has no sensitive fields and no list of its own). receivingReport too: its
 //                            sensitive field needs FABRIC_RECEIVING_REPORT_SENSITIVE_OIDS (receivingReportSensitive) only.
+//                            issuance too: its sensitive fields need FABRIC_ISSUANCE_SENSITIVE_OIDS (issuanceSensitive) only.
 //   "customerLedgerReaders"  only readers also in FABRIC_CUSTOMER_LEDGER_READER_OIDS (config.customerLedgerReaderObjectIds);
 //                            unset or empty: nobody. Its sensitive fields need FABRIC_CUSTOMER_LEDGER_SENSITIVE_OIDS
 //                            (customerLedgerSensitive), never FABRIC_DATA_COST_READER_OIDS.
@@ -50,14 +51,17 @@ function inAudience(audience, identity, cfg, tenantId) {
 // empty: nobody). Never implied by FABRIC_DATA_COST_READER_OIDS or by the customer ledger's lists.
 function fabricSessionGrants(identity, cfg, tenantId) {
   const read = listed(identity, cfg?.readerObjectIds, tenantId);
-  if (!read) return { datasets: [], customerLedgerSensitive: false, purchaseOrdersSensitive: false, receivingReportSensitive: false };
+  if (!read) return { datasets: [], customerLedgerSensitive: false, purchaseOrdersSensitive: false, receivingReportSensitive: false, issuanceSensitive: false };
   const datasets = DATASET_NAMES.filter((n) => inAudience(DATASETS[n].audience, identity, cfg, tenantId));
   const customerLedgerSensitive = datasets.includes("customerLedger") && listed(identity, cfg?.customerLedgerSensitiveObjectIds, tenantId);
   const purchaseOrdersSensitive = datasets.includes("purchaseOrders") && listed(identity, cfg?.purchaseOrdersSensitiveObjectIds, tenantId);
   // receivingReportSensitive: the Receiving Report's own sensitive field (FABRIC_RECEIVING_REPORT_SENSITIVE_OIDS; unset or empty:
   // nobody). Never implied by any other list.
   const receivingReportSensitive = datasets.includes("receivingReport") && listed(identity, cfg?.receivingReportSensitiveObjectIds, tenantId);
-  return { datasets, customerLedgerSensitive, purchaseOrdersSensitive, receivingReportSensitive };
+  // issuanceSensitive: Issuance's own sensitive fields (FABRIC_ISSUANCE_SENSITIVE_OIDS; unset or empty: nobody). Never implied
+  // by any other list.
+  const issuanceSensitive = datasets.includes("issuance") && listed(identity, cfg?.issuanceSensitiveObjectIds, tenantId);
+  return { datasets, customerLedgerSensitive, purchaseOrdersSensitive, receivingReportSensitive, issuanceSensitive };
 }
 const identityOf = (actor) => (actor?.kind === "entra" ? { tenantId: actor.tenantId, objectId: actor.entraObjectId } : null);
 const canReadFabric = (actor, cfg, tenantId) => fabricIdentityAccess(identityOf(actor), cfg, tenantId).read;
@@ -80,7 +84,7 @@ function requireFabricDataRead({ config, tenantId }) {
       const a = fabricIdentityAccess(identityOf(req.actor), config, tenantId);
       if (!a.read) throw new ApiError(403, "FABRIC_DATA_FORBIDDEN", "You don't have access to Fabric Data.");
       const grants = fabricSessionGrants(identityOf(req.actor), config, tenantId);
-      return Object.freeze({ datasets: new Set(grants.datasets), sensitive: a.sensitive, cost: a.sensitive, customerLedgerSensitive: grants.customerLedgerSensitive, purchaseOrdersSensitive: grants.purchaseOrdersSensitive, receivingReportSensitive: grants.receivingReportSensitive, via: "session", actorId: String(req.actor.userId) });
+      return Object.freeze({ datasets: new Set(grants.datasets), sensitive: a.sensitive, cost: a.sensitive, customerLedgerSensitive: grants.customerLedgerSensitive, purchaseOrdersSensitive: grants.purchaseOrdersSensitive, receivingReportSensitive: grants.receivingReportSensitive, issuanceSensitive: grants.issuanceSensitive, via: "session", actorId: String(req.actor.userId) });
     };
     req.fabricAccess = accessNow();
     // P12 exports (fabric/export.js): the reader and ledger lists checked again during a long response.

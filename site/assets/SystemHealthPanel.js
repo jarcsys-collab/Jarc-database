@@ -217,14 +217,17 @@ class SystemHealthPanel {
   // "How to fix" for administrators: static text; only the index names and keys come from the report (escaped).
   fabricFixHtml(d) {
     const missing = (d.requiredIndexes || []).filter((r) => r.present === false);
-    const coll = d.label === "Sales" ? "FactSales" : d.label === "Inventory" ? "FactInventory" : d.label === "Purchase Orders" ? "FactPurchaseOrders" : d.label === "Sales Orders" ? "FactSalesOrders" : d.label === "Receiving Report" ? "FactReceivingReport" : "the collection";
+    const coll = d.label === "Sales" ? "FactSales" : d.label === "Inventory" ? "FactInventory" : d.label === "Purchase Orders" ? "FactPurchaseOrders" : d.label === "Sales Orders" ? "FactSalesOrders" : d.label === "Receiving Report" ? "FactReceivingReport" : d.label === "Issuance" ? "FactIssuance" : "the collection";
     const keysJson = (k) => this.esc(JSON.stringify(k || {}).replace(/,/g, ", ").replace(/:/g, ": "));
-    const cmds = missing.map((r) => `<code>db.${coll}.createIndex(${keysJson(r.keys)}, { name: "${this.esc(r.name)}" })</code>`).join("<br>");
+    // A partial index (Issuance only) must be created WITH its partialFilterExpression, exactly as the report gives it.
+    const partial = (r) => (r.partialFilterExpression && typeof r.partialFilterExpression === "object" ? `, partialFilterExpression: ${this.esc(JSON.stringify(r.partialFilterExpression))}` : "");
+    const anyPartial = missing.some((r) => partial(r));
+    const cmds = missing.map((r) => `<code>db.${coll}.createIndex(${keysJson(r.keys)}, { name: "${this.esc(r.name)}"${partial(r)} })</code>`).join("<br>");
     return `<details class="health-history health-fabric-fix"><summary>How to fix</summary><ol>
       <li><strong>Why:</strong> the data team's refresh replaced the collection, and a replaced collection loses its indexes. JARC's login is read-only and can't create them. <strong>Ask the data team to recreate these indexes after each refresh</strong> (best: as part of their refresh job).</li>
       <li><strong>Atlas UI</strong> (a role that may create indexes, e.g. Project Data Access Admin or Owner): Atlas → the Fabric Data project → Clusters → the Fabric cluster → Browse Collections → the Fabric database → <code>${coll}</code> → Indexes → Create Index → Fields: the keys above → Options: <code>{ "name": "&lt;index name&gt;" }</code> → Review → Confirm. Wait until the build finishes.</li>
       <li><strong>Shell</strong> (mongosh on the Fabric database with an index-builder login):<br>${cmds}</li>
-      <li><strong>Check:</strong> within 5 minutes (or Refresh, at most a minute) this card shows Present. "Exists but doesn't match": drop that index and create it again with exactly these keys and no other options (not partial, sparse or collated).</li>
+      <li><strong>Check:</strong> within 5 minutes (or Refresh, at most a minute) this card shows Present. "Exists but doesn't match": drop that index and create it again with exactly these keys and no other options (not partial, sparse or collated).${anyPartial ? ` <strong>Exception:</strong> an index shown above with a <code>partialFilterExpression</code> is a partial index and must be created with exactly that expression (Atlas UI: Options → <code>{ "name": "&lt;index name&gt;", "partialFilterExpression": { … } }</code>, copied from the shell command); the same keys without it, or with a different expression, do not count.` : ""}</li>
     </ol></details>`;
   }
 

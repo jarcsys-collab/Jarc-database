@@ -59,7 +59,8 @@ const PREFIX_FIELDS = Object.freeze({
   customerLedger: Object.freeze(["Document_No"]),
   purchaseOrders: Object.freeze(["Document_No", "Buy_from_Vendor_No", "No_line", "Vendor_Item_No", "Vendor_Invoice_No", "PR_Doc_No_NDPH", "new_product_id"]),
   salesOrders: Object.freeze(["so_order_id", "customer_id", "so_order_item_id", "so_payment_terms"]),
-  receivingReport: Object.freeze(["No", "Whse_Receipt_No"])
+  receivingReport: Object.freeze(["No", "Whse_Receipt_No"]),
+  issuance: Object.freeze(["ITEM_ID", "SERIAL/LOT", "Customer_ID"])
 });
 const VALUE_FIELDS = Object.freeze(Object.fromEntries(DATASET_NAMES.map((name) => {
   const ds = datasetNamed(name);

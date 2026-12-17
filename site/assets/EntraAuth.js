@@ -112,7 +112,7 @@ class EntraAuth {
   // The pages JARC itself serves, the only places a sign-in may return to: the app (/ or /index.html), a direct board link and
   // the Fabric Data pages (/fabric/{inventory|sales|customerLedger}[/records/{id}] and /fabric/api, as the server serves them; plus the older
   // /fabric/invoices[/{company}/{invoiceNo}] and /fabric/sales-lines, which the page itself turns into Sales when needed).
-  static FABRIC_PATH = /^\/fabric\/(?:(?:inventory|sales|customerLedger|purchaseOrders|salesOrders|receivingReport)(?:\/records\/[A-Fa-f0-9]{24})?|api|sales-lines|invoices(?:\/[^/]{1,400}\/[^/]{1,400})?)\/?$/;
+  static FABRIC_PATH = /^\/fabric\/(?:(?:inventory|sales|customerLedger|purchaseOrders|salesOrders|receivingReport|issuance)(?:\/records\/[A-Fa-f0-9]{24})?|api|sales-lines|invoices(?:\/[^/]{1,400}\/[^/]{1,400})?)\/?$/;
   // The People directory (JARC administration): /admin/employees[/{active|all|disabled|guests}[/records/{id}]] and
   // /admin/employees/groups/{field}. Who may see it is the page's and the server's decision; this only keeps the address.
   static EMPLOYEES_PATH = /^\/admin\/employees(?:\/(?:active|all|disabled|guests)(?:\/records\/[A-Za-z0-9_-]{22})?|\/groups\/(?:department|jobTitle|officeLocation|emailDomain))?\/?$/;

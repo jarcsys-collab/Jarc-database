@@ -8,10 +8,10 @@
 // session ends (expired, denied, signed out) or the server refuses access.
 // Every value from the server is shown through AppView.escape()/attr(); path segments always go through encodeURIComponent.
 class FabricDataPanel {
-  static SECTIONS = [["inventory", "Inventory", "database"], ["sales", "Sales", "records"], ["customerLedger", "Customer Ledger", "text"], ["purchaseOrders", "Purchase Orders", "tag"], ["salesOrders", "Sales Orders", "list"], ["receivingReport", "Receiving Report", "file"], ["invoices", "Invoices", "columns"], ["api", "API Management", "lock"]];
-  static DATASET_VIEWS = ["inventory", "sales", "customerLedger", "purchaseOrders", "salesOrders", "receivingReport"];
+  static SECTIONS = [["inventory", "Inventory", "database"], ["sales", "Sales", "records"], ["customerLedger", "Customer Ledger", "text"], ["purchaseOrders", "Purchase Orders", "tag"], ["salesOrders", "Sales Orders", "list"], ["receivingReport", "Receiving Report", "file"], ["issuance", "Issuance", "list"], ["invoices", "Invoices", "columns"], ["api", "API Management", "lock"]];
+  static DATASET_VIEWS = ["inventory", "sales", "customerLedger", "purchaseOrders", "salesOrders", "receivingReport", "issuance"];
   // The datasets every Fabric reader has (shown when an older /features names no list). Any other dataset (the customer
-  // ledger; Purchase Orders, Sales Orders and the Receiving Report, which a server without them wouldn't serve) is shown ONLY when /features lists it
+  // ledger; Purchase Orders, Sales Orders, the Receiving Report and Issuance, which a server without them wouldn't serve) is shown ONLY when /features lists it
   // for this person: it fails closed.
   static READER_DATASETS = ["inventory", "sales"];
   // Actions the panel hands to the explorer named by data-ds: its list (x), filter builder (f), column menus (c) and record page (r).
@@ -24,7 +24,7 @@ class FabricDataPanel {
   static LINE_PAGE = 100; // at most 200 (the server's limit)
   // /fabric/{inventory|sales}[/records/{id}] and /fabric/api; the v1 /fabric/invoices[/{company}/{invoiceNo}] (only with
   // invoiceViews, otherwise Sales) and /fabric/sales-lines (now Sales). The same pages as the server's HTML route and EntraAuth.
-  static DATASET_PATH = /^\/fabric\/(inventory|sales|customerLedger|purchaseOrders|salesOrders|receivingReport)(?:\/records\/([A-Fa-f0-9]{24}))?\/?$/;
+  static DATASET_PATH = /^\/fabric\/(inventory|sales|customerLedger|purchaseOrders|salesOrders|receivingReport|issuance)(?:\/records\/([A-Fa-f0-9]{24}))?\/?$/;
   static PATH = /^\/fabric\/(invoices|sales-lines|api)(?:\/([^/]{1,400})\/([^/]{1,400}))?\/?$/;
   static DAY = /^\d{4}-\d{2}-\d{2}$/;
   static CAPABILITY = { invoices: "invoiceList", invoice: "invoiceDetail" };

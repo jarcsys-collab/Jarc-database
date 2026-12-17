@@ -1,7 +1,7 @@
 // Fabric Data → API Management → Documentation. Text only: placeholders stand in for every key and value (never real data), and
 // the base URL is this server's own. Paths, response shapes and error codes are the ones the server actually sends
 // (server/src/routes/external-fabric.js, external-api.js readOnlyGuard/bearerToken, ApiTokenService.verify,
-// FabricTokenService.authorize, fabric/router.js, fabric/errors.js, fabric/validation.js): the Sales, Inventory and (each with its own scope) Customer Ledger, Purchase Orders, Sales Orders and Receiving Report datasets. The export endpoint
+// FabricTokenService.authorize, fabric/router.js, fabric/errors.js, fabric/validation.js): the Sales, Inventory and (each with its own scope) Customer Ledger, Purchase Orders, Sales Orders, Receiving Report and Issuance datasets. The export endpoint
 // (/{dataset}/export, NDJSON) and the pagination.complete / window fields follow the P12 complete-retrieval contract. The export
 // with no dates is the PRIMARY way documented everywhere; paging through /records (windows) is labelled Advanced.
 const FabricApiDocs = {
@@ -16,6 +16,9 @@ const FabricApiDocs = {
     // Receiving Report: only with fabric.receivingReport.sensitive.read AND the owner's own Receiving Report permission (no
     // other scope unlocks it). The assigned staff login.
     receivingReport: Object.freeze(["Assigned_User_ID"]),
+    // Issuance: only with fabric.issuance.sensitive.read AND the owner's own Issuance permission (no other scope unlocks
+    // them). The two free-text fields and the unclassified Column22.
+    issuance: Object.freeze(["REASON_FOR_ISSUANCE", "REMARKS", "Column22"]),
     // Purchase Orders: only with fabric.purchaseOrders.sensitive.read AND the owner's own Purchase Orders permission (no other
     // scope unlocks them). Contacts, staff logins, the free-text reference (until classified) and, until confirmed as business
     // locations, vendor addresses.
@@ -64,7 +67,7 @@ const FabricApiDocs = {
 # What the key can read, and each dataset's state (earliestDate, latestDate):
 curl -s -H "Authorization: Bearer $FABRIC_API_KEY" "${base}/status"
 
-# The fields, filters and sorts of a dataset (sales, inventory, customerLedger, purchaseOrders, salesOrders or receivingReport):
+# The fields, filters and sorts of a dataset (sales, inventory, customerLedger, purchaseOrders, salesOrders, receivingReport or issuance):
 curl -s -H "Authorization: Bearer $FABRIC_API_KEY" "${base}/inventory/schema"
 
 # QUICK CHECK (detects an incomplete export; doesn't continue, retry or de-duplicate: to retrieve everything use the
@@ -415,7 +418,7 @@ if (typeof module !== "undefined" && require.main === module) {
 
     return `<article class="fx-api-docs apitok-docs fabric-docs">
       <section class="fx-api-docs__section"><h3>Getting started</h3>
-      <p>The Fabric API lets Power BI, Power Automate, n8n and your own scripts read the <strong>Sales</strong>, <strong>Inventory</strong>, <strong>Customer Ledger</strong>, <strong>Purchase Orders</strong>, <strong>Sales Orders</strong> and <strong>Receiving Report</strong> datasets a key was given. It is <strong>read-only</strong>: there is nothing it can create, change or delete.</p>
+      <p>The Fabric API lets Power BI, Power Automate, n8n and your own scripts read the <strong>Sales</strong>, <strong>Inventory</strong>, <strong>Customer Ledger</strong>, <strong>Purchase Orders</strong>, <strong>Sales Orders</strong>, <strong>Receiving Report</strong> and <strong>Issuance</strong> datasets a key was given. It is <strong>read-only</strong>: there is nothing it can create, change or delete.</p>
       <dl class="fx-api-docs__facts"><div><dt>Base URL (prefix)</dt><dd>${c(base)}: not callable by itself (it answers 404). Add ${c("/{dataset}/export")} (primary: every row, the full history), for example ${c(`${base}/sales/export`)}; also ${c("/{dataset}/schema")}, and ${c("/{dataset}/records")} (Advanced: one page).</dd></div><div><dt>Authentication</dt><dd>${c("Authorization: Bearer <FABRIC_API_KEY>")}</dd></div><div><dt>Format</dt><dd>JSON over HTTPS, GET only (the export: NDJSON)</dd></div><div><dt>Datasets</dt><dd>${c("sales")}, ${c("inventory")}, ${c("customerLedger")}, ${c("purchaseOrders")}</dd></div></dl>
       <p>Send the key only in the ${c("Authorization")} header: a key in the URL is refused (${c("400 TOKEN_IN_QUERY")}). Fabric keys can't read boards, and board keys can't read Fabric Data. A key stops working as soon as its owner loses Fabric Data access.</p></section>
 
@@ -423,15 +426,18 @@ if (typeof module !== "undefined" && require.main === module) {
       ${table("Scopes", ["Scope", "What it allows"], [
         [c("fabric.sales.read"), `Read the ${c("sales")} dataset.`],
         [c("fabric.inventory.read"), `Read the ${c("inventory")} dataset.`],
-        [c("fabric.sensitive.read"), "Also return the restricted fields (below) of the Sales and Inventory datasets. Only together with a dataset scope, and granted only by an administrator who may see those fields. It never unlocks Customer Ledger, Purchase Orders or Receiving Report fields."],
+        [c("fabric.sensitive.read"), "Also return the restricted fields (below) of the Sales and Inventory datasets. Only together with a dataset scope, and granted only by an administrator who may see those fields. It never unlocks Customer Ledger, Purchase Orders, Receiving Report or Issuance fields."],
         [c("fabric.customerLedger.read"), `Read the ${c("customerLedger")} dataset. An explicit scope of its own: existing keys never gain it. It can be given only to a key whose owner may read the Customer Ledger, and every request checks again that the owner still may.`],
         [c("fabric.customerLedger.sensitive.read"), `Also return the Customer Ledger's restricted fields (below). Only together with ${c("fabric.customerLedger.read")}, and only while the owner may see those fields.`],
         [c("fabric.purchaseOrders.read"), `Read the ${c("purchaseOrders")} dataset: one row per purchase-order line, cancelled orders and lines included (${c("Status")}, ${c("Cancelled")}). An explicit scope of its own: existing keys never gain it, and no other scope includes it.`],
         [c("fabric.purchaseOrders.sensitive.read"), `Also return the Purchase Orders restricted fields (below). Only together with ${c("fabric.purchaseOrders.read")}, granted only by an administrator who may see those fields, and only while the key's owner still may.`],
         [c("fabric.salesOrders.read"), `Read the ${c("salesOrders")} dataset: one row per sales-order line, cancelled orders (${c("so_order_status")}) and non-item lines (blank ${c("so_order_item_id")}) included; ${c("itemLines=true")} returns item lines only, ${c("itemLines=false")} the others. An explicit scope of its own: existing keys never gain it, and ${c("fabric.sales.read")} does not include it. The dataset has no restricted fields.`],
         [c("fabric.receivingReport.read"), `Read the ${c("receivingReport")} dataset: one row per receiving document (${c("Company")} + ${c("No")}). An explicit scope of its own: existing keys never gain it, and no other scope includes it. ${c("/status")} gives the newest posting date the source holds (${c("latestDate")}), a business date and not a load time: it can be well before today.`],
-        [c("fabric.receivingReport.sensitive.read"), `Also return the Receiving Report's restricted field (below). Only together with ${c("fabric.receivingReport.read")}, granted only by an administrator who may see that field, and only while the key's owner still may.`]
+        [c("fabric.receivingReport.sensitive.read"), `Also return the Receiving Report's restricted field (below). Only together with ${c("fabric.receivingReport.read")}, granted only by an administrator who may see that field, and only while the key's owner still may.`],
+        [c("fabric.issuance.read"), `Read the ${c("issuance")} dataset: one row per issuance-slip row that carries a value (rows of the source in which every field is empty are never returned). An explicit scope of its own: existing keys never gain it, and no other scope includes it.`],
+        [c("fabric.issuance.sensitive.read"), `Also return the Issuance restricted fields (below). Only together with ${c("fabric.issuance.read")}, granted only by an administrator who may see those fields, and only while the key's owner still may.`]
       ])}
+      <p><strong>Issuance field names are the source's own</strong>, and several contain ${c("#")}, ${c("/")} or ${c("'")} (for example ${c("ISSUANCE_SLIP_#_/_AR_#")}, ${c("SERIAL/LOT")}, ${c("DISTRIBUTOR'S_PRICE")}): copy them from ${c("/issuance/schema")} and <strong>URL-encode them</strong> wherever they go into a URL (${c("fields=")}, ${c("orderBy=")}, a filter): a bare ${c("#")} ends the query string, so everything after it would be lost before it reaches the API. Rows have no unique business key: ${c("COMPANY")} + the slip number names a slip, which has several rows, the slip number is missing on some rows, and some rows are identical in every field. The only row identifier is the record ${c("id")}: never remove "duplicate" rows, and expect every ${c("id")} to change when the source reloads. Each record carries ${c("dateStatus")}: ${c("dated")}, ${c("undated")} (the source has no issuance date: the date is ${c("null")}) or ${c("placeholder")} (the source holds a placeholder date, the real one is unknown: the date is ${c("null")} too). Undated rows are in no date window: only the export returns every row. ${c("/status")} reports ${c("rowCounts")}: ${c("raw")} (the source's rows, an estimate), ${c("included")} (the rows returned) and ${c("excluded")} (the rows with no value at all, an estimate). One source field, ${c("BC_DOCUMENT_NO.")}, is not served: its name ends in a dot, which the database cannot query.</p>
       <p><strong>Sales Orders rows have no line number.</strong> ${c("company")} + ${c("so_order_id")} names the <em>order</em>, which can have very many lines, some identical in every field. The only row identifier is the record ${c("id")}: use it to tell rows apart, never remove "duplicate" rows, and expect every ${c("id")} to change when the source reloads the collection (a saved row link can then stop working). The source has no "loaded on" value: ${c("/status")} gives the newest posting date it holds (${c("latestDate")}, and ${c("latestDateNotAfterToday")}), which is a business date and can be months before today.</p>
       <p>A request for a dataset the key wasn't given answers ${c("403 INSUFFICIENT_SCOPE")}; the Customer Ledger answers ${c("404")} to a key without its scope, as if it did not exist. For Purchase Orders, ${c("/status")} reports the newest order date the source holds (${c("latestDate")}): it can be well before today, and nothing newer exists to read. Rows of the staff-receivables posting group are never returned from the Customer Ledger, to any key or person.</p></section>
 
@@ -442,7 +448,8 @@ if (typeof module !== "undefined" && require.main === module) {
         [c("inventory"), fieldList(FabricApiDocs.RESTRICTED.inventory)],
         [c("customerLedger"), `${fieldList(FabricApiDocs.RESTRICTED.customerLedger)}: hidden unless the key has ${c("fabric.customerLedger.sensitive.read")} and its owner may see them (${c("fabric.sensitive.read")} does not unlock them)`],
         [c("purchaseOrders"), `${fieldList(FabricApiDocs.RESTRICTED.purchaseOrders)}: hidden unless the key has ${c("fabric.purchaseOrders.sensitive.read")} and its owner may see them (${c("fabric.sensitive.read")} does not unlock them). Prices, unit costs and line amounts are not restricted.`],
-        [c("receivingReport"), `${fieldList(FabricApiDocs.RESTRICTED.receivingReport)}: hidden unless the key has ${c("fabric.receivingReport.sensitive.read")} and its owner may see it (no other sensitive scope unlocks it). The vendor name is not restricted.`]
+        [c("receivingReport"), `${fieldList(FabricApiDocs.RESTRICTED.receivingReport)}: hidden unless the key has ${c("fabric.receivingReport.sensitive.read")} and its owner may see it (no other sensitive scope unlocks it). The vendor name is not restricted.`],
+        [c("issuance"), `${fieldList(FabricApiDocs.RESTRICTED.issuance)}: hidden unless the key has ${c("fabric.issuance.sensitive.read")} and its owner may see them (no other sensitive scope unlocks them). Prices, cost, the customer and the item are not restricted.`]
       ])}</section>
 
       <section class="fx-api-docs__section"><h3>Endpoints</h3>
@@ -455,7 +462,7 @@ if (typeof module !== "undefined" && require.main === module) {
       ])}</section>
 
       <section class="fx-api-docs__section"><h3>Complete export (primary)</h3>
-      <p><strong>To get a dataset's data, use the export with no dates:</strong> ${c("GET /{dataset}/export")} (${c("sales")}, ${c("inventory")}, ${c("customerLedger")}, ${c("purchaseOrders")}, ${c("salesOrders")} or ${c("receivingReport")}). It streams every row the key may read, with the same fields and restricted-field rules as ${c("/records")}, as ${c("application/x-ndjson")}: one JSON object per line. Without dates it reads the full history in consecutive partitions of at most 92 days, then the rows without a date.</p>
+      <p><strong>To get a dataset's data, use the export with no dates:</strong> ${c("GET /{dataset}/export")} (${c("sales")}, ${c("inventory")}, ${c("customerLedger")}, ${c("purchaseOrders")}, ${c("salesOrders")}, ${c("receivingReport")} or ${c("issuance")}). It streams every row the key may read, with the same fields and restricted-field rules as ${c("/records")}, as ${c("application/x-ndjson")}: one JSON object per line. Without dates it reads the full history in consecutive partitions of at most 92 days, then the rows without a date.</p>
       ${table("Export lines", ["Line", "Meaning"], [
         [c('{"type":"start","dataset":"…","dateFrom":"…","dateTo":"…","fullHistory":true,"undated":true,"partitioning":{…},"complete":false}'), `The export has started: the date range, whether it is the full history and whether a final partition of rows without a date follows (${c("undated")}).`],
         [c('{"type":"record","record":{ id, values }}'), `One row, exactly as in ${c("/records")} ${c("items")}.`],

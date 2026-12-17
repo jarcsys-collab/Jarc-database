@@ -1,5 +1,5 @@
 // The ONLY module that talks to the Fabric database driver, and only to read the datasets' collections (datasets.js: FactSales,
-// FactInventory, FactDetailedCustLedgerEntry, FactPurchaseOrders, FactSalesOrders and FactReceivingReport; connection.js refuses any other name). A dataset's baseFilter (datasets.js) is
+// FactInventory, FactDetailedCustLedgerEntry, FactPurchaseOrders, FactSalesOrders, FactReceivingReport and FactIssuance; connection.js refuses any other name). A dataset's baseFilter (datasets.js) is
 // added to every dataset query here (records, record, countMatching, distinctValues). It has no write method of any kind, never lists collections, and
 // builds every query itself from validated, typed parameters (client text only ever becomes an escaped regular expression or
 // an equality value, never a field name or an operator). Every query carries maxTimeMS, a limit and an explicit projection, and
@@ -240,7 +240,8 @@ class FabricRepository {
   // Indexed: $match, $sort, $limit, $project (one index walked in order). Small mode: $match, $project, $sort, $limit (sorted
   // in memory over the projected fields only).
   records(dataset, { match, keys, limit, fields, hint }) {
-    const projection = { $project: datasetProjection([...new Set([...fields, ...keys.map(([f]) => f).filter((f) => f !== "_id")])]) };
+    // A dataset that labels each row's date (datasets.js dateStatus; issuance) always reads its date field too (never sensitive).
+    const projection = { $project: datasetProjection([...new Set([...fields, ...keys.map(([f]) => f).filter((f) => f !== "_id"), ...(dataset.dateStatus === true ? [dataset.dateField] : [])])]) };
     const sort = { $sort: toSort(keys) }, lim = { $limit: limit + 1 };
     const pipeline = hint ? [{ $match: scoped(dataset, match) }, sort, lim, projection] : [{ $match: scoped(dataset, match) }, projection, sort, lim];
     return this.aggregate(pipeline, { collection: dataset.collection, ...(hint ? { hint } : { unindexed: true }) });

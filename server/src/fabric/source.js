@@ -17,6 +17,8 @@ const MIN_DATE = new Date(-8.64e15);
 // Business Central's "no date" is 0001-01-01: a date before 1900 in a blankDateFields field is blank (filter-model.js
 // BLANK_DATE_BEFORE, service.js outValue).
 const BLANK_BEFORE = new Date(Date.UTC(1900, 0, 1));
+// The most served rows rowCounts() counts (one index walk, under the query time limit): past it the count is reported unknown.
+const ROW_COUNT_MAX = 5000000;
 
 class DatasetSource {
   // dataset: a datasets.js entry. repository: FabricRepository. scanMax: config.unindexedScanMax.
@@ -28,6 +30,7 @@ class DatasetSource {
     this.now = now;
     this.cached = null; this.loading = null;
     this.boundsCache = null; this.boundsLoading = null;
+    this.countsCache = null;
   }
 
   // { estimate, hints: { sort: name|null }, missingIndexes, small } — throws FABRIC_SOURCE_MISSING when there's no collection.
@@ -160,6 +163,35 @@ class DatasetSource {
     return value;
   }
 
+  // Three row counts, for a dataset whose row rule leaves source rows out (datasets.js rowCounts; issuance):
+  //   raw       the collection's rows, from collection METADATA (estimatedDocumentCount: no scan, so an estimate)
+  //   included  the rows the row rule serves: ONE count of the rule alone, over the dataset's own (partial) index, which holds
+  //             exactly those rows, or unindexed in small mode. Exact at the time it ran. Null when it can't be counted
+  //             without a scan (no index and not small), ran out of time, or reached ROW_COUNT_MAX.
+  //   excluded  raw − included (an estimate, because raw is). Null when included is, and ALSO null when the estimate is
+  //             below the included count (the metadata is stale or the collection is changing): the difference is then
+  //             unknown, and it is reported as unknown, never as a silent 0. raw and included are still reported as read.
+  // The raw rows are NEVER counted by scanning them. Cached like the dates.
+  async rowCounts() {
+    const info = await this.info();
+    const basis = info.hints[this.dataset.defaultSort] || (info.small ? "small" : "none");
+    if (this.countsCache && this.countsCache.basis === basis && this.now() - this.countsCache.at < this.cacheMs) return this.countsCache.value;
+    const raw = Number.isInteger(info.estimate) ? info.estimate : null;
+    const hint = info.hints[this.dataset.defaultSort];
+    let included = null;
+    try {
+      if (hint || (info.small && await this.stillSmall())) {
+        const n = await this.repository.countMatching(this.dataset, {}, { hint: hint || null, limit: ROW_COUNT_MAX + 1 });
+        included = Number.isInteger(n) && n <= ROW_COUNT_MAX ? n : null;
+      }
+    } catch (error) {
+      if (!isFabricError(error) || ["FABRIC_SOURCE_MISSING", "FABRIC_UNSAFE_CREDENTIALS", "FABRIC_UNAVAILABLE"].includes(error.code)) throw error;
+    }
+    const value = { raw, included, excluded: raw === null || included === null || raw < included ? null : raw - included, rawIsEstimate: true };
+    this.countsCache = { at: this.now(), value, basis };
+    return value;
+  }
+
   // The rows no date window can ever match: the date field null, missing, of another type, or a date before MIN_DATE (the
   // complement of the window queries' { $gte: MIN_DATE } type bracket). On the date index this is an index-bounded range (the
   // complement of [MIN_DATE, latest date]), so it reads only the undated keys. The base filter is added by the repository.
@@ -179,7 +211,7 @@ class DatasetSource {
   get indexNames() { return this.cached ? [...this.cached.names] : null; }
 
   // After a query on a dropped collection (MongoDB answers it with nothing, not an error) or a vanished index.
-  invalidate({ bounds = false } = {}) { this.cached = null; if (bounds) this.boundsCache = null; }
+  invalidate({ bounds = false } = {}) { this.cached = null; if (bounds) { this.boundsCache = null; this.countsCache = null; } }
 }
 
 module.exports = { DatasetSource, MIN_DATE };

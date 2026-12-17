@@ -74,7 +74,7 @@ const BOARD_LINK_PATH = /^\/boards\/[^/]{1,200}\/?$/;
 // /fabric/inventory, /fabric/sales, /fabric/api and /fabric/{inventory|sales}/records/{id}; the invoice pages only with
 // FABRIC_INVOICE_VIEWS.
 // /fabric/customerLedger too: the page is the same for everyone; the app shows the tab only to people granted it (/features).
-const FABRIC_LINK_PATH = /^\/fabric\/((inventory|sales|customerLedger|purchaseOrders|salesOrders|receivingReport)(\/records\/[^/]{1,64})?|api)\/?$/;
+const FABRIC_LINK_PATH = /^\/fabric\/((inventory|sales|customerLedger|purchaseOrders|salesOrders|receivingReport|issuance)(\/records\/[^/]{1,64})?|api)\/?$/;
 const FABRIC_INVOICE_LINK_PATH = /^\/fabric\/invoices(\/[^/]{1,400}\/[^/]{1,400})?\/?$/;
 // People directory (Employee Management) links: the screen itself asks the server what this person may see. …/records/{id}/access
 // is the profile's JARC access tab (P2; the page shows it only to Employee Management admins).
@@ -296,6 +296,9 @@ function createApp({ mirrorColumns: mirrorColumnsOption = null, testOnly = null,
       // Receiving Report sensitive scope (fabric.receivingReport.sensitive.read): only FABRIC_RECEIVING_REPORT_SENSITIVE_OIDS
       // may issue it, re-checked for the token's owner on every request. No other list implies it.
       isReceivingReportSensitiveReader: (identity) => identity?.kind === "entra" && fabricSessionGrants({ tenantId: identity.tenantId, objectId: identity.entraObjectId }, fabric.config, auth.entra.tenantId).receivingReportSensitive === true,
+      // Issuance sensitive scope (fabric.issuance.sensitive.read): only FABRIC_ISSUANCE_SENSITIVE_OIDS may issue it, re-checked
+      // for the token's owner on every request. No other list implies it.
+      isIssuanceSensitiveReader: (identity) => identity?.kind === "entra" && fabricSessionGrants({ tenantId: identity.tenantId, objectId: identity.entraObjectId }, fabric.config, auth.entra.tenantId).issuanceSensitive === true,
       // The earlier name of the same check (the token service accepts either; remove once nothing reads it).
       isCostReader: (identity) => canReadFabricSensitive(identity, fabric.config, auth.entra.tenantId) }, failures: windowLimiter(apiTokens.failedAuth || FAILED_AUTH) } : null;
     if (tokenService) {

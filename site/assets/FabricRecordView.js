@@ -13,9 +13,14 @@
 class FabricRecordView {
   static TABS = [["overview", "Overview"], ["fields", "All fields"], ["keys", "Keys"]];
   static ID = /^[A-Fa-f0-9]{24}$/;
-  static DATASET_TITLES = { sales: "Sales record", inventory: "Inventory entry", customerLedger: "Customer ledger entry", purchaseOrders: "Purchase order line", salesOrders: "Sales order line", receivingReport: "Receiving document" };
+  static DATASET_TITLES = { sales: "Sales record", inventory: "Inventory entry", customerLedger: "Customer ledger entry", purchaseOrders: "Purchase order line", salesOrders: "Sales order line", receivingReport: "Receiving document", issuance: "Issuance line" };
   // A blank that means something (FabricFieldMeta.blankText: sales orders, no item number = a non-item line), or null.
-  static blank(explorer, name) { const m = FabricRecordView.meta(); const b = m && typeof m.blankText === "function" ? m.blankText(explorer.ds, name) : null; return b && typeof b.text === "string" && b.text ? b : null; }
+  static blank(explorer, name) {
+    // The record's own date, when the server says it is absent or a placeholder (record.dateStatus; issuance): labelled.
+    const X = typeof FabricExplorer !== "undefined" ? FabricExplorer : null;
+    const dated = X && typeof X.dateStatusLabel === "function" ? X.dateStatusLabel(explorer?.record?.data?.record?.dateStatus, name, explorer?.info?.dateField) : null;
+    if (dated) return dated;
+    const m = FabricRecordView.meta(); const b = m && typeof m.blankText === "function" ? m.blankText(explorer.ds, name) : null; return b && typeof b.text === "string" && b.text ? b : null; }
   // Set for a dataset whose record key names a group of rows, not this row (sales orders): the wording shown with the key.
   static keyNote(explorer) { const m = FabricRecordView.meta(); return m && typeof m.keyNote === "function" ? m.keyNote(explorer.ds) : ""; }
   // Per-explorer view state (tab, field filter, object list open), kept outside the explorer object.

@@ -1,5 +1,5 @@
 // Fabric Data, read only: the dataset explorers (sales → FactSales, inventory → FactInventory, customerLedger →
-// FactDetailedCustLedgerEntry, purchaseOrders → FactPurchaseOrders, salesOrders → FactSalesOrders, receivingReport → FactReceivingReport; datasets.js) and the v1 invoice
+// FactDetailedCustLedgerEntry, purchaseOrders → FactPurchaseOrders, salesOrders → FactSalesOrders, receivingReport → FactReceivingReport, issuance → FactIssuance; datasets.js) and the v1 invoice
 // views over FactSales (FABRIC_INVOICE_VIEWS). Dataset access = { datasets: Set, sensitive: boolean }: sensitive fields are
 // never projected or returned without it. Invoice access = { cost: boolean } (= sensitive): landed cost, profit and margin are
 // computed only for it. Output values: JS numbers stay numbers, Decimal128 becomes an exact string, dates ISO strings,
@@ -97,6 +97,10 @@ function outValue(ds, field, raw) {
   if (raw instanceof Date && ds.blankDateFields.includes(field) && raw.getUTCFullYear() < 1900) return null;
   return plain(raw);
 }
+// A row's date, labelled (only for a dataset with dateStatus, datasets.js; issuance): "dated" = a real date; "placeholder" = a
+// date before 1900 (the source's zero date: not a date, the real one is unknown; its value is returned as null); "undated" = no
+// date at all (null, missing or not a date). Additive: the value itself is unchanged (null in the last two cases).
+const dateStatusOf = (raw) => (raw instanceof Date && !Number.isNaN(raw.getTime()) ? (raw.getUTCFullYear() < 1900 ? "placeholder" : "dated") : "undated");
 const REASON_ORDER = ["FABRIC_UNSAFE_CREDENTIALS", "FABRIC_UNAVAILABLE", "FABRIC_SOURCE_MISSING", "FABRIC_INDEX_REQUIRED"];
 const sortModes = (ds, info) => Object.fromEntries(Object.keys(ds.sorts).map((s) => [s, info?.hints[s] ? "indexed" : info?.small ? "small" : "unavailable"]));
 
@@ -185,7 +189,11 @@ class FabricService {
         undated, sorts: sortModes(ds, info), window: window(mode === "small"),
         // Only for a dataset whose default view must not follow a future-dated row (purchase orders): the latest date that is
         // not after today, which is where the default window ends and what the browser states as the source's latest date.
-        ...(ds.defaultWindowAtLatestPast === true ? { latestDateNotAfterToday: plain(await this.latestPast(source, bounds.latestDate)) } : {})
+        ...(ds.defaultWindowAtLatestPast === true ? { latestDateNotAfterToday: plain(await this.latestPast(source, bounds.latestDate)) } : {}),
+        // Only for a dataset whose row rule leaves source rows out and says so (datasets.js rowCounts; issuance): three counts,
+        // reported separately. raw is collection metadata (an estimate, never a scan); included is one count over the dataset's
+        // own index; excluded is the difference. A count that can't be read (no index, timeout) is null, never a guess.
+        ...(ds.rowCounts === true ? { rowCounts: mode === "unavailable" ? { raw: Number.isInteger(info.estimate) ? info.estimate : null, included: null, excluded: null, rawIsEstimate: true } : await source.rowCounts().catch((error) => { if (isFabricError(error)) return { raw: Number.isInteger(info.estimate) ? info.estimate : null, included: null, excluded: null, rawIsEstimate: true }; throw error; }) } : {})
       };
     } catch (error) {
       if (!isFabricError(error)) throw error;
@@ -342,7 +350,7 @@ class FabricService {
     const nextCursor = more && last ? encodeCursor(route, binding, keys.map(([f]) => valueOf(last, f) ?? null), cursorMax, advanced ? { issuedAt: countedAt } : {}) : null;
     const out = {
       dataset: ds.name, mode: plan.mode, fields: query.fields,
-      items: shown.map((doc) => ({ id: plain(doc._id), values: Object.fromEntries(query.fields.map((f) => [f, outValue(ds, f, valueOf(doc, f))])) })),
+      items: shown.map((doc) => ({ id: plain(doc._id), values: Object.fromEntries(query.fields.map((f) => [f, outValue(ds, f, valueOf(doc, f))])), ...(ds.dateStatus === true ? { dateStatus: dateStatusOf(valueOf(doc, ds.dateField)) } : {}) })),
       // complete / window / windowIsDefault (additive, P12): complete is true exactly on the last page OF THIS WINDOW; with
       // windowIsDefault true the caller gave no dates and only the default window was read (not all data: use /export).
       pagination: { limit: query.limit, hasMore: more, nextCursor, ...(more && !nextCursor ? { cursorTooLong: true } : {}), complete: !more, window: window ? { dateFrom: window.dateFrom, dateTo: window.dateTo } : null, windowIsDefault: Boolean(window?.defaulted) },
@@ -371,6 +379,7 @@ class FabricService {
         key: Object.fromEntries(ds.recordKey.map((f) => [f, outValue(ds, f, valueOf(doc, f))])),
         // Sales orders only: the key names the ORDER, which other lines share; id above is this row's only identity.
         ...(ds.recordKeyUnique === false ? { keyUnique: false } : {}),
+        ...(ds.dateStatus === true ? { dateStatus: dateStatusOf(valueOf(doc, ds.dateField)) } : {}),
         fields: fields.map((f) => { const raw = valueOf(doc, f); return { name: f, value: outValue(ds, f, raw), type: typeOf(raw) }; })
       },
       access: datasetAccess(access, ds)

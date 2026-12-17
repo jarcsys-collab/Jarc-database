@@ -61,7 +61,16 @@ const isOperators = (v) => v && typeof v === "object" && !Array.isArray(v) && !(
 const sameType = (a, b) => rank(a) === rank(b);
 
 // $type names/numbers the compiler may emit.
-const TYPE_OF = { null: (v) => v === null, 10: (v) => v === null, string: (v) => typeof v === "string", 2: (v) => typeof v === "string", bool: (v) => typeof v === "boolean", 8: (v) => typeof v === "boolean", date: (v) => v instanceof Date, 9: (v) => v instanceof Date, decimal: isDec, 19: isDec, double: (v) => typeof v === "number", 1: (v) => typeof v === "number" };
+const TYPE_OF = { null: (v) => v === null, 10: (v) => v === null, string: (v) => typeof v === "string", 2: (v) => typeof v === "string", bool: (v) => typeof v === "boolean", 8: (v) => typeof v === "boolean", date: (v) => v instanceof Date, 9: (v) => v instanceof Date, decimal: isDec, 19: isDec, double: (v) => typeof v === "number", 1: (v) => typeof v === "number",
+  // The rest of the value types a row rule names (datasets.js VALUE_TYPES). A JS number is the fake's only number, so it is a
+  // "double"; int and long match only the driver's own wrappers.
+  int: (v) => v?._bsontype === "Int32", long: (v) => v?._bsontype === "Long", objectId: isOid, timestamp: (v) => v?._bsontype === "Timestamp",
+  binData: (v) => v?._bsontype === "Binary" || Buffer.isBuffer(v), regex: (v) => v instanceof RegExp || v?._bsontype === "BSONRegExp", array: (v) => Array.isArray(v),
+  object: (v) => v !== null && typeof v === "object" && !Array.isArray(v) && !(v instanceof Date) && !(v instanceof RegExp) && !Buffer.isBuffer(v) && !v._bsontype };
+// A partial index serves only a query that carries the index's own expression: MongoDB finds no plan for a hinted partial index
+// otherwise. `filter` carries `expression` when it IS it or ANDs it in (repository.js scoped).
+const sameJson = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+const carries = (filter, expression) => Boolean(filter) && (sameJson(filter, expression) || (Array.isArray(filter.$and) && filter.$and.some((part) => carries(part, expression))));
 function matches(doc, filter) {
   for (const [key, cond] of Object.entries(filter)) {
     if (key === "$or") { if (!cond.some((f) => matches(doc, f))) return false; continue; }
@@ -92,7 +101,8 @@ function matchOps(v, cond) {
       case "$regex": ok = typeof v === "string" && new RegExp(arg, cond.$options || "").test(v); break;
       case "$options": ok = true; break;
       case "$exists": ok = (v !== undefined) === Boolean(arg); break;
-      case "$type": { const t = TYPE_OF[arg]; if (!t) throw new Error(`fabric-fake: unsupported $type ${arg}`); ok = v !== undefined && t(v); break; }
+      // One type, or a list of types (any of them).
+      case "$type": { const tests = (Array.isArray(arg) ? arg : [arg]).map((a) => { const t = TYPE_OF[a]; if (!t) throw new Error(`fabric-fake: unsupported $type ${a}`); return t; }); ok = v !== undefined && tests.some((t) => t(v)); break; }
       case "$not": { if (!isOperators(arg)) throw new Error("fabric-fake: $not needs an operator object"); ok = !matchOps(v, arg); break; }
       default: throw new Error(`fabric-fake: unsupported ${op}`);
     }
@@ -252,34 +262,47 @@ const RR_INDEXES = Object.freeze([
   { v: 2, key: { Posting_Date: -1, Company: 1, No: 1, _id: 1 }, name: "fabric_receivingreport_date" },
   { v: 2, key: { Company: 1, No: 1, _id: 1 }, name: "fabric_receivingreport_no" }
 ]);
+// FactIssuance: the source has only _id; ISS_INDEXES: the one recommended index, a PARTIAL index whose expression is the
+// dataset's row rule (datasets.js). ISS_PLAIN_INDEXES: the same keys WITHOUT the expression (never accepted for this dataset).
+const issuanceIndex = () => { const { DATASETS } = require("../../src/fabric/datasets"); return DATASETS.issuance.indexes.date; };
+const ISS_INDEXES = Object.freeze([
+  ID_ONLY[0],
+  { v: 2, key: { DATE_OF_ISSUANCE_SLIP: -1, COMPANY: 1, _id: 1 }, name: "fabric_issuance_date", get partialFilterExpression() { return JSON.parse(JSON.stringify(issuanceIndex().partialFilterExpression)); } }
+]);
+const ISS_PLAIN_INDEXES = Object.freeze([ID_ONLY[0], { v: 2, key: { DATE_OF_ISSUANCE_SLIP: -1, COMPANY: 1, _id: 1 }, name: "fabric_issuance_date" }]);
 
 class FabricFakeCollection {
   // shared: { calls, pipelines, failures } for the whole client; store: this collection's { name, docs, indexes, missing }.
   constructor(store, shared = store) { this.store = store; this.shared = shared; }
   get calls() { return this.shared.calls; }
-  check(op, options) {
-    this.shared.calls.push({ op, options, collection: this.store.name });
+  // filter: the query's own filter (find, countDocuments, an aggregate's first $match), kept with the call so a test can read it.
+  check(op, options, filter) {
+    this.shared.calls.push({ op, options, collection: this.store.name, ...(filter !== undefined ? { filter } : {}) });
     const failure = this.shared.failures.shift();
     if (failure) throw failure;
-    if (options?.hint && !this.store.indexes.some((i) => i.name === options.hint)) throw serverError(2, "BadValue", "hint provided does not correspond to an existing index");
+    const hinted = options?.hint ? this.store.indexes.find((i) => i.name === options.hint) : null;
+    if (options?.hint && !hinted) throw serverError(2, "BadValue", "hint provided does not correspond to an existing index");
+    if (hinted?.partialFilterExpression && !carries(filter, hinted.partialFilterExpression)) throw serverError(291, "NoQueryExecutionPlans", "error processing query: no query solutions (the hinted partial index does not cover this query)");
   }
   rows() { return this.store.missing ? [] : this.store.docs; }
   aggregate(pipeline, options = {}) {
     this.shared.pipelines.push(pipeline);
-    return { toArray: async () => { this.check("aggregate", options); return run(this.rows(), pipeline); } };
+    return { toArray: async () => { this.check("aggregate", options, pipeline?.[0]?.$match); return run(this.rows(), pipeline); } };
   }
   async countDocuments(filter, options = {}) {
-    this.check("countDocuments", options);
+    this.check("countDocuments", options, filter);
     const n = this.rows().filter((d) => matches(d, filter)).length;
     return options.limit ? Math.min(n, options.limit) : n;
   }
   find(filter, options = {}) {
-    return { toArray: async () => { this.check("find", options); let rows = this.rows().filter((d) => matches(d, filter)); if (options.sort) rows = sortRows(rows, options.sort); return rows.slice(0, options.limit).map((d) => project(d, options.projection)); } };
+    return { toArray: async () => { this.check("find", options, filter); let rows = this.rows().filter((d) => matches(d, filter)); if (options.sort) rows = sortRows(rows, options.sort); return rows.slice(0, options.limit).map((d) => project(d, options.projection)); } };
   }
   listIndexes() {
     return { toArray: async () => { this.check("listIndexes", {}); if (this.store.missing) throw serverError(26, "NamespaceNotFound", "ns does not exist"); return this.store.indexes.map((i) => ({ ...i })); } };
   }
-  async estimatedDocumentCount(options = {}) { this.check("estimatedDocumentCount", options); return this.rows().length; }
+  // The collection's metadata estimate: its row count, unless a test sets store.estimate (a stale estimate, as real
+  // collection metadata can be while a load is running).
+  async estimatedDocumentCount(options = {}) { this.check("estimatedDocumentCount", options); return Number.isInteger(this.store.estimate) ? this.store.estimate : this.rows().length; }
 }
 
 // A MongoClient look-alike with two collections: FactSales (docs, indexes, missing) and FactInventory (inventory: { docs,
@@ -287,7 +310,7 @@ class FabricFakeCollection {
 // (default: read@<db> with read actions only). listCollections is counted (listCollectionsCalls) and always fails: nothing in
 // src/fabric may ever call it.
 class FabricFakeClient {
-  constructor({ docs = [], indexes = DEFAULT_INDEXES, connectError = null, authInfo = null, missing = false, inventory = {}, custLedger = {}, purchaseOrders = {}, salesOrders = {}, receivingReport = {} } = {}) {
+  constructor({ docs = [], indexes = DEFAULT_INDEXES, connectError = null, authInfo = null, missing = false, inventory = {}, custLedger = {}, purchaseOrders = {}, salesOrders = {}, receivingReport = {}, issuance = {} } = {}) {
     this.shared = { calls: [], pipelines: [], failures: [] };
     this.store = { name: "FactSales", docs, indexes: indexes.map((i) => ({ ...i })), missing };
     this.inventory = { name: "FactInventory", docs: inventory.docs || [], indexes: (inventory.indexes || ID_ONLY).map((i) => ({ ...i })), missing: inventory.missing ?? missing };
@@ -299,7 +322,9 @@ class FabricFakeClient {
     this.salesOrders = { name: "FactSalesOrders", docs: salesOrders.docs || [], indexes: (salesOrders.indexes || ID_ONLY).map((i) => ({ ...i })), missing: salesOrders.missing ?? missing };
     // FactReceivingReport (receivingReport: { docs, indexes, missing }; default empty with only _id).
     this.receivingReport = { name: "FactReceivingReport", docs: receivingReport.docs || [], indexes: (receivingReport.indexes || ID_ONLY).map((i) => ({ ...i })), missing: receivingReport.missing ?? missing };
-    this.stores = { FactSales: this.store, FactInventory: this.inventory, FactDetailedCustLedgerEntry: this.custLedger, FactPurchaseOrders: this.purchaseOrders, FactSalesOrders: this.salesOrders, FactReceivingReport: this.receivingReport };
+    // FactIssuance (issuance: { docs, indexes, missing }; default empty with only _id).
+    this.issuance = { name: "FactIssuance", docs: issuance.docs || [], indexes: (issuance.indexes || ID_ONLY).map((i) => ({ ...i })), missing: issuance.missing ?? missing };
+    this.stores = { FactSales: this.store, FactInventory: this.inventory, FactDetailedCustLedgerEntry: this.custLedger, FactPurchaseOrders: this.purchaseOrders, FactSalesOrders: this.salesOrders, FactReceivingReport: this.receivingReport, FactIssuance: this.issuance };
     this.connectError = connectError;
     this.authInfo = authInfo;
     this.connectCalls = 0; this.closeCalls = 0; this.created = [];
@@ -536,6 +561,48 @@ function receivingReportRows(n = 300, { days = 120 } = {}) {
   return rows;
 }
 
+// ---- Synthetic FactIssuance rows (an issuance-slip look-alike; invented values; never real data) ----
+// Every served field is null unless given, like a source row that carries nothing; the one source field JARC does not serve
+// (BC_DOCUMENT_NO., a name ending in a dot) is set too, so a test can show it is never returned.
+function issRow(fields = {}) {
+  const { ISSUANCE_FIELDS } = require("../../src/fabric/datasets");
+  const doc = { _id: oid() };
+  for (const name of ISSUANCE_FIELDS) doc[name] = null;
+  return Object.assign(doc, { "BC_DOCUMENT_NO.": null }, fields);
+}
+// The marker in the sensitive fields (the two free-text fields and Column22), so a leak shows in any response, log or cursor.
+const ISS_SENSITIVE_MARKER = "ZZISSSENS";
+const ISS_REASONS = Object.freeze(["SAMPLE", "REPLACEMENT", "DEMO"]);
+// The spreadsheet zero date some source rows carry instead of a date: a PLACEHOLDER, never a real date.
+const issPlaceholderDate = () => new Date("1899-12-31T00:00:00Z");
+// n rows that carry values, deterministic: companies TESTCO1..TESTCO3, three lines per slip number, issuance dates 3 days
+// apart wrapping at `days` (so 300 rows span more than one 92-day export partition); COST_PER_TEST is zero on every row;
+// EXPIRY is the placeholder date on every 10th row; the three sensitive fields carry the marker (Column22 on every 7th row).
+function issuanceRows(n = 300, { days = 120 } = {}) {
+  const companies = ["TESTCO1", "TESTCO2", "TESTCO3"], units = ["PC", "BOX", "KIT"];
+  const rows = [];
+  for (let i = 0; i < n; i += 1) {
+    const issued = new Date(Date.UTC(2026, 0, 1) + ((i * 3) % days) * 86400000), item = 1 + (i % 40), account = 1 + (i % 6), quantity = 1 + (i % 9), price = 10.5 + (i % 5);
+    rows.push(issRow({
+      COMPANY: companies[i % 3], ITEM_ID: `ITEM-${String(item).padStart(4, "0")}`, ITEM_DESCRIPTION: `Synthetic Item ${item}`, WAREHOUSE_FROM: `WH${1 + (i % 3)}`,
+      QUANTITY: quantity, UNIT_OF_MEASURE: units[i % 3], CONVERTED_QTY: quantity * 2, "SERIAL/LOT": `LOT-${String(i).padStart(5, "0")}`,
+      EXPIRY: i % 10 === 0 ? issPlaceholderDate() : new Date(issued.getTime() + 365 * 86400000),
+      "PRF_#_/_SI_#_/_RMR_#_Reference": i % 4 ? `PRF-${String(Math.floor(i / 2)).padStart(5, "0")}` : "", "ISSUANCE_SLIP_#_/_AR_#": 5000 + Math.floor(i / 3),
+      DATE_OF_ISSUANCE_SLIP: issued, Customer_ID: `CUST${String(account).padStart(3, "0")}`, ACCOUNT_NAME: `Synthetic Account ${account}`,
+      REASON_FOR_ISSUANCE: `${ISS_SENSITIVE_MARKER}-REASON-${i % 4}`, REASON__BC_: ISS_REASONS[i % 3], REMARKS: `${ISS_SENSITIVE_MARKER}-REMARK-${i % 5}`,
+      "DISTRIBUTOR'S_PRICE": price, COST_PER_TEST: 0, "TOTAL_DISTRIBUTOR'S_PRICE": price * quantity, DIVISION: `DIV${1 + (i % 2)}`,
+      Column22: i % 7 === 0 ? `${ISS_SENSITIVE_MARKER}-C22-${i % 3}` : null, PRODUCT_CATEGORY: `CAT${1 + (i % 3)}`,
+      "BC_DOCUMENT_NO.": i % 2 ? "" : null, upstream_new_field: "never returned"
+    }));
+  }
+  return rows;
+}
+// n rows that carry NOTHING (every served field null or missing): the rows the dataset's row rule leaves out. The unserved
+// BC_DOCUMENT_NO. is null or "" on them, as in the source; half of them have no fields at all beyond it.
+function issuanceEmptyRows(n = 50) {
+  return Array.from({ length: n }, (_, i) => (i % 2 ? { _id: oid(), "BC_DOCUMENT_NO.": "" } : issRow()));
+}
+
 // The JARC app with Microsoft Entra sign-in (on JARC's own fake MongoDB) and an optional Fabric Data stack.
 // systemHealth: { viewerObjectIds } (SYSTEM_HEALTH_VIEWER_OIDS), optional.
 async function startFabricApp({ issuer, fabricData = null, accessPolicy, betaOpenEditing = false, apiTokens = null, siteDir, systemHealth = null } = {}) {
@@ -554,4 +621,4 @@ async function startFabricApp({ issuer, fabricData = null, accessPolicy, betaOpe
   return { url, app, logger, dataLayer, close: () => { app.locals.realtime?.closeAll(); return new Promise((resolve) => server.close(resolve)); } };
 }
 
-module.exports = { FabricFakeClient, row, invRow, inventoryRows, ledRow, ledgerRows, poRow, purchaseOrderRows, PO_STATUSES, PO_SENSITIVE_MARKER, soRow, salesOrderRows, SO_STATUSES, rrRow, receivingReportRows, RR_STATUSES, RR_SENSITIVE_MARKER, oid, startFabricApp, DEFAULT_INDEXES, INVENTORY_INDEXES, LEDGER_INDEXES, PO_INDEXES, SO_INDEXES, RR_INDEXES, ID_ONLY, serverError, dec };
+module.exports = { FabricFakeClient, row, invRow, inventoryRows, ledRow, ledgerRows, poRow, purchaseOrderRows, PO_STATUSES, PO_SENSITIVE_MARKER, soRow, salesOrderRows, SO_STATUSES, rrRow, receivingReportRows, RR_STATUSES, RR_SENSITIVE_MARKER, issRow, issuanceRows, issuanceEmptyRows, issPlaceholderDate, ISS_REASONS, ISS_SENSITIVE_MARKER, oid, startFabricApp, DEFAULT_INDEXES, INVENTORY_INDEXES, LEDGER_INDEXES, PO_INDEXES, SO_INDEXES, RR_INDEXES, ISS_INDEXES, ISS_PLAIN_INDEXES, ID_ONLY, serverError, dec };

@@ -1,5 +1,5 @@
 // Fabric Data field metadata (presentation only): friendly labels, Overview groups, value formatting and record-key flags for
-// the verified Fabric datasets (FactSales: 85 fields, FactInventory: 87 fields, FactDetailedCustLedgerEntry: 26 fields, FactPurchaseOrders: 116 fields, FactSalesOrders: 20 fields, FactReceivingReport: 11 fields;
+// the verified Fabric datasets (FactSales: 85 fields, FactInventory: 87 fields, FactDetailedCustLedgerEntry: 26 fields, FactPurchaseOrders: 116 fields, FactSalesOrders: 20 fields, FactReceivingReport: 11 fields, FactIssuance: 23 fields;
 // server/src/fabric/fields.js and datasets.js). Customer ledger amounts are shown money-like (sign kept, at least 2 decimals).
 // API field names are never changed: labels are shown next to them, and every request still uses the original names.
 // Pure: no DOM, no requests, no storage. Which fields a person actually sees is decided by the server (restricted fields are left
@@ -56,6 +56,14 @@ class FabricFieldMeta {
       ["document", "Document", ["Company", "No", "Posting_Date", "Document_Status", "No_Series"]],
       ["source", "Source & vendor", ["Whse_Receipt_No", "Reference_Document_No", "Buy_from_Vendor_Name"]],
       ["warehouse", "Warehouse & assignment", ["Location_Code", "Assigned_User_ID", "Assignment_Date"]]
+    ]),
+    // Field names exactly as the source spells them ("#", "/" and "'" included); only the labels are friendly.
+    issuance: Object.freeze([
+      ["slip", "Issuance slip", ["COMPANY", "ISSUANCE_SLIP_#_/_AR_#", "DATE_OF_ISSUANCE_SLIP", "PRF_#_/_SI_#_/_RMR_#_Reference", "REASON__BC_", "REASON_FOR_ISSUANCE", "REMARKS"]],
+      ["item", "Item & quantity", ["ITEM_ID", "ITEM_DESCRIPTION", "PRODUCT_CATEGORY", "DIVISION", "WAREHOUSE_FROM", "QUANTITY", "UNIT_OF_MEASURE", "CONVERTED_QTY", "SERIAL/LOT", "EXPIRY"]],
+      ["customer", "Customer", ["Customer_ID", "ACCOUNT_NAME"]],
+      ["amounts", "Prices & cost", ["DISTRIBUTOR'S_PRICE", "TOTAL_DISTRIBUTOR'S_PRICE", "COST_PER_TEST"]],
+      ["unclassified", "Unclassified", ["Column22"]]
     ])
   });
   static OTHER = Object.freeze({ id: "other", title: "Other" });
@@ -63,9 +71,12 @@ class FabricFieldMeta {
   static RECORD_KEYS = Object.freeze({ sales: Object.freeze(["Company", "invoice_id", "Line_No"]), inventory: Object.freeze(["Company", "Entry_No"]), customerLedger: Object.freeze(["Company", "Entry_No"]), purchaseOrders: Object.freeze(["Company", "Document_No", "Line_No"]),
     // Sales orders: the ORDER reference only. It is not unique to a line (KEY_NOT_UNIQUE below); the record ID identifies the row.
     salesOrders: Object.freeze(["company", "so_order_id"]),
-    receivingReport: Object.freeze(["Company", "No"]) });
+    receivingReport: Object.freeze(["Company", "No"]),
+    // Issuance: the SLIP reference only. It is not unique to a row (KEY_NOT_UNIQUE below); the record ID identifies the row.
+    issuance: Object.freeze(["COMPANY", "ISSUANCE_SLIP_#_/_AR_#"]) });
   // Datasets whose record key names a group of rows, not one row: what the record page says next to it.
-  static KEY_NOT_UNIQUE = Object.freeze({ salesOrders: "Company and order number identify the order, not this line: an order can have many lines, and some look identical. Only the record ID identifies this row, and it changes when the source reloads." });
+  static KEY_NOT_UNIQUE = Object.freeze({ salesOrders: "Company and order number identify the order, not this line: an order can have many lines, and some look identical. Only the record ID identifies this row, and it changes when the source reloads.",
+    issuance: "Company and slip number name the issuance slip, not this row: a slip can have many rows, the slip number is missing on some, and some rows look identical. Only the record ID identifies this row, and it changes when the source reloads." });
   static keyNote(dataset) { return Object.hasOwn(FabricFieldMeta.KEY_NOT_UNIQUE, dataset) ? FabricFieldMeta.KEY_NOT_UNIQUE[dataset] : ""; }
   // A blank that means something: { text, title } shown in place of the "no value" dash. Sales orders: a line without an item
   // number is a non-item line (text or an empty line of the order document). null for every other field.
@@ -80,7 +91,8 @@ class FabricFieldMeta {
     customerLedger: Object.freeze([]),
     purchaseOrders: Object.freeze(["join_key_warehouse_company_code"]),
     salesOrders: Object.freeze(["pulse_id_product_db", "pulse_id_new_main_product_db", "pulse_id_customer_db", "pulse_id_territory_db_with_distributors"]),
-    receivingReport: Object.freeze([])
+    receivingReport: Object.freeze([]),
+    issuance: Object.freeze([])
   });
   // Identifier-like values: shown in the mono font.
   static MONO = /^(join_key_|connect_to_|pulse_id_)|^(Ref|ETag|Dimension_Set_ID)$/;
@@ -181,6 +193,14 @@ class FabricFieldMeta {
       Company: "Company", No: "Receiving no.", Posting_Date: "Posting date", Document_Status: "Document status", No_Series: "Number series",
       Whse_Receipt_No: "Warehouse receipt no.", Reference_Document_No: "Reference document no.", Buy_from_Vendor_Name: "Vendor name",
       Location_Code: "Location code", Assigned_User_ID: "Assigned user ID", Assignment_Date: "Assignment date"
+    }),
+    issuance: Object.freeze({
+      COMPANY: "Company", ITEM_ID: "Item ID", ITEM_DESCRIPTION: "Item description", WAREHOUSE_FROM: "Warehouse from", QUANTITY: "Quantity",
+      UNIT_OF_MEASURE: "Unit of measure", CONVERTED_QTY: "Converted quantity", "SERIAL/LOT": "Serial / lot", EXPIRY: "Expiry",
+      "PRF_#_/_SI_#_/_RMR_#_Reference": "PRF / SI / RMR reference", "ISSUANCE_SLIP_#_/_AR_#": "Issuance slip / AR no.", DATE_OF_ISSUANCE_SLIP: "Date of issuance slip",
+      Customer_ID: "Customer ID", ACCOUNT_NAME: "Account name", REASON_FOR_ISSUANCE: "Reason for issuance", REASON__BC_: "Reason (BC)", REMARKS: "Remarks",
+      "DISTRIBUTOR'S_PRICE": "Distributor's price", COST_PER_TEST: "Cost per test", "TOTAL_DISTRIBUTOR'S_PRICE": "Total distributor's price",
+      DIVISION: "Division", Column22: "Column22 (unclassified)", PRODUCT_CATEGORY: "Product category"
     })
   });
 

@@ -18,7 +18,7 @@ class FabricApiPanel {
   // Purchase Orders likewise: its own scope (never ticked by default: DEFAULT_DATASETS) and its own sensitive scope (only with
   // Purchase Orders, only from people on its sensitive list). Sales Orders: its own scope too (never ticked by default; the Sales
   // scope never reads it); it has no sensitive fields, so no sensitive scope.
-  static DATASET_SCOPES = [["sales", "fabric.sales.read", "Sales"], ["inventory", "fabric.inventory.read", "Inventory"], ["customerLedger", "fabric.customerLedger.read", "Customer Ledger"], ["purchaseOrders", "fabric.purchaseOrders.read", "Purchase Orders"], ["salesOrders", "fabric.salesOrders.read", "Sales Orders"], ["receivingReport", "fabric.receivingReport.read", "Receiving Report"]];
+  static DATASET_SCOPES = [["sales", "fabric.sales.read", "Sales"], ["inventory", "fabric.inventory.read", "Inventory"], ["customerLedger", "fabric.customerLedger.read", "Customer Ledger"], ["purchaseOrders", "fabric.purchaseOrders.read", "Purchase Orders"], ["salesOrders", "fabric.salesOrders.read", "Sales Orders"], ["receivingReport", "fabric.receivingReport.read", "Receiving Report"], ["issuance", "fabric.issuance.read", "Issuance"]];
   static DEFAULT_DATASETS = ["sales", "inventory"];
   static SENSITIVE_SCOPE = "fabric.sensitive.read";
   static LEDGER_SENSITIVE_SCOPE = "fabric.customerLedger.sensitive.read";
@@ -26,8 +26,11 @@ class FabricApiPanel {
   // The Receiving Report: its own scope (never ticked by default) and its own sensitive scope (only with it, only from people
   // on its sensitive list).
   static RR_SENSITIVE_SCOPE = "fabric.receivingReport.sensitive.read";
-  static SCOPES = { "fabric.sales.read": "Sales", "fabric.inventory.read": "Inventory", "fabric.sensitive.read": "Sensitive fields", "fabric.customerLedger.read": "Customer Ledger", "fabric.customerLedger.sensitive.read": "Customer Ledger sensitive fields", "fabric.purchaseOrders.read": "Purchase Orders", "fabric.purchaseOrders.sensitive.read": "Purchase Orders sensitive fields", "fabric.salesOrders.read": "Sales Orders", "fabric.receivingReport.read": "Receiving Report", "fabric.receivingReport.sensitive.read": "Receiving Report sensitive field" };
-  static SENSITIVE_SCOPES = new Set(["fabric.sensitive.read", "fabric.customerLedger.sensitive.read", "fabric.purchaseOrders.sensitive.read", "fabric.receivingReport.sensitive.read"]);
+  // Issuance: its own scope (never ticked by default) and its own sensitive scope (only with it, only from people on its
+  // sensitive list).
+  static ISS_SENSITIVE_SCOPE = "fabric.issuance.sensitive.read";
+  static SCOPES = { "fabric.sales.read": "Sales", "fabric.inventory.read": "Inventory", "fabric.sensitive.read": "Sensitive fields", "fabric.customerLedger.read": "Customer Ledger", "fabric.customerLedger.sensitive.read": "Customer Ledger sensitive fields", "fabric.purchaseOrders.read": "Purchase Orders", "fabric.purchaseOrders.sensitive.read": "Purchase Orders sensitive fields", "fabric.salesOrders.read": "Sales Orders", "fabric.receivingReport.read": "Receiving Report", "fabric.receivingReport.sensitive.read": "Receiving Report sensitive field", "fabric.issuance.read": "Issuance", "fabric.issuance.sensitive.read": "Issuance sensitive fields" };
+  static SENSITIVE_SCOPES = new Set(["fabric.sensitive.read", "fabric.customerLedger.sensitive.read", "fabric.purchaseOrders.sensitive.read", "fabric.receivingReport.sensitive.read", "fabric.issuance.sensitive.read"]);
   static CODES = {
     FABRIC_API_ADMIN_REQUIRED: "Only Fabric API administrators can manage Fabric API keys.",
     FABRIC_DATA_FORBIDDEN: "You don't have access to Fabric Data.",
@@ -41,6 +44,8 @@ class FabricApiPanel {
     FABRIC_SALES_ORDERS_ACCESS_REQUIRED: "You can't grant Sales Orders: only Fabric API administrators who may read them can.",
     FABRIC_RECEIVING_REPORT_ACCESS_REQUIRED: "You can't grant the Receiving Report: only Fabric API administrators who may read it can.",
     FABRIC_RECEIVING_REPORT_SENSITIVE_ACCESS_REQUIRED: "You can't grant the Receiving Report sensitive field: only Fabric API administrators who may see it can.",
+    FABRIC_ISSUANCE_ACCESS_REQUIRED: "You can't grant Issuance: only Fabric API administrators who may read it can.",
+    FABRIC_ISSUANCE_SENSITIVE_ACCESS_REQUIRED: "You can't grant the Issuance sensitive fields: only Fabric API administrators who may see them can.",
     INSUFFICIENT_SCOPE: "You can't grant sensitive fields: only Fabric API administrators who may see them can.",
     VALIDATION_ERROR: "Check the name, the expiry date and the datasets (choose at least one), then try again.",
     RATE_LIMITED: "Too many requests in a short time. Wait a few seconds, then try again."
@@ -103,6 +108,9 @@ class FabricApiPanel {
   // The Receiving Report scopes likewise (403 FABRIC_RECEIVING_REPORT_ACCESS_REQUIRED / _SENSITIVE_ACCESS_REQUIRED otherwise).
   get canGrantReceivingReport() { return this.issuable?.receivingReport === true; }
   get canGrantReceivingReportSensitive() { return this.canGrantReceivingReport && this.issuable?.receivingReportSensitive === true; }
+  // The Issuance scopes likewise (403 FABRIC_ISSUANCE_ACCESS_REQUIRED / _SENSITIVE_ACCESS_REQUIRED otherwise).
+  get canGrantIssuance() { return this.issuable?.issuance === true; }
+  get canGrantIssuanceSensitive() { return this.canGrantIssuance && this.issuable?.issuanceSensitive === true; }
   // The datasets a key may be given: sales and inventory as /features lists them (without the panel's check: both), and the
   // Customer Ledger, Purchase Orders and Sales Orders only for someone who may issue them.
   get datasetScopes() {
@@ -110,6 +118,7 @@ class FabricApiPanel {
       : ds === "purchaseOrders" ? this.canGrantPurchaseOrders
       : ds === "salesOrders" ? this.canGrantSalesOrders
       : ds === "receivingReport" ? this.canGrantReceivingReport
+      : ds === "issuance" ? this.canGrantIssuance
       : (ds === "sales" || ds === "inventory") && (this.f.datasetAllowed ? this.f.datasetAllowed(ds) : true)));
   }
   esc(v) { return this.view.escape(v ?? ""); }
@@ -244,20 +253,21 @@ class FabricApiPanel {
     const ledgerSensitive = this.canGrantCustomerLedgerSensitive ? `<label class="fx-api__check fx-api__check--sensitive"><input type="checkbox" name="ledgerSensitive" ${values.ledgerSensitive ? "checked" : ""}> <span>Customer Ledger sensitive fields</span> <code class="fx-api__scope">${FabricApiPanel.LEDGER_SENSITIVE_SCOPE}</code><small class="fx-api__hint">Adds the Customer Ledger's restricted fields (listed in Documentation). Only with Customer Ledger; Sensitive fields above never include them.</small></label>` : "";
     const poSensitive = this.canGrantPurchaseOrdersSensitive ? `<label class="fx-api__check fx-api__check--sensitive"><input type="checkbox" name="poSensitive" ${values.poSensitive ? "checked" : ""}> <span>Purchase Orders sensitive fields</span> <code class="fx-api__scope">${FabricApiPanel.PO_SENSITIVE_SCOPE}</code><small class="fx-api__hint">Adds the Purchase Orders restricted fields: contacts, staff logins and vendor addresses (listed in Documentation). Only with Purchase Orders; Sensitive fields above never include them.</small></label>` : "";
     const rrSensitive = this.canGrantReceivingReportSensitive ? `<label class="fx-api__check fx-api__check--sensitive"><input type="checkbox" name="rrSensitive" ${values.rrSensitive ? "checked" : ""}> <span>Receiving Report sensitive field</span> <code class="fx-api__scope">${FabricApiPanel.RR_SENSITIVE_SCOPE}</code><small class="fx-api__hint">Adds the Receiving Report's restricted field: the assigned staff login (listed in Documentation). Only with Receiving Report; no other sensitive choice includes it.</small></label>` : "";
+    const issSensitive = this.canGrantIssuanceSensitive ? `<label class="fx-api__check fx-api__check--sensitive"><input type="checkbox" name="issSensitive" ${values.issSensitive ? "checked" : ""}> <span>Issuance sensitive fields</span> <code class="fx-api__scope">${FabricApiPanel.ISS_SENSITIVE_SCOPE}</code><small class="fx-api__hint">Adds the Issuance restricted fields: the two free-text fields and one unclassified field (listed in Documentation). Only with Issuance; no other sensitive choice includes them.</small></label>` : "";
     this.view.overlay(`<form class="fx-dialog fx-api-dialog" role="dialog" aria-modal="true" data-action="fabric-api-create-form" aria-labelledby="fabric-api-new-title">${this.dialogHead("fabric-api-new-title", "Create API key")}
       <div class="fx-dialog__body"><p class="fx-api__lead">The key reads the Fabric datasets you choose, read-only. It can't reach boards.</p>
       <div class="fx-api__form">
       <label class="fx-api__field"><span class="fx-field__label">Name</span><input class="fx-input" name="name" required maxlength="100" autocomplete="off" value="${this.esc(values.name || "")}" placeholder="For example: Power BI sales report"></label>
       <label class="fx-api__field"><span class="fx-field__label">Description <small>(optional)</small></span><input class="fx-input" name="description" maxlength="500" autocomplete="off" value="${this.esc(values.description || "")}"></label>
       <label class="fx-api__field"><span class="fx-field__label">Expires on</span><input class="fx-input" type="date" name="expires" required min="${this.dateInput(1)}" max="${this.localDate(this.latestExpiry())}" value="${this.esc(values.expires || this.dateInput(90))}" aria-describedby="fabric-api-expiry-help"><small id="fabric-api-expiry-help" class="fx-api__hint">Any date from tomorrow up to ${FabricApiPanel.MAX_YEARS} years from today.</small></label>
-      <fieldset class="fx-fieldgroup fx-api__scopes" aria-describedby="fabric-api-scope-help"><legend class="fx-fieldgroup__legend">Datasets (choose at least one)</legend>${datasets}${sensitive}${ledgerSensitive}${poSensitive}${rrSensitive}<small id="fabric-api-scope-help" class="fx-api__hint">Every key is read-only.</small></fieldset>
+      <fieldset class="fx-fieldgroup fx-api__scopes" aria-describedby="fabric-api-scope-help"><legend class="fx-fieldgroup__legend">Datasets (choose at least one)</legend>${datasets}${sensitive}${ledgerSensitive}${poSensitive}${rrSensitive}${issSensitive}<small id="fabric-api-scope-help" class="fx-api__hint">Every key is read-only.</small></fieldset>
       </div><p class="fx-api-dialog__error apitok-error" role="alert">${this.esc(error)}</p></div>
       <div class="fx-dialog__foot"><button type="button" class="fx-btn" data-action="close-overlay">Cancel</button><button type="submit" class="fx-btn fx-btn--primary">Create key</button></div></form>`, "apitok-overlay fx-api-overlay");
     this.focus('[data-action="fabric-api-create-form"] input[name="name"]');
   }
   async submitCreate(form) {
     const el = form.elements, datasets = this.datasetScopes.filter(([ds]) => Boolean(el[`ds-${ds}`]?.checked));
-    const values = { name: String(el.name?.value || "").trim(), description: String(el.description?.value || "").trim(), expires: el.expires?.value, sensitive: Boolean(this.canGrantSensitive && el.sensitive?.checked), ledgerSensitive: Boolean(this.canGrantCustomerLedgerSensitive && el.ledgerSensitive?.checked), poSensitive: Boolean(this.canGrantPurchaseOrdersSensitive && el.poSensitive?.checked), rrSensitive: Boolean(this.canGrantReceivingReportSensitive && el.rrSensitive?.checked) };
+    const values = { name: String(el.name?.value || "").trim(), description: String(el.description?.value || "").trim(), expires: el.expires?.value, sensitive: Boolean(this.canGrantSensitive && el.sensitive?.checked), ledgerSensitive: Boolean(this.canGrantCustomerLedgerSensitive && el.ledgerSensitive?.checked), poSensitive: Boolean(this.canGrantPurchaseOrdersSensitive && el.poSensitive?.checked), rrSensitive: Boolean(this.canGrantReceivingReportSensitive && el.rrSensitive?.checked), issSensitive: Boolean(this.canGrantIssuanceSensitive && el.issSensitive?.checked) };
     const picked = datasets.map(([ds]) => ds);
     const say = (text) => { const out = form.querySelector(".apitok-error"); if (out) out.textContent = text; };
     if (!values.name) { say("Give the key a name."); return; }
@@ -266,9 +276,10 @@ class FabricApiPanel {
     if (values.ledgerSensitive && !picked.includes("customerLedger")) { say("Customer Ledger sensitive fields need Customer Ledger: choose it, or clear them."); return; }
     if (values.poSensitive && !picked.includes("purchaseOrders")) { say("Purchase Orders sensitive fields need Purchase Orders: choose it, or clear them."); return; }
     if (values.rrSensitive && !picked.includes("receivingReport")) { say("The Receiving Report sensitive field needs Receiving Report: choose it, or clear it."); return; }
+    if (values.issSensitive && !picked.includes("issuance")) { say("Issuance sensitive fields need Issuance: choose it, or clear them."); return; }
     const expiresAt = this.endOfDay(values.expires);
     if (!expiresAt) { say(`Choose an expiry date from tomorrow up to ${FabricApiPanel.MAX_YEARS} years from today.`); return; }
-    const body = { name: values.name, scopes: [...datasets.map(([, scope]) => scope), ...(values.sensitive ? [FabricApiPanel.SENSITIVE_SCOPE] : []), ...(values.ledgerSensitive ? [FabricApiPanel.LEDGER_SENSITIVE_SCOPE] : []), ...(values.poSensitive ? [FabricApiPanel.PO_SENSITIVE_SCOPE] : []), ...(values.rrSensitive ? [FabricApiPanel.RR_SENSITIVE_SCOPE] : [])], expiresAt };
+    const body = { name: values.name, scopes: [...datasets.map(([, scope]) => scope), ...(values.sensitive ? [FabricApiPanel.SENSITIVE_SCOPE] : []), ...(values.ledgerSensitive ? [FabricApiPanel.LEDGER_SENSITIVE_SCOPE] : []), ...(values.poSensitive ? [FabricApiPanel.PO_SENSITIVE_SCOPE] : []), ...(values.rrSensitive ? [FabricApiPanel.RR_SENSITIVE_SCOPE] : []), ...(values.issSensitive ? [FabricApiPanel.ISS_SENSITIVE_SCOPE] : [])], expiresAt };
     if (values.description) body.description = values.description;
     const button = form.querySelector(".fx-btn--primary"); if (button) button.disabled = true;
     try { const result = await this.api("POST", "", body); this.reveal(result); }
@@ -334,6 +345,7 @@ class FabricApiPanel {
     if (datasets.some(([ds]) => ds === "customerLedger")) lines.push(`  Customer Ledger sensitive fields: ${t.scopes.includes(FabricApiPanel.LEDGER_SENSITIVE_SCOPE) ? "included (fabric.customerLedger.sensitive.read), while the key's owner may still see them" : "not included"}`);
     if (datasets.some(([ds]) => ds === "purchaseOrders")) lines.push(`  Purchase Orders sensitive fields: ${t.scopes.includes(FabricApiPanel.PO_SENSITIVE_SCOPE) ? "included (fabric.purchaseOrders.sensitive.read), while the key's owner may still see them" : "not included"}`);
     if (datasets.some(([ds]) => ds === "receivingReport")) lines.push(`  Receiving Report sensitive field: ${t.scopes.includes(FabricApiPanel.RR_SENSITIVE_SCOPE) ? "included (fabric.receivingReport.sensitive.read), while the key's owner may still see it" : "not included"}`);
+    if (datasets.some(([ds]) => ds === "issuance")) lines.push(`  Issuance sensitive fields: ${t.scopes.includes(FabricApiPanel.ISS_SENSITIVE_SCOPE) ? "included (fabric.issuance.sensitive.read), while the key's owner may still see them" : "not included"}`);
     lines.push(`  Sensitive fields: ${sensitive ? "included (fabric.sensitive.read), while the key's owner may still see them" : "not included"}`,
       `  Status of the key's datasets: GET ${base}/status`, "",
       "Primary: all data (the full history, not the default window):",

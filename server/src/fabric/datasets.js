@@ -1,10 +1,12 @@
-// The Fabric Data datasets: the ONLY place a Fabric collection is named. Six datasets, a constant allow-list:
+// The Fabric Data datasets: the ONLY place a Fabric collection is named. Seven datasets, a constant allow-list:
 //   sales          → FactSales                     audience "readers"
 //   inventory      → FactInventory                 audience "readers"
 //   customerLedger → FactDetailedCustLedgerEntry   audience "customerLedgerReaders"
 //   purchaseOrders → FactPurchaseOrders            audience "readers" (its sensitive fields: its own list, see sensitiveFor)
 //   salesOrders    → FactSalesOrders               audience "readers" (no sensitive field; a row is identified by _id only)
 //   receivingReport → FactReceivingReport          audience "readers" (its sensitive field: its own list, see sensitiveFor)
+//   issuance       → FactIssuance                  audience "readers" (its sensitive fields: its own list; only the rows its
+//                                                  row rule serves; its one index is a partial index, see ISSUANCE_ROW_RULE)
 // audience: who a JARC session may read the dataset as (access.js AUDIENCES). "readers" = every FABRIC_DATA_READER_OIDS member;
 // "customerLedgerReaders" = only the readers also in FABRIC_CUSTOMER_LEDGER_READER_OIDS (unset or empty: nobody). Fabric API
 // tokens read a dataset only through its scope in api-token-service.js FABRIC_DATASET_SCOPES; the ledger's scope
@@ -155,6 +157,36 @@ if (RECEIVING_REPORT_FIELDS.length !== 11 || new Set(RECEIVING_REPORT_FIELDS).si
 // through another dataset's. The vendor name is NOT sensitive here: every Fabric reader sees it (owner decision).
 const RECEIVING_REPORT_SENSITIVE = Object.freeze(["Assigned_User_ID"]);
 const RECEIVING_REPORT_TYPES = Object.freeze({ Posting_Date: "date", Assignment_Date: "date" });
+
+// FactIssuance: 23 of the source's 24 names after _id, in the source's own order and spelled EXACTLY as the source spells them
+// (Fabric-Data-Plan/phase11-issuance-receiving/02-FIELD-ACCESS-MATRIX-ISSUANCE.md). The names contain "#", "/" and "'": they
+// are never renamed or aliased, and every path a field name travels compares it for exact equality with this list (clients
+// URL-encode them). Not served: BC_DOCUMENT_NO. — a name ending in a dot, which no MongoDB query path, sort or index key can
+// address (only $getField inside $expr reads it), so it can be neither filtered on nor part of the row rule below.
+const ISSUANCE_FIELDS = Object.freeze([
+  "COMPANY", "ITEM_ID", "ITEM_DESCRIPTION", "WAREHOUSE_FROM", "QUANTITY", "UNIT_OF_MEASURE", "CONVERTED_QTY", "SERIAL/LOT", "EXPIRY",
+  "PRF_#_/_SI_#_/_RMR_#_Reference", "ISSUANCE_SLIP_#_/_AR_#", "DATE_OF_ISSUANCE_SLIP", "Customer_ID", "ACCOUNT_NAME", "REASON_FOR_ISSUANCE",
+  "REASON__BC_", "REMARKS", "DISTRIBUTOR'S_PRICE", "COST_PER_TEST", "TOTAL_DISTRIBUTOR'S_PRICE", "DIVISION", "Column22", "PRODUCT_CATEGORY"
+]);
+if (ISSUANCE_FIELDS.length !== 23 || new Set(ISSUANCE_FIELDS).size !== 23) throw new Error("fabric/datasets: the verified issuance field list must have 23 distinct names.");
+// Sensitive until classified (owner decision), under the dataset's OWN list (FABRIC_ISSUANCE_SENSITIVE_OIDS, initially empty):
+// the two free-text fields, and Column22 (no value today; whatever it ever holds is unclassified).
+const ISSUANCE_SENSITIVE = Object.freeze(["REASON_FOR_ISSUANCE", "REMARKS", "Column22"]);
+const ISSUANCE_TYPES = Object.freeze({
+  QUANTITY: "number", CONVERTED_QTY: "number", EXPIRY: "date", "ISSUANCE_SLIP_#_/_AR_#": "number", DATE_OF_ISSUANCE_SLIP: "date",
+  "DISTRIBUTOR'S_PRICE": "number", COST_PER_TEST: "number", "TOTAL_DISTRIBUTOR'S_PRICE": "number"
+});
+// THE ROW RULE of a dataset whose collection holds rows that carry nothing (issuance: most of the collection). A row is SERVED
+// when at least one of the rule's fields holds a value of any of these BSON types, that is: anything but null or a missing
+// field. Zero, false and the empty string ARE values. A row is left out only when every one of the fields is null or missing.
+// Nothing is deleted or changed in the source; rows are never merged or de-duplicated.
+// The same expression is (1) the dataset's baseFilter, so it is part of EVERY query the repository sends for the dataset
+// (pages, one record, counts, value lists, date bounds, exports), and (2) the partialFilterExpression of the dataset's index
+// (indexes.js accepts that one partial index and no other): MongoDB uses a partial index only for a query whose filter
+// contains the index's own expression, so the two must stay the same object.
+const VALUE_TYPES = Object.freeze(["double", "string", "object", "array", "binData", "objectId", "bool", "date", "regex", "int", "timestamp", "long", "decimal"]);
+const anyValueIn = (fields) => ({ $or: fields.map((f) => ({ [f]: { $type: [...VALUE_TYPES] } })) });
+const ISSUANCE_ROW_RULE = anyValueIn(ISSUANCE_FIELDS);
 
 // Who a JARC session may read a dataset as (access.js): every reader, or only the customer ledger readers.
 const AUDIENCES = Object.freeze(["readers", "customerLedgerReaders"]);
@@ -435,6 +467,62 @@ const DATASETS = freezeDeep(Object.assign(Object.create(null), {
       valueSearch: ["No", "Whse_Receipt_No", "Reference_Document_No", "Buy_from_Vendor_Name"],
       disabled: []
     }
+  },
+  issuance: {
+    // Every Fabric reader reads it (owner decision): prices, cost, customer name and number included. Read directly from the
+    // source; nothing is copied into JARC. One row per source row that carries a value (rowRule); rows that look the same are
+    // never merged. A row is identified by its _id alone.
+    name: "issuance", label: "Issuance", collection: "FactIssuance", audience: "readers",
+    fields: ISSUANCE_FIELDS, types: ISSUANCE_TYPES,
+    sensitive: ISSUANCE_FIELDS.filter((f) => ISSUANCE_SENSITIVE.includes(f)),
+    // Its sensitive fields have their OWN permission (sensitiveFor below): access.issuanceSensitive, never access.sensitive
+    // (FABRIC_DATA_COST_READER_OIDS / fabric.sensitive.read) or another dataset's flag.
+    sensitiveFlag: "issuanceSensitive",
+    // The row rule (see ISSUANCE_ROW_RULE): rowRule names its fields for the self-check and the documentation; baseFilter is
+    // the expression every query carries. The rule tests only WHETHER the sensitive fields hold a value, never what it is.
+    rowRule: { fields: ISSUANCE_FIELDS, types: VALUE_TYPES }, baseFilter: ISSUANCE_ROW_RULE,
+    // /status reports three row counts separately (service.js): the collection's rows (its metadata estimate: never a scan),
+    // the rows the rule serves (one count over the dataset's own index), and the difference.
+    rowCounts: true,
+    dateField: "DATE_OF_ISSUANCE_SLIP", companyField: "COMPANY",
+    // No sensitive field is ever searched (the self-check below refuses one), so q can't find hidden free text.
+    searchFields: [["ITEM_ID", "prefix"], ["Customer_ID", "prefix"], ["ITEM_DESCRIPTION", "contains"], ["ACCOUNT_NAME", "contains"], ["PRF_#_/_SI_#_/_RMR_#_Reference", "contains"]],
+    filters: {
+      company: { field: "COMPANY", type: "company" }, itemId: { field: "ITEM_ID", type: "string" }, customerId: { field: "Customer_ID", type: "string" },
+      warehouse: { field: "WAREHOUSE_FROM", type: "string" }, division: { field: "DIVISION", type: "string" }, productCategory: { field: "PRODUCT_CATEGORY", type: "string" }
+    },
+    sorts: {
+      // No business key exists; _id ends the sort, so every row (identical-looking ones included) is paged and exported once.
+      date: { lead: "DATE_OF_ISSUANCE_SLIP", keys: [["DATE_OF_ISSUANCE_SLIP", -1], ["COMPANY", 1], ["_id", 1]] }
+    },
+    defaultSort: "date",
+    defaultColumns: ["DATE_OF_ISSUANCE_SLIP", "COMPANY", "ISSUANCE_SLIP_#_/_AR_#", "ITEM_ID", "ITEM_DESCRIPTION", "WAREHOUSE_FROM", "QUANTITY", "UNIT_OF_MEASURE", "SERIAL/LOT", "EXPIRY",
+      "Customer_ID", "ACCOUNT_NAME", "REASON__BC_", "DIVISION", "PRODUCT_CATEGORY"],
+    // The SLIP a line belongs to, shown as its reference. It is NOT a row identity: a slip has several lines, the slip number is
+    // missing on many rows, and fully identical rows exist. A row is identified by its _id alone (the record's id), which the
+    // source replaces whenever it reloads the collection.
+    recordKey: ["COMPANY", "ISSUANCE_SLIP_#_/_AR_#"], recordKeyUnique: false,
+    // ONE index, and it is a PARTIAL index: exactly these keys AND exactly this partialFilterExpression (the row rule). The
+    // rows the rule leaves out have no date and no company, so in a plain index they would sit in the same key range as the
+    // served rows without a date, and every read of those (the export's last partition, the undated check, the count) would
+    // walk all of them. The partial index holds the served rows only. A plain index with the same keys is NOT accepted for this
+    // dataset, and no other dataset accepts any partial index (indexes.js). JARC never creates an index.
+    indexes: {
+      date: { name: "fabric_issuance_date", keys: { DATE_OF_ISSUANCE_SLIP: -1, COMPANY: 1, _id: 1 }, partialFilterExpression: ISSUANCE_ROW_RULE }
+    },
+    maxDays: 92, windowOptionalWhenSmall: true,
+    // The source can be behind today: the DEFAULT window is the 30 days ending at the latest issuance date that is not after
+    // today; /status reports latestDate and latestDateNotAfterToday.
+    defaultWindowEndsByToday: true, defaultWindowAtLatestPast: true,
+    // A date before 1900 in these fields is a spreadsheet zero date, not a date: returned as null, never the earliest date and
+    // never shown as a year. dateStatus (service.js): every row also says whether its issuance date is a real date ("dated"),
+    // absent ("undated") or such a placeholder ("placeholder"), so the two kinds of null are told apart and labelled.
+    blankDateFields: ["DATE_OF_ISSUANCE_SLIP", "EXPIRY"], dateStatus: true,
+    filtering: {
+      categories: ["COMPANY", "WAREHOUSE_FROM", "UNIT_OF_MEASURE", "REASON__BC_", "DIVISION", "PRODUCT_CATEGORY"],
+      valueSearch: ["ITEM_ID", "ITEM_DESCRIPTION", "SERIAL/LOT", "PRF_#_/_SI_#_/_RMR_#_Reference", "Customer_ID", "ACCOUNT_NAME"],
+      disabled: []
+    }
   }
 }));
 
@@ -449,9 +537,9 @@ const datasetNamed = (name) => (typeof name === "string" && Object.hasOwn(DATASE
 // the customer ledger only access.customerLedgerSensitive (FABRIC_CUSTOMER_LEDGER_SENSITIVE_OIDS). Anything else: no.
 // A dataset that names its own flag (sensitiveFlag: purchaseOrders → access.purchaseOrdersSensitive,
 // FABRIC_PURCHASE_ORDERS_SENSITIVE_OIDS; receivingReport → access.receivingReportSensitive,
-// FABRIC_RECEIVING_REPORT_SENSITIVE_OIDS) uses ONLY that flag, whatever its audience: no other dataset's permission unlocks it.
+// FABRIC_RECEIVING_REPORT_SENSITIVE_OIDS; issuance → access.issuanceSensitive, FABRIC_ISSUANCE_SENSITIVE_OIDS) uses ONLY that flag, whatever its audience: no other dataset's permission unlocks it.
 const SENSITIVE_FLAG = Object.freeze({ readers: "sensitive", customerLedgerReaders: "customerLedgerSensitive" });
-const OWN_SENSITIVE_FLAGS = Object.freeze(["purchaseOrdersSensitive", "receivingReportSensitive"]);
+const OWN_SENSITIVE_FLAGS = Object.freeze(["purchaseOrdersSensitive", "receivingReportSensitive", "issuanceSensitive"]);
 const sensitiveFlagOf = (ds) => (ds && Object.hasOwn(ds, "sensitiveFlag") ? (OWN_SENSITIVE_FLAGS.includes(ds.sensitiveFlag) ? ds.sensitiveFlag : null) : ds && Object.hasOwn(SENSITIVE_FLAG, ds.audience) ? SENSITIVE_FLAG[ds.audience] : null);
 const sensitiveFor = (access, ds) => { const flag = sensitiveFlagOf(ds); return Boolean(flag && access?.[flag] === true); };
 // The fields a caller may see, in the verified order.
@@ -465,7 +553,19 @@ for (const ds of Object.values(DATASETS)) {
   // A dataset's own sensitive flag is a known one, and never another dataset's (or the shared readers') flag.
   if (Object.hasOwn(ds, "sensitiveFlag") && (!OWN_SENSITIVE_FLAGS.includes(ds.sensitiveFlag) || Object.values(SENSITIVE_FLAG).includes(ds.sensitiveFlag) || Object.values(DATASETS).some((o) => o !== ds && o.sensitiveFlag === ds.sensitiveFlag))) throw new Error(`fabric/datasets: ${ds.name} needs its own sensitive flag.`);
   // A base filter is constant equality-style data on allow-listed, non-sensitive fields only (never client text).
-  if (ds.baseFilter !== undefined) for (const f of Object.keys(ds.baseFilter)) if (!ds.fields.includes(f) || ds.sensitive.includes(f) || f.startsWith("$")) throw new Error(`fabric/datasets: ${ds.name} base filter names a field it may not.`);
+  // The one other form is a declared row rule (issuance): the base filter must then be EXACTLY "at least one of the rule's
+  // fields holds a value" over allow-listed, undotted fields, and the dataset's partial index must carry that same expression.
+  if (ds.rowRule !== undefined) {
+    const rule = ds.rowRule;
+    if (!Array.isArray(rule.fields) || !rule.fields.length || new Set(rule.fields).size !== rule.fields.length || rule.fields.some((f) => !ds.fields.includes(f) || f.includes(".") || f.startsWith("$"))) throw new Error(`fabric/datasets: ${ds.name} row rule names a field it may not.`);
+    if (JSON.stringify(rule.types) !== JSON.stringify(VALUE_TYPES) || JSON.stringify(ds.baseFilter) !== JSON.stringify(anyValueIn(rule.fields))) throw new Error(`fabric/datasets: ${ds.name} base filter is not its row rule.`);
+    const partial = Object.values(ds.indexes).filter((i) => i.partialFilterExpression !== undefined);
+    if (partial.length !== 1 || partial[0] !== ds.indexes[ds.defaultSort] || JSON.stringify(partial[0].partialFilterExpression) !== JSON.stringify(ds.baseFilter)) throw new Error(`fabric/datasets: ${ds.name} row rule needs its one partial index.`);
+  } else {
+    if (ds.baseFilter !== undefined) for (const f of Object.keys(ds.baseFilter)) if (!ds.fields.includes(f) || ds.sensitive.includes(f) || f.startsWith("$")) throw new Error(`fabric/datasets: ${ds.name} base filter names a field it may not.`);
+    // Only a dataset with a declared row rule may name a partial index.
+    if (Object.values(ds.indexes).some((i) => i.partialFilterExpression !== undefined)) throw new Error(`fabric/datasets: ${ds.name} may not name a partial index.`);
+  }
   for (const f of ds.blankDateFields) if (ds.types[f] !== "date") throw new Error(`fabric/datasets: ${ds.name} blank date field is not a date.`);
   // Filter types: equality on a company, a string or a boolean, or "present" (the field has a value / has none; string fields).
   for (const f of Object.values(ds.filters)) if (!["company", "string", "bool", "present"].includes(f.type) || (f.type === "present" && (ds.types[f.field] || "string") !== "string")) throw new Error(`fabric/datasets: ${ds.name} has a filter of an unknown type.`);
@@ -485,8 +585,8 @@ for (const ds of Object.values(DATASETS)) {
   for (const f of ds.filtering.disabled) if (!ds.fields.includes(f)) throw new Error(`fabric/datasets: ${ds.name} disables an unknown field.`);
   for (const [name, sort] of Object.entries(ds.sorts)) {
     if (sort.keys.at(-1)[0] !== "_id") throw new Error(`fabric/datasets: ${ds.name} sort ${name} must end in _id.`);
-    if (JSON.stringify(Object.fromEntries(sort.keys)) !== JSON.stringify(ds.indexes[name]?.keys)) throw new Error(`fabric/datasets: ${ds.name} sort ${name} needs its recommended index.`);
+    if (JSON.stringify(sort.keys) !== JSON.stringify(Object.entries(ds.indexes[name]?.keys ?? {}))) throw new Error(`fabric/datasets: ${ds.name} sort ${name} needs its recommended index.`);
   }
 }
 
-module.exports = { DATASETS, DATASET_NAMES, READER_DATASET_NAMES, AUDIENCES, sensitiveFor, COLLECTIONS, datasetNamed, permittedFields, typeOfField, INVENTORY_FIELDS, CUSTOMER_LEDGER_FIELDS, PURCHASE_ORDER_FIELDS, PURCHASE_ORDER_SENSITIVE, SALES_ORDER_FIELDS, RECEIVING_REPORT_FIELDS, RECEIVING_REPORT_SENSITIVE };
+module.exports = { DATASETS, DATASET_NAMES, READER_DATASET_NAMES, AUDIENCES, sensitiveFor, COLLECTIONS, datasetNamed, permittedFields, typeOfField, INVENTORY_FIELDS, CUSTOMER_LEDGER_FIELDS, PURCHASE_ORDER_FIELDS, PURCHASE_ORDER_SENSITIVE, SALES_ORDER_FIELDS, RECEIVING_REPORT_FIELDS, RECEIVING_REPORT_SENSITIVE, ISSUANCE_FIELDS, ISSUANCE_SENSITIVE, VALUE_TYPES };

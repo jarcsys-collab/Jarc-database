@@ -4,6 +4,7 @@
 // (tests/support/fabric-fake.js); synthetic data only.
 const { test, describe } = require("node:test");
 const assert = require("node:assert/strict");
+const { isDeepStrictEqual } = require("node:util");
 const fs = require("fs");
 const path = require("path");
 const express = require("express");
@@ -13,7 +14,7 @@ const { DATASETS, DATASET_NAMES, COLLECTIONS, datasetNamed, permittedFields, INV
 const { FIELD_NAMES } = require("../src/fabric/fields");
 const { loadConfig } = require("../src/config");
 const { entraEnv } = require("./helpers");
-const { FabricFakeClient, row, invRow, inventoryRows, ledgerRows, purchaseOrderRows, salesOrderRows, receivingReportRows, DEFAULT_INDEXES, INVENTORY_INDEXES, ID_ONLY } = require("./support/fabric-fake");
+const { FabricFakeClient, row, invRow, inventoryRows, ledgerRows, purchaseOrderRows, salesOrderRows, receivingReportRows, issuanceRows, DEFAULT_INDEXES, INVENTORY_INDEXES, ID_ONLY } = require("./support/fabric-fake");
 
 const baseConfig = loadConfig(entraEnv({ JARC_FEATURE_FABRIC_DATA: "true", FABRIC_MONGODB_URI: "mongodb://fabric.invalid", FABRIC_MONGODB_DB_NAME: "FabricTestDb" })).fabricData;
 const withConfig = (overrides) => Object.defineProperty({ ...baseConfig, ...overrides }, "uri", { value: baseConfig.uri });
@@ -21,7 +22,8 @@ const BOTH = Object.freeze({ datasets: new Set(DATASET_NAMES), sensitive: false 
 // customerLedgerSensitive: the customer ledger's own sensitive flag (FABRIC_CUSTOMER_LEDGER_SENSITIVE_OIDS).
 // purchaseOrdersSensitive: Purchase Orders' own sensitive flag (FABRIC_PURCHASE_ORDERS_SENSITIVE_OIDS).
 // receivingReportSensitive: the Receiving Report's own sensitive flag (FABRIC_RECEIVING_REPORT_SENSITIVE_OIDS).
-const SENSITIVE = Object.freeze({ datasets: new Set(DATASET_NAMES), sensitive: true, customerLedgerSensitive: true, purchaseOrdersSensitive: true, receivingReportSensitive: true });
+// issuanceSensitive: Issuance's own sensitive flag (FABRIC_ISSUANCE_SENSITIVE_OIDS).
+const SENSITIVE = Object.freeze({ datasets: new Set(DATASET_NAMES), sensitive: true, customerLedgerSensitive: true, purchaseOrdersSensitive: true, receivingReportSensitive: true, issuanceSensitive: true });
 const NOW = new Date("2026-11-24T10:00:00Z");
 const rejects = (promise, code) => assert.rejects(promise, (e) => { assert.equal(e.code, code); return true; });
 const salesDocs = () => [
@@ -29,8 +31,8 @@ const salesDocs = () => [
   row({ Company: "BETA", invoice_id: null, invoice_date: new Date("2026-03-12T08:00:00Z"), customer_name: "Example Customer Two" }),
   row({ Company: "ALPHA", invoice_id: "0999", invoice_date: new Date("2026-01-02T00:00:00Z") })
 ];
-function stack({ inventory = inventoryRows(400), inventoryIndexes = ID_ONLY, sales = salesDocs(), salesIndexes = DEFAULT_INDEXES, ledger = ledgerRows(60), purchaseOrders = purchaseOrderRows(60), salesOrders = [], receivingReport = [], config = baseConfig } = {}) {
-  const client = new FabricFakeClient({ docs: sales, indexes: salesIndexes, inventory: { docs: inventory, indexes: inventoryIndexes }, custLedger: { docs: ledger }, purchaseOrders: { docs: purchaseOrders }, salesOrders: { docs: salesOrders }, receivingReport: { docs: receivingReport } });
+function stack({ inventory = inventoryRows(400), inventoryIndexes = ID_ONLY, sales = salesDocs(), salesIndexes = DEFAULT_INDEXES, ledger = ledgerRows(60), purchaseOrders = purchaseOrderRows(60), salesOrders = [], receivingReport = [], issuance = [], config = baseConfig } = {}) {
+  const client = new FabricFakeClient({ docs: sales, indexes: salesIndexes, inventory: { docs: inventory, indexes: inventoryIndexes }, custLedger: { docs: ledger }, purchaseOrders: { docs: purchaseOrders }, salesOrders: { docs: salesOrders }, receivingReport: { docs: receivingReport }, issuance: { docs: issuance } });
   const fabric = createFabricData({ config, logger: { warn() {}, error() {} }, createClient: () => client, now: () => NOW });
   return { ...fabric, client, inventory };
 }
@@ -50,15 +52,15 @@ const cmp = (a, b) => (a instanceof Date ? a - b : typeof a === "number" ? a - b
 const order = (keys) => (x, y) => { for (const [f, d] of keys) { const c = cmp(x[f], y[f]); if (c) return c * d; } return 0; };
 
 describe("The dataset allow-list", () => {
-  test("exactly six datasets with constant collection names; field lists in the verified order; nothing else resolves", () => {
-    assert.deepEqual(DATASET_NAMES, ["sales", "inventory", "customerLedger", "purchaseOrders", "salesOrders", "receivingReport"]);
-    assert.deepEqual(COLLECTIONS, ["FactSales", "FactInventory", "FactDetailedCustLedgerEntry", "FactPurchaseOrders", "FactSalesOrders", "FactReceivingReport"]);
+  test("exactly seven datasets with constant collection names; field lists in the verified order; nothing else resolves", () => {
+    assert.deepEqual(DATASET_NAMES, ["sales", "inventory", "customerLedger", "purchaseOrders", "salesOrders", "receivingReport", "issuance"]);
+    assert.deepEqual(COLLECTIONS, ["FactSales", "FactInventory", "FactDetailedCustLedgerEntry", "FactPurchaseOrders", "FactSalesOrders", "FactReceivingReport", "FactIssuance"]);
     assert.equal(DATASETS.sales.fields, FIELD_NAMES);
     assert.equal(DATASETS.sales.fields.length, 85);
     assert.equal(INVENTORY_FIELDS.length, 87);
     assert.deepEqual([INVENTORY_FIELDS[0], INVENTORY_FIELDS.at(-1)], ["Entry_No", "date_today"]);
     assert.ok(Object.isFrozen(DATASETS) && Object.isFrozen(DATASETS.inventory) && Object.isFrozen(DATASETS.inventory.sensitive));
-    for (const name of ["EmployeeData", "employeedata", "OtherCollection", "FactSales", "FactInventory", "FactSalesOrders", "SalesOrders", "salesorders", "sales_orders", "FactReceivingReport", "ReceivingReport", "receivingreport", "receiving_report", "Sales", "INVENTORY", "../x", "", "constructor", "__proto__", "toString", "hasOwnProperty", null, undefined, 1, ["sales"]]) assert.equal(datasetNamed(name), null, String(name));
+    for (const name of ["EmployeeData", "employeedata", "OtherCollection", "FactSales", "FactInventory", "FactSalesOrders", "SalesOrders", "salesorders", "sales_orders", "FactReceivingReport", "ReceivingReport", "receivingreport", "receiving_report", "FactIssuance", "Issuance", "ISSUANCE", "issuances", "Sales", "INVENTORY", "../x", "", "constructor", "__proto__", "toString", "hasOwnProperty", null, undefined, 1, ["sales"]]) assert.equal(datasetNamed(name), null, String(name));
     assert.equal(datasetNamed("inventory").collection, "FactInventory");
     // landed_cost, and (until their meaning is confirmed) the four custom columns.
     assert.deepEqual(DATASETS.sales.sensitive, ["landed_cost", "Text", "Custom", "custom_1", "Custom.2"]);
@@ -73,15 +75,15 @@ describe("The dataset allow-list", () => {
     await s.service.status(BOTH);
     await inv(s);
     await s.service.listRecords("sales", {}, BOTH);
-    assert.deepEqual([...new Set(s.client.collectionNames)].sort(), ["FactDetailedCustLedgerEntry", "FactInventory", "FactPurchaseOrders", "FactReceivingReport", "FactSales", "FactSalesOrders"]);
+    assert.deepEqual([...new Set(s.client.collectionNames)].sort(), ["FactDetailedCustLedgerEntry", "FactInventory", "FactIssuance", "FactPurchaseOrders", "FactReceivingReport", "FactSales", "FactSalesOrders"]);
     assert.equal(s.client.listCollectionsCalls, 0);
     assert.ok(!s.client.commands.includes("listCollections"));
     const dir = path.join(__dirname, "..", "src", "fabric");
     for (const file of fs.readdirSync(dir).filter((f) => f.endsWith(".js"))) {
       const text = fs.readFileSync(path.join(dir, file), "utf8");
       assert.doesNotMatch(text, /listCollections\s*\(|listCollections\s*:|collectionNames\s*\(/, file);
-      // Only the six dataset collections are ever named, and no "…User"-style collection identifier.
-      for (const m of text.matchAll(/["'`](Fact[A-Za-z]*)["'`]/g)) assert.ok(["FactSales", "FactInventory", "FactDetailedCustLedgerEntry", "FactPurchaseOrders", "FactSalesOrders", "FactReceivingReport"].includes(m[1]), `${file}: ${m[1]}`);
+      // Only the seven dataset collections are ever named, and no "…User"-style collection identifier.
+      for (const m of text.matchAll(/["'`](Fact[A-Za-z]*)["'`]/g)) assert.ok(["FactSales", "FactInventory", "FactDetailedCustLedgerEntry", "FactPurchaseOrders", "FactSalesOrders", "FactReceivingReport", "FactIssuance"].includes(m[1]), `${file}: ${m[1]}`);
       assert.doesNotMatch(text, /\b[A-Z][a-z]+User\b/, file);
     }
   });
@@ -247,7 +249,7 @@ describe("Sensitive fields", () => {
   for (const name of DATASET_NAMES) {
     test(`${name}: omitted from schema, records and detail; refused like unknown names in fields, filters and sort; never searched; never in cursors`, async () => {
       const ds = DATASETS[name];
-      const s = stack({ salesOrders: salesOrderRows(60), receivingReport: receivingReportRows(60) });
+      const s = stack({ salesOrders: salesOrderRows(60), receivingReport: receivingReportRows(60), issuance: issuanceRows(60) });
       // Only Sales Orders has no sensitive field: there the field-list and detail checks run on an ordinary column instead.
       assert.equal(ds.sensitive.length === 0, name === "salesOrders", "only salesOrders has no sensitive field");
       const shown = ds.sensitive.length ? ds.sensitive : [ds.defaultColumns[0]];
@@ -281,11 +283,60 @@ describe("Sensitive fields", () => {
       assert.deepEqual(fullDetail.record.fields.map((f) => f.name), ds.fields);
       assert.equal(JSON.stringify(fullDetail).includes("never returned"), false, "unknown upstream fields are never returned");
       // Non-sensitive pipelines never project a sensitive field.
-      const s2 = stack({ inventory: s.inventory, sales: s.client.store.docs, ledger: s.client.custLedger.docs, purchaseOrders: s.client.purchaseOrders.docs, salesOrders: s.client.salesOrders.docs, receivingReport: s.client.receivingReport.docs });
+      const s2 = stack({ inventory: s.inventory, sales: s.client.store.docs, ledger: s.client.custLedger.docs, purchaseOrders: s.client.purchaseOrders.docs, salesOrders: s.client.salesOrders.docs, receivingReport: s.client.receivingReport.docs, issuance: s.client.issuance.docs });
       await s2.service.listRecords(name, name === "sales" ? { dateFrom: "2026-03-01", dateTo: "2026-03-31" } : {}, BOTH);
       await s2.service.getRecord(name, id, BOTH);
-      const text = JSON.stringify(s2.client.pipelines);
-      for (const field of ds.sensitive) assert.equal(text.includes(`"${field}"`), false, field);
+      // A dataset with a row rule (Issuance only) names every served field, its sensitive ones included, in the one fixed
+      // "this row carries something" test that is part of every query ($type only: a value is never compared, sorted or
+      // returned). That node is removed STRUCTURALLY: the first stage of every pipeline must be a $match that IS the rule, or
+      // an $and that holds the rule exactly once; only that one node is taken out. Everything that remains is checked as
+      // for every dataset.
+      assert.ok(s2.client.pipelines.length > 0);
+      let pipelines = s2.client.pipelines;
+      if (ds.rowRule) {
+        // Each sensitive branch of the rule holds a $type test and nothing else.
+        const branches = ds.baseFilter.$or;
+        assert.deepEqual(Object.keys(ds.baseFilter), ["$or"]);
+        for (const field of ds.sensitive) {
+          const mine = branches.filter((b) => Object.hasOwn(b, field));
+          assert.equal(mine.length, 1, `${field}: one branch of the rule`);
+          assert.deepEqual(Object.keys(mine[0]), [field], `${field}: the branch names only this field`);
+          assert.deepEqual(Object.keys(mine[0][field]), ["$type"], `${field}: a $type test only`);
+          assert.ok(Array.isArray(mine[0][field].$type) && mine[0][field].$type.every((t) => typeof t === "string"), `${field}: type names only, never a value`);
+        }
+        const isRule = (node) => isDeepStrictEqual(node, ds.baseFilter);
+        // The rule nodes of a match: the match itself, or a member of its (possibly nested) $and. → [count, match without them]
+        const withoutRule = (match) => {
+          if (isRule(match)) return [1, {}];
+          if (!match || typeof match !== "object" || !Array.isArray(match.$and) || Object.keys(match).length !== 1) return [0, match];
+          let count = 0;
+          const rest = [];
+          for (const part of match.$and) { const [n, left] = withoutRule(part); count += n; if (!isRule(part)) rest.push(left); }
+          return [count, { $and: rest }];
+        };
+        pipelines = s2.client.pipelines.map((pipeline, i) => {
+          assert.deepEqual(Object.keys(pipeline[0]), ["$match"], `pipeline ${i}: starts with a $match`);
+          const [count, rest] = withoutRule(pipeline[0].$match);
+          assert.equal(count, 1, `pipeline ${i}: the row rule is in the first $match exactly once`);
+          return [{ $match: rest }, ...pipeline.slice(1)];
+        });
+      }
+      // No sensitive field name anywhere in what remains: not as a key, not as a value, not as an expression reference
+      // ("$FIELD"), not as the start of a path ("FIELD.x" / "$FIELD.x").
+      const names = [];
+      const collect = (node) => {
+        if (typeof node === "string") { names.push(node); return; }
+        if (Array.isArray(node)) { node.forEach(collect); return; }
+        if (!node || typeof node !== "object" || node instanceof Date || node instanceof RegExp || node._bsontype) return;
+        for (const [k, v] of Object.entries(node)) { names.push(k); collect(v); }
+      };
+      collect(pipelines);
+      const text = JSON.stringify(pipelines);
+      for (const field of ds.sensitive) {
+        assert.equal(text.includes(`"${field}"`), false, field);
+        assert.equal(text.includes(`"$${field}"`), false, `$${field}`);
+        for (const form of [field, `$${field}`]) assert.equal(names.some((n) => n === form || n.startsWith(`${form}.`)), false, `${form} is named in a pipeline`);
+      }
     });
   }
 

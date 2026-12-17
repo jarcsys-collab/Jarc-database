@@ -47,7 +47,8 @@ function requiredFor(name, invoiceViews) {
   const ds = DATASETS[name], out = [];
   const add = (index, need) => {
     const hit = out.find((r) => r.name === index.name);
-    if (hit) hit.neededFor.push(need); else out.push({ name: index.name, keys: { ...index.keys }, neededFor: [need] });
+    // partialFilterExpression: only on the one registered partial index (datasets.js: issuance); every other entry is unchanged.
+    if (hit) hit.neededFor.push(need); else out.push({ name: index.name, keys: { ...index.keys }, ...(index.partialFilterExpression ? { partialFilterExpression: index.partialFilterExpression } : {}), neededFor: [need] });
   };
   for (const sort of Object.keys(ds.sorts)) add(ds.indexes[sort], `sort:${sort}`);
   if (name === "sales" && invoiceViews) { add(RECOMMENDED.date, "invoiceList"); add(RECOMMENDED.detail, "invoiceDetail"); }
@@ -236,7 +237,7 @@ function detailedView(snap, { admin = false, datasets: granted = READER_DATASET_
         const k = known.find((x) => x.name === r?.name);
         if (!k) return null;
         const needs = (Array.isArray(r.neededFor) ? r.neededFor : []).filter((n) => k.neededFor.includes(n));
-        return { name: k.name, keys: { ...k.keys }, neededFor: needs, present: bool(r.present), nameTaken: bool(r.nameTaken), ...(admin ? { servedBy: typeof r.servedBy === "string" && INDEX_NAME.test(r.servedBy) ? r.servedBy : null } : {}) };
+        return { name: k.name, keys: { ...k.keys }, ...(k.partialFilterExpression ? { partialFilterExpression: k.partialFilterExpression } : {}), neededFor: needs, present: bool(r.present), nameTaken: bool(r.nameTaken), ...(admin ? { servedBy: typeof r.servedBy === "string" && INDEX_NAME.test(r.servedBy) ? r.servedBy : null } : {}) };
       }).filter(Boolean),
       copy: d.copy ? { loadedAt: isoText(d.copy.loadedAt), newestIdAt: isoText(d.copy.newestIdAt) } : null,
       reload: d.reload ? { detectedAt: isoText(d.reload.detectedAt), basis: oneOf(d.reload.basis, ["id", "source_returned"]) } : null

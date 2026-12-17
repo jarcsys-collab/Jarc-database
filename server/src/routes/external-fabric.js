@@ -33,6 +33,7 @@ const FABRIC_RATE = Object.freeze({ perWindow: 60, windowMs: 60 * 1000 });
 // salesOrders only with fabric.salesOrders.read (fabric.sales.read reads the sales dataset only); it has no sensitive fields.
 // receivingReport (fabric.receivingReport.read) and receivingReportSensitive (fabric.receivingReport.sensitive.read) as
 // Purchase Orders: 403 INSUFFICIENT_SCOPE without its own scope, and no other scope unlocks its sensitive field.
+// issuance (fabric.issuance.read) and issuanceSensitive (fabric.issuance.sensitive.read) in the same way.
 // rate: { perWindow, windowMs } per token (FABRIC_API_RATE_PER_MINUTE). failures: optionally the board API's failed-attempt limiter.
 function externalFabricRoutes({ tokens, fabricPermissions, fabricDataRouter, environment = "development", rate = FABRIC_RATE, failedAuth = FAILED_AUTH, failures = windowLimiter(failedAuth) }) {
   if (typeof fabricDataRouter !== "function") throw new Error("The Fabric token API needs the Fabric data router.");
@@ -45,9 +46,9 @@ function externalFabricRoutes({ tokens, fabricPermissions, fabricDataRouter, env
     const doc = await verifiedToken(req, res, { tokens, failures });
     if (!doc) return undefined;
     if (!withinTokenLimit(res, { limiter, tokens, doc })) return undefined;
-    const accessOf = ({ datasets, sensitive, customerLedgerSensitive, purchaseOrdersSensitive, receivingReportSensitive }, d) => {
+    const accessOf = ({ datasets, sensitive, customerLedgerSensitive, purchaseOrdersSensitive, receivingReportSensitive, issuanceSensitive }, d) => {
       const allowed = sensitive === true;
-      return Object.freeze({ datasets, sensitive: allowed, cost: allowed, customerLedgerSensitive: customerLedgerSensitive === true && datasets.has("customerLedger"), purchaseOrdersSensitive: purchaseOrdersSensitive === true && datasets.has("purchaseOrders"), receivingReportSensitive: receivingReportSensitive === true && datasets.has("receivingReport"), via: "token", tokenId: hex(d._id) });
+      return Object.freeze({ datasets, sensitive: allowed, cost: allowed, customerLedgerSensitive: customerLedgerSensitive === true && datasets.has("customerLedger"), purchaseOrdersSensitive: purchaseOrdersSensitive === true && datasets.has("purchaseOrders"), receivingReportSensitive: receivingReportSensitive === true && datasets.has("receivingReport"), issuanceSensitive: issuanceSensitive === true && datasets.has("issuance"), via: "token", tokenId: hex(d._id) });
     };
     req.fabricAccess = accessOf(await fabric.authorize(doc), doc);
     await tokens.recordUse(doc);

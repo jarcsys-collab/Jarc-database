@@ -56,7 +56,7 @@ describe("Scopes (service)", () => {
   test("the scope names and map: exactly one scope reads the dataset; stored after every earlier scope, whatever the request order", () => {
     assert.equal(FABRIC_SCOPES.receivingReport, RR);
     assert.equal(FABRIC_SCOPES.receivingReportSensitive, RR_SENSITIVE);
-    assert.deepEqual(FABRIC_DATASET_SCOPES, { [SALES]: "sales", [INVENTORY]: "inventory", [LEDGER]: "customerLedger", [PO]: "purchaseOrders", [SO]: "salesOrders", [RR]: "receivingReport" });
+    assert.deepEqual(FABRIC_DATASET_SCOPES, { [SALES]: "sales", [INVENTORY]: "inventory", [LEDGER]: "customerLedger", [PO]: "purchaseOrders", [SO]: "salesOrders", [RR]: "receivingReport", "fabric.issuance.read": "issuance" });
     assert.deepEqual(Object.entries(FABRIC_DATASET_SCOPES).filter(([, ds]) => ds === "receivingReport").map(([s]) => s), [RR]);
     const { fabric } = serviceWith({});
     assert.deepEqual(fabric.parseScopes([RR_SENSITIVE, RR, SO, PO_SENSITIVE, SENSITIVE, PO, LEDGER_SENSITIVE, INVENTORY, LEDGER, SALES]), [...EARLIER_SCOPES, RR, RR_SENSITIVE]);
@@ -147,7 +147,7 @@ describe("Scopes (service)", () => {
     assert.equal(others.issuable(actor).receivingReportSensitive, false);
     // Its own check grants only its own flag.
     const own = serviceWith({ isSensitiveReader: () => false, isReceivingReportSensitiveReader: () => true }).fabric;
-    assert.deepEqual({ ...own.issuable(actor) }, { sensitive: false, customerLedger: false, customerLedgerSensitive: false, purchaseOrders: true, purchaseOrdersSensitive: false, salesOrders: true, receivingReport: true, receivingReportSensitive: true });
+    assert.deepEqual({ ...own.issuable(actor) }, { sensitive: false, customerLedger: false, customerLedgerSensitive: false, purchaseOrders: true, purchaseOrdersSensitive: false, salesOrders: true, receivingReport: true, receivingReportSensitive: true, issuance: true, issuanceSensitive: false });
     // Not a reader: neither scope.
     const notReader = serviceWith({ isReader: () => false, isSensitiveReader: () => false, isReceivingReportSensitiveReader: () => true }).fabric;
     assert.deepEqual([notReader.issuable(actor).receivingReport, notReader.issuable(actor).receivingReportSensitive], [false, false]);
@@ -239,8 +239,8 @@ after(async () => { await app.close(); });
 describe("Issuing Receiving Report tokens", () => {
   test("the list says what each administrator may issue", async () => {
     const issuable = async (p) => (await app.as(p, "GET", "/api/v1/fabric/api-tokens")).body.issuable;
-    assert.deepEqual(await issuable(people.full), { sensitive: true, customerLedger: true, customerLedgerSensitive: true, purchaseOrders: true, purchaseOrdersSensitive: true, salesOrders: true, receivingReport: true, receivingReportSensitive: true });
-    assert.deepEqual(await issuable(people.plain), { sensitive: true, customerLedger: true, customerLedgerSensitive: true, purchaseOrders: true, purchaseOrdersSensitive: true, salesOrders: true, receivingReport: true, receivingReportSensitive: false });
+    assert.deepEqual(await issuable(people.full), { sensitive: true, customerLedger: true, customerLedgerSensitive: true, purchaseOrders: true, purchaseOrdersSensitive: true, salesOrders: true, receivingReport: true, receivingReportSensitive: true, issuance: true, issuanceSensitive: false });
+    assert.deepEqual(await issuable(people.plain), { sensitive: true, customerLedger: true, customerLedgerSensitive: true, purchaseOrders: true, purchaseOrdersSensitive: true, salesOrders: true, receivingReport: true, receivingReportSensitive: false, issuance: true, issuanceSensitive: false });
   });
 
   test("not on the Receiving Report sensitive list: the dataset scope is fine, the sensitive scope is 403 and nothing is stored (no other permission stands in)", async () => {

@@ -44,7 +44,8 @@ class FabricFilterModel {
   static NULLABLE = Object.freeze(new Set(["eq", "ne", "in", "nin"]));
   // Short forms for chips ("Quantity ≥ 10").
   static SHORT = Object.freeze({ eq: "=", ne: "≠", gt: ">", gte: "≥", lt: "<", lte: "≤", in: "is one of", nin: "is not one of", contains: "contains", notContains: "doesn't contain", startsWith: "begins with", endsWith: "ends with", on: "on", before: "before", onOrBefore: "on or before", after: "after", onOrAfter: "on or after" });
-  static FIELD = /^[A-Za-z_][A-Za-z0-9_.]{0,127}$/;
+  // Also "#", "/" and "'": field names exactly as the Issuance source spells them (FabricExplorer.FIELD).
+  static FIELD = /^[A-Za-z_][A-Za-z0-9_.#/']{0,127}$/;
   static DAY = /^\d{4}-\d{2}-\d{2}$/;
   static DECIMAL = /^-?(\d{1,34})(\.(\d{1,34}))?$/;
   static isDecimal(v) { const m = typeof v === "string" ? FabricFilterModel.DECIMAL.exec(v) : null; return Boolean(m) && m[1].length + (m[3]?.length || 0) <= 34 && Number.isFinite(Number(v)); }

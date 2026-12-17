@@ -57,9 +57,9 @@ const sameButId = (a, b) => { const x = { ...a }, y = { ...b }; delete x._id; de
 describe("The registry entry", () => {
   const ds = DATASETS[SO];
   test("20 served fields, typed; audience readers; no sensitive field, flag or setting; sorts ending in _id and their indexes", () => {
-    assert.deepEqual(DATASET_NAMES, ["sales", "inventory", "customerLedger", "purchaseOrders", SO, "receivingReport"]);
-    assert.deepEqual(READER_DATASET_NAMES, ["sales", "inventory", "purchaseOrders", SO, "receivingReport"], "an every-reader dataset");
-    assert.deepEqual(COLLECTIONS, ["FactSales", "FactInventory", "FactDetailedCustLedgerEntry", "FactPurchaseOrders", COLLECTION, "FactReceivingReport"]);
+    assert.deepEqual(DATASET_NAMES, ["sales", "inventory", "customerLedger", "purchaseOrders", SO, "receivingReport", "issuance"]);
+    assert.deepEqual(READER_DATASET_NAMES, ["sales", "inventory", "purchaseOrders", SO, "receivingReport", "issuance"], "an every-reader dataset");
+    assert.deepEqual(COLLECTIONS, ["FactSales", "FactInventory", "FactDetailedCustLedgerEntry", "FactPurchaseOrders", COLLECTION, "FactReceivingReport", "FactIssuance"]);
     assert.equal(ds.collection, COLLECTION);
     assert.equal(ds.label, "Sales Orders");
     assert.equal(ds.audience, "readers");
@@ -99,7 +99,7 @@ describe("The registry entry", () => {
   test("the record key names the ORDER and is declared not unique; filters, with itemLines the only non-equality one", () => {
     assert.deepEqual(ds.recordKey, ["company", "so_order_id"]);
     assert.equal(ds.recordKeyUnique, false, "company + order number is never a line identity");
-    assert.deepEqual(DATASET_NAMES.filter((n) => DATASETS[n].recordKeyUnique === false), [SO], "only this dataset: every other record key is a row key");
+    assert.deepEqual(DATASET_NAMES.filter((n) => DATASETS[n].recordKeyUnique === false), [SO, "issuance"], "only this dataset and Issuance (whose rows have no key at all: fabric-issuance.test.js): every other record key is a row key");
     assert.deepEqual(ds.filters, {
       company: { field: "company", type: "company" }, status: { field: "so_order_status", type: "string" }, orderNo: { field: "so_order_id", type: "string" },
       customerId: { field: "customer_id", type: "string" }, itemNo: { field: "so_order_item_id", type: "string" }, locationCode: { field: "Location_Code", type: "string" },
@@ -140,8 +140,8 @@ describe("The registry entry", () => {
     assert.deepEqual(Object.keys(cfg).filter((k) => /salesorder/i.test(k)), [], "no reader list, sensitive list or switch of its own");
     const tenantId = "11111111-1111-4111-8111-111111111111";
     const id = (o, t = tenantId) => ({ tenantId: t, objectId: o });
-    assert.deepEqual(fabricSessionGrants(id(R1), cfg, tenantId).datasets, ["sales", "inventory", "purchaseOrders", SO, "receivingReport"]);
-    assert.deepEqual(fabricSessionGrants(id(R2), cfg, tenantId).datasets, ["sales", "inventory", "customerLedger", "purchaseOrders", SO, "receivingReport"]);
+    assert.deepEqual(fabricSessionGrants(id(R1), cfg, tenantId).datasets, ["sales", "inventory", "purchaseOrders", SO, "receivingReport", "issuance"]);
+    assert.deepEqual(fabricSessionGrants(id(R2), cfg, tenantId).datasets, ["sales", "inventory", "customerLedger", "purchaseOrders", SO, "receivingReport", "issuance"]);
     assert.deepEqual(fabricSessionGrants(id(OUT), cfg, tenantId).datasets, []);
     assert.deepEqual(fabricSessionGrants(id(R1, "22222222-2222-4222-8222-222222222222"), cfg, tenantId).datasets, [], "another tenant: nothing");
     assert.equal(Object.keys(fabricSessionGrants(id(R1), cfg, tenantId)).some((k) => /salesorder/i.test(k)), false, "no grant flag of its own");
@@ -446,7 +446,7 @@ describe("Sales Orders over the service (fixed clock, synthetic rows)", () => {
       assert.deepEqual([snap.datasets.sales.state, snap.datasets.inventory.state], ["ok", "ok"]);
       assert.deepEqual(generalView(snap), { detail: false, status: "degraded", checkedAt: snap.checkedAt });
       const detail = detailedView(snap);
-      assert.deepEqual(Object.keys(detail.datasets), ["sales", "inventory", "purchaseOrders", SO, "receivingReport"]);
+      assert.deepEqual(Object.keys(detail.datasets), ["sales", "inventory", "purchaseOrders", SO, "receivingReport", "issuance"]);
       assert.equal(detail.datasets.salesOrders.label, "Sales Orders");
       assert.equal(s.client.calls.some((c) => /createIndex|dropIndex|insert|update|delete/i.test(c.op)), false);
       assert.equal(s.client.listCollectionsCalls, 0);
@@ -726,9 +726,9 @@ describe("Session access (indexed, as production will be once its indexes exist)
     for (const person of [people.reader, people.costReader, people.adminReader]) {
       const status = await get(env, person, "/status");
       assert.equal(status.status, 200);
-      assert.deepEqual(status.body.access.datasets, ["sales", "inventory", "purchaseOrders", SO, "receivingReport"], person.name);
+      assert.deepEqual(status.body.access.datasets, ["sales", "inventory", "purchaseOrders", SO, "receivingReport", "issuance"], person.name);
       assert.deepEqual([status.body.datasets.salesOrders.label, status.body.datasets.salesOrders.mode], ["Sales Orders", "indexed"]);
-      assert.deepEqual((await env.as(person, "GET", "/api/v1/features")).body.features.fabricData.datasets, ["sales", "inventory", "purchaseOrders", SO, "receivingReport"], person.name);
+      assert.deepEqual((await env.as(person, "GET", "/api/v1/features")).body.features.fabricData.datasets, ["sales", "inventory", "purchaseOrders", SO, "receivingReport", "issuance"], person.name);
       const schema = await get(env, person, `/${SO}/schema`);
       assert.equal(schema.status, 200);
       assert.deepEqual(schema.body.fields.map((f) => f.name), SALES_ORDER_FIELDS);
@@ -835,7 +835,7 @@ describe("System Health over HTTP: the missing Sales Orders indexes", () => {
     assert.equal(/salesorders/i.test(JSON.stringify(general)), false, "the general view names nothing");
     const detail = await health(people.adminReader);
     assert.equal(detail.detail, true);
-    assert.deepEqual(Object.keys(detail.datasets), ["sales", "inventory", "purchaseOrders", SO, "receivingReport"]);
+    assert.deepEqual(Object.keys(detail.datasets), ["sales", "inventory", "purchaseOrders", SO, "receivingReport", "issuance"]);
     assert.equal(detail.datasets.salesOrders.state, "index_missing");
     assert.deepEqual(detail.datasets.salesOrders.requiredIndexes.map((r) => [r.name, r.present]), [["fabric_salesorders_date", false], ["fabric_salesorders_order", false]]);
   });

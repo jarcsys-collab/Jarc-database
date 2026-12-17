@@ -1067,6 +1067,11 @@ class ApiTokenService {
 // FABRIC_RECEIVING_REPORT_SENSITIVE_OIDS). No other scope maps to the dataset or unlocks its sensitive field, and its sensitive
 // scope unlocks no other dataset's: a key issued before these scopes existed gets 403 INSUFFICIENT_SCOPE on
 // /external/fabric/receivingReport/*.
+// Issuance (datasets.js issuance, audience readers) has its own explicit scopes in the same way: fabric.issuance.read (any Fabric
+// API administrator who is a reader may issue it) and fabric.issuance.sensitive.read (only together with it; issued only by, and
+// used only while the owner is, on FABRIC_ISSUANCE_SENSITIVE_OIDS). No other scope maps to the dataset or unlocks its sensitive
+// fields, and its sensitive scope unlocks no other dataset's: a key issued before these scopes existed gets 403
+// INSUFFICIENT_SCOPE on /external/fabric/issuance/*.
 // A key's datasets come ONLY from FABRIC_DATASET_SCOPES below, never from its owner's session grants, and a missing or empty
 // scope list never means "all".
 const FABRIC_SCOPES = Object.freeze({
@@ -1074,12 +1079,13 @@ const FABRIC_SCOPES = Object.freeze({
   customerLedger: "fabric.customerLedger.read", customerLedgerSensitive: "fabric.customerLedger.sensitive.read",
   purchaseOrders: "fabric.purchaseOrders.read", purchaseOrdersSensitive: "fabric.purchaseOrders.sensitive.read",
   salesOrders: "fabric.salesOrders.read",
-  receivingReport: "fabric.receivingReport.read", receivingReportSensitive: "fabric.receivingReport.sensitive.read"
+  receivingReport: "fabric.receivingReport.read", receivingReportSensitive: "fabric.receivingReport.sensitive.read",
+  issuance: "fabric.issuance.read", issuanceSensitive: "fabric.issuance.sensitive.read"
 });
 // Dataset scope → dataset name (in DATASET_NAMES order).
-const FABRIC_DATASET_SCOPES = Object.freeze({ [FABRIC_SCOPES.sales]: "sales", [FABRIC_SCOPES.inventory]: "inventory", [FABRIC_SCOPES.customerLedger]: "customerLedger", [FABRIC_SCOPES.purchaseOrders]: "purchaseOrders", [FABRIC_SCOPES.salesOrders]: "salesOrders", [FABRIC_SCOPES.receivingReport]: "receivingReport" });
+const FABRIC_DATASET_SCOPES = Object.freeze({ [FABRIC_SCOPES.sales]: "sales", [FABRIC_SCOPES.inventory]: "inventory", [FABRIC_SCOPES.customerLedger]: "customerLedger", [FABRIC_SCOPES.purchaseOrders]: "purchaseOrders", [FABRIC_SCOPES.salesOrders]: "salesOrders", [FABRIC_SCOPES.receivingReport]: "receivingReport", [FABRIC_SCOPES.issuance]: "issuance" });
 // The stored order of a token's scopes (new scopes are appended, so stored lists of earlier keys keep their order).
-const FABRIC_SCOPE_ORDER = Object.freeze([FABRIC_SCOPES.sales, FABRIC_SCOPES.inventory, FABRIC_SCOPES.sensitive, FABRIC_SCOPES.customerLedger, FABRIC_SCOPES.customerLedgerSensitive, FABRIC_SCOPES.purchaseOrders, FABRIC_SCOPES.purchaseOrdersSensitive, FABRIC_SCOPES.salesOrders, FABRIC_SCOPES.receivingReport, FABRIC_SCOPES.receivingReportSensitive]);
+const FABRIC_SCOPE_ORDER = Object.freeze([FABRIC_SCOPES.sales, FABRIC_SCOPES.inventory, FABRIC_SCOPES.sensitive, FABRIC_SCOPES.customerLedger, FABRIC_SCOPES.customerLedgerSensitive, FABRIC_SCOPES.purchaseOrders, FABRIC_SCOPES.purchaseOrdersSensitive, FABRIC_SCOPES.salesOrders, FABRIC_SCOPES.receivingReport, FABRIC_SCOPES.receivingReportSensitive, FABRIC_SCOPES.issuance, FABRIC_SCOPES.issuanceSensitive]);
 // The datasets a list of scopes grants, in a fixed order; [] for anything that isn't an array.
 const fabricDatasetsOf = (scopes) => (Array.isArray(scopes) ? Object.keys(FABRIC_DATASET_SCOPES).filter((s) => scopes.includes(s)).map((s) => FABRIC_DATASET_SCOPES[s]) : []);
 // Of the datasets a token's scopes name, those its owner may read now (ownerAccess): the customer ledger only while the owner is a
@@ -1091,7 +1097,7 @@ function fabricPermissionsOf(permissions) {
   const checks = { isApiAdmin: permissions?.isApiAdmin, isReader: permissions?.isReader, isSensitiveReader: permissions?.isSensitiveReader ?? permissions?.isCostReader };
   for (const [name, check] of Object.entries(checks)) if (typeof check !== "function") throw new Error(`Fabric API tokens need permissions.${name}.`);
   const optional = {};
-  for (const name of ["isApiOversight", "isCustomerLedgerReader", "isCustomerLedgerSensitiveReader", "isPurchaseOrdersSensitiveReader", "isReceivingReportSensitiveReader"]) {
+  for (const name of ["isApiOversight", "isCustomerLedgerReader", "isCustomerLedgerSensitiveReader", "isPurchaseOrdersSensitiveReader", "isReceivingReportSensitiveReader", "isIssuanceSensitiveReader"]) {
     const check = permissions?.[name];
     if (check !== undefined && typeof check !== "function") throw new Error(`Fabric API tokens: permissions.${name} must be a function.`);
     optional[name] = check || (() => false); // not given: nobody (fails closed)
@@ -1140,8 +1146,9 @@ class FabricTokenService {
       && (!value.includes(FABRIC_SCOPES.sensitive) || datasets.includes("sales") || datasets.includes("inventory"))
       && (!value.includes(FABRIC_SCOPES.customerLedgerSensitive) || datasets.includes("customerLedger"))
       && (!value.includes(FABRIC_SCOPES.purchaseOrdersSensitive) || datasets.includes("purchaseOrders"))
-      && (!value.includes(FABRIC_SCOPES.receivingReportSensitive) || datasets.includes("receivingReport"));
-    if (!valid) fail(`scopes must include "${FABRIC_SCOPES.sales}", "${FABRIC_SCOPES.inventory}", "${FABRIC_SCOPES.customerLedger}", "${FABRIC_SCOPES.purchaseOrders}", "${FABRIC_SCOPES.salesOrders}" and/or "${FABRIC_SCOPES.receivingReport}", optionally with "${FABRIC_SCOPES.sensitive}" (with sales or inventory), "${FABRIC_SCOPES.customerLedgerSensitive}" (with the customer ledger), "${FABRIC_SCOPES.purchaseOrdersSensitive}" (with purchase orders) and "${FABRIC_SCOPES.receivingReportSensitive}" (with the receiving report), each once: Fabric API tokens are read-only.`);
+      && (!value.includes(FABRIC_SCOPES.receivingReportSensitive) || datasets.includes("receivingReport"))
+      && (!value.includes(FABRIC_SCOPES.issuanceSensitive) || datasets.includes("issuance"));
+    if (!valid) fail(`scopes must include "${FABRIC_SCOPES.sales}", "${FABRIC_SCOPES.inventory}", "${FABRIC_SCOPES.customerLedger}", "${FABRIC_SCOPES.purchaseOrders}", "${FABRIC_SCOPES.salesOrders}", "${FABRIC_SCOPES.receivingReport}" and/or "${FABRIC_SCOPES.issuance}", optionally with "${FABRIC_SCOPES.sensitive}" (with sales or inventory), "${FABRIC_SCOPES.customerLedgerSensitive}" (with the customer ledger), "${FABRIC_SCOPES.purchaseOrdersSensitive}" (with purchase orders), "${FABRIC_SCOPES.receivingReportSensitive}" (with the receiving report) and "${FABRIC_SCOPES.issuanceSensitive}" (with issuance), each once: Fabric API tokens are read-only.`);
     return FABRIC_SCOPE_ORDER.filter((s) => value.includes(s));
   }
 
@@ -1150,7 +1157,7 @@ class FabricTokenService {
   // only for what is true here. purchaseOrders: every administrator who is a reader (the dataset is every reader's).
   issuable(sessionActor) {
     const identity = this.sessionIdentity(sessionActor);
-    if (!identity || !this.isAdmin(sessionActor)) return Object.freeze({ sensitive: false, customerLedger: false, customerLedgerSensitive: false, purchaseOrders: false, purchaseOrdersSensitive: false, salesOrders: false, receivingReport: false, receivingReportSensitive: false });
+    if (!identity || !this.isAdmin(sessionActor)) return Object.freeze({ sensitive: false, customerLedger: false, customerLedgerSensitive: false, purchaseOrders: false, purchaseOrdersSensitive: false, salesOrders: false, receivingReport: false, receivingReportSensitive: false, issuance: false, issuanceSensitive: false });
     const read = Boolean(this.permissions.isReader(identity));
     const customerLedger = read && Boolean(this.permissions.isCustomerLedgerReader(identity));
     return Object.freeze({
@@ -1160,7 +1167,9 @@ class FabricTokenService {
       // Sales Orders: every administrator who is a reader (the dataset is every reader's; it has no sensitive scope).
       salesOrders: read,
       // The Receiving Report: every administrator who is a reader; its sensitive field only from its own list.
-      receivingReport: read, receivingReportSensitive: read && Boolean(this.permissions.isReceivingReportSensitiveReader(identity))
+      receivingReport: read, receivingReportSensitive: read && Boolean(this.permissions.isReceivingReportSensitiveReader(identity)),
+      // Issuance: every administrator who is a reader; its sensitive fields only from its own list.
+      issuance: read, issuanceSensitive: read && Boolean(this.permissions.isIssuanceSensitiveReader(identity))
     });
   }
 
@@ -1200,6 +1209,12 @@ class FabricTokenService {
     if (scopes.includes(FABRIC_SCOPES.receivingReportSensitive) && !may.receivingReportSensitive) {
       throw new ApiError(403, "FABRIC_RECEIVING_REPORT_SENSITIVE_ACCESS_REQUIRED", "Only a Fabric API administrator who can read the Receiving Report's sensitive field can issue a token that reads it.");
     }
+    if (scopes.includes(FABRIC_SCOPES.issuance) && !may.issuance) {
+      throw new ApiError(403, "FABRIC_ISSUANCE_ACCESS_REQUIRED", "Only a Fabric API administrator who can read Issuance can issue a token that reads it.");
+    }
+    if (scopes.includes(FABRIC_SCOPES.issuanceSensitive) && !may.issuanceSensitive) {
+      throw new ApiError(403, "FABRIC_ISSUANCE_SENSITIVE_ACCESS_REQUIRED", "Only a Fabric API administrator who can read Issuance's sensitive fields can issue a token that reads them.");
+    }
     const actor = await this.tokens.ownerActor(sessionActor.userId);
     if (!actor) throw new ApiError(403, "FORBIDDEN", "Your JARC account can't manage API tokens.");
     const { maxActive } = this.tokens;
@@ -1225,7 +1240,7 @@ class FabricTokenService {
     const identity = FabricTokenService.identityOf(owner.user);
     const read = Boolean(this.permissions.isReader(identity));
     const customerLedger = read && Boolean(this.permissions.isCustomerLedgerReader(identity));
-    return { read, sensitive: read && Boolean(this.permissions.isSensitiveReader(identity)), customerLedger, customerLedgerSensitive: customerLedger && Boolean(this.permissions.isCustomerLedgerSensitiveReader(identity)), purchaseOrdersSensitive: read && Boolean(this.permissions.isPurchaseOrdersSensitiveReader(identity)), receivingReportSensitive: read && Boolean(this.permissions.isReceivingReportSensitiveReader(identity)) };
+    return { read, sensitive: read && Boolean(this.permissions.isSensitiveReader(identity)), customerLedger, customerLedgerSensitive: customerLedger && Boolean(this.permissions.isCustomerLedgerSensitiveReader(identity)), purchaseOrdersSensitive: read && Boolean(this.permissions.isPurchaseOrdersSensitiveReader(identity)), receivingReportSensitive: read && Boolean(this.permissions.isReceivingReportSensitiveReader(identity)), issuanceSensitive: read && Boolean(this.permissions.isIssuanceSensitiveReader(identity)) };
   }
 
   // Never the digest. status: revoked, expired, no_access (the owner can't read Fabric data now, or none of the token's datasets:
@@ -1242,6 +1257,7 @@ class FabricTokenService {
       // Only on a token that has the scope: the description of every earlier token stays exactly as it was.
       ...(doc.scopes.includes(FABRIC_SCOPES.purchaseOrdersSensitive) ? { purchaseOrdersSensitive: true } : {}),
       ...(doc.scopes.includes(FABRIC_SCOPES.receivingReportSensitive) ? { receivingReportSensitive: true } : {}),
+      ...(doc.scopes.includes(FABRIC_SCOPES.issuanceSensitive) ? { issuanceSensitive: true } : {}),
       owner: { id: hex(doc.ownerUserId), name: named.get(hex(doc.ownerUserId)) ?? null },
       createdAt: iso(doc.createdAt), expiresAt: iso(doc.expiresAt), lastUsedAt: iso(doc.lastUsedAt), revokedAt: iso(doc.revokedAt),
       revokedBy: doc.revokedByUserId ? { id: hex(doc.revokedByUserId), name: named.get(hex(doc.revokedByUserId)) ?? null } : null,
@@ -1350,7 +1366,9 @@ class FabricTokenService {
     const purchaseOrdersSensitive = granted.includes("purchaseOrders") && doc.scopes.includes(FABRIC_SCOPES.purchaseOrdersSensitive) && access.purchaseOrdersSensitive === true;
     // The Receiving Report's sensitive field likewise: its dataset, its own sensitive scope and its owner on its own list now.
     const receivingReportSensitive = granted.includes("receivingReport") && doc.scopes.includes(FABRIC_SCOPES.receivingReportSensitive) && access.receivingReportSensitive === true;
-    return { datasets: new Set(granted), sensitive: doc.scopes.includes(FABRIC_SCOPES.sensitive) && access.sensitive === true, customerLedgerSensitive, purchaseOrdersSensitive, receivingReportSensitive };
+    // Issuance's sensitive fields likewise: its dataset, its own sensitive scope and its owner on its own list now.
+    const issuanceSensitive = granted.includes("issuance") && doc.scopes.includes(FABRIC_SCOPES.issuanceSensitive) && access.issuanceSensitive === true;
+    return { datasets: new Set(granted), sensitive: doc.scopes.includes(FABRIC_SCOPES.sensitive) && access.sensitive === true, customerLedgerSensitive, purchaseOrdersSensitive, receivingReportSensitive, issuanceSensitive };
   }
 }
 

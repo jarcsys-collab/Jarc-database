@@ -32,7 +32,8 @@
 // known baseline): existing keys gain nothing there either; /fabric/purchaseOrders/*, /fabric/salesOrders/* and
 // /fabric/receivingReport/* answer 403 INSUFFICIENT_SCOPE where the baseline answered 404 (an unknown name), a reader's session
 // /status and /features list the new datasets, and $.issuable carries purchaseOrders / purchaseOrdersSensitive / salesOrders /
-// receivingReport / receivingReportSensitive.
+// receivingReport / receivingReportSensitive. Issuance (added after the Receiving Report) is allowed in exactly the same way:
+// /fabric/issuance/* 404 → 403, the lists gain "issuance" last, $.issuable carries issuance / issuanceSensitive.
 //   - /fabric/<dataset>/export      (a new route) only for a dataset the key can't read: both apps 404 NOT_FOUND; the message
 //                                   changes from the baseline's "no such endpoint" to the data router's "Not found." (as /records)
 // Successful exports (NDJSON) are not in this corpus: the route doesn't exist on either baseline; their own tests cover them.
@@ -280,9 +281,11 @@ const classify = (spec, d, b, c) => p12Reason(spec, d, b, c) || purchaseOrdersRe
 // nowhere else: its token paths (404 → 403 for a key without fabric.salesOrders.read; fabric.sales.read never reads it), and
 // the reader's /status and /features lists, which gain "salesOrders" after "purchaseOrders". The prefix of every such reason:
 const PO = "Purchase Orders / Sales Orders / Receiving Report: ";
-// The Receiving Report (receivingReport, audience "readers", added after Sales Orders) likewise.
-const PO_PATH = /^\/fabric\/(purchaseOrders|salesOrders|receivingReport)(\/|$)/;
-const NEW_READER_DATASETS = ["purchaseOrders", "salesOrders", "receivingReport"];
+// The Receiving Report (receivingReport, audience "readers", added after Sales Orders) likewise; and Issuance (issuance,
+// audience "readers", added after the Receiving Report): its token paths (404 → 403 for a key without fabric.issuance.read), the
+// reader's /status and /features lists gaining "issuance" last, and $.issuable carrying issuance / issuanceSensitive.
+const PO_PATH = /^\/fabric\/(purchaseOrders|salesOrders|receivingReport|issuance)(\/|$)/;
+const NEW_READER_DATASETS = ["purchaseOrders", "salesOrders", "receivingReport", "issuance"];
 // The session data routes of the datasets every known baseline already has (schema, records, one record, value lists).
 const EXISTING_DATA_PATH = /^\/fabric\/(sales|inventory|customerLedger)\/(schema|records|values)(\/[^/?]+)?(\?|$)/;
 function purchaseOrdersReason(spec, d, b, c) {
@@ -308,6 +311,7 @@ function purchaseOrdersReason(spec, d, b, c) {
     if (d.path === "$.datasets.purchaseOrders" && d.kind === "added") return d.cand && typeof d.cand === "object" && d.cand.label === "Purchase Orders" ? `${PO}session status lists the new dataset` : null;
     if (d.path === "$.datasets.salesOrders" && d.kind === "added") return d.cand && typeof d.cand === "object" && d.cand.label === "Sales Orders" ? `${PO}session status lists the new dataset` : null;
     if (d.path === "$.datasets.receivingReport" && d.kind === "added") return d.cand && typeof d.cand === "object" && d.cand.label === "Receiving Report" ? `${PO}session status lists the new dataset` : null;
+    if (d.path === "$.datasets.issuance" && d.kind === "added") return d.cand && typeof d.cand === "object" && d.cand.label === "Issuance" ? `${PO}session status lists the new dataset` : null;
     if (d.path === "$.access.datasets.length" && d.kind === "changed") return gained(b.body?.access?.datasets, c.body?.access?.datasets) ? `${PO}session status access.datasets gains exactly the new every-reader datasets` : null;
   }
   if (spec.path === "/features" && d.path === "$.features.fabricData.datasets.length" && d.kind === "changed") return gained(b.body?.features?.fabricData?.datasets, c.body?.features?.fabricData?.datasets) ? `${PO}/features fabricData.datasets gains exactly the new every-reader datasets` : null;
@@ -352,7 +356,7 @@ function p12Reason(spec, d, b, c) {
       const v = d.cand, keys = v && typeof v === "object" ? Object.keys(v) : [];
       // Purchase Orders added two flags after the ledger's three (purchaseOrdersSensitive implies purchaseOrders); Sales Orders
       // one more after them (salesOrders; it has no sensitive flag).
-      const ok = JSON.stringify(keys) === JSON.stringify(["sensitive", "customerLedger", "customerLedgerSensitive", "purchaseOrders", "purchaseOrdersSensitive", "salesOrders", "receivingReport", "receivingReportSensitive"]) && keys.every((k) => typeof v[k] === "boolean") && (!v.customerLedgerSensitive || v.customerLedger) && (!v.purchaseOrdersSensitive || v.purchaseOrders) && (!v.receivingReportSensitive || v.receivingReport);
+      const ok = JSON.stringify(keys) === JSON.stringify(["sensitive", "customerLedger", "customerLedgerSensitive", "purchaseOrders", "purchaseOrdersSensitive", "salesOrders", "receivingReport", "receivingReportSensitive", "issuance", "issuanceSensitive"]) && keys.every((k) => typeof v[k] === "boolean") && (!v.customerLedgerSensitive || v.customerLedger) && (!v.purchaseOrdersSensitive || v.purchaseOrders) && (!v.receivingReportSensitive || v.receivingReport) && (!v.issuanceSensitive || v.issuance);
       return ok ? `${P12}ledger scopes: issuable flags` : null;
     }
     const t = /^\$\.tokens\[(\d+)\]\.customerLedgerSensitive$/.exec(d.path);
@@ -511,6 +515,8 @@ describe(`Fabric API differential compatibility (baseline ${BASE_COMMIT || "not 
       "/fabric/salesOrders/schema", "/fabric/salesOrders/records", `/fabric/salesOrders/records/${apps.base.docIds[1]}`, "/fabric/salesOrders/export",
       // The Receiving Report likewise: an existing key (no fabric.receivingReport.read, whatever sensitive scope it holds) reads nothing there
       "/fabric/receivingReport/schema", "/fabric/receivingReport/records", `/fabric/receivingReport/records/${apps.base.docIds[1]}`, "/fabric/receivingReport/export",
+      // Issuance likewise: an existing key (no fabric.issuance.read, whatever sensitive scope it holds) reads nothing there
+      "/fabric/issuance/schema", "/fabric/issuance/records", `/fabric/issuance/records/${apps.base.docIds[1]}`, "/fabric/issuance/export",
       // the phase 7 parameters and routes must not exist on the external API
       `/fabric/sales/records?filter=${encodeURIComponent(JSON.stringify({ v: 1, op: "and", items: [{ field: "Company", op: "eq", value: "ALPHA" }] }))}`, "/fabric/sales/records?filter=x",
       "/fabric/sales/records?orderBy=invoice_date:desc", "/fabric/sales/records?orderBy=Company", "/fabric/sales/records?searchField=invoice_id&q=INV", "/fabric/sales/records?searchField=invoice_id",
