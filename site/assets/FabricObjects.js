@@ -28,8 +28,8 @@
 class FabricObjects {
   static STORAGE_PREFIX = "jarc.fabric.objects.";
   static NARROW = "(max-width: 1024px)";
-  static PARENTS = ["inventory", "sales", "customerLedger", "purchaseOrders", "inventory-saved", "sales-saved", "customerLedger-saved", "purchaseOrders-saved"]; // the expandable nodes (the only IDs ever stored)
-  static DATASET_ICONS = { inventory: "database", sales: "records", customerLedger: "text", purchaseOrders: "tag" };
+  static PARENTS = ["inventory", "sales", "customerLedger", "purchaseOrders", "salesOrders", "receivingReport", "inventory-saved", "sales-saved", "customerLedger-saved", "purchaseOrders-saved", "salesOrders-saved", "receivingReport-saved"]; // the expandable nodes (the only IDs ever stored)
+  static DATASET_ICONS = { inventory: "database", sales: "records", customerLedger: "text", purchaseOrders: "tag", salesOrders: "list", receivingReport: "file" };
   static ITEM_ID = /^[A-Za-z0-9_-]{1,64}$/;
 
   // ---- State (panel.objects): { collapsed, open: Set of expanded node IDs, drawer, focusId }
@@ -72,7 +72,7 @@ class FabricObjects {
     const out = [], s = FabricObjects.state(panel), saved = FabricObjects.savedApi();
     for (const ds of FabricDataPanel.DATASET_VIEWS) {
       if (!panel.datasetAllowed(ds)) continue;
-      const x = panel.explorers[ds], label = FabricExplorer.DATASETS?.[ds] || ({ sales: "Sales", inventory: "Inventory", customerLedger: "Customer Ledger", purchaseOrders: "Purchase Orders" }[ds] || ds);
+      const x = panel.explorers[ds], label = FabricExplorer.DATASETS?.[ds] || ({ sales: "Sales", inventory: "Inventory", customerLedger: "Customer Ledger", purchaseOrders: "Purchase Orders", salesOrders: "Sales Orders", receivingReport: "Receiving Report" }[ds] || ds);
       const children = [{ id: `${ds}-all`, label: "All records", icon: "list", href: `/fabric/${ds}`, action: "fabric-o-all", ds }];
       if (saved) {
         let items = null;
@@ -155,7 +155,7 @@ class FabricObjects {
     if (!Array.isArray(n.items)) return `<li class="fx-objects__node" role="none"><span class="fx-objects__row fx-objects__row--l${level} fx-objects__row--note" aria-disabled="true"${FabricObjects.itemAttrs(ctx, `${n.id}-none`, level)}><span class="fx-objects__twisty" aria-hidden="true"></span><span class="fx-objects__label">Loading…</span></span></li>`;
     if (!n.items.length) return `<li class="fx-objects__node" role="none"><span class="fx-objects__row fx-objects__row--l${level} fx-objects__row--note" aria-disabled="true"${FabricObjects.itemAttrs(ctx, `${n.id}-none`, level)}><span class="fx-objects__twisty" aria-hidden="true"></span><span class="fx-objects__label">No saved filters yet</span></span></li>`;
     return n.items.map((i) => {
-      const id = `${n.id}-${i.id}`, href = typeof i.href === "string" && /^\/fabric\/(inventory|sales|customerLedger|purchaseOrders)(\/|\?|$)/.test(i.href) ? i.href : `/fabric/${n.ds}`;
+      const id = `${n.id}-${i.id}`, href = typeof i.href === "string" && /^\/fabric\/(inventory|sales|customerLedger|purchaseOrders|salesOrders|receivingReport)(\/|\?|$)/.test(i.href) ? i.href : `/fabric/${n.ds}`;
       const warn = i.invalid ? `<span class="fx-objects__warn" title="${attr(i.problem || "This filter needs checking")}">!<span class="sr-only"> ${esc(i.problem || "This filter needs checking")}</span></span>` : "";
       return `<li class="fx-objects__node" role="none"><a class="fx-objects__row fx-objects__row--l${level}${i.invalid ? " is-invalid" : ""}" href="${attr(href)}" data-action="fabric-s-open" data-ds="${attr(n.ds)}" data-id="${attr(i.id)}"${FabricObjects.itemAttrs(ctx, id, level)} title="${attr(i.name)}"><span class="fx-objects__twisty" aria-hidden="true"></span><span class="fx-objects__label">${esc(i.name)}</span>${warn}</a></li>`;
     }).join("");

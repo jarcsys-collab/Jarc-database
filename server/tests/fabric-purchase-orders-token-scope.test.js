@@ -55,7 +55,7 @@ describe("Scopes (service)", () => {
   test("the scope names and map; stored after every earlier scope, whatever the request order", () => {
     assert.equal(FABRIC_SCOPES.purchaseOrders, PO);
     assert.equal(FABRIC_SCOPES.purchaseOrdersSensitive, PO_SENSITIVE);
-    assert.deepEqual(FABRIC_DATASET_SCOPES, { [SALES]: "sales", [INVENTORY]: "inventory", [LEDGER]: "customerLedger", [PO]: "purchaseOrders" });
+    assert.deepEqual(FABRIC_DATASET_SCOPES, { [SALES]: "sales", [INVENTORY]: "inventory", [LEDGER]: "customerLedger", [PO]: "purchaseOrders", "fabric.salesOrders.read": "salesOrders", "fabric.receivingReport.read": "receivingReport" });
     assert.equal(Object.entries(FABRIC_DATASET_SCOPES).filter(([, ds]) => ds === "purchaseOrders").length, 1, "exactly one scope reads the dataset");
     const { fabric } = serviceWith({});
     assert.deepEqual(fabric.parseScopes([PO_SENSITIVE, SENSITIVE, PO, LEDGER_SENSITIVE, INVENTORY, LEDGER, SALES]), [SALES, INVENTORY, SENSITIVE, LEDGER, LEDGER_SENSITIVE, PO, PO_SENSITIVE]);
@@ -119,7 +119,7 @@ describe("Scopes (service)", () => {
   test("who may issue: the dataset scope needs a reader; the sensitive scope fails closed without its injected check", async () => {
     const actor = { kind: "entra", tenantId: "t", entraObjectId: "o", userId: new ObjectId() };
     const { fabric } = serviceWith({});
-    assert.deepEqual({ ...fabric.issuable(actor) }, { sensitive: true, customerLedger: false, customerLedgerSensitive: false, purchaseOrders: true, purchaseOrdersSensitive: false });
+    assert.deepEqual({ ...fabric.issuable(actor) }, { sensitive: true, customerLedger: false, customerLedgerSensitive: false, purchaseOrders: true, purchaseOrdersSensitive: false, salesOrders: true, receivingReport: true, receivingReportSensitive: false });
     await assert.rejects(fabric.create(actor, { name: "x", scopes: [PO, PO_SENSITIVE], expiresAt: inDays(5) }), (e) => e.status === 403 && e.code === "FABRIC_PURCHASE_ORDERS_SENSITIVE_ACCESS_REQUIRED");
     fabric.tokens.ownerRecord = async () => ({ user: { tenantId: "t", entraObjectId: "o" } });
     const out = await fabric.authorize({ _id: "t", publicId: "p", product: "fabric", ownerUserId: "u", scopes: [SALES, PO, PO_SENSITIVE] });
@@ -129,7 +129,7 @@ describe("Scopes (service)", () => {
     const others = serviceWith({ isSensitiveReader: () => true, isCustomerLedgerReader: () => true, isCustomerLedgerSensitiveReader: () => true }).fabric;
     assert.equal(others.issuable(actor).purchaseOrdersSensitive, false);
     const own = serviceWith({ isSensitiveReader: () => false, isPurchaseOrdersSensitiveReader: () => true }).fabric;
-    assert.deepEqual({ ...own.issuable(actor) }, { sensitive: false, customerLedger: false, customerLedgerSensitive: false, purchaseOrders: true, purchaseOrdersSensitive: true });
+    assert.deepEqual({ ...own.issuable(actor) }, { sensitive: false, customerLedger: false, customerLedgerSensitive: false, purchaseOrders: true, purchaseOrdersSensitive: true, salesOrders: true, receivingReport: true, receivingReportSensitive: false });
     // Not a reader: neither scope (403 FABRIC_PURCHASE_ORDERS_ACCESS_REQUIRED).
     const notReader = serviceWith({ isReader: () => false, isSensitiveReader: () => false, isPurchaseOrdersSensitiveReader: () => true }).fabric;
     assert.deepEqual([notReader.issuable(actor).purchaseOrders, notReader.issuable(actor).purchaseOrdersSensitive], [false, false]);
@@ -217,8 +217,8 @@ after(async () => { await app.close(); });
 describe("Issuing Purchase Orders tokens", () => {
   test("the list says what each administrator may issue", async () => {
     const issuable = async (p) => (await app.as(p, "GET", "/api/v1/fabric/api-tokens")).body.issuable;
-    assert.deepEqual(await issuable(people.full), { sensitive: true, customerLedger: true, customerLedgerSensitive: true, purchaseOrders: true, purchaseOrdersSensitive: true });
-    assert.deepEqual(await issuable(people.plain), { sensitive: true, customerLedger: true, customerLedgerSensitive: true, purchaseOrders: true, purchaseOrdersSensitive: false });
+    assert.deepEqual(await issuable(people.full), { sensitive: true, customerLedger: true, customerLedgerSensitive: true, purchaseOrders: true, purchaseOrdersSensitive: true, salesOrders: true, receivingReport: true, receivingReportSensitive: false });
+    assert.deepEqual(await issuable(people.plain), { sensitive: true, customerLedger: true, customerLedgerSensitive: true, purchaseOrders: true, purchaseOrdersSensitive: false, salesOrders: true, receivingReport: true, receivingReportSensitive: false });
   });
 
   test("not on the Purchase Orders sensitive list: the dataset scope is fine, the sensitive scope is 403 and nothing is stored (no other permission stands in)", async () => {

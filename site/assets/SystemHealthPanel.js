@@ -217,7 +217,7 @@ class SystemHealthPanel {
   // "How to fix" for administrators: static text; only the index names and keys come from the report (escaped).
   fabricFixHtml(d) {
     const missing = (d.requiredIndexes || []).filter((r) => r.present === false);
-    const coll = d.label === "Sales" ? "FactSales" : d.label === "Inventory" ? "FactInventory" : d.label === "Purchase Orders" ? "FactPurchaseOrders" : "the collection";
+    const coll = d.label === "Sales" ? "FactSales" : d.label === "Inventory" ? "FactInventory" : d.label === "Purchase Orders" ? "FactPurchaseOrders" : d.label === "Sales Orders" ? "FactSalesOrders" : d.label === "Receiving Report" ? "FactReceivingReport" : "the collection";
     const keysJson = (k) => this.esc(JSON.stringify(k || {}).replace(/,/g, ", ").replace(/:/g, ": "));
     const cmds = missing.map((r) => `<code>db.${coll}.createIndex(${keysJson(r.keys)}, { name: "${this.esc(r.name)}" })</code>`).join("<br>");
     return `<details class="health-history health-fabric-fix"><summary>How to fix</summary><ol>

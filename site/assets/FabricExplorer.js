@@ -36,11 +36,17 @@
 // input. FabricSavedFilters: the builder's "Save filter" applies the draft, then calls FabricSavedFilters.onAction(explorer,
 // "fabric-s-save"); fabric-s-* actions, submits and keys are handed to it.
 class FabricExplorer {
-  static DATASETS = { inventory: "Inventory", sales: "Sales", customerLedger: "Customer Ledger", purchaseOrders: "Purchase Orders" };
+  static DATASETS = { inventory: "Inventory", sales: "Sales", customerLedger: "Customer Ledger", purchaseOrders: "Purchase Orders", salesOrders: "Sales Orders", receivingReport: "Receiving Report" };
   // Datasets whose view states how recent the source is: the label of the line built from /status latestDate, or from its
   // latestDateNotAfterToday when the server reports one (freshnessHtml).
   // The date is always the server's, never written here. Other datasets show nothing extra.
-  static LATEST_DATE_LABELS = { purchaseOrders: "Latest order date in the source" };
+  // Sales Orders: the source has no "loaded on" value, so the line states the newest BUSINESS date only and says so: it never
+  // reads as "the data is current up to today".
+  static LATEST_DATE_LABELS = { purchaseOrders: "Latest order date in the source", salesOrders: "Latest posting date in the source (a business date, not a load time)", receivingReport: "Latest posting date in the source (a business date, not a load time)" };
+  // A schema filter of type "present" (sales orders itemLines: the line has an item number, or has none) is a toolbar choice,
+  // sent as its own parameter (itemLines=true|false). The wording per filter name; any other name gets a generic wording.
+  static PRESENT_FILTERS = { itemLines: { label: "Lines", all: "All lines", yes: "Item lines only", no: "Non-item lines only" } };
+  static presentWords(f) { return Object.hasOwn(FabricExplorer.PRESENT_FILTERS, f.name) ? FabricExplorer.PRESENT_FILTERS[f.name] : { label: FabricExplorer.humanize(f.name), all: "All rows", yes: "With a value", no: "Without a value" }; }
   static PAGE_SIZES = [50, 100, 200];
   static DEFAULT_LIMIT = 100;
   static RESERVED = new Set(["dateFrom", "dateTo", "q", "sort", "dir", "limit", "cursor", "fields", "filter", "orderBy", "searchField"]);
@@ -387,7 +393,8 @@ class FabricExplorer {
     const info = this.info; if (!info) return [];
     if (this.isAdvanced()) return info.fields.filter((f) => f.ops.length).map((f) => ({ name: f.name, kind: f.kind || FabricExplorer.model().kindOf(f.type), ops: f.ops, classes: f.operators, valueSource: f.valueSource, type: f.type }));
     if (!FabricExplorer.model()) return [];
-    return info.filters.filter((f) => FabricExplorer.FIELD.test(f.field)).map((f) => {
+    // A "present" filter is the toolbar's own choice (presentHtml), never a builder field: its field may have an equality too.
+    return info.filters.filter((f) => FabricExplorer.FIELD.test(f.field) && f.type !== "present").map((f) => {
       const bool = f.type === "bool" || f.type === "boolean", company = this.isCompany(f);
       return { name: f.field, legacy: f.name, kind: bool ? "bool" : company ? "category" : "text", ops: bool ? ["isTrue", "isFalse"] : company ? ["eq", "blank"] : ["eq"], classes: [], valueSource: "none", type: f.type };
     });
@@ -441,6 +448,7 @@ class FabricExplorer {
     let changed = false;
     for (const f of info.filters) {
       const v = filters[f.name]; if (v === undefined || v === "") continue;
+      if (f.type === "present") continue; // stays its own parameter (itemLines=true|false): never "field equals true"
       const field = info.byName.get(f.field); if (!field || !field.ops.length) continue;
       let c = null;
       if (field.kind === "bool" && (v === "true" || v === "false") && field.ops.includes(v === "true" ? "isTrue" : "isFalse")) c = { field: f.field, op: v === "true" ? "isTrue" : "isFalse" };
@@ -723,6 +731,7 @@ class FabricExplorer {
   }
   filterLabel(f) {
     if (f.label) return f.label;
+    if (f.type === "present") return FabricExplorer.presentWords(f).label;
     const m = FabricExplorer.global("FabricFieldMeta");
     if (m && typeof m.label === "function") { try { const t = m.label(this.ds, f.field); if (typeof t === "string" && t.trim()) return t.trim(); } catch { /* fall back */ } }
     return FabricExplorer.humanize(f.name);
@@ -734,9 +743,15 @@ class FabricExplorer {
   gridCell(value, type, name) {
     // People directory (review 55 R-2): "still has JARC access" null means it can't be confirmed, never "No": an explicit marker.
     if (value === null && name === "jarcDisabledWithAccess") return { html: "Unknown", cls: "fx-unknown", title: "Can't be confirmed from what you can see" };
-    if (value === null || value === undefined || value === "") return { html: FabricExplorer.NULL_MARK, cls: "", title: "" };
-    const long = (t) => (typeof t === "string" && t.length > FabricExplorer.TITLE_MIN ? t : "");
     const m = FabricExplorer.global("FabricFieldMeta");
+    if (value === null || value === undefined || value === "") {
+      // A blank that means something (sales orders: no item number = a non-item line) is labelled, never left as a bare dash.
+      let blank = null;
+      if (m && typeof m.blankText === "function") { try { blank = m.blankText(this.ds, name); } catch { blank = null; } }
+      if (blank && typeof blank.text === "string" && blank.text) return { html: this.esc(blank.text), cls: "fx-null fx-blank-label", title: typeof blank.title === "string" ? blank.title : "" };
+      return { html: FabricExplorer.NULL_MARK, cls: "", title: "" };
+    }
+    const long = (t) => (typeof t === "string" && t.length > FabricExplorer.TITLE_MIN ? t : "");
     if (m && typeof m.format === "function") {
       try {
         const r = m.format(value, type, name);
@@ -804,6 +819,7 @@ class FabricExplorer {
   }
   conditionCount() { return this.activeFilters().filter((c) => c.condition).length; }
   optionText(f, v) {
+    if (f.type === "present") { const w = FabricExplorer.presentWords(f); return v === "true" ? w.yes : v === "false" ? w.no : v; }
     if (f.type === "bool" || f.type === "boolean") return v === "true" ? "Yes" : v === "false" ? "No" : v;
     const company = this.isCompany(f), options = f.options || (company && Array.isArray(this.statusInfo?.companies) ? this.statusInfo.companies : []);
     const hit = options.find((o) => o !== null && typeof o === "object" && typeof o.label === "string" && (o.value === null ? "~" : String(o.value)) === v);
@@ -830,13 +846,18 @@ class FabricExplorer {
     const active = ob.length ? null : this.activeSort(), dir = (ob.length ? ob[0][1] : q.dir) === "asc" ? "asc" : "desc", legend = this.attr(this.sortLegend());
     const sort = info.sorts.length > 1 || (ob.length && info.sorts.length) ? `<label class="fx-toolbar__field" title="${legend}">Sort<select id="fabric-${ds}-sort" data-action="fabric-x-sort-select" data-ds="${ds}">${custom}${info.sorts.map((s) => `<option value="${this.attr(s.name)}" ${active?.name === s.name ? "selected" : ""}>${this.esc(this.sortLabel(s))}</option>`).join("")}</select></label>` : active ? `<span class="fx-toolbar__text" title="${legend}">Sort <strong>${this.esc(this.sortLabel(active))}</strong></span>` : "";
     const order = info.sorts.length ? `<button type="button" class="fx-btn fx-btn--icon fx-explorer__dir" data-action="fabric-x-dir-toggle" data-ds="${ds}" data-focus-key="dir" aria-label="${dir === "asc" ? "Ascending. Switch to descending" : "Descending. Switch to ascending"}"><span aria-hidden="true">${dir === "asc" ? "▲" : "▼"}</span></button>` : "";
+    // One choice per "present" filter of the schema (sales orders: all lines / item lines only / non-item lines only).
+    const present = info.filters.filter((f) => f.type === "present").map((f) => {
+      const w = FabricExplorer.presentWords(f), v = q.filters[f.name] === "true" || q.filters[f.name] === "false" ? q.filters[f.name] : "";
+      return `<label class="fx-toolbar__field">${this.esc(w.label)}<select id="fabric-${ds}-present-${this.attr(f.name)}" data-action="fabric-x-present" data-ds="${ds}" data-name="${this.attr(f.name)}"><option value="" ${v === "" ? "selected" : ""}>${this.esc(w.all)}</option><option value="true" ${v === "true" ? "selected" : ""}>${this.esc(w.yes)}</option><option value="false" ${v === "false" ? "selected" : ""}>${this.esc(w.no)}</option></select></label>`;
+    }).join("");
     return `<div class="fx-toolbar fx-explorer__toolbar" role="group" aria-label="${this.attr(this.label)} list tools">
       <button type="button" class="fx-btn" data-action="fabric-refresh" data-focus-key="x-refresh" aria-description="Load this page again">${icon("refresh")}<span>Refresh</span></button><span class="fx-sep" aria-hidden="true"></span>
       ${search}
       <span class="fx-fbpop"><button type="button" class="fx-btn" data-action="fabric-x-filters" data-ds="${ds}" data-focus-key="filters" aria-haspopup="dialog" aria-expanded="${open}" aria-controls="fabric-${ds}-fb"${n ? ` title="${n} condition${n === 1 ? "" : "s"} applied"` : ""}>${icon("filter")}<span>Filters</span>${badge}</button>${open ? B.html(this) : ""}</span>
       ${this.savedHtml("toolbarHtml")}
       <span class="fx-colpop"><button type="button" class="fx-btn" data-action="fabric-x-columns" data-ds="${ds}" data-focus-key="cols" aria-expanded="${this.chooser}" aria-controls="fabric-${ds}-chooser">${icon("columns")}<span>Columns</span> <small class="fx-btn__count">(${this.columns.length})</small></button>${this.chooser ? this.chooserHtml() : ""}</span>
-      <span class="fx-sep" aria-hidden="true"></span><span class="fx-toolbar__sort">${sort}${order}</span>
+      ${present}<span class="fx-sep" aria-hidden="true"></span><span class="fx-toolbar__sort">${sort}${order}</span>
       <span class="fx-toolbar__spacer"></span>
       <label class="fx-toolbar__field fx-toolbar__secondary">Rows per page<select id="fabric-${ds}-limit" data-action="fabric-x-limit" data-ds="${ds}">${FabricExplorer.PAGE_SIZES.map((v) => `<option value="${v}" ${q.limit === v ? "selected" : ""}>${v}</option>`).join("")}</select></label></div>`;
   }
@@ -1158,6 +1179,11 @@ class FabricExplorer {
     // panel's compatibility; the builder is the UI).
     if (action === "fabric-x-filter") { const name = target.dataset.filter; if (this.info?.filters.some((f) => f.name === name)) this.setQuery({ filters: { [name]: FabricExplorer.clean(target.value, 100) } }); return; }
     if (action === "fabric-x-date") { this.setDate(target.dataset.edge === "to" ? "to" : "from", target.value); return; }
+    if (action === "fabric-x-present") {
+      const f = this.info?.filters.find((x) => x.type === "present" && x.name === target.dataset?.name);
+      if (f && ["", "true", "false"].includes(target.value)) this.setQuery({ filters: { [f.name]: target.value } });
+      return;
+    }
     if (action === "fabric-x-limit") { const n = Number(target.value); if (FabricExplorer.PAGE_SIZES.includes(n)) this.setQuery({ limit: n }); return; }
     if (action === "fabric-x-sort-select") { if (this.info?.sorts.some((s) => s.name === target.value)) this.setQuery({ sort: target.value, orderBy: [] }); return; }
     if (action === "fabric-x-dir") { this.setQuery({ dir: target.value === "asc" ? "asc" : "desc" }); return; }

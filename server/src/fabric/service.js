@@ -1,5 +1,5 @@
 // Fabric Data, read only: the dataset explorers (sales → FactSales, inventory → FactInventory, customerLedger →
-// FactDetailedCustLedgerEntry, purchaseOrders → FactPurchaseOrders; datasets.js) and the v1 invoice
+// FactDetailedCustLedgerEntry, purchaseOrders → FactPurchaseOrders, salesOrders → FactSalesOrders, receivingReport → FactReceivingReport; datasets.js) and the v1 invoice
 // views over FactSales (FABRIC_INVOICE_VIEWS). Dataset access = { datasets: Set, sensitive: boolean }: sensitive fields are
 // never projected or returned without it. Invoice access = { cost: boolean } (= sensitive): landed cost, profit and margin are
 // computed only for it. Output values: JS numbers stay numbers, Decimal128 becomes an exact string, dates ISO strings,
@@ -230,6 +230,9 @@ class FabricService {
       sorts: Object.entries(ds.sorts).map(([s, def]) => ({ name: s, field: def.lead, keys: def.keys.map(([f]) => f), default: s === ds.defaultSort, requiresCompany: def.requiresCompany === true, dateRange: def.noDateWindow !== true })),
       search: ds.searchFields.map(([field, match]) => ({ field, match })),
       defaultColumns: [...ds.defaultColumns], dateField: ds.dateField, companyField: ds.companyField, recordKey: [...ds.recordKey],
+      // Only for a dataset whose record key is NOT a row identity (sales orders: company + order number names the ORDER; many
+      // lines share it). The record's id is then the only row identifier, and it changes when the source reloads.
+      ...(ds.recordKeyUnique === false ? { recordKeyUnique: false, rowIdentity: "id" } : {}),
       access: datasetAccess(access, ds)
     };
   }
@@ -292,7 +295,9 @@ class FabricService {
     if (undated) base.push(DatasetSource.undatedMatch(ds));
     const company = query.filters.find((f) => f.name === "company");
     if (company) base.push({ [company.field]: company.value });
-    const others = query.filters.filter((f) => f.name !== "company").map((f) => ({ [f.field]: f.value }));
+    // Equality, except a "present" filter (datasets.js: sales orders itemLines): the field has a value (true), or is "", null
+    // or missing (false).
+    const others = query.filters.filter((f) => f.name !== "company").map((f) => (f.present === true ? { [f.field]: f.value ? { $nin: ["", null] } : { $in: ["", null] } } : { [f.field]: f.value }));
     const searchOver = query.searchField ? [query.searchField] : ds.searchFields;
     const search = query.q ? { $or: searchOver.map(([f, kind]) => (kind === "prefix" ? prefix(f, query.q, false) : contains(f, query.q))) } : null;
     const compiled = query.filter ? compileFilter(ds, query.filter, { now }) : null;
@@ -358,6 +363,8 @@ class FabricService {
       record: {
         id: plain(doc._id),
         key: Object.fromEntries(ds.recordKey.map((f) => [f, outValue(ds, f, valueOf(doc, f))])),
+        // Sales orders only: the key names the ORDER, which other lines share; id above is this row's only identity.
+        ...(ds.recordKeyUnique === false ? { keyUnique: false } : {}),
         fields: fields.map((f) => { const raw = valueOf(doc, f); return { name: f, value: outValue(ds, f, raw), type: typeOf(raw) }; })
       },
       access: datasetAccess(access, ds)

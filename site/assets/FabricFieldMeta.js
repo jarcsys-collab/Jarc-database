@@ -1,5 +1,5 @@
 // Fabric Data field metadata (presentation only): friendly labels, Overview groups, value formatting and record-key flags for
-// the verified Fabric datasets (FactSales: 85 fields, FactInventory: 87 fields, FactDetailedCustLedgerEntry: 26 fields, FactPurchaseOrders: 116 fields;
+// the verified Fabric datasets (FactSales: 85 fields, FactInventory: 87 fields, FactDetailedCustLedgerEntry: 26 fields, FactPurchaseOrders: 116 fields, FactSalesOrders: 20 fields, FactReceivingReport: 11 fields;
 // server/src/fabric/fields.js and datasets.js). Customer ledger amounts are shown money-like (sign kept, at least 2 decimals).
 // API field names are never changed: labels are shown next to them, and every request still uses the original names.
 // Pure: no DOM, no requests, no storage. Which fields a person actually sees is decided by the server (restricted fields are left
@@ -44,16 +44,43 @@ class FabricFieldMeta {
       ["delivery", "Delivery & warehouse", ["ShippingOptionWithLocation", "Location_Code", "Location_Code_line", "Ship_to_Name", "Ship_to_Address", "Ship_to_City", "Ship_to_County", "Ship_to_Post_Code", "Ship_to_Country_Region_Code", "Ship_to_Contact", "Ship_to_Phone_No", "warehouse_company", "warehouse_code", "warehouse_name", "warehouse_address", "warehouse_post_code", "warehouse_city", "warehouse_country_region_code", "warehouse_sales_group"]],
       ["posting", "Posting groups & dimensions", ["Gen_Bus_Posting_Group", "Gen_Prod_Posting_Group", "Gen_Prod_Posting_Group_NDPH", "VAT_Bus_Posting_Group", "VAT_Bus_Posting_Group_line", "VAT_Prod_Posting_Group", "WHT_Bus_Posting_Group_NDPH", "WHT_Product_Posting_Group_NDPH", "Shortcut_Dimension_2_Code", "Shortcut_Dimension_1_Code_line", "Shortcut_Dimension_2_Code_line"]],
       ["technical", "Product & technical identifiers", ["new_product_id", "new_main_product_database", "new_main_product_database_v2", "join_key_warehouse_company_code", "pulse_id_product_db", "pulse_id_new_main_product_db", "main_product_pulse_id"]]
+    ]),
+    salesOrders: Object.freeze([
+      ["order", "Order", ["company", "so_order_id", "so_posting_date", "so_posting_date_month_start", "so_order_status", "so_payment_terms"]],
+      ["customer", "Customer", ["customer_id", "customer_name"]],
+      ["line", "Order line", ["so_order_item_id", "so_order_item_name", "Location_Code", "so_order_item_quantity", "uom_code", "Outstanding_Quantity"]],
+      ["amounts", "Prices & amounts", ["so_order_item_unit_price", "so_order_item_amount"]],
+      ["technical", "Technical identifiers", ["pulse_id_product_db", "pulse_id_new_main_product_db", "pulse_id_customer_db", "pulse_id_territory_db_with_distributors"]]
+    ]),
+    receivingReport: Object.freeze([
+      ["document", "Document", ["Company", "No", "Posting_Date", "Document_Status", "No_Series"]],
+      ["source", "Source & vendor", ["Whse_Receipt_No", "Reference_Document_No", "Buy_from_Vendor_Name"]],
+      ["warehouse", "Warehouse & assignment", ["Location_Code", "Assigned_User_ID", "Assignment_Date"]]
     ])
   });
   static OTHER = Object.freeze({ id: "other", title: "Other" });
   // The display record key (datasets.js recordKey) and the join/connect keys shown on the Keys tab.
-  static RECORD_KEYS = Object.freeze({ sales: Object.freeze(["Company", "invoice_id", "Line_No"]), inventory: Object.freeze(["Company", "Entry_No"]), customerLedger: Object.freeze(["Company", "Entry_No"]), purchaseOrders: Object.freeze(["Company", "Document_No", "Line_No"]) });
+  static RECORD_KEYS = Object.freeze({ sales: Object.freeze(["Company", "invoice_id", "Line_No"]), inventory: Object.freeze(["Company", "Entry_No"]), customerLedger: Object.freeze(["Company", "Entry_No"]), purchaseOrders: Object.freeze(["Company", "Document_No", "Line_No"]),
+    // Sales orders: the ORDER reference only. It is not unique to a line (KEY_NOT_UNIQUE below); the record ID identifies the row.
+    salesOrders: Object.freeze(["company", "so_order_id"]),
+    receivingReport: Object.freeze(["Company", "No"]) });
+  // Datasets whose record key names a group of rows, not one row: what the record page says next to it.
+  static KEY_NOT_UNIQUE = Object.freeze({ salesOrders: "Company and order number identify the order, not this line: an order can have many lines, and some look identical. Only the record ID identifies this row, and it changes when the source reloads." });
+  static keyNote(dataset) { return Object.hasOwn(FabricFieldMeta.KEY_NOT_UNIQUE, dataset) ? FabricFieldMeta.KEY_NOT_UNIQUE[dataset] : ""; }
+  // A blank that means something: { text, title } shown in place of the "no value" dash. Sales orders: a line without an item
+  // number is a non-item line (text or an empty line of the order document). null for every other field.
+  static BLANK_TEXT = Object.freeze({ salesOrders: Object.freeze({ so_order_item_id: Object.freeze({ text: "Non-item line", title: "This order line has no item number" }) }) });
+  static blankText(dataset, field) {
+    const own = Object.hasOwn(FabricFieldMeta.BLANK_TEXT, dataset) ? FabricFieldMeta.BLANK_TEXT[dataset] : null;
+    return own && Object.hasOwn(own, String(field ?? "")) ? own[field] : null;
+  }
   static JOIN_KEYS = Object.freeze({
     sales: Object.freeze(["join_key_Company_Invoice", "join_key_Invoice_CustLedger", "join_key_bc_company_item_uom", "join_key_bc_valueEntries_Sales_Invoice", "join_key_company_salesperson_code", "connect_to_rmr", "connect_to_salescreditmemo", "Ref"]),
     inventory: Object.freeze(["join_key_bc_company_item_uom", "join_key_warehouse_company_code"]),
     customerLedger: Object.freeze([]),
-    purchaseOrders: Object.freeze(["join_key_warehouse_company_code"])
+    purchaseOrders: Object.freeze(["join_key_warehouse_company_code"]),
+    salesOrders: Object.freeze(["pulse_id_product_db", "pulse_id_new_main_product_db", "pulse_id_customer_db", "pulse_id_territory_db_with_distributors"]),
+    receivingReport: Object.freeze([])
   });
   // Identifier-like values: shown in the mono font.
   static MONO = /^(join_key_|connect_to_|pulse_id_)|^(Ref|ETag|Dimension_Set_ID)$/;
@@ -141,6 +168,19 @@ class FabricFieldMeta {
       warehouse_post_code: "Warehouse post code", warehouse_city: "Warehouse city", warehouse_country_region_code: "Warehouse country/region", warehouse_sales_group: "Warehouse sales group",
       join_key_warehouse_company_code: "Join key: warehouse company · code", new_product_id: "New product ID", new_main_product_database: "New main product database",
       main_product_pulse_id: "Pulse ID: main product"
+    }),
+    salesOrders: Object.freeze({
+      company: "Company", so_order_id: "Order no.", customer_id: "Customer no.", customer_name: "Customer name", so_posting_date: "Posting date",
+      so_posting_date_month_start: "Posting month", so_order_status: "Status", so_payment_terms: "Payment terms", so_order_item_id: "Item no.",
+      so_order_item_name: "Item or line text", Location_Code: "Location code", so_order_item_quantity: "Quantity", uom_code: "Unit of measure",
+      so_order_item_unit_price: "Unit price", so_order_item_amount: "Line amount", Outstanding_Quantity: "Outstanding quantity",
+      pulse_id_product_db: "Pulse ID: product", pulse_id_new_main_product_db: "Pulse ID: main product", pulse_id_customer_db: "Pulse ID: customer",
+      pulse_id_territory_db_with_distributors: "Pulse ID: territory (with distributors)"
+    }),
+    receivingReport: Object.freeze({
+      Company: "Company", No: "Receiving no.", Posting_Date: "Posting date", Document_Status: "Document status", No_Series: "Number series",
+      Whse_Receipt_No: "Warehouse receipt no.", Reference_Document_No: "Reference document no.", Buy_from_Vendor_Name: "Vendor name",
+      Location_Code: "Location code", Assigned_User_ID: "Assigned user ID", Assignment_Date: "Assignment date"
     })
   });
 

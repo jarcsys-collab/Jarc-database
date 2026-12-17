@@ -13,7 +13,11 @@
 class FabricRecordView {
   static TABS = [["overview", "Overview"], ["fields", "All fields"], ["keys", "Keys"]];
   static ID = /^[A-Fa-f0-9]{24}$/;
-  static DATASET_TITLES = { sales: "Sales record", inventory: "Inventory entry", customerLedger: "Customer ledger entry", purchaseOrders: "Purchase order line" };
+  static DATASET_TITLES = { sales: "Sales record", inventory: "Inventory entry", customerLedger: "Customer ledger entry", purchaseOrders: "Purchase order line", salesOrders: "Sales order line", receivingReport: "Receiving document" };
+  // A blank that means something (FabricFieldMeta.blankText: sales orders, no item number = a non-item line), or null.
+  static blank(explorer, name) { const m = FabricRecordView.meta(); const b = m && typeof m.blankText === "function" ? m.blankText(explorer.ds, name) : null; return b && typeof b.text === "string" && b.text ? b : null; }
+  // Set for a dataset whose record key names a group of rows, not this row (sales orders): the wording shown with the key.
+  static keyNote(explorer) { const m = FabricRecordView.meta(); return m && typeof m.keyNote === "function" ? m.keyNote(explorer.ds) : ""; }
   // Per-explorer view state (tab, field filter, object list open), kept outside the explorer object.
   static states = new WeakMap();
   static state(explorer) {
@@ -98,6 +102,8 @@ class FabricRecordView {
   // One value cell: the formatted text, its full value as the title, "No value" for screen readers on the null marker.
   static valueHtml(explorer, f, extra = "") {
     const v = FabricRecordView.format(f.value, f.type, f.name), none = v.cls.split(" ").includes("fx-null");
+    const blank = none ? FabricRecordView.blank(explorer, f.name) : null;
+    if (blank) return `<dd class="fx-field__value${extra}" title="${explorer.attr(blank.title || blank.text)}"><span class="fx-null fx-blank-label">${explorer.esc(blank.text)}</span></dd>`;
     const inner = none ? `<span class="fx-null" aria-label="No value">—</span>` : `<span class="${explorer.attr(v.cls)}">${explorer.esc(v.text)}</span>`;
     return `<dd class="fx-field__value${extra}" title="${explorer.attr(v.title)}">${inner}</dd>`;
   }
@@ -119,7 +125,8 @@ class FabricRecordView {
     const ds = explorer.attr(explorer.ds), term = String(filter || "").trim().toLowerCase(); let shown = 0;
     const rows = fields.map((f, i) => {
       const hay = FabricRecordView.filterText(explorer, f), hide = Boolean(term) && !hay.includes(term); if (!hide) shown += 1;
-      const v = FabricRecordView.format(f.value, f.type, f.name), none = v.cls.includes("fx-null");
+      const v = FabricRecordView.format(f.value, f.type, f.name), blank = v.cls.includes("fx-null") ? FabricRecordView.blank(explorer, f.name) : null, none = v.cls.includes("fx-null") && !blank;
+      if (blank) { v.text = blank.text; v.title = blank.title || blank.text; v.cls = "fx-null fx-blank-label"; }
       const restricted = explorer.info?.byName?.get?.(f.name)?.sensitive ? ` <span class="fx-chip fx-chip--restricted">Restricted</span>` : "";
       return `<tr data-filter="${explorer.attr(hay)}" ${hide ? "hidden" : ""}><td class="fx-grid__num">${i + 1}</td><th scope="row" class="fx-grid__frozen"><span class="fx-allfields__label">${explorer.esc(FabricRecordView.label(explorer.ds, f.name))}</span>${restricted}<code class="fx-allfields__name">${explorer.esc(f.name)}</code></th><td class="${FabricRecordView.meta()?.isKey(explorer.ds, f.name) ? "fx-allfields__key " : ""}${v.cls.includes("fx-num") ? "fx-grid__num" : ""}" title="${explorer.attr(v.title)}">${none ? `<span class="fx-null" aria-label="No value">—</span>` : `<span class="${explorer.attr(v.cls)}">${explorer.esc(v.text)}</span>`}</td><td class="fx-allfields__type">${explorer.esc(f.type || "")}</td></tr>`;
     }).join("");
@@ -135,7 +142,11 @@ class FabricRecordView {
     const joinRows = join.length ? `<fieldset class="fx-fieldgroup" data-group="join"><legend class="fx-fieldgroup__legend">Join and connect keys</legend><dl class="fx-fieldgroup__grid" data-keys="join">${join.map((f) => FabricRecordView.fieldRowHtml(explorer, f)).join("")}</dl></fieldset>` : "";
     if (!idRow && !keyRows && !joinRows) return `<p class="fx-object__empty">No key fields in this record.</p>`;
     // Record key and join keys side by side (stacked on narrow screens): the tab uses the full width.
-    const recordRows = idRow || keyRows ? `<fieldset class="fx-fieldgroup" data-group="keys"><legend class="fx-fieldgroup__legend">Record key</legend><dl class="fx-fieldgroup__grid" data-keys="record">${idRow}${keyRows}</dl><p class="fx-object__note fx-keygroups__note">The record ID changes when the Fabric data is refreshed upstream; the record key and join keys come from the source.</p></fieldset>` : "";
+    // A key that names the order, not the line (sales orders): said in the legend and the note, never shown as this row's key.
+    const note = FabricRecordView.keyNote(explorer);
+    const legend = note ? "Record ID and order reference (the order reference is not unique to this line)" : "Record key";
+    const noteText = note || "The record ID changes when the Fabric data is refreshed upstream; the record key and join keys come from the source.";
+    const recordRows = idRow || keyRows ? `<fieldset class="fx-fieldgroup" data-group="keys"${note ? ' data-key-unique="false"' : ""}><legend class="fx-fieldgroup__legend">${explorer.esc(legend)}</legend><dl class="fx-fieldgroup__grid" data-keys="record">${idRow}${keyRows}</dl><p class="fx-object__note fx-keygroups__note">${explorer.esc(noteText)}</p></fieldset>` : "";
     return `<div class="fx-keygroups">${recordRows}${joinRows}</div>`;
   }
   // The rows of the loaded page (never more): a short label from the key values the list row holds.

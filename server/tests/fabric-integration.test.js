@@ -33,9 +33,9 @@ const docs = () => [
 ];
 const SALES = "fabric.sales.read", INVENTORY = "fabric.inventory.read", SENSITIVE = "fabric.sensitive.read";
 const BOTH = ["sales", "inventory"];
-// What a signed-in reader is granted: every "readers" dataset, Purchase Orders included. A token still reads only the datasets
-// its scopes name (BOTH for these tokens).
-const READER = ["sales", "inventory", "purchaseOrders"];
+// What a signed-in reader is granted: every "readers" dataset, Purchase Orders and Sales Orders included. A token still reads
+// only the datasets its scopes name (BOTH for these tokens).
+const READER = ["sales", "inventory", "purchaseOrders", "salesOrders", "receivingReport"];
 const INV_SENSITIVE = "fields=Item_No,Cost_Amount_Actual";
 
 let issuer, people;

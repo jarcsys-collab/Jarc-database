@@ -13,14 +13,15 @@ const { DATASETS, DATASET_NAMES, COLLECTIONS, datasetNamed, permittedFields, INV
 const { FIELD_NAMES } = require("../src/fabric/fields");
 const { loadConfig } = require("../src/config");
 const { entraEnv } = require("./helpers");
-const { FabricFakeClient, row, invRow, inventoryRows, ledgerRows, purchaseOrderRows, DEFAULT_INDEXES, INVENTORY_INDEXES, ID_ONLY } = require("./support/fabric-fake");
+const { FabricFakeClient, row, invRow, inventoryRows, ledgerRows, purchaseOrderRows, salesOrderRows, receivingReportRows, DEFAULT_INDEXES, INVENTORY_INDEXES, ID_ONLY } = require("./support/fabric-fake");
 
 const baseConfig = loadConfig(entraEnv({ JARC_FEATURE_FABRIC_DATA: "true", FABRIC_MONGODB_URI: "mongodb://fabric.invalid", FABRIC_MONGODB_DB_NAME: "FabricTestDb" })).fabricData;
 const withConfig = (overrides) => Object.defineProperty({ ...baseConfig, ...overrides }, "uri", { value: baseConfig.uri });
 const BOTH = Object.freeze({ datasets: new Set(DATASET_NAMES), sensitive: false });
 // customerLedgerSensitive: the customer ledger's own sensitive flag (FABRIC_CUSTOMER_LEDGER_SENSITIVE_OIDS).
 // purchaseOrdersSensitive: Purchase Orders' own sensitive flag (FABRIC_PURCHASE_ORDERS_SENSITIVE_OIDS).
-const SENSITIVE = Object.freeze({ datasets: new Set(DATASET_NAMES), sensitive: true, customerLedgerSensitive: true, purchaseOrdersSensitive: true });
+// receivingReportSensitive: the Receiving Report's own sensitive flag (FABRIC_RECEIVING_REPORT_SENSITIVE_OIDS).
+const SENSITIVE = Object.freeze({ datasets: new Set(DATASET_NAMES), sensitive: true, customerLedgerSensitive: true, purchaseOrdersSensitive: true, receivingReportSensitive: true });
 const NOW = new Date("2026-11-24T10:00:00Z");
 const rejects = (promise, code) => assert.rejects(promise, (e) => { assert.equal(e.code, code); return true; });
 const salesDocs = () => [
@@ -28,8 +29,8 @@ const salesDocs = () => [
   row({ Company: "BETA", invoice_id: null, invoice_date: new Date("2026-03-12T08:00:00Z"), customer_name: "Example Customer Two" }),
   row({ Company: "ALPHA", invoice_id: "0999", invoice_date: new Date("2026-01-02T00:00:00Z") })
 ];
-function stack({ inventory = inventoryRows(400), inventoryIndexes = ID_ONLY, sales = salesDocs(), salesIndexes = DEFAULT_INDEXES, ledger = ledgerRows(60), purchaseOrders = purchaseOrderRows(60), config = baseConfig } = {}) {
-  const client = new FabricFakeClient({ docs: sales, indexes: salesIndexes, inventory: { docs: inventory, indexes: inventoryIndexes }, custLedger: { docs: ledger }, purchaseOrders: { docs: purchaseOrders } });
+function stack({ inventory = inventoryRows(400), inventoryIndexes = ID_ONLY, sales = salesDocs(), salesIndexes = DEFAULT_INDEXES, ledger = ledgerRows(60), purchaseOrders = purchaseOrderRows(60), salesOrders = [], receivingReport = [], config = baseConfig } = {}) {
+  const client = new FabricFakeClient({ docs: sales, indexes: salesIndexes, inventory: { docs: inventory, indexes: inventoryIndexes }, custLedger: { docs: ledger }, purchaseOrders: { docs: purchaseOrders }, salesOrders: { docs: salesOrders }, receivingReport: { docs: receivingReport } });
   const fabric = createFabricData({ config, logger: { warn() {}, error() {} }, createClient: () => client, now: () => NOW });
   return { ...fabric, client, inventory };
 }
@@ -49,15 +50,15 @@ const cmp = (a, b) => (a instanceof Date ? a - b : typeof a === "number" ? a - b
 const order = (keys) => (x, y) => { for (const [f, d] of keys) { const c = cmp(x[f], y[f]); if (c) return c * d; } return 0; };
 
 describe("The dataset allow-list", () => {
-  test("exactly four datasets with constant collection names; field lists in the verified order; nothing else resolves", () => {
-    assert.deepEqual(DATASET_NAMES, ["sales", "inventory", "customerLedger", "purchaseOrders"]);
-    assert.deepEqual(COLLECTIONS, ["FactSales", "FactInventory", "FactDetailedCustLedgerEntry", "FactPurchaseOrders"]);
+  test("exactly six datasets with constant collection names; field lists in the verified order; nothing else resolves", () => {
+    assert.deepEqual(DATASET_NAMES, ["sales", "inventory", "customerLedger", "purchaseOrders", "salesOrders", "receivingReport"]);
+    assert.deepEqual(COLLECTIONS, ["FactSales", "FactInventory", "FactDetailedCustLedgerEntry", "FactPurchaseOrders", "FactSalesOrders", "FactReceivingReport"]);
     assert.equal(DATASETS.sales.fields, FIELD_NAMES);
     assert.equal(DATASETS.sales.fields.length, 85);
     assert.equal(INVENTORY_FIELDS.length, 87);
     assert.deepEqual([INVENTORY_FIELDS[0], INVENTORY_FIELDS.at(-1)], ["Entry_No", "date_today"]);
     assert.ok(Object.isFrozen(DATASETS) && Object.isFrozen(DATASETS.inventory) && Object.isFrozen(DATASETS.inventory.sensitive));
-    for (const name of ["EmployeeData", "employeedata", "OtherCollection", "FactSales", "FactInventory", "Sales", "INVENTORY", "../x", "", "constructor", "__proto__", "toString", "hasOwnProperty", null, undefined, 1, ["sales"]]) assert.equal(datasetNamed(name), null, String(name));
+    for (const name of ["EmployeeData", "employeedata", "OtherCollection", "FactSales", "FactInventory", "FactSalesOrders", "SalesOrders", "salesorders", "sales_orders", "FactReceivingReport", "ReceivingReport", "receivingreport", "receiving_report", "Sales", "INVENTORY", "../x", "", "constructor", "__proto__", "toString", "hasOwnProperty", null, undefined, 1, ["sales"]]) assert.equal(datasetNamed(name), null, String(name));
     assert.equal(datasetNamed("inventory").collection, "FactInventory");
     // landed_cost, and (until their meaning is confirmed) the four custom columns.
     assert.deepEqual(DATASETS.sales.sensitive, ["landed_cost", "Text", "Custom", "custom_1", "Custom.2"]);
@@ -72,15 +73,15 @@ describe("The dataset allow-list", () => {
     await s.service.status(BOTH);
     await inv(s);
     await s.service.listRecords("sales", {}, BOTH);
-    assert.deepEqual([...new Set(s.client.collectionNames)].sort(), ["FactDetailedCustLedgerEntry", "FactInventory", "FactPurchaseOrders", "FactSales"]);
+    assert.deepEqual([...new Set(s.client.collectionNames)].sort(), ["FactDetailedCustLedgerEntry", "FactInventory", "FactPurchaseOrders", "FactReceivingReport", "FactSales", "FactSalesOrders"]);
     assert.equal(s.client.listCollectionsCalls, 0);
     assert.ok(!s.client.commands.includes("listCollections"));
     const dir = path.join(__dirname, "..", "src", "fabric");
     for (const file of fs.readdirSync(dir).filter((f) => f.endsWith(".js"))) {
       const text = fs.readFileSync(path.join(dir, file), "utf8");
       assert.doesNotMatch(text, /listCollections\s*\(|listCollections\s*:|collectionNames\s*\(/, file);
-      // Only the four dataset collections are ever named, and no "…User"-style collection identifier.
-      for (const m of text.matchAll(/["'`](Fact[A-Za-z]*)["'`]/g)) assert.ok(["FactSales", "FactInventory", "FactDetailedCustLedgerEntry", "FactPurchaseOrders"].includes(m[1]), `${file}: ${m[1]}`);
+      // Only the six dataset collections are ever named, and no "…User"-style collection identifier.
+      for (const m of text.matchAll(/["'`](Fact[A-Za-z]*)["'`]/g)) assert.ok(["FactSales", "FactInventory", "FactDetailedCustLedgerEntry", "FactPurchaseOrders", "FactSalesOrders", "FactReceivingReport"].includes(m[1]), `${file}: ${m[1]}`);
       assert.doesNotMatch(text, /\b[A-Z][a-z]+User\b/, file);
     }
   });
@@ -246,7 +247,10 @@ describe("Sensitive fields", () => {
   for (const name of DATASET_NAMES) {
     test(`${name}: omitted from schema, records and detail; refused like unknown names in fields, filters and sort; never searched; never in cursors`, async () => {
       const ds = DATASETS[name];
-      const s = stack();
+      const s = stack({ salesOrders: salesOrderRows(60), receivingReport: receivingReportRows(60) });
+      // Only Sales Orders has no sensitive field: there the field-list and detail checks run on an ordinary column instead.
+      assert.equal(ds.sensitive.length === 0, name === "salesOrders", "only salesOrders has no sensitive field");
+      const shown = ds.sensitive.length ? ds.sensitive : [ds.defaultColumns[0]];
       const schema = s.service.schema(name, BOTH);
       assert.equal(schema.fields.some((f) => ds.sensitive.includes(f.name)), false);
       assert.equal(JSON.stringify(schema).includes("Cost_Amount") || JSON.stringify(schema).includes("landed_cost"), false);
@@ -260,12 +264,14 @@ describe("Sensitive fields", () => {
         await assert.rejects(s.service.listRecords(name, { ...query, sort: field }, BOTH), (e) => e.status === 400 && /^sort must be one of: /.test(e.message) && !e.message.includes(field));
         await assert.rejects(s.service.listRecords(name, { ...query, [field]: "1" }, SENSITIVE), (e) => e.status === 400, "not a filter even for sensitive readers");
       }
-      const allowed = await s.service.listRecords(name, { ...(name === "sales" ? { dateFrom: "2026-03-01", dateTo: "2026-03-31" } : {}), fields: ds.sensitive.join(","), limit: "2" }, SENSITIVE);
-      assert.deepEqual(Object.keys(allowed.items[0].values), ds.sensitive);
+      const allowed = await s.service.listRecords(name, { ...(name === "sales" ? { dateFrom: "2026-03-01", dateTo: "2026-03-31" } : {}), fields: shown.join(","), limit: "2" }, SENSITIVE);
+      assert.deepEqual(Object.keys(allowed.items[0].values), shown);
       // A cursor carries sort keys only.
-      const page = await s.service.listRecords(name, { ...(name === "sales" ? { dateFrom: "2026-03-01", dateTo: "2026-03-31" } : {}), fields: ds.sensitive.join(","), limit: "1" }, SENSITIVE);
-      const decoded = page.pagination.nextCursor ? Buffer.from(page.pagination.nextCursor, "base64url").toString() : "";
-      for (const v of Object.values(page.items[0].values)) if (v !== null && String(v).length > 1) assert.equal(decoded.includes(`"${v}"`), false, "no sensitive value in the cursor");
+      if (ds.sensitive.length) {
+        const page = await s.service.listRecords(name, { ...(name === "sales" ? { dateFrom: "2026-03-01", dateTo: "2026-03-31" } : {}), fields: ds.sensitive.join(","), limit: "1" }, SENSITIVE);
+        const decoded = page.pagination.nextCursor ? Buffer.from(page.pagination.nextCursor, "base64url").toString() : "";
+        for (const v of Object.values(page.items[0].values)) if (v !== null && String(v).length > 1) assert.equal(decoded.includes(`"${v}"`), false, "no sensitive value in the cursor");
+      }
       // Detail.
       const id = ObjectId.createFromHexString(allowed.items[0].id);
       const plainDetail = await s.service.getRecord(name, id, BOTH);
@@ -275,7 +281,7 @@ describe("Sensitive fields", () => {
       assert.deepEqual(fullDetail.record.fields.map((f) => f.name), ds.fields);
       assert.equal(JSON.stringify(fullDetail).includes("never returned"), false, "unknown upstream fields are never returned");
       // Non-sensitive pipelines never project a sensitive field.
-      const s2 = stack({ inventory: s.inventory, sales: s.client.store.docs, ledger: s.client.custLedger.docs, purchaseOrders: s.client.purchaseOrders.docs });
+      const s2 = stack({ inventory: s.inventory, sales: s.client.store.docs, ledger: s.client.custLedger.docs, purchaseOrders: s.client.purchaseOrders.docs, salesOrders: s.client.salesOrders.docs, receivingReport: s.client.receivingReport.docs });
       await s2.service.listRecords(name, name === "sales" ? { dateFrom: "2026-03-01", dateTo: "2026-03-31" } : {}, BOTH);
       await s2.service.getRecord(name, id, BOTH);
       const text = JSON.stringify(s2.client.pipelines);

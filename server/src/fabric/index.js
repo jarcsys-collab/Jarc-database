@@ -1,5 +1,5 @@
 // Fabric Data (read-only datasets from Microsoft Fabric's MongoDB: sales → FactSales, inventory → FactInventory, customerLedger →
-// FactDetailedCustLedgerEntry, purchaseOrders → FactPurchaseOrders): what app.js,
+// FactDetailedCustLedgerEntry, purchaseOrders → FactPurchaseOrders, salesOrders → FactSalesOrders, receivingReport → FactReceivingReport): what app.js,
 // server.js and the Fabric API token routes use. Required only by app.js / server.js and routes, never by src/domain/* or
 // src/workers/* (worker threads must stay light).
 const { FabricConnection } = require("./connection");

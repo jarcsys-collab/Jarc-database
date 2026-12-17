@@ -183,7 +183,8 @@ function recordsQuery(ds, query, { sensitive = false, advanced = false, now = ne
   for (const name of filterNames) {
     if (p[name] === undefined) continue;
     const { field, type } = ds.filters[name];
-    filters.push({ name, field, value: filterValue(name, type, p[name]) });
+    // present: only a filter of type "present" carries it (the service then matches "has a value" / "has none", not equality).
+    filters.push({ name, field, value: filterValue(name, type, p[name]), ...(type === "present" ? { present: true } : {}) });
   }
   if (p.cursor !== undefined && (!p.cursor.length || p.cursor.length > (advanced ? SESSION_CURSOR_MAX : CURSOR_MAX) || !/^[A-Za-z0-9_-]+$/.test(p.cursor))) fail("cursor is not valid.");
   const sort = choice(p.sort, Object.keys(ds.sorts), ds.defaultSort, "sort");
@@ -203,7 +204,8 @@ function recordsQuery(ds, query, { sensitive = false, advanced = false, now = ne
 }
 function filterValue(name, type, text) {
   if (type === "company") return company(text);
-  if (type === "bool") { if (text !== "true" && text !== "false") fail(`${name} must be true or false.`); return text === "true"; }
+  // "present" (sales orders itemLines): true = the field has a value, false = it has none. The value is a boolean, as for "bool".
+  if (type === "bool" || type === "present") { if (text !== "true" && text !== "false") fail(`${name} must be true or false.`); return text === "true"; }
   if (!text.length || text.length > 128 || CONTROL.test(text)) fail(`${name} must be 1 to 128 characters.`);
   return text;
 }

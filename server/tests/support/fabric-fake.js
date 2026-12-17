@@ -240,6 +240,18 @@ const PO_INDEXES = Object.freeze([
   { v: 2, key: { Order_Date: -1, Company: 1, Document_No: 1, Line_No: 1, _id: 1 }, name: "fabric_purchaseorders_date" },
   { v: 2, key: { Company: 1, Document_No: 1, Line_No: 1, _id: 1 }, name: "fabric_purchaseorders_doc" }
 ]);
+// FactSalesOrders: the source has only _id; SO_INDEXES: the recommended ones (datasets.js).
+const SO_INDEXES = Object.freeze([
+  ID_ONLY[0],
+  { v: 2, key: { so_posting_date: -1, company: 1, so_order_id: 1, _id: 1 }, name: "fabric_salesorders_date" },
+  { v: 2, key: { company: 1, so_order_id: 1, _id: 1 }, name: "fabric_salesorders_order" }
+]);
+// FactReceivingReport: the source has only _id; RR_INDEXES: the recommended ones (datasets.js).
+const RR_INDEXES = Object.freeze([
+  ID_ONLY[0],
+  { v: 2, key: { Posting_Date: -1, Company: 1, No: 1, _id: 1 }, name: "fabric_receivingreport_date" },
+  { v: 2, key: { Company: 1, No: 1, _id: 1 }, name: "fabric_receivingreport_no" }
+]);
 
 class FabricFakeCollection {
   // shared: { calls, pipelines, failures } for the whole client; store: this collection's { name, docs, indexes, missing }.
@@ -275,7 +287,7 @@ class FabricFakeCollection {
 // (default: read@<db> with read actions only). listCollections is counted (listCollectionsCalls) and always fails: nothing in
 // src/fabric may ever call it.
 class FabricFakeClient {
-  constructor({ docs = [], indexes = DEFAULT_INDEXES, connectError = null, authInfo = null, missing = false, inventory = {}, custLedger = {}, purchaseOrders = {} } = {}) {
+  constructor({ docs = [], indexes = DEFAULT_INDEXES, connectError = null, authInfo = null, missing = false, inventory = {}, custLedger = {}, purchaseOrders = {}, salesOrders = {}, receivingReport = {} } = {}) {
     this.shared = { calls: [], pipelines: [], failures: [] };
     this.store = { name: "FactSales", docs, indexes: indexes.map((i) => ({ ...i })), missing };
     this.inventory = { name: "FactInventory", docs: inventory.docs || [], indexes: (inventory.indexes || ID_ONLY).map((i) => ({ ...i })), missing: inventory.missing ?? missing };
@@ -283,7 +295,11 @@ class FabricFakeClient {
     this.custLedger = { name: "FactDetailedCustLedgerEntry", docs: custLedger.docs || [], indexes: (custLedger.indexes || ID_ONLY).map((i) => ({ ...i })), missing: custLedger.missing ?? missing };
     // FactPurchaseOrders (purchaseOrders: { docs, indexes, missing }; default empty with only _id).
     this.purchaseOrders = { name: "FactPurchaseOrders", docs: purchaseOrders.docs || [], indexes: (purchaseOrders.indexes || ID_ONLY).map((i) => ({ ...i })), missing: purchaseOrders.missing ?? missing };
-    this.stores = { FactSales: this.store, FactInventory: this.inventory, FactDetailedCustLedgerEntry: this.custLedger, FactPurchaseOrders: this.purchaseOrders };
+    // FactSalesOrders (salesOrders: { docs, indexes, missing }; default empty with only _id).
+    this.salesOrders = { name: "FactSalesOrders", docs: salesOrders.docs || [], indexes: (salesOrders.indexes || ID_ONLY).map((i) => ({ ...i })), missing: salesOrders.missing ?? missing };
+    // FactReceivingReport (receivingReport: { docs, indexes, missing }; default empty with only _id).
+    this.receivingReport = { name: "FactReceivingReport", docs: receivingReport.docs || [], indexes: (receivingReport.indexes || ID_ONLY).map((i) => ({ ...i })), missing: receivingReport.missing ?? missing };
+    this.stores = { FactSales: this.store, FactInventory: this.inventory, FactDetailedCustLedgerEntry: this.custLedger, FactPurchaseOrders: this.purchaseOrders, FactSalesOrders: this.salesOrders, FactReceivingReport: this.receivingReport };
     this.connectError = connectError;
     this.authInfo = authInfo;
     this.connectCalls = 0; this.closeCalls = 0; this.created = [];
@@ -427,7 +443,7 @@ function purchaseOrderRows(n = 300, { days = 120 } = {}) {
       Company: company, Document_No: `PO-${String(order).padStart(5, "0")}`, Line_No: line * 10000, Order_Date: orderDate, Status: PO_STATUSES[order % 5], Cancelled: i % 13 === 0,
       Buy_from_Vendor_No: `VEND${String(vendor).padStart(3, "0")}`, Buy_from_Vendor_Name: `Synthetic Vendor ${vendor}`, Buy_from_Country_Region_Code: "ZZ",
       Pay_to_Name: `Synthetic Vendor ${vendor}`, Pay_to_Country_Region_Code: "ZZ", PayToOptions: "TEST-OPTION-A", Vendor_Posting_Group: order % 2 ? "TESTGRP-A" : "TESTGRP-B",
-      Posting_Description: `Order PO-${String(order).padStart(5, "0")}`, Your_Reference: order % 4 ? "" : `REF-${order}`, Vendor_Order_No: "", Vendor_Invoice_No: order % 3 ? "" : `VINV-${order}`,
+      Posting_Description: `Order PO-${String(order).padStart(5, "0")}`, Vendor_Order_No: "", Vendor_Invoice_No: order % 3 ? "" : `VINV-${order}`,
       PR_Doc_No_NDPH: `PR-${String(order).padStart(5, "0")}`, Posting_No: "", Receiving_No: "", No_of_Archived_Versions: order % 3, Responsibility_Center: "", Language_Code: "",
       Document_Date: orderDate, Posting_Date: orderDate, VAT_Reporting_Date: orderDate, Due_Date: i % 7 === 0 ? blank() : new Date(orderDate.getTime() + 30 * 86400000),
       Pmt_Discount_Date: blank(), Planned_Receipt_Date: new Date(orderDate.getTime() + 7 * 86400000), Order_Date_line: orderDate,
@@ -445,6 +461,75 @@ function purchaseOrderRows(n = 300, { days = 120 } = {}) {
       warehouse_city: "Testville", warehouse_country_region_code: "ZZ", join_key_warehouse_company_code: `${company}-WH${1 + (i % 3)}`, warehouse_sales_group: "",
       new_product_id: `NP-${item.slice(-3)}`, pulse_id_product_db: `P${1000 + (i % 15)}`, new_main_product_database_v2: `Synthetic product ${item.slice(-3)}`,
       pulse_id_new_main_product_db: `M${2000 + (i % 15)}`, new_main_product_database: `Synthetic product ${item.slice(-3)}`, main_product_pulse_id: `M${2000 + (i % 15)}`,
+      upstream_new_field: "never returned"
+    }));
+  }
+  return rows;
+}
+
+// ---- Synthetic FactSalesOrders rows (a sales-order-line look-alike; invented values; never real data) ----
+// Every source field is set, the one JARC does not serve included (pulse_id_territory_database_2025_w_whitelisted), plus one
+// unknown field, so a test can show neither is ever returned.
+function soRow(fields = {}) {
+  const { SALES_ORDER_FIELDS } = require("../../src/fabric/datasets");
+  const doc = { _id: oid() };
+  for (const name of SALES_ORDER_FIELDS) doc[name] = null;
+  return Object.assign(doc, { pulse_id_territory_database_2025_w_whitelisted: "" }, fields);
+}
+const SO_STATUSES = Object.freeze(["Released", "Cancelled", "Open", "Pending Prepayment", "Pending Approval"]);
+// n lines, deterministic: order k = floor(i / 6) exists in testco1..testco3 (lowercase, as the source's company field) under the
+// SAME so_order_id with 2 lines each; one posting date (5 days apart, wrapping at `days`, so 300 lines already span more than
+// one 92-day export partition) and one status per order number (every status, Cancelled included, in turn). There is NO line
+// number: the two lines of an order in a company differ only in item fields and _id. Lines with i % 10 in 3..9 are NON-ITEM
+// lines (blank item number: most of the rows), with text in the item name and zero amounts.
+function salesOrderRows(n = 300, { days = 120 } = {}) {
+  const companies = ["testco1", "testco2", "testco3"];
+  const rows = [];
+  for (let i = 0; i < n; i += 1) {
+    const order = Math.floor(i / 6), company = companies[i % 3], itemLine = i % 10 < 3;
+    const posted = new Date(Date.UTC(2026, 0, 1) + ((order * 5) % days) * 86400000), qty = 1 + (i % 12), price = (20 + (i % 17) * 2.5).toFixed(2);
+    const customer = 1 + (order % 7), item = `ITEM-${String(1 + (i % 15)).padStart(3, "0")}`;
+    rows.push(soRow({
+      company, so_order_id: `SO-${String(order).padStart(5, "0")}`, customer_id: `CUST${String(customer).padStart(3, "0")}`, customer_name: `Synthetic Customer ${customer}`,
+      so_posting_date: posted, so_posting_date_month_start: new Date(Date.UTC(posted.getUTCFullYear(), posted.getUTCMonth(), 1)), so_order_status: SO_STATUSES[order % 5],
+      so_payment_terms: `TEST-TERMS-${1 + (order % 3)}`,
+      so_order_item_id: itemLine ? item : "", so_order_item_name: itemLine ? `Synthetic item ${item.slice(-3)}` : `Synthetic note ${i % 4}`, Location_Code: itemLine ? `WH${1 + (i % 3)}` : "",
+      so_order_item_quantity: dec(itemLine ? qty : 0), uom_code: itemLine ? "PCS" : "", so_order_item_unit_price: dec(itemLine ? price : 0),
+      so_order_item_amount: dec(itemLine ? (qty * Number(price)).toFixed(2) : 0), Outstanding_Quantity: dec(itemLine ? qty % 3 : 0),
+      pulse_id_product_db: itemLine ? `P${1000 + (i % 15)}` : "", pulse_id_new_main_product_db: itemLine ? `M${2000 + (i % 15)}` : "", pulse_id_customer_db: order % 4 ? `C${3000 + customer}` : null,
+      pulse_id_territory_db_with_distributors: order % 5 ? "" : `T${4000 + (order % 3)}`,
+      upstream_new_field: "never returned"
+    }));
+  }
+  return rows;
+}
+
+// ---- Synthetic FactReceivingReport rows (a receiving-document look-alike; invented values; never real data) ----
+// Every source field is set, the three JARC does not serve included (Zone_Code, Bin_Code: blank; ETag: null), plus one unknown
+// field, so a test can show none of them is ever returned.
+function rrRow(fields = {}) {
+  const { RECEIVING_REPORT_FIELDS } = require("../../src/fabric/datasets");
+  const doc = { _id: oid() };
+  for (const name of RECEIVING_REPORT_FIELDS) doc[name] = null;
+  return Object.assign(doc, { Zone_Code: "", Bin_Code: "", ETag: null }, fields);
+}
+// The marker in the sensitive field (the assigned staff login), so a leak shows in any response, log line or cursor.
+const RR_SENSITIVE_MARKER = "ZZRRSENS";
+const RR_STATUSES = Object.freeze([" ", "Completely Put Away", "Partially Put Away"]);
+// n documents, deterministic: document k exists once in the company i % 3 (TESTCO1..TESTCO3) under its own No, so Company + No
+// is unique; posting dates 3 days apart, wrapping at `days` (so 300 documents span more than one 92-day export partition);
+// Document_Status is the source's single space on two rows of three; Assignment_Date is BC's blank date (0001-01-01) except on
+// every 50th row; the sensitive field is filled with the marker on every row.
+function receivingReportRows(n = 300, { days = 120 } = {}) {
+  const companies = ["TESTCO1", "TESTCO2", "TESTCO3"], blank = () => new Date("0001-01-01T00:00:00Z");
+  const rows = [];
+  for (let i = 0; i < n; i += 1) {
+    const posted = new Date(Date.UTC(2026, 0, 1) + ((i * 3) % days) * 86400000), vendor = 1 + (i % 7);
+    rows.push(rrRow({
+      Company: companies[i % 3], No: `RR-${String(i).padStart(5, "0")}`, Posting_Date: posted, Document_Status: RR_STATUSES[i % 3 === 2 ? 1 + (i % 2) : 0],
+      No_Series: "TEST-SERIES", Whse_Receipt_No: `WR-${String(i).padStart(5, "0")}`, Reference_Document_No: i % 4 ? `PO-${String(Math.floor(i / 2)).padStart(5, "0")}` : "",
+      Buy_from_Vendor_Name: `Synthetic Vendor ${vendor}`, Location_Code: `WH${1 + (i % 3)}`,
+      Assigned_User_ID: `${RR_SENSITIVE_MARKER}-USER-${i % 4}`, Assignment_Date: i % 50 === 0 ? new Date(posted.getTime() + 86400000) : blank(),
       upstream_new_field: "never returned"
     }));
   }
@@ -469,4 +554,4 @@ async function startFabricApp({ issuer, fabricData = null, accessPolicy, betaOpe
   return { url, app, logger, dataLayer, close: () => { app.locals.realtime?.closeAll(); return new Promise((resolve) => server.close(resolve)); } };
 }
 
-module.exports = { FabricFakeClient, row, invRow, inventoryRows, ledRow, ledgerRows, poRow, purchaseOrderRows, PO_STATUSES, PO_SENSITIVE_MARKER, oid, startFabricApp, DEFAULT_INDEXES, INVENTORY_INDEXES, LEDGER_INDEXES, PO_INDEXES, ID_ONLY, serverError, dec };
+module.exports = { FabricFakeClient, row, invRow, inventoryRows, ledRow, ledgerRows, poRow, purchaseOrderRows, PO_STATUSES, PO_SENSITIVE_MARKER, soRow, salesOrderRows, SO_STATUSES, rrRow, receivingReportRows, RR_STATUSES, RR_SENSITIVE_MARKER, oid, startFabricApp, DEFAULT_INDEXES, INVENTORY_INDEXES, LEDGER_INDEXES, PO_INDEXES, SO_INDEXES, RR_INDEXES, ID_ONLY, serverError, dec };

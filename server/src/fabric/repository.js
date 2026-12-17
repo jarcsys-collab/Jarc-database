@@ -1,5 +1,5 @@
 // The ONLY module that talks to the Fabric database driver, and only to read the datasets' collections (datasets.js: FactSales,
-// FactInventory, FactDetailedCustLedgerEntry and FactPurchaseOrders; connection.js refuses any other name). A dataset's baseFilter (datasets.js) is
+// FactInventory, FactDetailedCustLedgerEntry, FactPurchaseOrders, FactSalesOrders and FactReceivingReport; connection.js refuses any other name). A dataset's baseFilter (datasets.js) is
 // added to every dataset query here (records, record, countMatching, distinctValues). It has no write method of any kind, never lists collections, and
 // builds every query itself from validated, typed parameters (client text only ever becomes an escaped regular expression or
 // an equality value, never a field name or an operator). Every query carries maxTimeMS, a limit and an explicit projection, and

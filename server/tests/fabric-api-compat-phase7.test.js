@@ -28,9 +28,11 @@
 //                                   $.tokens[i].customerLedgerSensitive === that token's scopes include
 //                                   fabric.customerLedger.sensitive.read
 // Existing keys never gain the customer ledger: /fabric/customerLedger/* is compared like any other path (the same 404 in both).
-// Purchase Orders (purchaseOrdersReason below): existing keys gain nothing there either; /fabric/purchaseOrders/* answers 403
-// INSUFFICIENT_SCOPE where the baseline answered 404 (an unknown name), a reader's session /status and /features list the new
-// dataset, and $.issuable carries purchaseOrders / purchaseOrdersSensitive.
+// Purchase Orders, Sales Orders and the Receiving Report (purchaseOrdersReason below; every-reader datasets added after every
+// known baseline): existing keys gain nothing there either; /fabric/purchaseOrders/*, /fabric/salesOrders/* and
+// /fabric/receivingReport/* answer 403 INSUFFICIENT_SCOPE where the baseline answered 404 (an unknown name), a reader's session
+// /status and /features list the new datasets, and $.issuable carries purchaseOrders / purchaseOrdersSensitive / salesOrders /
+// receivingReport / receivingReportSensitive.
 //   - /fabric/<dataset>/export      (a new route) only for a dataset the key can't read: both apps 404 NOT_FOUND; the message
 //                                   changes from the baseline's "no such endpoint" to the data router's "Not found." (as /records)
 // Successful exports (NDJSON) are not in this corpus: the route doesn't exist on either baseline; their own tests cover them.
@@ -262,7 +264,8 @@ function expectedReason(spec, d, b, c) {
   // A body that only differs by the additive keys has a different length/etag: those headers are ignored already.
   return null;
 }
-// Phase 7 reasons only against the phase 7 baseline (efbfdf4); P12 and Purchase Orders reasons against every baseline.
+// Phase 7 reasons only against the phase 7 baseline (efbfdf4); P12 and the new-dataset (Purchase Orders, Sales Orders, Receiving
+// Report) reasons against every baseline.
 // null = unexpected.
 const classify = (spec, d, b, c) => p12Reason(spec, d, b, c) || purchaseOrdersReason(spec, d, b, c) || (BASELINE.phase7 ? expectedReason(spec, d, b, c) : null);
 
@@ -273,20 +276,41 @@ const classify = (spec, d, b, c) => p12Reason(spec, d, b, c) || purchaseOrdersRe
 //     status, the error code and the error message differ; no data is ever returned.
 //   - session mount, a reader's GET /fabric/status: datasets.purchaseOrders is added and access.datasets gains "purchaseOrders"
 //     (last); GET /features: fabricData.datasets gains it likewise. Nothing about sales, inventory or the ledger changes.
-const PO = "Purchase Orders: ";
-const PO_PATH = /^\/fabric\/purchaseOrders(\/|$)/;
+// Sales Orders (the salesOrders dataset, audience "readers", added after Purchase Orders) is allowed in exactly the same way and
+// nowhere else: its token paths (404 → 403 for a key without fabric.salesOrders.read; fabric.sales.read never reads it), and
+// the reader's /status and /features lists, which gain "salesOrders" after "purchaseOrders". The prefix of every such reason:
+const PO = "Purchase Orders / Sales Orders / Receiving Report: ";
+// The Receiving Report (receivingReport, audience "readers", added after Sales Orders) likewise.
+const PO_PATH = /^\/fabric\/(purchaseOrders|salesOrders|receivingReport)(\/|$)/;
+const NEW_READER_DATASETS = ["purchaseOrders", "salesOrders", "receivingReport"];
+// The session data routes of the datasets every known baseline already has (schema, records, one record, value lists).
+const EXISTING_DATA_PATH = /^\/fabric\/(sales|inventory|customerLedger)\/(schema|records|values)(\/[^/?]+)?(\?|$)/;
 function purchaseOrdersReason(spec, d, b, c) {
   if (spec.via === "ext" && PO_PATH.test(spec.path)) {
     const refused = b?.status === 404 && b.body?.error?.code === "NOT_FOUND" && c?.status === 403 && c.body?.error?.code === "INSUFFICIENT_SCOPE";
     return refused && d.kind === "changed" && ["status", "error.code", "$.error.code", "$.error.message"].includes(d.path) ? `${PO}an existing key is refused (403 INSUFFICIENT_SCOPE) where the name was unknown (404)` : null;
   }
   if (spec.via !== "session" || b?.status !== 200 || c?.status !== 200) return null;
-  const gained = (base, cand) => Array.isArray(base) && Array.isArray(cand) && JSON.stringify(cand) === JSON.stringify([...base, "purchaseOrders"]);
+  // Exactly the new every-reader datasets the baseline lacks, appended in the registry order (a baseline that already has
+  // Purchase Orders gains only Sales Orders); nothing else may be added, removed or reordered.
+  const gained = (base, cand) => {
+    if (!Array.isArray(base) || !Array.isArray(cand)) return false;
+    const added = NEW_READER_DATASETS.filter((n) => !base.includes(n));
+    return added.length > 0 && cand.length === base.length + added.length && JSON.stringify(cand) === JSON.stringify([...base, ...added]);
+  };
+  // access.datasets (what the caller may read) is part of EVERY session answer of the data routes, not only of /status: a
+  // reader's schema, records, record and value-list answers for the datasets the baseline already had carry it too. There the
+  // only accepted difference is that same list gaining exactly the new every-reader datasets (the candidate's length = the
+  // baseline's + the number gained, the appended names exactly those, in registry order); the body is otherwise compared as
+  // everywhere else.
+  if (EXISTING_DATA_PATH.test(spec.path) && d.path === "$.access.datasets.length" && d.kind === "changed") return gained(b.body?.access?.datasets, c.body?.access?.datasets) ? `${PO}session access.datasets gains exactly the new every-reader datasets` : null;
   if (spec.path === "/fabric/status") {
     if (d.path === "$.datasets.purchaseOrders" && d.kind === "added") return d.cand && typeof d.cand === "object" && d.cand.label === "Purchase Orders" ? `${PO}session status lists the new dataset` : null;
-    if (d.path === "$.access.datasets.length" && d.kind === "changed") return gained(b.body?.access?.datasets, c.body?.access?.datasets) ? `${PO}session status access.datasets gains purchaseOrders` : null;
+    if (d.path === "$.datasets.salesOrders" && d.kind === "added") return d.cand && typeof d.cand === "object" && d.cand.label === "Sales Orders" ? `${PO}session status lists the new dataset` : null;
+    if (d.path === "$.datasets.receivingReport" && d.kind === "added") return d.cand && typeof d.cand === "object" && d.cand.label === "Receiving Report" ? `${PO}session status lists the new dataset` : null;
+    if (d.path === "$.access.datasets.length" && d.kind === "changed") return gained(b.body?.access?.datasets, c.body?.access?.datasets) ? `${PO}session status access.datasets gains exactly the new every-reader datasets` : null;
   }
-  if (spec.path === "/features" && d.path === "$.features.fabricData.datasets.length" && d.kind === "changed") return gained(b.body?.features?.fabricData?.datasets, c.body?.features?.fabricData?.datasets) ? `${PO}/features fabricData.datasets gains purchaseOrders` : null;
+  if (spec.path === "/features" && d.path === "$.features.fabricData.datasets.length" && d.kind === "changed") return gained(b.body?.features?.fabricData?.datasets, c.body?.features?.fabricData?.datasets) ? `${PO}/features fabricData.datasets gains exactly the new every-reader datasets` : null;
   return null;
 }
 
@@ -326,8 +350,9 @@ function p12Reason(spec, d, b, c) {
   if (spec.via === "jarc-session" && spec.path === "/fabric/api-tokens") {
     if (d.path === "$.issuable") {
       const v = d.cand, keys = v && typeof v === "object" ? Object.keys(v) : [];
-      // Purchase Orders added two flags after the ledger's three (purchaseOrdersSensitive implies purchaseOrders).
-      const ok = JSON.stringify(keys) === JSON.stringify(["sensitive", "customerLedger", "customerLedgerSensitive", "purchaseOrders", "purchaseOrdersSensitive"]) && keys.every((k) => typeof v[k] === "boolean") && (!v.customerLedgerSensitive || v.customerLedger) && (!v.purchaseOrdersSensitive || v.purchaseOrders);
+      // Purchase Orders added two flags after the ledger's three (purchaseOrdersSensitive implies purchaseOrders); Sales Orders
+      // one more after them (salesOrders; it has no sensitive flag).
+      const ok = JSON.stringify(keys) === JSON.stringify(["sensitive", "customerLedger", "customerLedgerSensitive", "purchaseOrders", "purchaseOrdersSensitive", "salesOrders", "receivingReport", "receivingReportSensitive"]) && keys.every((k) => typeof v[k] === "boolean") && (!v.customerLedgerSensitive || v.customerLedger) && (!v.purchaseOrdersSensitive || v.purchaseOrders) && (!v.receivingReportSensitive || v.receivingReport);
       return ok ? `${P12}ledger scopes: issuable flags` : null;
     }
     const t = /^\$\.tokens\[(\d+)\]\.customerLedgerSensitive$/.exec(d.path);
@@ -482,6 +507,10 @@ describe(`Fabric API differential compatibility (baseline ${BASE_COMMIT || "not 
       "/fabric/customerLedger/schema", "/fabric/customerLedger/records", `/fabric/customerLedger/records/${apps.base.docIds[1]}`, "/fabric/customerLedger/export",
       // Purchase Orders: an existing key (no fabric.purchaseOrders.read) reads nothing: 403 INSUFFICIENT_SCOPE (the baseline: 404)
       "/fabric/purchaseOrders/schema", "/fabric/purchaseOrders/records", `/fabric/purchaseOrders/records/${apps.base.docIds[1]}`, "/fabric/purchaseOrders/export",
+      // Sales Orders likewise: an existing key (fabric.sales.read included, but no fabric.salesOrders.read) reads nothing there
+      "/fabric/salesOrders/schema", "/fabric/salesOrders/records", `/fabric/salesOrders/records/${apps.base.docIds[1]}`, "/fabric/salesOrders/export",
+      // The Receiving Report likewise: an existing key (no fabric.receivingReport.read, whatever sensitive scope it holds) reads nothing there
+      "/fabric/receivingReport/schema", "/fabric/receivingReport/records", `/fabric/receivingReport/records/${apps.base.docIds[1]}`, "/fabric/receivingReport/export",
       // the phase 7 parameters and routes must not exist on the external API
       `/fabric/sales/records?filter=${encodeURIComponent(JSON.stringify({ v: 1, op: "and", items: [{ field: "Company", op: "eq", value: "ALPHA" }] }))}`, "/fabric/sales/records?filter=x",
       "/fabric/sales/records?orderBy=invoice_date:desc", "/fabric/sales/records?orderBy=Company", "/fabric/sales/records?searchField=invoice_id&q=INV", "/fabric/sales/records?searchField=invoice_id",
@@ -649,7 +678,7 @@ describe(`Fabric API differential compatibility (baseline ${BASE_COMMIT || "not 
     await sess("readerPlain", "/fabric/api-tokens");
   });
 
-  test("every difference is one of the documented changes for this baseline (phase 7 for efbfdf4, P12 always)", () => {
+  test("every difference is one of the documented changes for this baseline (phase 7 for efbfdf4; P12 and the Purchase Orders / Sales Orders / Receiving Report additions always)", () => {
     const bad = unexpected();
     assert.ok(results.length > 400, `corpus size ${results.length}`);
     assert.deepEqual(bad.slice(0, 15), [], `${bad.length} unexpected differences`);
@@ -660,11 +689,12 @@ describe(`Fabric API differential compatibility (baseline ${BASE_COMMIT || "not 
     for (const r of results) if (r.spec.via === "ext") for (const d of r.diffs) assert.ok(d.expected, JSON.stringify({ ...r.spec, d }));
     // External API (I1, E1–E3): no difference except the checked P12 additions (and, against efbfdf4, a session cursor carried
     // onto a key). Every P12 difference is an added key, never a removed or changed one.
-    // The one other allowance: the Purchase Orders paths, where an existing key is refused (purchaseOrdersReason: 404 → 403).
+    // The one other allowance: the Purchase Orders, Sales Orders and Receiving Report paths, where an existing key is refused
+    // (purchaseOrdersReason: 404 → 403).
     for (const r of results) if (r.spec.via === "ext" && r.spec.tag !== "session-cross-caller") {
       if (PO_PATH.test(r.spec.path)) { for (const d of r.diffs) assert.ok(String(d.expected).startsWith(PO), JSON.stringify({ ...r.spec, d })); assert.deepEqual([r.base, r.cand, r.code], [404, 403, ["NOT_FOUND", "INSUFFICIENT_SCOPE"]], JSON.stringify(r.spec)); continue; }
       for (const d of r.diffs) assert.ok((d.kind === "added" || /^\/fabric\/[^/?]+\/export$/.test(r.spec.path)) && String(d.expected).startsWith(P12), JSON.stringify({ ...r.spec, d }));
     }
-    if (!BASELINE.phase7) for (const r of results) for (const d of r.diffs) assert.ok(String(d.expected).startsWith(P12) || String(d.expected).startsWith(PO), `only P12 and Purchase Orders changes against ${BASE_COMMIT}: ${JSON.stringify({ ...r.spec, d })}`);
+    if (!BASELINE.phase7) for (const r of results) for (const d of r.diffs) assert.ok(String(d.expected).startsWith(P12) || String(d.expected).startsWith(PO), `only P12 and new-dataset (Purchase Orders, Sales Orders, Receiving Report) changes against ${BASE_COMMIT}: ${JSON.stringify({ ...r.spec, d })}`);
   });
 });

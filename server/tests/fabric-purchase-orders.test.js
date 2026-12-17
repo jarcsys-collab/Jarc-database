@@ -1,6 +1,6 @@
 // Fabric Data: the Purchase Orders dataset (purchaseOrders → FactPurchaseOrders), one row per purchase order LINE.
 //   - every Fabric reader reads it (audience "readers"); prices, unit costs and line amounts are ordinary fields;
-//   - its 24 sensitive fields (vendor contacts, staff logins, vendor / pay-to addresses) need the dataset's OWN list,
+//   - its 25 sensitive fields (vendor contacts, staff logins, vendor / pay-to addresses, the free-text reference) need the dataset's OWN list,
 //     FABRIC_PURCHASE_ORDERS_SENSITIVE_OIDS (unset or empty: nobody). FABRIC_DATA_COST_READER_OIDS and the customer ledger lists
 //     never unlock them; they are left out of pages, the record view, fields=, search, filters, value lists, sorts, exports,
 //     cursors, logs and errors, and are never filterable, sortable or searchable even for an approved reader;
@@ -53,8 +53,9 @@ const dayOf = (d) => d.toISOString().slice(0, 10);
 describe("The registry entry", () => {
   const ds = DATASETS[PO];
   test("116 served fields, typed; audience readers; record key, sorts and their indexes; cancelled rows included", () => {
-    assert.deepEqual(DATASET_NAMES, ["sales", "inventory", "customerLedger", PO]);
-    assert.deepEqual(READER_DATASET_NAMES, ["sales", "inventory", PO], "an every-reader dataset");
+    // Sales Orders (fabric-sales-orders.test.js) is the dataset after this one, also every reader's.
+    assert.deepEqual(DATASET_NAMES, ["sales", "inventory", "customerLedger", PO, "salesOrders", "receivingReport"]);
+    assert.deepEqual(READER_DATASET_NAMES, ["sales", "inventory", PO, "salesOrders", "receivingReport"], "an every-reader dataset");
     assert.equal(ds.collection, COLLECTION);
     assert.equal(ds.label, "Purchase Orders");
     assert.equal(ds.audience, "readers");
@@ -77,7 +78,7 @@ describe("The registry entry", () => {
     assert.equal(ds.baseFilter, undefined, "no base filter: cancelled orders and lines are served");
     // The default window ends at the source's latest order date that is not after today: never in the future, never at "today".
     assert.deepEqual([ds.defaultWindowEndsByToday, ds.defaultWindowAtLatestPast], [true, true]);
-    assert.deepEqual(DATASET_NAMES.filter((n) => DATASETS[n].defaultWindowAtLatestPast === true), [PO], "only this dataset");
+    assert.deepEqual(DATASET_NAMES.filter((n) => DATASETS[n].defaultWindowAtLatestPast === true), [PO, "salesOrders", "receivingReport"], "only this dataset, Sales Orders and the Receiving Report (the other stale sources)");
     assert.equal(ds.blankDateFields[0], "Order_Date", "a blank (0001-01-01) order date is shown as blank");
     assert.deepEqual([ds.types.Order_Date, ds.types.Line_No, ds.types.Cancelled, ds.types.Direct_Unit_Cost, ds.types.Line_Amount, ds.types.Status ?? "string"], ["date", "number", "bool", "decimal", "decimal", "string"]);
     assert.ok(ds.defaultColumns.length >= 40 && ds.defaultColumns.length <= 50, `${ds.defaultColumns.length} default columns`);
@@ -87,19 +88,22 @@ describe("The registry entry", () => {
     assert.ok(Object.isFrozen(ds));
   });
 
-  test("the 24 sensitive fields: exactly the owner's list, in the source order, and never in a default column, filter, search, value list or sort", () => {
+  test("the 25 sensitive fields: exactly the owner's list, in the source order, and never in a default column, filter, search, value list or sort", () => {
     const expected = [
       // The ten named contact and staff fields.
       "Buy_from_Contact", "BuyFromContactEmail", "BuyFromContactPhoneNo", "BuyFromContactMobilePhoneNo", "Pay_to_Contact", "PayToContactEmail", "PayToContactPhoneNo", "PayToContactMobilePhoneNo", "Assigned_User_ID", "Purchaser_Code",
       // Classified by the owner: the delivery contact and phone, and the contact numbers.
       "Ship_to_Contact", "Ship_to_Phone_No", "Buy_from_Contact_No", "Pay_to_Contact_No",
       // Vendor and pay-to addresses: sensitive until confirmed as business locations (classification uncertain).
-      "Buy_from_Address", "Buy_from_Address_2", "Buy_from_City", "Buy_from_County", "Buy_from_Post_Code", "Pay_to_Address", "Pay_to_Address_2", "Pay_to_City", "Pay_to_County", "Pay_to_Post_Code"
+      "Buy_from_Address", "Buy_from_Address_2", "Buy_from_City", "Buy_from_County", "Buy_from_Post_Code", "Pay_to_Address", "Pay_to_Address_2", "Pay_to_City", "Pay_to_County", "Pay_to_Post_Code",
+      // Sensitive until classified (owner decision): the free-text reference.
+      "Your_Reference"
     ];
-    assert.equal(expected.length, 24);
+    assert.equal(expected.length, 25);
     assert.deepEqual([...PURCHASE_ORDER_SENSITIVE].sort(), [...expected].sort());
     assert.deepEqual(ds.sensitive, PURCHASE_ORDER_FIELDS.filter((f) => expected.includes(f)), "in the source's field order");
-    assert.equal(permittedFields(ds, false).length, 92);
+    assert.equal(permittedFields(ds, false).length, 91);
+    assert.equal(ds.defaultColumns.length, 45);
     assert.deepEqual(permittedFields(ds, true), ds.fields);
     const used = [...ds.defaultColumns, ...ds.searchFields.map(([f]) => f), ...Object.values(ds.filters).map((f) => f.field), ...ds.filtering.categories, ...ds.filtering.valueSearch, ...ds.recordKey, ...Object.values(ds.indexes).flatMap((i) => Object.keys(i.keys)), ds.dateField];
     for (const f of ds.sensitive) assert.equal(used.includes(f), false, f);
@@ -117,7 +121,7 @@ describe("The registry entry", () => {
     assert.equal(sensitiveFor({ purchaseOrdersSensitive: "true" }, ds), false, "only the boolean true");
     assert.equal(sensitiveFor(null, ds), false);
     assert.equal(sensitiveFor({ purchaseOrdersSensitive: true }, ds), true);
-    for (const other of ["sales", "inventory", "customerLedger"]) assert.equal(sensitiveFor({ purchaseOrdersSensitive: true }, DATASETS[other]), false, other);
+    for (const other of ["sales", "inventory", "customerLedger", "receivingReport"]) assert.equal(sensitiveFor({ purchaseOrdersSensitive: true }, DATASETS[other]), false, other);
     assert.equal(sensitiveFor({ sensitive: true }, DATASETS.sales), true, "unchanged for sales");
     assert.equal(sensitiveFor({ customerLedgerSensitive: true }, DATASETS.customerLedger), true, "unchanged for the ledger");
   });
@@ -143,13 +147,13 @@ describe("Configuration: FABRIC_PURCHASE_ORDERS_SENSITIVE_OIDS", () => {
     const tenantId = "11111111-1111-4111-8111-111111111111";
     const cfg = { readerObjectIds: [R1, R2, R3], costReaderObjectIds: [R1], customerLedgerReaderObjectIds: [R2], customerLedgerSensitiveObjectIds: [R2], purchaseOrdersSensitiveObjectIds: [R3] };
     const id = (oid, tid = tenantId) => ({ tenantId: tid, objectId: oid });
-    assert.deepEqual(fabricSessionGrants(id(R1), cfg, tenantId), { datasets: ["sales", "inventory", PO], customerLedgerSensitive: false, purchaseOrdersSensitive: false }, "a cost reader");
-    assert.deepEqual(fabricSessionGrants(id(R2), cfg, tenantId), { datasets: ["sales", "inventory", "customerLedger", PO], customerLedgerSensitive: true, purchaseOrdersSensitive: false }, "a ledger-sensitive reader");
-    assert.deepEqual(fabricSessionGrants(id(R3), cfg, tenantId), { datasets: ["sales", "inventory", PO], customerLedgerSensitive: false, purchaseOrdersSensitive: true });
-    assert.deepEqual(fabricSessionGrants(id(OUT), cfg, tenantId), { datasets: [], customerLedgerSensitive: false, purchaseOrdersSensitive: false });
-    assert.deepEqual(fabricSessionGrants(id(R3, "22222222-2222-4222-8222-222222222222"), cfg, tenantId), { datasets: [], customerLedgerSensitive: false, purchaseOrdersSensitive: false }, "another tenant: nothing");
+    assert.deepEqual(fabricSessionGrants(id(R1), cfg, tenantId), { datasets: ["sales", "inventory", PO, "salesOrders", "receivingReport"], customerLedgerSensitive: false, purchaseOrdersSensitive: false, receivingReportSensitive: false }, "a cost reader");
+    assert.deepEqual(fabricSessionGrants(id(R2), cfg, tenantId), { datasets: ["sales", "inventory", "customerLedger", PO, "salesOrders", "receivingReport"], customerLedgerSensitive: true, purchaseOrdersSensitive: false, receivingReportSensitive: false }, "a ledger-sensitive reader");
+    assert.deepEqual(fabricSessionGrants(id(R3), cfg, tenantId), { datasets: ["sales", "inventory", PO, "salesOrders", "receivingReport"], customerLedgerSensitive: false, purchaseOrdersSensitive: true, receivingReportSensitive: false });
+    assert.deepEqual(fabricSessionGrants(id(OUT), cfg, tenantId), { datasets: [], customerLedgerSensitive: false, purchaseOrdersSensitive: false, receivingReportSensitive: false });
+    assert.deepEqual(fabricSessionGrants(id(R3, "22222222-2222-4222-8222-222222222222"), cfg, tenantId), { datasets: [], customerLedgerSensitive: false, purchaseOrdersSensitive: false, receivingReportSensitive: false }, "another tenant: nothing");
     // On the sensitive list but no longer a reader: nothing at all.
-    assert.deepEqual(fabricSessionGrants(id(R3), { ...cfg, readerObjectIds: [R1] }, tenantId), { datasets: [], customerLedgerSensitive: false, purchaseOrdersSensitive: false });
+    assert.deepEqual(fabricSessionGrants(id(R3), { ...cfg, readerObjectIds: [R1] }, tenantId), { datasets: [], customerLedgerSensitive: false, purchaseOrdersSensitive: false, receivingReportSensitive: false });
     // The list missing from the config (older configs, tests): fails closed.
     assert.equal(fabricSessionGrants(id(R3), { readerObjectIds: [R3], costReaderObjectIds: [R3] }, tenantId).purchaseOrdersSensitive, false);
   });
@@ -235,7 +239,7 @@ describe("Session access (indexed, as production will be once its date index exi
     assert.equal(env.fabricClient.queries(COLLECTION).length, before);
   });
 
-  test("every reader: listed in /status and /features; schema with 92 fields and no sensitive one, whatever their other permissions", async () => {
+  test("every reader: listed in /status and /features; schema with 91 fields and no sensitive one, whatever their other permissions", async () => {
     for (const person of [people.reader, people.costReader, people.ledgerSensitive, people.adminReader]) {
       const status = await get(env, person, "/status");
       assert.equal(status.status, 200);
@@ -324,7 +328,7 @@ describe("Session access (indexed, as production will be once its date index exi
     }
   });
 
-  test("the Purchase Orders sensitive reader: all 116 fields, 24 marked sensitive; values by fields=; still not filterable, sortable or searchable; no other dataset's sensitive fields", async () => {
+  test("the Purchase Orders sensitive reader: all 116 fields, 25 marked sensitive; values by fields=; still not filterable, sortable or searchable; no other dataset's sensitive fields", async () => {
     const schema = await get(env, people.poSensitive, `/${PO}/schema`);
     assert.equal(schema.status, 200, schema.text);
     assert.deepEqual(schema.body.fields.map((f) => f.name), PURCHASE_ORDER_FIELDS);
@@ -748,7 +752,7 @@ describe("Purchase Orders over the service (fixed clock, synthetic rows)", () =>
       assert.equal(overallStatus(snap, READER_DATASET_NAMES), "degraded");
       assert.deepEqual(generalView(snap), { detail: false, status: "degraded", checkedAt: snap.checkedAt });
       const detail = detailedView(snap);
-      assert.deepEqual(Object.keys(detail.datasets), ["sales", "inventory", PO]);
+      assert.deepEqual(Object.keys(detail.datasets), ["sales", "inventory", PO, "salesOrders", "receivingReport"]);
       assert.equal(detail.status, "degraded");
       assert.equal(detail.datasets.purchaseOrders.label, "Purchase Orders");
       assert.deepEqual(detail.datasets.purchaseOrders.requiredIndexes[0].keys, { Order_Date: -1, Company: 1, Document_No: 1, Line_No: 1, _id: 1 });
@@ -982,7 +986,7 @@ describe("System Health over HTTP: the missing Purchase Orders index", () => {
     assert.equal(JSON.stringify(general).includes("purchaseorders"), false, "the general view names nothing");
     const detail = await health(people.adminReader);
     assert.equal(detail.detail, true);
-    assert.deepEqual(Object.keys(detail.datasets), ["sales", "inventory", PO]);
+    assert.deepEqual(Object.keys(detail.datasets), ["sales", "inventory", PO, "salesOrders", "receivingReport"]);
     assert.equal(detail.status, "degraded");
     assert.equal(detail.datasets.purchaseOrders.state, "index_missing");
     assert.deepEqual(detail.datasets.purchaseOrders.requiredIndexes.map((r) => [r.name, r.present]), [["fabric_purchaseorders_date", false], ["fabric_purchaseorders_doc", false]]);
