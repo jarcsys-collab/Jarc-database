@@ -13,7 +13,8 @@
 //   - the source's own field names are kept, including the ones with "#", "/" and "'";
 //   - three sensitive fields (two free-text fields and the unclassified Column22) need the dataset's OWN list,
 //     FABRIC_ISSUANCE_SENSITIVE_OIDS (unset = nobody); no other permission unlocks them and this list unlocks nothing else;
-//   - one source field (BC_DOCUMENT_NO., a name ending in a dot) is not served at all and is not part of the row rule.
+//   - one source field (BC_DOCUMENT_NO., a name ending in a dot) is not served at all and is not part of the row rule. It is
+//     not empty in the source: the values it holds are not exposed, and a row whose only content is that field is left out.
 // Unit tests on the Fabric fake (tests/support/fabric-fake.js), then the real app (createApp, Entra sign-in) over fakes, then the
 // browser files in a vm. The application never creates an index. Synthetic data only, never a database connection: invented
 // values (TESTCO1…, ITEM-0001…, Synthetic Account n); the sensitive fields of the fixture carry the marker ZZISSSENS.

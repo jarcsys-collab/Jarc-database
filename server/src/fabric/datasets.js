@@ -162,7 +162,10 @@ const RECEIVING_REPORT_TYPES = Object.freeze({ Posting_Date: "date", Assignment_
 // (Fabric-Data-Plan/phase11-issuance-receiving/02-FIELD-ACCESS-MATRIX-ISSUANCE.md). The names contain "#", "/" and "'": they
 // are never renamed or aliased, and every path a field name travels compares it for exact equality with this list (clients
 // URL-encode them). Not served: BC_DOCUMENT_NO. — a name ending in a dot, which no MongoDB query path, sort or index key can
-// address (only $getField inside $expr reads it), so it can be neither filtered on nor part of the row rule below.
+// address (only $getField inside $expr reads it), so it can be neither filtered on nor part of the row rule below. The field
+// is NOT empty in the source: some rows hold a real value in it, and that value is not exposed anywhere (this is not complete
+// field coverage). Every such row is still served, through its other fields; a future row whose ONLY content is this field
+// would be left out. Serving it under a safe name is a separate follow-up (classification, tests, review), not done here.
 const ISSUANCE_FIELDS = Object.freeze([
   "COMPANY", "ITEM_ID", "ITEM_DESCRIPTION", "WAREHOUSE_FROM", "QUANTITY", "UNIT_OF_MEASURE", "CONVERTED_QTY", "SERIAL/LOT", "EXPIRY",
   "PRF_#_/_SI_#_/_RMR_#_Reference", "ISSUANCE_SLIP_#_/_AR_#", "DATE_OF_ISSUANCE_SLIP", "Customer_ID", "ACCOUNT_NAME", "REASON_FOR_ISSUANCE",

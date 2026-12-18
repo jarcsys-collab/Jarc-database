@@ -598,7 +598,8 @@ function issuanceRows(n = 300, { days = 120 } = {}) {
   return rows;
 }
 // n rows that carry NOTHING (every served field null or missing): the rows the dataset's row rule leaves out. The unserved
-// BC_DOCUMENT_NO. is null or "" on them, as in the source; half of them have no fields at all beyond it.
+// BC_DOCUMENT_NO. is null or "" on them (in the source that field does hold real values on some served rows; they are never
+// returned); half of them have no fields at all beyond it.
 function issuanceEmptyRows(n = 50) {
   return Array.from({ length: n }, (_, i) => (i % 2 ? { _id: oid(), "BC_DOCUMENT_NO.": "" } : issRow()));
 }
