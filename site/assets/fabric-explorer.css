@@ -132,6 +132,17 @@
 .fx-app .fx-explorer .fx-gridfoot__filters { overflow: hidden; text-overflow: ellipsis; }
 .fx-app .fx-explorer .fx-gridfoot__page { display: inline-flex; gap: 6px; margin-left: auto; }
 
+/* ---- All records: the editable "Rows per page" field, its message line (the full width of the toolbar, under the controls,
+   only while there is something to say), the line above a first long load, and the spacer rows of a windowed long page. */
+.fx-app .fx-explorer .fx-rows__input { flex: none; width: 76px; height: var(--fx-h-input, 26px); min-height: 0; padding: 0 6px; border: 1px solid var(--fx-border-input, #7f95ac); border-radius: var(--fx-radius-sm, 2px); background: var(--fx-surface, #fff); color: var(--fx-text-c, #1d2b38); font: inherit; font-size: var(--fx-text-sm, 12px); font-variant-numeric: tabular-nums; text-align: right; }
+.fx-app .fx-explorer .fx-rows__input[aria-invalid="true"] { border-color: var(--fx-error, #b3261e); box-shadow: inset 0 0 0 1px var(--fx-error, #b3261e); }
+.fx-app .fx-explorer .fx-rows__input:disabled, .fx-app .fx-explorer .fx-rows__input[readonly] { opacity: .65; }
+.fx-app .fx-explorer .fx-rows__msg { flex: 1 1 100%; min-width: 0; text-align: right; font-size: var(--fx-text-sm, 12px); color: var(--fx-muted, #4b6178); white-space: normal; overflow-wrap: anywhere; }
+.fx-app .fx-explorer .fx-rows__msg.is-error { color: var(--fx-error, #b3261e); }
+.fx-app .fx-explorer .fx-progress { margin: 0 0 6px; }
+.fx-app .fx-explorer .fx-grid__table tbody tr.fx-vrow, .fx-app .fx-explorer .fx-grid__table tbody tr.fx-vrow:hover { background: var(--fx-surface, #fff); }
+.fx-app .fx-explorer .fx-grid__table tbody tr.fx-vrow > td { padding: 0; border: 0; max-width: none; }
+
 /* ---- Focus */
 .fx-app .fx-explorer :is(button, a, select, input, [tabindex]):focus-visible { outline: 2px solid var(--fx-focus, #1f6fb2); outline-offset: 1px; }
 .fx-app .fx-explorer .fx-grid :is(button, a, [tabindex]):focus-visible, .fx-app .fx-explorer .fx-grid:focus-visible { outline-offset: -2px; }

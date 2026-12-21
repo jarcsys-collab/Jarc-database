@@ -143,11 +143,20 @@ class FabricDataPanel {
 
   constructor(controller) {
     this.c = controller;
-    this.explorers = Object.fromEntries(FabricDataPanel.DATASET_VIEWS.map((ds) => [ds, new FabricExplorer(this, ds)]));
+    // allRecords: no automatic date window, and the person's own editable rows per page (FabricExplorer.js). Fabric Data only:
+    // another module reusing the explorer (the People directory) leaves the option off and is unchanged.
+    this.explorers = Object.fromEntries(FabricDataPanel.DATASET_VIEWS.map((ds) => [ds, new FabricExplorer(this, ds, { allRecords: true })]));
     this.reset();
     this.api = typeof FabricApiPanel === "function" ? new FabricApiPanel(this) : null;
     // The session ended: nothing read from Fabric stays in memory (the next person at this computer can't see it).
     for (const name of ["jarc-session-expired", "jarc-access-denied", "jarc-account-pending"]) window.addEventListener?.(name, () => this.forget());
+    // Leaving Fabric Data for another screen (a click, a shortcut, Back): a page a dataset was still loading is abandoned at
+    // once (leftScreen). Looked at only while something is loading, right after the event that may have changed the screen.
+    if (typeof document !== "undefined" || typeof window !== "undefined") {
+      const check = () => { if (Object.values(this.explorers || {}).some((x) => x?.records?.loading)) setTimeout(() => this.leftScreen(), 0); };
+      if (typeof document !== "undefined") for (const name of ["click", "keydown"]) document.addEventListener?.(name, check, true);
+      window.addEventListener?.("popstate", check);
+    }
     // Arrow keys inside this section's tab lists (not a global shortcut: only when focus is on one of its tabs).
     if (typeof document !== "undefined") document.addEventListener?.("keydown", (event) => this.onKeydown(event));
   }
@@ -330,12 +339,23 @@ class FabricDataPanel {
   }
 
   // ---- Loading
+  // The app shows another screen now (boards, home…): every dataset stops what it was loading (its requests are cancelled and
+  // their places in the request budget given back) and starts nothing until Fabric Data is shown again (FabricExplorer.idle);
+  // it then loads the dataset on screen as usual (ensure). Nothing happens while Fabric Data is the screen.
+  leftScreen() {
+    const screen = this.c?.model?.screen;
+    if (typeof screen !== "string" || screen === "fabric") return false;
+    for (const x of Object.values(this.explorers || {})) x.pause?.();
+    return true;
+  }
   scheduleEnsure() { if (this.ensureQueued) return; this.ensureQueued = true; setTimeout(() => { this.ensureQueued = false; this.ensure(); }, 0); }
   ensure() {
     if (!this.visible || this.denied || this.c.model.screen !== "fabric") return;
     if (!this.status && !this.statusLoading && !this.statusError) this.loadStatus();
     const v = this.route.view;
     if (v === "api") { this.api?.ensure(); return; }
+    // One dataset is on screen at a time: a page another dataset was still assembling is abandoned (FabricExplorer.pause).
+    for (const [ds, x] of Object.entries(this.explorers)) if (ds !== v) x.pause?.();
     if (this.isDataset(v)) { this.explorers[v].ensure(); return; }
     if (this.blocked(v)) return;
     if (v === "invoices") { if (!this.rangeProblemFor(this.inv)) this.want(this.list, this.invoicesPath()); return; }
@@ -346,6 +366,13 @@ class FabricDataPanel {
       if ((this.detailTab === "fields" || this.detailTab === "keys") && this.selectedLine) this.want(this.line, this.linePath(this.selectedLine));
     }
   }
+  // A Fabric Data GET of the panel itself (the status, the invoice pages): through the signed-in person's one request budget
+  // (FabricExplorer.budget → FabricRequestBudget), which the explorers' rows, totals and value lists share: the server counts
+  // them all against the same limit.
+  fabricGet(path) {
+    const adapter = this.adapter, send = () => adapter.request("GET", path);
+    return typeof FabricExplorer.budget === "function" ? FabricExplorer.budget(this).run(send) : send();
+  }
   // Loads a slot unless it already holds (or is loading, or failed on) exactly this request.
   want(slot, path) { if (slot.key !== path) this.fetchInto(slot, path); }
   async fetchInto(slot, path, { keep = false } = {}) {
@@ -353,7 +380,7 @@ class FabricDataPanel {
     if (!keep) slot.data = null;
     slot.key = path; slot.loading = true; slot.error = null; this.redraw();
     try {
-      const data = await this.adapter.request("GET", path);
+      const data = await this.fabricGet(path);
       if (slot.seq !== seq) return;
       slot.data = data;
       if (slot === this.list && Array.isArray(data?.companies)) this.companies = data.companies.filter((c) => c && (typeof c.company === "string" || c.company === null)).map((c) => c.company);
@@ -375,7 +402,7 @@ class FabricDataPanel {
   async loadStatus() {
     if (this.statusLoading) return;
     this.statusLoading = true;
-    try { this.status = await this.adapter.request("GET", "/fabric/status"); this.statusError = null; }
+    try { this.status = await this.fabricGet("/fabric/status"); this.statusError = null; }
     catch (error) { this.statusError = FabricDataPanel.errorInfo(error); if (this.statusError.kind === "denied") { this.statusLoading = false; this.deny(); return; } }
     finally { this.statusLoading = false; }
     if (this.denied) return;
@@ -426,10 +453,10 @@ class FabricDataPanel {
   }
   // attrs: extra attributes for the button (the explorer's data-ds="…", a fixed dataset name).
   errorHtml(info, retry = "fabric-retry", extra = "", attrs = "") {
-    const title = { denied: "No access to Fabric Data", forbidden: "No access to this dataset", index: "Waiting for indexes", source: "Data is being refreshed", unavailable: "Fabric Data is unavailable", range: "Too much data for one request", line: "This line has changed", record: "This record has changed", busy: "Fabric Data is busy", missing: "Invoice not found" }[info.kind] || "Fabric Data couldn't be loaded";
+    const title = { denied: "No access to Fabric Data", forbidden: "No access to this dataset", index: "Waiting for indexes", source: "Data is being refreshed", unavailable: "Fabric Data is unavailable", range: "Too much data for one request", line: "This line has changed", record: "This record has changed", busy: "Fabric Data is busy", paused: "Loading is paused", missing: "Invoice not found" }[info.kind] || "Fabric Data couldn't be loaded";
     const button = info.kind === "line" ? `<button type="button" class="fx-btn" data-action="fabric-reload-invoice" data-focus-key="reload">${icon("refresh")}<span>Reload the invoice</span></button>` : info.kind === "record" ? `<button type="button" class="fx-btn" data-action="fabric-x-reload" ${attrs} data-focus-key="reload">${icon("refresh")}<span>Reload the list</span></button>` : info.kind === "range" || info.kind === "forbidden" ? "" : `<button type="button" class="fx-btn" data-action="${retry}" ${attrs} data-focus-key="retry">${icon("refresh")}<span>Try again</span></button>`;
     // Compact: one fx-status block in the content area (warn for waits, error for failures), the reference as small mono text.
-    const tone = ["index", "source", "busy", "range", "line", "record"].includes(info.kind) ? "warn" : "error";
+    const tone = ["index", "source", "busy", "paused", "range", "line", "record"].includes(info.kind) ? "warn" : "error";
     return `<div class="fx-status fx-status--${tone} fx-status--block fabric-alert is-${this.attr(info.kind)}" role="alert"><span class="fx-status__icon" aria-hidden="true">!</span><span class="fx-status__text"><strong>${title}</strong> ${this.esc(info.message)}${info.reference ? ` <small class="fx-status__ref">Reference <code>${this.esc(info.reference)}</code></small>` : ""}</span><span class="fx-status__actions fabric-alert-actions">${button}${extra}</span></div>`;
   }
   deniedHtml() {

@@ -87,7 +87,11 @@ class FabricValuePicker {
     const l = d.limited && typeof d.limited === "object" ? d.limited : null;
     const limited = l ? { reason: l.reason === "rowCap" || l.reason === "valueLimit" ? l.reason : "", rowsScanned: Number.isFinite(l.rowsScanned) ? l.rowsScanned : null, rowCap: Number.isFinite(l.rowCap) ? l.rowCap : null } : null;
     const nx = typeof d.next === "string" ? d.next : typeof d.nextAfter === "string" ? d.nextAfter : null;
-    return { values, complete, limited: complete ? null : limited, next: nx !== null && nx.length <= 2048 ? nx : null }; // after="" (past the blank bucket) is a real cursor
+    // The dates the server read the values from (its answer's window): { dateFrom, dateTo, defaulted } with real days, else null
+    // (no window: every row). defaulted: nobody chose these dates, the server did.
+    const w = d.window && typeof d.window === "object" ? d.window : null, from = FabricValuePicker.day(typeof w?.dateFrom === "string" ? w.dateFrom.slice(0, 10) : ""), to = FabricValuePicker.day(typeof w?.dateTo === "string" ? w.dateTo.slice(0, 10) : "");
+    const window = from && to ? { dateFrom: from, dateTo: to, defaulted: w.defaulted === true } : null;
+    return { values, complete, limited: complete ? null : limited, next: nx !== null && nx.length <= 2048 ? nx : null, window }; // after="" (past the blank bucket) is a real cursor
   }
   static forget() { FabricValuePicker.cache.clear(); FabricValuePicker.cacheDataset = ""; }
   static listen() {
@@ -129,6 +133,9 @@ class FabricValuePicker {
     this.selected = new Map();
     for (const v of Array.isArray(opts.selected) ? opts.selected : []) if (v === null || typeof v === "string") this.selected.set(FabricValuePicker.key(v), v);
     this.q = ""; this.items = []; this.next = null; this.complete = false; this.limited = null;
+    // All records (the explorer's allRecords option; never the People directory or any other use of the picker): the list
+    // says which dates its suggestions come from when nobody chose dates, and a typed value can always be used exactly.
+    this.allRecords = x?.all === true; this.window = null;
     this.loading = false; this.loadingMore = false; this.error = ""; this.note = ""; this.active = -1;
     this.seq = 0; this.timer = null; this.ctrl = null; this.destroyed = false; this.root = null; this.refs = {}; this.handlers = null;
   }
@@ -194,7 +201,7 @@ class FabricValuePicker {
     const start = this.items.length;
     if (more) { for (const v of data.values) if (!this.items.some((i) => i.value === v.value)) this.items.push(v); }
     else this.items = data.values.slice();
-    this.next = data.next; this.complete = data.complete; this.limited = data.limited;
+    this.next = data.next; this.complete = data.complete; this.limited = data.limited; this.window = data.window || null;
     this.loading = false; this.loadingMore = false;
     const n = this.options().length;
     this.active = more ? Math.min(Math.max(this.active, 0), n - 1) : n ? 0 : -1;
@@ -208,8 +215,25 @@ class FabricValuePicker {
     const out = [];
     if (this.blankSupported && !this.q && !this.items.some((i) => i.value === null)) out.push({ value: null, count: null, synthetic: true });
     for (const i of this.items) out.push(i);
-    if (this.q && !this.items.some((i) => i.value === this.q)) out.push({ value: this.q, count: null, typed: true });
+    if (this.q && !this.items.some((i) => i.value === this.q) && !this.typedProblem()) out.push({ value: this.q, count: null, typed: true });
     return out;
+  }
+  // All records: why the text typed can't be used as an exact value for this field ("" when it can): a number field takes
+  // numbers only (the filter model's own check, so what is offered here is what Apply accepts).
+  typedProblem() {
+    if (!this.allRecords || !this.q || this.meta?.kind !== "number") return "";
+    const M = FabricValuePicker.global("FabricFilterModel");
+    const ok = M && typeof M.isDecimal === "function" ? M.isDecimal(this.q) : /^-?\d+(\.\d+)?$/.test(this.q);
+    return ok ? "" : `“${this.q}” isn't a number, so it can't be used for ${this.meta?.label || this.field}.`;
+  }
+  // All records, no dates chosen: the suggestions still come from the dates the server read (its default window), never from
+  // every record. Said in so many words, with the dates, and with the two supported ways to reach other values. "" otherwise
+  // (dates were chosen: the list follows them, as before; or the server read every row).
+  scopeText() {
+    if (!this.allRecords) return "";
+    const c = FabricValuePicker.context(this.x), w = this.window;
+    if ((c.dateFrom && c.dateTo) || !w) return "";
+    return `Suggestions come from ${w.dateFrom} – ${w.dateTo} (UTC), not from all records. To filter by a value that isn't listed, type it and choose “Use … exactly”; to get suggestions for other dates, choose dates in Filters.`;
   }
   optionIndexOfItem(i) { return i + (this.blankSupported && !this.q && !this.items.some((v) => v.value === null) ? 1 : 0); }
   isSelected(v) { return this.selected.has(FabricValuePicker.key(v)); }
@@ -276,6 +300,7 @@ class FabricValuePicker {
       t += this.next !== null ? " Load more, or search to narrow it." : " Search to narrow it.";
       if (this.items.length || this.q) parts.push(t);
     }
+    const typed = this.typedProblem(); if (typed) parts.push(typed);
     if (this.note) parts.push(this.note);
     return parts.join(" ");
   }
@@ -283,7 +308,7 @@ class FabricValuePicker {
     const id = this.id, label = FabricValuePicker.esc(this.meta?.label || this.field), multi = this.multi;
     const tools = multi ? `<div class="fx-vpick__tools"><button type="button" class="fx-btn fx-vpick__all" data-fvp="all" aria-pressed="false">Select all shown</button><button type="button" class="fx-btn" data-fvp="clear">Clear</button><span class="fx-vpick__selcount" data-fvp-part="count" aria-live="polite"></span></div>` : "";
     const foot = this.showFoot ? `<div class="fx-vpick__foot"><button type="button" class="fx-btn fx-btn--primary" data-fvp="apply">Apply</button><button type="button" class="fx-btn" data-fvp="cancel">Cancel</button></div>` : "";
-    return `<div class="fx-vpick" data-fvp-root="${id}"><label class="fx-vpick__searchlabel sr-only" for="${id}-q">Search values of ${label}</label><span class="fx-search fx-vpick__search"><input id="${id}-q" class="fx-search__input fx-vpick__input" type="search" data-fvp="q" maxlength="${FabricValuePicker.MAX_TEXT}" autocomplete="off" spellcheck="false" placeholder="Search values" aria-controls="${id}-list" aria-describedby="${id}-status"></span>${tools}<ul class="fx-vpick__list" id="${id}-list" role="listbox" tabindex="0" aria-label="Values of ${label}"${multi ? ' aria-multiselectable="true"' : ""} data-fvp="list"></ul><p class="fx-vpick__status" id="${id}-status" role="status" aria-live="polite" data-fvp-part="status"></p><button type="button" class="fx-btn fx-vpick__more" data-fvp="more" hidden>Load more</button>${foot}</div>`;
+    return `<div class="fx-vpick" data-fvp-root="${id}"><label class="fx-vpick__searchlabel sr-only" for="${id}-q">Search values of ${label}</label><span class="fx-search fx-vpick__search"><input id="${id}-q" class="fx-search__input fx-vpick__input" type="search" data-fvp="q" maxlength="${FabricValuePicker.MAX_TEXT}" autocomplete="off" spellcheck="false" placeholder="Search values" aria-controls="${id}-list" aria-describedby="${id}-status${this.allRecords ? ` ${id}-scope` : ""}"></span>${this.allRecords ? `<p class="fx-vpick__scope" id="${id}-scope" data-fvp-part="scope" hidden></p>` : ""}${tools}<ul class="fx-vpick__list" id="${id}-list" role="listbox" tabindex="0" aria-label="Values of ${label}"${multi ? ' aria-multiselectable="true"' : ""} data-fvp="list"></ul><p class="fx-vpick__status" id="${id}-status" role="status" aria-live="polite" data-fvp-part="status"></p><button type="button" class="fx-btn fx-vpick__more" data-fvp="more" hidden>Load more</button>${foot}</div>`;
   }
   render() {
     const r = this.refs;
@@ -294,6 +319,7 @@ class FabricValuePicker {
       r.list.setAttribute?.("aria-busy", this.loading ? "true" : "false");
     }
     if (r.status) r.status.textContent = this.statusText();
+    if (r.scope) { const scope = this.scopeText(); r.scope.textContent = scope; r.scope.hidden = !scope; }
     if (r.more) { r.more.hidden = this.next === null || (this.loading && !this.loadingMore); r.more.disabled = this.loading; r.more.textContent = this.loadingMore ? "Loading…" : "Load more"; }
     if (r.count) r.count.textContent = this.selected.size ? `${this.selected.size.toLocaleString()} selected` : "";
     if (r.all) r.all.setAttribute?.("aria-pressed", this.allShownSelected() ? "true" : "false");
@@ -304,7 +330,7 @@ class FabricValuePicker {
     this.root = root;
     root.innerHTML = this.html();
     const q = (s) => root.querySelector?.(s) || null;
-    this.refs = { q: q('[data-fvp="q"]'), list: q('[data-fvp="list"]'), status: q('[data-fvp-part="status"]'), more: q('[data-fvp="more"]'), count: q('[data-fvp-part="count"]'), all: q('[data-fvp="all"]') };
+    this.refs = { q: q('[data-fvp="q"]'), list: q('[data-fvp="list"]'), status: q('[data-fvp-part="status"]'), more: q('[data-fvp="more"]'), count: q('[data-fvp-part="count"]'), all: q('[data-fvp="all"]'), scope: q('[data-fvp-part="scope"]') };
     this.handlers = { click: (e) => this.onClick(e), keydown: (e) => this.onKeydown(e), input: (e) => this.onInput(e) };
     for (const [k, h] of Object.entries(this.handlers)) root.addEventListener?.(k, h);
     this.render();

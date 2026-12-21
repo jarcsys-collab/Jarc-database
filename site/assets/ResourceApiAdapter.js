@@ -361,6 +361,9 @@ class ResourceApiAdapter {
   }
   // The app's own refreshes (feed, people, live updates): authenticated as usual, but not counted as activity.
   background(path, { signal = null } = {}) { return this.http.request("GET", path, undefined, signal ? { background: true, signal } : { background: true }); }
+  // Fabric Data (FabricExplorer, All records): a GET like request("GET", path) that a newer page load can cancel through its
+  // signal (the HTTP request itself is aborted, and the promise rejects with AbortError).
+  fabricGet(path, { signal = null } = {}) { return this.http.request("GET", path, undefined, { background: Boolean(this.autoCommit), signal }); }
   noteBoardCount(boardId, count) { const board = this.boards.get(boardId); if (board) board.recordCount = count; }
   resolve(id) { return id === null || id === undefined ? id : this.aliases.has(String(id)) ? this.aliases.get(String(id)) : id; }
   alias(from, to, reconcile) { if (String(from) === String(to)) return; this.aliases.set(String(from), to); reconcile.mapId(from, to); }

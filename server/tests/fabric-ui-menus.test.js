@@ -242,6 +242,68 @@ describe("FabricValuePicker", () => {
     same(env.writes, [], "nothing is written to browser storage");
   });
 
+  // ---- All records (the explorer's allRecords option, x.all): the suggestions are never passed off as all records.
+  const WINDOW = { field: "Posting_Date", dateFrom: "2026-10-28", dateTo: "2026-11-26", defaulted: true };
+  const allRecords = (opts = {}) => { const x = explorer(opts); x.all = true; x.query.dateFrom = ""; x.query.dateTo = ""; return x; };
+
+  test("All records, no dates chosen: the list says which dates its suggestions come from, and that they are not all records", async () => {
+    const x = allRecords({ answer: Promise.resolve(vals(["CO_A", "CO_B"], { window: WINDOW })) });
+    const t = mounted(env, x); await settle();
+    const q = qs(x.calls[0].path);
+    assert.equal(q.get("dateFrom"), null); assert.equal(q.get("dateTo"), null, "no dates were chosen, none are sent");
+    assert.equal(t.p.refs.scope.textContent, "Suggestions come from 2026-10-28 – 2026-11-26 (UTC), not from all records. To filter by a value that isn't listed, type it and choose “Use … exactly”; to get suggestions for other dates, choose dates in Filters.");
+    assert.equal(t.p.refs.scope.hidden, false);
+    assert.match(t.root.innerHTML, /<p class="fx-vpick__scope" id="fvp-\d+-scope" data-fvp-part="scope" hidden><\/p>/);
+    assert.match(t.root.innerHTML, /aria-describedby="fvp-\d+-status fvp-\d+-scope"/, "the search field is described by it");
+    // The same answer from the cache (the picker opened again) says the same.
+    const again = mounted(env, x); await settle();
+    assert.equal(x.calls.length, 1); assert.match(again.p.refs.scope.textContent, /^Suggestions come from 2026-10-28 – 2026-11-26 \(UTC\), not from all records\./);
+    // A server that read every row (no window in its answer) is not labelled as limited; neither is a malformed window.
+    for (const window of [{ field: "Posting_Date", dateFrom: null, dateTo: null, defaulted: false, all: true }, undefined, { dateFrom: "<b>", dateTo: "2026-11-26" }, "2026"]) {
+      const e2 = load(), y = allRecords({ answer: Promise.resolve(vals(["CO_A"], { window })) }), u = mounted(e2, y); await settle();
+      assert.equal(u.p.refs.scope.textContent, ""); assert.equal(u.p.refs.scope.hidden, true);
+    }
+  });
+
+  test("All records: a value that isn't suggested can be typed and used exactly; a number field takes numbers only", async () => {
+    const x = allRecords({ answer: (p) => Promise.resolve(vals(qs(p).get("q") ? [] : ["CO_A"], { window: WINDOW })) });
+    const t = mounted(env, x); await settle();
+    t.p.setQuery("CO_OLD-2019"); await settle(300);
+    assert.match(t.list(), /Use <q>CO_OLD-2019<\/q> exactly/, "not among the suggestions of these dates, still usable");
+    const i = t.p.options().findIndex((o) => o.typed);
+    t.p.onClick({ target: tgt({ fvp: "opt", i: String(i) }) }); t.p.onClick({ target: tgt({ fvp: "apply" }) });
+    same(t.applied, [["CO_OLD-2019"]]);
+    assert.match(t.p.refs.scope.textContent, /^Suggestions come from 2026-10-28 – 2026-11-26/, "the label stays while searching");
+    // A number field: text that isn't a number is not offered (the filter would be refused), and the list says why.
+    const n = mounted(env, allRecords({ answer: Promise.resolve(vals([], { field: "Quantity", window: WINDOW })) }), "Quantity"); await settle();
+    n.p.setQuery("abc"); await settle(300);
+    assert.equal(n.p.options().some((o) => o.typed), false);
+    assert.match(n.status(), /“abc” isn't a number, so it can't be used for Quantity\./);
+    n.p.setQuery("12.5"); await settle(300);
+    same(n.p.options().filter((o) => o.typed).map((o) => o.value), ["12.5"]);
+    assert.doesNotMatch(n.status(), /isn't a number/);
+    n.p.setQuery(HOSTILE); await settle(300);
+    assert.equal(n.p.options().some((o) => o.typed), false); assert.doesNotMatch(n.list(), /<img/);
+  });
+
+  test("dates chosen, or an explorer without All records (Employees, any other use): the picker is exactly as before", async () => {
+    // All records with dates chosen: the list follows them (they are sent), and there is nothing to label.
+    const dated = allRecords({ answer: (p) => Promise.resolve(vals(["CO_A"], { window: { field: "Posting_Date", dateFrom: qs(p).get("dateFrom"), dateTo: qs(p).get("dateTo"), defaulted: false } })) });
+    dated.query.dateFrom = "2026-02-01"; dated.query.dateTo = "2026-03-01";
+    const d = mounted(env, dated); await settle();
+    assert.equal(qs(dated.calls[0].path).get("dateFrom"), "2026-02-01"); assert.equal(qs(dated.calls[0].path).get("dateTo"), "2026-03-01");
+    assert.equal(d.p.refs.scope.textContent, ""); assert.equal(d.p.refs.scope.hidden, true);
+    // Without the option: no scope line in the markup at all, the old description, and typed text is offered as it always was.
+    const e2 = load(), x = explorer({ answer: Promise.resolve(vals(["CO_A"], { window: WINDOW })) });
+    const t = mounted(e2, x); await settle();
+    assert.doesNotMatch(t.root.innerHTML, /fx-vpick__scope|data-fvp-part="scope"|-scope"/);
+    assert.match(t.root.innerHTML, /aria-describedby="fvp-\d+-status"/);
+    assert.equal(t.p.scopeText(), ""); assert.equal(t.p.typedProblem(), "");
+    const n = mounted(e2, explorer({ answer: Promise.resolve(vals([])) }), "Quantity"); await settle();
+    n.p.setQuery("abc"); await settle(300);
+    same(n.p.options().filter((o) => o.typed).map((o) => o.value), ["abc"], "unchanged without the option");
+  });
+
   test("errors are generic; destroy() stops pending work", async () => {
     const x = explorer({ answer: () => Promise.reject(Object.assign(new Error("secret server detail"), { cause: { status: 500 } })) });
     const t = mounted(env, x); await settle();

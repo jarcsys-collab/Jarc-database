@@ -35,6 +35,107 @@
 // selected, onApply, onCancel}).mount(el)) for list conditions on fields with valueSource distinct/search; without it, a tag
 // input. FabricSavedFilters: the builder's "Save filter" applies the draft, then calls FabricSavedFilters.onAction(explorer,
 // "fabric-s-save"); fabric-s-* actions, submits and keys are handed to it.
+
+// ---- One person's Fabric Data request budget in this tab (All records only; FabricExplorer.budget(panel))
+// The server allows one signed-in person 30 Fabric Data requests in any 10 s and 3 running at once, counted over every Fabric
+// Data route together (status, schema, records, count, values, a record). That limit is the server's and is not raised here:
+// every such request of the Fabric Data page goes through run(), which starts at most MAX_IN_FLIGHT at once and at most
+// PER_WINDOW in any WINDOW_MS (+ MARGIN_MS, for the difference between when a request leaves here and when the server counts
+// it), in the order they were asked for. A request cancelled while it waits is never sent and uses nothing; one cancelled
+// while it runs gives its place back at once (the HTTP request is aborted). A request the server still refuses (429
+// RATE_LIMITED, 503 FABRIC_BUSY) pauses the WHOLE budget for as long as the server said (Retry-After) plus a little jitter:
+// nothing is sent earlier than that, whoever asks. Preferences and saved filters have their own server limits and don't pass
+// through here. The budget is this tab's: a second tab of the same person is only seen through the server's refusals.
+class FabricRequestBudget {
+  static MAX_IN_FLIGHT = 2;         // the server allows 3
+  static PER_WINDOW = 24;           // the server allows 30…
+  static WINDOW_MS = 10000;         // …in any 10 s
+  static MARGIN_MS = 500;
+  static LIMITED_WAIT_MS = 10000;   // 429 without a usable Retry-After: the whole window (never earlier than the server could accept)
+  static BUSY_WAIT_MS = 2000;       // 503 FABRIC_BUSY without a usable Retry-After (the server sends 2 s)
+  static JITTER_MS = [100, 400];    // added to every such wait, so several pages never ask again at the same moment
+  static NOTICE_MS = 750;           // a wait shorter than this isn't worth telling the person about
+  static OVER_WAIT_MS = 120000;     // the server asked for longer than the 120 s this page waits on its own: the pause it gets
+  // The rolling window and the pauses are measured on a clock that only moves forward (performance.now(), where there is one):
+  // the computer's own clock being set back can't make a request look as if it were sent in the future and stall the queue.
+  static CLOCK = { now: () => (typeof performance !== "undefined" && typeof performance?.now === "function" ? performance.now() : Date.now()), setTimeout: (fn, ms) => setTimeout(fn, ms), clearTimeout: (t) => clearTimeout(t), random: () => Math.random() };
+  static abortError() { return Object.assign(new Error("Aborted"), { name: "AbortError" }); }
+  // A refusal that means "slow down" → { kind: "limited" | "busy", given, waitMs }, else null. given: the server named the wait.
+  // over: true (only then present) when the server asked for LONGER than 120 s (StorageService: cause.retryAfterOver, or a
+  // number above 120). That is never replaced by a shorter stand-in: the budget pauses for OVER_WAIT_MS and whoever was
+  // loading stops as "paused" at once, without asking again on its own (FabricExplorer.assemble, wantCount).
+  static refusal(error) {
+    const B = FabricRequestBudget, named = error?.cause?.serverCode, code = named || error?.code, status = error?.cause?.status;
+    const limited = code === "RATE_LIMITED" || (status === 429 && !named), busy = code === "FABRIC_BUSY";
+    if (!limited && !busy) return null;
+    const after = error?.cause?.retryAfter, number = typeof after === "number" && Number.isFinite(after) && after >= 0;
+    if (error?.cause?.retryAfterOver === true || (number && after > 120)) return { kind: limited ? "limited" : "busy", given: true, over: true, waitMs: B.OVER_WAIT_MS };
+    return { kind: limited ? "limited" : "busy", given: number, waitMs: number ? Math.ceil(after * 1000) : limited ? B.LIMITED_WAIT_MS : B.BUSY_WAIT_MS };
+  }
+  constructor(clock = null) { this.clock = clock || FabricRequestBudget.CLOCK; this.queue = []; this.sent = []; this.inFlight = 0; this.pausedUntil = 0; this.timer = null; }
+  now() { return this.clock.now(); }
+  // fn() → the request's promise; it is called only when the budget lets it start. signal: cancels it (AbortError) while it
+  // waits or runs. onWait(ms): told when it has to wait noticeably for the rate or a pause (never for a free place alone).
+  run(fn, { signal = null, onWait = null } = {}) {
+    return new Promise((resolve, reject) => {
+      if (signal?.aborted) { reject(FabricRequestBudget.abortError()); return; }
+      const job = { fn, resolve, reject, signal, onWait: typeof onWait === "function" ? onWait : null, state: "queued", onAbort: null };
+      if (signal && typeof signal.addEventListener === "function") { job.onAbort = () => this.cancel(job); signal.addEventListener("abort", job.onAbort, { once: true }); }
+      this.queue.push(job); this.pump();
+    });
+  }
+  cancel(job) {
+    if (job.state === "queued") this.queue = this.queue.filter((j) => j !== job);
+    else if (job.state === "running") this.inFlight -= 1; // its place is free again: the request itself was aborted
+    else return;
+    job.state = "done"; job.reject(FabricRequestBudget.abortError()); this.pump();
+  }
+  // How long until the next request may start, for the rate and a pause (0: now). A free place is not part of it.
+  delay() {
+    const B = FabricRequestBudget, t = this.now(), span = B.WINDOW_MS + B.MARGIN_MS;
+    while (this.sent.length && t - this.sent[0] >= span) this.sent.shift();
+    let wait = Math.max(0, this.pausedUntil - t);
+    if (this.sent.length >= B.PER_WINDOW) wait = Math.max(wait, this.sent[this.sent.length - B.PER_WINDOW] + span - t);
+    return wait;
+  }
+  pump() {
+    const B = FabricRequestBudget;
+    if (this.timer !== null) { this.clock.clearTimeout(this.timer); this.timer = null; }
+    while (this.queue.length && this.inFlight < B.MAX_IN_FLIGHT) {
+      const wait = this.delay();
+      if (wait > 0) {
+        this.timer = this.clock.setTimeout(() => { this.timer = null; this.pump(); }, wait);
+        if (wait >= B.NOTICE_MS) for (const job of [...this.queue]) { try { job.onWait?.(wait); } catch { /* the caller's own concern */ } }
+        return;
+      }
+      this.start(this.queue.shift());
+    }
+  }
+  start(job) {
+    job.state = "running"; this.inFlight += 1; this.sent.push(this.now());
+    let request;
+    try { request = Promise.resolve(job.fn()); } catch (error) { request = Promise.reject(error); }
+    request.then((value) => this.settle(job, true, value), (error) => { this.note(error); this.settle(job, false, error); });
+  }
+  settle(job, ok, value) {
+    if (job.state !== "running") return; // cancelled meanwhile: already answered, its place already given back
+    job.state = "done"; this.inFlight -= 1;
+    if (job.onAbort) { try { job.signal.removeEventListener?.("abort", job.onAbort); } catch { /* done */ } }
+    if (ok) job.resolve(value); else job.reject(value);
+    this.pump();
+  }
+  // A refusal pauses everything: the server's wait (or the stand-in for it) plus jitter. Returns the pause in ms, 0 for none.
+  note(error) {
+    const B = FabricRequestBudget, r = B.refusal(error);
+    if (!r) return 0;
+    const [lo, hi] = B.JITTER_MS, ms = r.waitMs + Math.round(lo + (hi - lo) * Math.min(1, Math.max(0, Number(this.clock.random?.() ?? 0.5))));
+    this.pausedUntil = Math.max(this.pausedUntil, this.now() + ms);
+    return ms;
+  }
+  pausedFor() { return Math.max(0, this.pausedUntil - this.now()); }
+}
+if (typeof window !== "undefined") window.FabricRequestBudget = FabricRequestBudget;
+
 class FabricExplorer {
   static DATASETS = { inventory: "Inventory", sales: "Sales", customerLedger: "Customer Ledger", purchaseOrders: "Purchase Orders", salesOrders: "Sales Orders", receivingReport: "Receiving Report", issuance: "Issuance" };
   // Datasets whose view states how recent the source is: the label of the line built from /status latestDate, or from its
@@ -67,6 +168,95 @@ class FabricExplorer {
   static STORAGE_PREFIX = "jarc.fabric.columns.";
   static NUMERIC = new Set(["int", "long", "double", "decimal", "number", "integer", "float"]);
   static MAX_FILTERS = 20;
+
+  // ---- All records and an editable "Rows per page" (options.allRecords, on only for Fabric Data's own explorers; off, every
+  // line below is unused and the explorer behaves exactly as before):
+  //   - no dates chosen → the request says window=all (never together with dates): every row is reachable page by page;
+  //   - the page size is the signed-in person's own setting, kept by the server (GET/PUT {apiBase}/preferences) and shared by
+  //     every Fabric dataset; nothing about it is written to browser storage or to the address;
+  //   - a page larger than one request is assembled from requests of at most CHUNK rows, one after another;
+  //   - the total comes from {apiBase}/{dataset}/count, asked separately; more than VIRTUAL_MIN rows are drawn as a window;
+  //   - every Fabric Data request (rows, total, value lists, schema, a record, the status) goes through the person's one
+  //     request budget (FabricRequestBudget above), so a large page and quick changes stay under the server's limit;
+  //   - the largest page size is the server's maxRowsPerPage (5,000 for now: a chosen operational limit, not a technical
+  //     impossibility; the number is never written here).
+  static DEFAULT_ROWS = 200;        // until /preferences names the server's own default
+  static CHUNK = 200;               // the most rows one /records request may ask for
+  // A request of a page refused as rate-limited or (after the page's first request) busy is asked again, never earlier than
+  // the server said (its Retry-After; the budget holds everything back until then). At most MAX_RETRIES times per request and
+  // MAX_RETRY_WAIT_MS of waiting per page load; then the page stops, says it is paused, and offers Try again.
+  static MAX_RETRIES = 3;
+  static MAX_RETRY_WAIT_MS = 30000;
+  static MAX_EMPTY = 3;             // answers in a row without rows but with "more": the page is reported incomplete
+  static LATEST_DAYS = 92;          // "Use the latest N days" when /status names no limit
+  static VIRTUAL_MIN = 500;         // more rows than this are drawn as a window over the list (desktop / tablet grid)
+  static VIRTUAL_FIRST = 60;        // rows in the HTML before the window is measured
+  static VIRTUAL_OVERSCAN = 20;     // rows kept drawn above and below what is visible
+  static ROW_HEIGHT = 28;           // the grid's row height until it is measured (fabric-explorer.css --fx-h-row)
+  static CARD_CHUNK = 200;          // phone cards: drawn in batches of this many
+  static PHONE = "(max-width: 620px)";
+  static PREFS = new WeakMap();     // panel → the signed-in person's rows-per-page setting (memory only)
+  static BUDGETS = new WeakMap();   // panel → { user, budget }: the signed-in person's request budget (FabricRequestBudget)
+  // The one budget of a panel's signed-in person. Another person signed in on this page: a new one (the limit is per person).
+  static budget(panel) {
+    if (!panel || typeof panel !== "object") return new FabricRequestBudget();
+    const user = FabricExplorer.userId(panel); let b = FabricExplorer.BUDGETS.get(panel);
+    if (!b || b.user !== user) { b = { user, budget: new FabricRequestBudget() }; FabricExplorer.BUDGETS.set(panel, b); }
+    return b.budget;
+  }
+  static num(v) { return Number(v).toLocaleString(); }
+  static phone() { try { return Boolean(typeof window !== "undefined" && window.matchMedia?.(FabricExplorer.PHONE)?.matches); } catch { return false; } }
+  // What was typed in "Rows per page" → { ok: true, value } or { ok: false, message }. Digits only (spaces around them are
+  // ignored): a blank, zero, negative, fractional or non-numeric entry, or one above the server's maximum, is refused as it
+  // is, never rounded, clamped or replaced. max null: the server's maximum isn't known here (the server checks on saving).
+  static parseRows(text, max = null) {
+    const t = typeof text === "string" ? text.trim() : typeof text === "number" ? String(text) : "";
+    const range = Number.isInteger(max) && max > 0 ? `a whole number from 1 to ${FabricExplorer.num(max)}` : "a whole number, 1 or more";
+    if (!t) return { ok: false, message: `Rows per page is empty. Enter ${range}.` };
+    if (/^-\s*\d+([.,]\d+)?$/.test(t)) return { ok: false, message: `Rows per page can't be negative. Enter ${range}.` };
+    if (!/^\d+$/.test(t)) return { ok: false, message: `Rows per page must be ${range}, in digits only (no decimals, separators or letters).` };
+    if (/^0+$/.test(t)) return { ok: false, message: `Rows per page can't be zero. Enter ${range}.` };
+    const digits = t.replace(/^0+/, "");
+    if (digits.length > 9) return { ok: false, message: `That number is too large. Enter ${range}.` };
+    const value = Number(digits);
+    // The maximum is the server's current limit (a chosen one, which may be raised later): said as such, never as impossible.
+    if (Number.isInteger(max) && max > 0 && value > max) return { ok: false, message: `Rows per page can be at most ${FabricExplorer.num(max)} for now (you entered ${FabricExplorer.num(value)}).` };
+    return { ok: true, value };
+  }
+  // GET/PUT …/preferences → what is used of it, or null when the answer isn't in the expected shape.
+  static readPrefs(data) {
+    const int = (v) => (Number.isInteger(v) && v >= 1 && v <= 999999999 ? v : null);
+    if (!data || typeof data !== "object" || !(data.rowsPerPage === null || int(data.rowsPerPage))) return null;
+    // outOfRange (GET only): the server holds a number above its current maximum and uses none of it (rowsPerPage is then null).
+    return { value: data.rowsPerPage, def: int(data.defaultRowsPerPage) || FabricExplorer.DEFAULT_ROWS, max: int(data.maxRowsPerPage), outOfRange: data.storedOutOfRange === true && data.rowsPerPage === null };
+  }
+  // Said once, next to the field, when the saved number is above the server's current limit (so the default is in use).
+  static outOfRangeText(s) {
+    const N = FabricExplorer.num;
+    return `Your saved rows per page is above the current limit${s.max ? ` of ${N(s.max)}` : ""}, so ${N(s.def)} (the default) is used. Enter a number to save a new one.`;
+  }
+  // GET …/count → { kind: exact | estimate | atLeast | unavailable, total }. Anything unexpected is "unavailable", never a number.
+  static readCount(data) {
+    const kind = data && typeof data === "object" && ["exact", "estimate", "atLeast"].includes(data.kind) ? data.kind : "unavailable";
+    return kind !== "unavailable" && Number.isInteger(data.total) && data.total >= 0 ? { kind, total: data.total } : { kind: "unavailable", total: null };
+  }
+  // The total as the footer words it; "" while it is being counted is never a number from another filter.
+  static totalText(count) {
+    if (!count) return "counting the total…";
+    if (count.kind === "exact") return `of ${FabricExplorer.num(count.total)}`;
+    if (count.kind === "estimate") return `of about ${FabricExplorer.num(count.total)} (source estimate)`;
+    if (count.kind === "atLeast") return `of more than ${FabricExplorer.num(count.total)}`;
+    return "total not available (Refresh to ask again)"; // Refresh counts again (refresh → dropCount → wantCount)
+  }
+  // The rows to draw for a scroll position: { start, end } (end exclusive) around what is visible, OVERSCAN rows each side.
+  // A start above 0 is odd, so the one spacer row before it keeps the even/odd striping of every row as in the whole list.
+  static windowRange(scrollTop, viewHeight, rowHeight, total, overscan = FabricExplorer.VIRTUAL_OVERSCAN) {
+    const h = rowHeight > 0 ? rowHeight : FabricExplorer.ROW_HEIGHT, n = Math.max(0, Math.floor(total) || 0);
+    const first = Math.min(Math.max(0, Math.floor((Number(scrollTop) || 0) / h)), Math.max(0, n - 1)), visible = Math.max(1, Math.ceil((Number(viewHeight) || 0) / h) + 1);
+    let start = Math.max(0, first - overscan); const end = Math.min(n, first + visible + overscan);
+    if (start > 0 && start % 2 === 0) start -= 1;
+    return { start, end, first, visible };
+  }
 
   // ---- Pure helpers (also used by FabricDataPanel for the address bar, and by tests)
   static isDay(v) { if (typeof v !== "string" || !FabricExplorer.DAY.test(v)) return false; const d = new Date(`${v}T00:00:00Z`); return !Number.isNaN(d.getTime()) && d.toISOString().slice(0, 10) === v; }
@@ -194,8 +384,11 @@ class FabricExplorer {
   //   "Showing … dates" text and the empty state doesn't suggest other dates). fieldGroups null (an object { "": "Heading",
   //   "<group>": "Heading" }: the Columns list and the filter's field list get a heading per schema fields[].group, drawn only
   //   when the schema has fields of at least two of those groups).
-  static defaultOptions() { return { apiBase: "/fabric", routeBase: "/fabric", datasets: FabricExplorer.DATASETS, idPattern: FabricExplorer.ID, savedFiltersBase: "/fabric/saved-filters", recordRenderer: null, rootSelector: "#fabric-root", errorInfo: null, schemaLabels: false, dateWindow: true, fieldGroups: null }; }
+  //   allRecords false (true, Fabric Data only: no automatic date window, the person's own editable rows per page, pages
+  //   assembled from bounded requests, a separate total and windowed drawing; see the notes at DEFAULT_ROWS above).
+  static defaultOptions() { return { apiBase: "/fabric", routeBase: "/fabric", datasets: FabricExplorer.DATASETS, idPattern: FabricExplorer.ID, savedFiltersBase: "/fabric/saved-filters", recordRenderer: null, rootSelector: "#fabric-root", errorInfo: null, schemaLabels: false, dateWindow: true, fieldGroups: null, allRecords: false }; }
   get hasDateWindow() { return this.opts?.dateWindow !== false; }
+  get all() { return this.opts?.allRecords === true; }
   // The fields split into headed groups (options.fieldGroups), in the order the groups are named there; null without the
   // option or when only one group is present (then the lists stay flat, exactly as before).
   fieldSections(fields) {
@@ -217,11 +410,56 @@ class FabricExplorer {
       if (this.recordId || !event?.target?.closest?.(`${this.rootSelector} [data-grid="${this.ds}"]`)) return;
       const C = FabricExplorer.global("FabricColumnMenu"); if (C && typeof C.onContextMenu === "function") C.onContextMenu(this, event);
     });
+    // All records: leaving "Rows per page" applies what was typed, also when a redraw in between (a page that finished loading)
+    // made the browser forget that the field was edited. Not while focus is only being put back into the field after a redraw.
+    if (typeof document !== "undefined" && this.all) document.addEventListener?.("focusout", (event) => {
+      const t = event?.target;
+      if (t?.dataset?.action !== "fabric-x-rows" || t.dataset.ds !== this.ds || !t.closest?.(this.rootSelector)) return;
+      const text = String(t.value ?? "");
+      setTimeout(() => {
+        const a = document.activeElement;
+        if (a?.dataset?.action === "fabric-x-rows" && a.dataset.ds === this.ds) return;
+        if (this.rows.draft !== null && this.rows.draft === FabricExplorer.draftText(text) && !this.rows.error) this.applyRowsSoon(text);
+      }, 0);
+    });
+    // Leaving the field by pressing a button: applying redraws the toolbar, and a button replaced between the press and the
+    // release never gets its click. So while the pointer is down the entry waits, and is applied right after the click.
+    // The flag can't stay set when the release never arrives here (the pointer was cancelled, the window lost focus while it
+    // was down, the release happened outside the page): the next key press, and the window losing focus, clear it too, and
+    // an entry that was waiting is applied then.
+    if (typeof document !== "undefined" && this.all) {
+      const flush = () => setTimeout(() => { this.pointerDown = false; this.flushRows(); }, 0);
+      document.addEventListener?.("pointerdown", () => { this.pointerDown = true; }, true);
+      for (const name of ["pointerup", "pointercancel", "click", "keydown"]) document.addEventListener?.(name, flush, true);
+      if (typeof window !== "undefined") window.addEventListener?.("blur", flush);
+    }
   }
+  // An entry applied because the field was left (never Enter): at once, or right after the click that took the focus away.
+  applyRowsSoon(text) {
+    if (this.pointerDown) { this.pendingRows = String(text ?? ""); return false; }
+    return this.applyRows(text);
+  }
+  flushRows() {
+    const text = this.pendingRows;
+    if (text === null || text === undefined) return;
+    this.pendingRows = null;
+    // The click itself may have dealt with the field (Reset, or the same entry applied): then there is nothing left to do.
+    if (this.rows.draft !== null && this.rows.draft === FabricExplorer.draftText(text) && !this.rows.error && !this.prefs().saving) this.applyRows(text);
+  }
+  // What is kept of an entry to show it again: the whole text is validated, but an absurdly long paste isn't echoed in full.
+  static draftText(text) { return String(text ?? "").slice(0, 200); }
   reset() {
     clearTimeout(this.searchTimer); clearTimeout(this.columnTimer); this.columnTimer = null; this.columnsDirty = false;
     try { this.aborter?.abort(); } catch { /* done */ }
     this.aborter = null;
+    // All records: the total of the applied filter, the "Rows per page" field's draft and message, the load's progress and the
+    // drawn window (memory only). The person's page size itself is the panel's (FabricExplorer.PREFS): dropped here too, so the
+    // next person at this computer never starts from someone else's setting.
+    try { this.count?.aborter?.abort(); } catch { /* done */ }
+    this.count = { key: null, data: null, loading: false, seq: 0, aborter: null };
+    this.rows = FabricExplorer.freshRows(); this.progress = null; this.vs = null; this.gridData = null; this.prefsWait = null;
+    this.reload = false; this.pendingRows = null; // Refresh asked for the page again; an entry waiting for a click to finish
+    if (this.p) FabricExplorer.PREFS.delete(this.p);
     if (this.fb?.picker) { try { this.fb.picker.inst.destroy(); } catch { /* gone */ } }
     // The filter builder's draft (FabricFilterBuilder): memory only, dropped with everything else.
     this.fb = { open: false, draft: null, dates: { dateFrom: "", dateTo: "" }, errors: [], picking: "", values: "", picker: null, tags: {}, notice: "" };
@@ -239,6 +477,7 @@ class FabricExplorer {
   // The rows of the page on screen (FabricRecordView reads these for prev/next; nothing is fetched for it).
   get items() { const d = this.records.data; return Array.isArray(d?.items) ? d.items : []; }
   static slot() { return { key: null, data: null, loading: false, error: null, seq: 0 }; }
+  static freshRows() { return { draft: null, error: "", note: "" }; }
   forget() { this.reset(); }
   get apiBase() { return this.opts?.apiBase || "/fabric"; }
   get routeBase() { return this.opts?.routeBase || "/fabric"; }
@@ -270,6 +509,8 @@ class FabricExplorer {
   // ---- Route (FabricDataPanel.applyRoute / routeForUrl)
   state() { return `${FabricExplorer.formatQuery(this.query)}|${this.recordId}`; }
   applyQuery(q) {
+    // All records: the page size is the person's saved setting, never the address's (an old bookmarked limit= is ignored).
+    if (q && this.all) q = { ...q, limit: FabricExplorer.DEFAULT_LIMIT };
     if (!q || FabricExplorer.formatQuery(q) === FabricExplorer.formatQuery(this.query)) return;
     this.query = { ...FabricExplorer.emptyQuery(), ...q, filters: { ...(q.filters || {}) }, filter: q.filter || null, orderBy: Array.isArray(q.orderBy) ? q.orderBy.map((k) => [...k]) : [] }; this.draft = null; this.page = { cursor: null, stack: [] }; this.problem = "";
     if (this.fb.open) { FabricExplorer.global("FabricFilterBuilder")?.destroyPicker?.(this); this.fb.open = false; this.fb.draft = null; }
@@ -343,9 +584,13 @@ class FabricExplorer {
     return null;
   }
   schemaPath() { return `${this.apiBase}/${encodeURIComponent(this.ds)}/schema`; }
-  recordsPath() {
-    const q = this.query, info = this.info, p = new URLSearchParams();
+  // over (All records only): { limit, cursor } for one request of an assembled page (null: left out), count: true for the
+  // total's path (…/count with the same filters, without sort, page or columns). Without it: the request as it always was.
+  recordsPath(over = null) {
+    const q = this.query, info = this.info, p = new URLSearchParams(), count = over?.count === true;
     if (q.dateFrom && q.dateTo && this.datesApply()) { p.set("dateFrom", q.dateFrom); p.set("dateTo", q.dateTo); }
+    // No dates in this request: all records, said explicitly (the server's default for a request without it is unchanged).
+    else if (this.all) p.set("window", "all");
     if (q.q) p.set("q", q.q);
     for (const f of info.filters) { const v = q.filters[f.name]; if (v !== undefined && v !== "") p.set(f.name, v); }
     // Advanced: a sort listed one company at a time still takes company= (the legacy parameter the server checks for it): the
@@ -358,25 +603,357 @@ class FabricExplorer {
       const enc = M.encode(model);
       if (enc) p.set("filter", enc);
     }
+    if (count) return `${this.apiBase}/${encodeURIComponent(this.ds)}/count?${p}`;
     if (this.isAdvanced() && q.orderBy.length) p.set("orderBy", FabricExplorer.formatOrderBy(q.orderBy));
     else {
       if (q.sort && info.sorts.some((s) => s.name === q.sort)) p.set("sort", q.sort);
       if (q.dir) p.set("dir", q.dir);
     }
-    p.set("limit", String(q.limit));
-    if (this.page.cursor) p.set("cursor", this.page.cursor);
+    const limit = over && Object.hasOwn(over, "limit") ? over.limit : q.limit, cursor = over && Object.hasOwn(over, "cursor") ? over.cursor : this.page.cursor;
+    if (limit) p.set("limit", String(limit));
+    if (cursor) p.set("cursor", cursor);
     p.set("fields", this.columns.join(","));
     return `${this.apiBase}/${encodeURIComponent(this.ds)}/records?${p}`;
   }
   ensure() {
+    // All records: a dataset that isn't the one on screen asks for nothing, whoever calls (a save that finished after the
+    // person moved on, the column or search timer, a late answer). It loads, with the settings of that moment, when it is shown.
+    if (this.all && this.idle()) return;
     if (this.blocked()) return;
+    if (this.all) this.prefsReady(); // asked once per person, next to the schema: the first page waits for both
     this.want(this.schema, this.schemaPath());
     if (!this.info) return;
     if (this.recordId) { this.want(this.record, this.recordApiPath(this.recordId)); return; }
     if (this.migrateLegacy()) this.p.syncUrl?.();
     const problem = this.rangeProblem() || this.sortProblem();
     if (problem !== this.problem) { this.problem = problem; this.p.redraw(); this.startMode = "full"; }
-    if (!this.problem) this.want(this.records, this.recordsPath());
+    if (this.problem) return;
+    if (!this.all) { this.want(this.records, this.recordsPath()); return; }
+    if (!this.prefsReady()) return;
+    const key = this.pageKey();
+    // reload (Refresh): the same page again, kept on screen meanwhile, and its total counted again.
+    if (this.records.key !== key || this.reload) { const again = this.reload; this.reload = false; this.assemble(key, { keep: again }); }
+  }
+
+  // ---- All records: the person's rows per page (GET/PUT {apiBase}/preferences), kept per panel and person in memory
+  prefs() {
+    const user = FabricExplorer.userId(this.p); let s = FabricExplorer.PREFS.get(this.p);
+    // Another person signed in on this page: nothing of the previous person's setting is used.
+    if (!s || s.user !== user) { s = { user, state: "new", value: null, def: FabricExplorer.DEFAULT_ROWS, max: null, problem: "", saving: false, seq: 0, promise: null }; FabricExplorer.PREFS.set(this.p, s); }
+    return s;
+  }
+  prefsPath() { return `${this.apiBase}/preferences`; }
+  // The rows of one page: the person's saved number, else the default (200). Without the option: the query's limit, as before.
+  get pageSize() { if (!this.all) return this.query.limit; const s = this.prefs(); return s.value ?? s.def; }
+  // True once the setting is known (or couldn't be read: the default is used, and the toolbar says so). The first call asks.
+  prefsReady() {
+    const s = this.prefs();
+    if (s.state === "ready" || s.state === "failed") return true;
+    const current = () => FabricExplorer.PREFS.get(this.p) === s;
+    if (s.state === "new") this.askPrefs(s);
+    const asked = s.promise;
+    if (this.prefsWait !== asked) {
+      this.prefsWait = asked;
+      asked.then(() => {
+        if (this.prefsWait === asked) this.prefsWait = null;
+        if (!current() || this.p.denied || this.idle()) return;
+        this.startMode = ""; this.ensure();
+        if (this.startMode !== "full") this.p.redraw();
+      });
+    }
+    return false;
+  }
+  // GET …/preferences into s (state "loading" until it answers). The first time, a failure means the default is used and the
+  // toolbar says so. Asked AGAIN (Refresh after a failure or after a save whose outcome wasn't confirmed), the number in use
+  // stays in use until the answer: the label and the rows on screen never disagree meanwhile; a failure then keeps it, still
+  // marked as not confirmed. The preferences route has its own server limit (not the Fabric Data one).
+  askPrefs(s) {
+    const current = () => FabricExplorer.PREFS.get(this.p) === s, known = s.known === true;
+    s.state = "loading";
+    s.promise = Promise.resolve().then(() => this.p.adapter.request("GET", this.prefsPath())).then((data) => {
+      if (!current()) return;
+      const r = FabricExplorer.readPrefs(data);
+      if (r) { s.value = r.value; s.def = r.def; s.max = r.max; s.state = "ready"; s.problem = ""; s.known = true; s.unconfirmed = false; s.outOfRange = r.outOfRange; }
+      else if (known) s.state = "ready";
+      else { s.state = "failed"; s.problem = "Your saved rows per page couldn't be read"; }
+    }, () => {
+      if (!current()) return;
+      if (known) s.state = "ready"; else { s.state = "failed"; s.problem = "Your saved rows per page couldn't be loaded"; }
+    }).then(() => {
+      // The saved number is above the server's current limit: said once per person on this page, next to the field of the
+      // dataset on screen (the message goes when the person types, saves or refreshes), and read out once.
+      if (current() && s.state === "ready" && s.outOfRange && !s.toldOutOfRange) {
+        s.toldOutOfRange = true;
+        const text = FabricExplorer.outOfRangeText(s), x = this.shownExplorer();
+        if (x && !x.rows.error && !x.rows.note && x.rows.draft === null) x.rows = { draft: null, error: "", note: text };
+        this.p.announce?.(text);
+      }
+      if (!current() || s.state !== "failed" || s.told) return;
+      s.told = true; this.p.announce?.(`${s.problem}, so ${FabricExplorer.num(s.def)} rows per page (the default) is used for now. Choose Refresh to try again.`);
+    });
+    return s.promise;
+  }
+  // Fabric Data shows one dataset at a time: an explorer that isn't the one on screen starts nothing on its own. No dataset is
+  // on screen at all while the app shows another screen (boards, home…): then every explorer is idle (away()).
+  idle() { const v = this.p?.route?.view; return this.away() || (typeof this.p?.isDataset === "function" && typeof v === "string" && v !== this.ds); }
+  // True while the app is on a screen other than Fabric Data (the panel's controller says which; unknown: not away).
+  // All records only (Fabric Data's own explorers): another module's explorer is never "away".
+  away() { const screen = this.p?.c?.model?.screen; return Boolean(this.all) && typeof screen === "string" && screen !== "fabric"; }
+  // The panel calls this for every dataset but the one on screen, and for every dataset once the person has left Fabric Data
+  // (FabricDataPanel.leftScreen): a page still being assembled there is abandoned (its late answers are ignored, its request
+  // cancelled, its places in the request budget given back); the dataset loads again when it is opened.
+  pause() {
+    if (!this.all || !this.records.loading) return;
+    this.records.seq += 1; this.records.loading = false; this.records.key = null; this.progress = null;
+    try { this.aborter?.abort(); } catch { /* done */ }
+    this.aborter = null;
+  }
+  // The field's entry (text), or null for "Reset to the default": checked here, saved by the server, and only then used.
+  applyRows(text) {
+    const s = this.prefs();
+    if (!this.all || s.saving || s.state === "loading" || s.state === "new") return false;
+    if (text === null) return this.saveRows(null);
+    const r = FabricExplorer.parseRows(text, s.max), now = this.pageSize;
+    if (!r.ok) {
+      const error = `${r.message} Nothing was changed: still ${FabricExplorer.num(now)} per page.`, draft = FabricExplorer.draftText(text);
+      if (this.rows.error === error && this.rows.draft === draft) return false; // Enter, then leaving the field: said once
+      this.rows = { draft, error, note: "", invalid: true }; this.redrawInPlace(); this.p.announce(error); // invalid: the ENTRY was refused
+      return false;
+    }
+    if (r.value === now && s.state === "ready" && !s.unconfirmed) { this.rows = FabricExplorer.freshRows(); this.redrawInPlace(); return false; }
+    return this.saveRows(r.value);
+  }
+  // The explorer on screen (the one whose rows, field and messages the person sees): this one, unless the person has moved to
+  // another dataset since; null when no dataset is on screen (the API page).
+  shownExplorer() { if (!this.idle()) return this; if (this.away()) return null; const x = this.p?.explorer; return x && x.all ? x : null; }
+  // A write whose outcome isn't known: the browser's timeout or a broken connection (StorageService marks error.unconfirmed),
+  // a gateway answer, or no HTTP answer at all. The server may or may not have saved it.
+  static unconfirmedSave(error) {
+    const status = error?.cause?.status, code = error?.code;
+    return error?.unconfirmed === true || status === 502 || status === 504 || code === "OFFLINE" || (!status && !error?.cause?.serverCode && (code === "SERVICE_UNAVAILABLE" || code === "INTERNAL_ERROR"));
+  }
+  async saveRows(value) {
+    const s = this.prefs(), seq = ++s.seq, before = this.pageSize, N = FabricExplorer.num;
+    const wanted = value === null ? `the default (${N(s.def)})` : N(value);
+    s.saving = true; this.rows = { draft: value === null ? null : String(value), error: "", note: "Saving…" }; this.redrawInPlace();
+    const current = () => FabricExplorer.PREFS.get(this.p) === s && s.seq === seq;
+    // What the person sees of the outcome is the dataset on screen WHEN IT IS KNOWN (they may have moved on meanwhile).
+    const show = (rows, announce) => {
+      const x = this.shownExplorer();
+      if (x !== this) this.rows = FabricExplorer.freshRows();
+      if (x) { x.rows = rows; x.redrawInPlace(); } else this.p.redraw?.();
+      if (announce) this.p.announce(announce);
+    };
+    let r = null, reason = "", unknown = false, entryRefused = false; // entryRefused: the server said the NUMBER is not acceptable
+    try { r = FabricExplorer.readPrefs(await this.p.adapter.request("PUT", this.prefsPath(), { rowsPerPage: value })); if (!r) unknown = true; }
+    catch (error) {
+      if (!current()) return false;
+      const info = this.errorInfo(error);
+      if (info.kind === "denied") { s.saving = false; this.p.deny(); return false; }
+      unknown = FabricExplorer.unconfirmedSave(error); entryRefused = info.code === "VALIDATION_ERROR";
+      reason = info.code === "VALIDATION_ERROR" ? "the server didn't accept that number." : info.code === "METHOD_NOT_ALLOWED" || info.code === "NOT_FOUND" ? "this server can't save the setting yet." : info.message;
+    }
+    if (!current()) return false;
+    let confirmed = Boolean(r);
+    if (!r && unknown) {
+      // Not confirmed: never "nothing was changed". What the server holds is read once, and that is what is reported and used.
+      try { r = FabricExplorer.readPrefs(await this.p.adapter.request("GET", this.prefsPath())); } catch { r = null; }
+      if (!current()) return false;
+      if (!r) {
+        s.saving = false; s.unconfirmed = true;
+        const error = `Couldn't confirm whether ${wanted} rows per page was saved: the server didn't answer in time. It may or may not have been saved. This page still uses ${N(before)} per page; choose Refresh to see the saved value.`;
+        show({ draft: null, error, note: "" }, error);
+        return false;
+      }
+    }
+    s.saving = false;
+    if (!r) {
+      const error = `Couldn't save ${wanted} rows per page as your default: ${reason} Nothing was changed: still ${N(before)} per page.`;
+      show({ draft: value === null ? null : String(value), error, note: "", ...(entryRefused ? { invalid: true } : {}) }, error);
+      return false;
+    }
+    s.value = r.value; s.def = r.def; s.max = r.max; s.state = "ready"; s.problem = ""; s.known = true; s.unconfirmed = false;
+    const now = this.pageSize, asked = value === null ? r.def : value;
+    if (!confirmed && now === before && now !== asked) {
+      // The save wasn't confirmed and the server still holds the number in use: said as read, nothing is reloaded.
+      // It may still land (the request can reach the server after this read): the outcome stays "not confirmed", so the next
+      // Refresh reads the setting again and uses what the server then holds (rows, field and label together).
+      s.unconfirmed = true;
+      const error = `The save of ${wanted} rows per page wasn't confirmed, and the server still holds ${N(now)}: this page keeps ${N(now)} per page. Press Enter in the field to try again.`;
+      show({ draft: value === null ? null : String(value), error, note: "" }, error);
+      return false;
+    }
+    // Never a silent substitution: if the server kept another number than the one entered, the message says which.
+    const note = now !== asked ? `The server ${confirmed ? "saved" : "holds"} ${N(now)} rows per page, not ${N(asked)}.` : value === null ? `Back to the default: ${N(now)} rows per page.` : `Saved: ${N(now)} rows per page is your default for every Fabric dataset.`;
+    // Every Fabric dataset starts again at its first page with the new size; its filters, sort and columns stay.
+    for (const x of Object.values(this.p.explorers || {})) if (x && x.all) { x.page = { cursor: null, stack: [] }; x.rows = FabricExplorer.freshRows(); }
+    this.rows = FabricExplorer.freshRows(); this.notice = "";
+    // Only the dataset on screen loads at the new size (its rows and its "per page" label change together); every other one
+    // loads with it when it is next shown (ensure() asks for nothing while a dataset isn't on screen).
+    const x = this.shownExplorer();
+    if (x) { x.rows = { draft: null, error: "", note }; x.notice = ""; x.redrawAfter(); } else this.p.redraw?.();
+    this.p.announce(note);
+    return true;
+  }
+
+  // ---- All records: one page of pageSize rows, assembled from requests of at most CHUNK rows that follow nextCursor
+  // A Fabric Data GET of this explorer. All records: through the person's request budget (FabricRequestBudget), cancellable
+  // by its signal (the HTTP request itself, when the adapter can: fabricGet). Without the option: the adapter, as before.
+  // live (optional): asked at the moment the budget lets the request leave; false → it is not sent (AbortError), for a request
+  // that waited in the budget while the person went somewhere else.
+  getJson(path, signal = null, onWait = null, live = null) {
+    const a = this.p.adapter, send = () => (live && !live() ? Promise.reject(FabricRequestBudget.abortError()) : typeof a.fabricGet === "function" ? a.fabricGet(path, { signal }) : a.request("GET", path));
+    return this.all ? this.budget().run(send, { signal, onWait }) : send();
+  }
+  budget() { return FabricExplorer.budget(this.p); }
+  pageKey() { return `${this.pageSize}|${this.recordsPath({ limit: null, cursor: this.page.cursor })}`; }
+  // One run per load: any newer load (dataset, sort, filter, search, dates, page size, page, refresh) moves records.seq on and
+  // aborts this run's signal, so nothing it still receives is used and nothing it still had waiting is sent. resume:
+  // { items, cursor, last } continues a page that stopped part-way (Retry) from where it stopped.
+  async assemble(key, { keep = false, resume = null } = {}) {
+    const X = FabricExplorer, slot = this.records, seq = ++slot.seq, size = this.pageSize;
+    try { this.aborter?.abort(); } catch { /* done */ }
+    const ctrl = typeof AbortController === "function" ? new AbortController() : null; this.aborter = ctrl;
+    // Also stale once the explorer was reset (sign-out, another person): this.records is then another slot.
+    const stale = () => this.records !== slot || slot.seq !== seq || Boolean(ctrl?.signal?.aborted);
+    const items = resume ? [...resume.items] : []; let cursor = resume ? resume.cursor : this.page.cursor, last = resume?.last || null, sent = 0, empty = 0, path = "", failure = null, waited = 0;
+    if (!keep && !resume) slot.data = null;
+    slot.key = key; slot.loading = true; slot.error = null;
+    // This run's own progress: a newer run has its own, and an older run ending never clears or touches it.
+    const progress = { loaded: items.length, size, waiting: 0, pacing: false }; this.progress = progress;
+    const show = () => { if (this.progress === progress) this.showProgress(); };
+    const onWait = (ms) => { if (stale()) return; progress.waiting = ms; show(); };
+    // A total counted for another filter is dropped at once (never shown next to these rows); the same filter keeps its total.
+    if (this.count.key !== this.countPath()) this.dropCount();
+    if (this.markBusy()) this.startMode = "inplace"; else { this.p.redraw(); this.startMode = "full"; }
+    if (size > X.CHUNK) this.p.announce(`Loading up to ${X.num(size)} ${this.label} rows…`);
+    try {
+      while (items.length < size) {
+        // The person left this dataset (or Fabric Data) while the page was loading: nothing more is asked; it loads again
+        // when it is shown. (FabricDataPanel pauses it at once when it sees the screen change; this is the same, at the latest
+        // before the next request.)
+        if (this.idle()) { this.pause(); return; }
+        const limit = Math.min(X.CHUNK, size - items.length);
+        path = this.recordsPath({ limit, cursor });
+        let data = null;
+        for (let attempt = 0; ; attempt += 1) {
+          // The budget decides when this request leaves (pacing a large page, and holding everything back after a refusal).
+          progress.pacing = attempt === 0;
+          try { data = await this.getJson(path, ctrl?.signal, onWait, () => !this.idle()); break; }
+          catch (error) {
+            if (stale()) return;
+            if (this.idle()) { this.pause(); return; } // left meanwhile: not an error of this page, and nothing is asked again
+            // Rate-limited: wait and go on, on any request. Busy: only once the page has rows (a first request fails as before).
+            const r = FabricRequestBudget.refusal(error);
+            if (!r || (r.kind === "busy" && !sent && !r.over)) throw error;
+            // The budget is paused until the server's Retry-After (plus jitter) has passed: the next attempt waits in it, so it
+            // is never earlier than the server said. Too many attempts or too long in all: stop, and say the page is paused.
+            // The server asked for longer than this page waits on its own (over): paused at once, nothing is asked again here.
+            const wait = this.budget().pausedFor();
+            if (r.over || attempt >= X.MAX_RETRIES || waited + wait > X.MAX_RETRY_WAIT_MS) throw Object.assign(error, { fabricPaused: { waitMs: wait, over: r.over === true } });
+            waited += wait; progress.waiting = wait; show();
+          }
+        }
+        if (stale()) return;
+        if (this.idle()) { this.pause(); return; }
+        progress.waiting = 0; sent += 1;
+        if (!data || !Array.isArray(data.items) || data.items.length > limit) throw Object.assign(new Error("Unexpected answer"), { code: "FABRIC_BAD_ANSWER" });
+        for (const it of data.items) items.push(it);
+        last = data;
+        if (sent === 1 || !this.count.key) this.wantCount(); // after the first rows, never before them
+        const pg = data.pagination || {}, next = pg.hasMore && typeof pg.nextCursor === "string" && pg.nextCursor ? pg.nextCursor : null;
+        // A page of at most one request's rows is that request's answer, as it always was (the server fills a request whenever
+        // it has more). A larger page goes on from nextCursor until it has its rows or the server has no more.
+        if (!next || size <= X.CHUNK) break;
+        cursor = next;
+        empty = data.items.length ? 0 : empty + 1;
+        if (empty >= X.MAX_EMPTY) throw Object.assign(new Error("No progress"), { code: "FABRIC_BAD_ANSWER" });
+        progress.loaded = items.length; show();
+      }
+    } catch (error) { if (stale()) return; failure = error; }
+    finally { if (slot.seq === seq) slot.loading = false; if (this.progress === progress) this.progress = null; if (ctrl && this.aborter === ctrl) this.aborter = null; }
+    if (failure) {
+      let info = failure.code === "FABRIC_BAD_ANSWER" ? { kind: "generic", code: "FABRIC_BAD_ANSWER", message: "Fabric Data sent an answer this page doesn't understand. Try again in a moment.", reference: "" } : this.errorInfo(failure);
+      if (info.kind === "denied") { this.p.deny(); return; }
+      info = this.allError(this.filterError(info, path), path, failure);
+      // Stopped after waiting as the server asked: said as what it is. Nothing more is asked until the person chooses to.
+      if (failure.fabricPaused) info = { ...info, kind: "paused", paused: true, message: FabricExplorer.pausedText(failure.fabricPaused.waitMs, items.length ? "Retry" : "Try again", failure.fabricPaused.over) };
+      // The page's start cursor is no longer accepted (cursors are signed per server process): first page, with a short note.
+      if (!items.length && info.code === "VALIDATION_ERROR" && this.page.cursor && path.includes("cursor=")) {
+        slot.error = null; slot.key = null;
+        this.page = { cursor: null, stack: [] }; this.notice = "That page is no longer available, so the list starts again from the first page.";
+        this.p.announce(this.notice); this.ensure(); return;
+      }
+      // Rows already loaded stay, labelled as part of the page: never shown as the page, never as the whole dataset.
+      if (items.length) slot.data = this.assembled(items, last, size, { loaded: items.length, requested: size, cursor, last, code: info.code, message: info.code === "VALIDATION_ERROR" ? "The server no longer accepts this position in the list (it may have restarted)." : info.message, reference: info.reference });
+      else slot.error = info;
+    } else slot.data = this.assembled(items, last, size, null);
+    if (slot.data) this.shown = { data: slot.data, cols: (this.columns || []).join(",") };
+    if (this.p.denied) return;
+    this.p.redraw(); this.announce(slot);
+  }
+  // The assembled page in the shape the rest of the explorer reads (items, pagination, window). complete only when the
+  // server said so on the last request; blocked: the server has more rows but gave no cursor to continue from.
+  assembled(items, last, size, partial) {
+    const pg = last?.pagination || {}, next = !partial && pg.hasMore && typeof pg.nextCursor === "string" && pg.nextCursor ? pg.nextCursor : null;
+    return { items, assembled: true, partial: partial || null, window: last?.window || null, access: last?.access,
+      pagination: { limit: size, hasMore: Boolean(next), nextCursor: next, complete: !partial && !pg.hasMore && pg.complete === true, blocked: !partial && Boolean(pg.hasMore) && !next } };
+  }
+  // Retry on a page that stopped part-way: continues from where it stopped; from the page's start when that position is gone.
+  resume() {
+    const d = this.records.data, p = d?.partial;
+    if (!this.all || !p || this.records.loading) return;
+    const key = this.pageKey();
+    if (this.records.key !== key || p.code === "VALIDATION_ERROR" || p.code === "FABRIC_BAD_ANSWER") { this.records.key = null; this.redrawAfter(); return; }
+    this.startMode = ""; this.assemble(key, { keep: true, resume: { items: d.items, cursor: p.cursor, last: p.last } });
+  }
+  // The page stopped because the server kept asking to slow down: what is true now, and what the person can do.
+  // over: the server asked for longer than two minutes; how long exactly isn't kept, so no number of seconds is claimed.
+  static pausedText(waitMs, button = "Try again", over = false) {
+    const s = Math.ceil((Number(waitMs) || 0) / 1000);
+    if (over) return `Paused: the server asked to slow down (it asked to wait more than 2 minutes). Nothing more is requested until you choose ${button}; wait a few minutes first, or the server may refuse again.`;
+    return `Paused: the server asked to slow down${s > 0 ? ` (it asked to wait about ${s} s)` : ""}. Nothing more is requested until you choose ${button}; it then continues as soon as the server allows.`;
+  }
+  progressText() {
+    const g = this.progress, N = FabricExplorer.num;
+    // A wait is said for a page of any size (a page of one request still waits when the server asked to slow down).
+    const wait = g && g.waiting >= FabricRequestBudget.NOTICE_MS ? ` ${g.pacing ? "Keeping within the server's request limit" : "The server asked to slow down"}: continuing in ${Math.ceil(g.waiting / 1000)} s.` : "";
+    if (!g || g.size <= FabricExplorer.CHUNK) return `Loading…${wait}`;
+    return `Loading ${N(g.loaded)} of ${N(g.size)}…${wait}`;
+  }
+  // The progress in place (no redraw): the footer's range and the line above a first load's placeholder.
+  showProgress() {
+    if (typeof document === "undefined") return;
+    const text = this.progressText(), waiting = Boolean(this.progress && this.progress.waiting >= FabricRequestBudget.NOTICE_MS);
+    // data-fx-quiet: the line above a one-request page's placeholder, shown only while there is a wait to explain.
+    document.querySelectorAll?.(`${this.rootSelector} .fx-explorer[data-ds="${this.ds}"] [data-fx-progress]`)?.forEach?.((el) => { el.textContent = text; if (el.hasAttribute?.("data-fx-quiet")) el.hidden = !waiting; });
+    // A page of one request kept on screen while it loads again: its footer says "Loading…", and a wait when there is one.
+    if (this.progress && this.progress.size <= FabricExplorer.CHUNK && this.records.loading) document.querySelectorAll?.(`${this.rootSelector} .fx-explorer[data-ds="${this.ds}"] .fabric-results[aria-busy="true"] .fx-gridfoot__range`)?.forEach?.((el) => { el.textContent = text; });
+  }
+  // ---- All records: the total of the applied filter (GET …/count), asked on its own so the rows never wait for it
+  countPath() { return this.info ? this.recordsPath({ count: true }) : ""; }
+  dropCount() { const c = this.count; try { c.aborter?.abort(); } catch { /* done */ } c.seq += 1; c.key = null; c.data = null; c.loading = false; c.aborter = null; }
+  wantCount() {
+    const c = this.count, key = this.countPath();
+    if (!key || c.key === key) return;
+    this.dropCount();
+    const seq = c.seq, ctrl = typeof AbortController === "function" ? new AbortController() : null;
+    c.key = key; c.loading = true; c.aborter = ctrl;
+    // Refused as rate-limited or busy: asked once more, after the wait the server named (the budget holds it back until then).
+    // Still no total after that: "not available", and Refresh asks again (refresh → dropCount). Not asked again on its own
+    // when the server asked for longer than this page waits (refusal.over), or once the person has left this dataset.
+    const ask = (again) => this.getJson(key, ctrl?.signal).catch((error) => { const r = again && c.seq === seq ? FabricRequestBudget.refusal(error) : null; if (r && !r.over && !this.idle()) return ask(false); throw error; });
+    Promise.resolve().then(() => ask(true)).then((data) => FabricExplorer.readCount(data), () => ({ kind: "unavailable", total: null })).then((data) => {
+      if (c.seq !== seq) return; // another filter since: this answer is not its total
+      c.data = data; c.loading = false; c.aborter = null; this.showTotal();
+    });
+  }
+  // The total for the filter on screen, or null while it isn't known for exactly this filter.
+  get total() { const c = this.count; return c.data && c.key && c.key === this.countPath() ? c.data : null; }
+  showTotal() {
+    if (typeof document === "undefined") return;
+    const text = FabricExplorer.totalText(this.total);
+    document.querySelectorAll?.(`${this.rootSelector} .fx-explorer[data-ds="${this.ds}"] [data-fx-total]`)?.forEach?.((el) => { el.textContent = text; });
   }
   // The sort in use (the query's, or the server's default) and the company filter the schema offers.
   activeSort() { const sorts = this.info?.sorts || []; return sorts.find((s) => s.name === this.query.sort) || sorts[0] || null; }
@@ -408,7 +985,8 @@ class FabricExplorer {
     });
   }
   filterField(name) { return this.filterFields().find((f) => f.name === name) || null; }
-  windowRequired() { return this.info?.dateWindow ? this.info.dateWindow.required : Boolean(this.info?.dateField && this.maxDays); }
+  // All records: dates are never required (no dates = every row), so the date chip is an ordinary, removable filter.
+  windowRequired() { if (this.all) return false; return this.info?.dateWindow ? this.info.dateWindow.required : Boolean(this.info?.dateField && this.maxDays); }
   defaultDays() { const d = this.info?.dateWindow?.defaultDays ?? this.statusInfo?.window?.defaultDays; return Number.isInteger(d) && d > 0 ? d : null; }
   // The applied filter as a model: the query's (advanced) or the legacy equality filters as conditions.
   appliedModel() {
@@ -507,6 +1085,8 @@ class FabricExplorer {
   hideColumn(name) { if (!this.toggleColumn(name, false)) return false; this.columnsDirty = true; this.applyColumns(); return true; }
   getState() {
     const q = this.query, M = FabricExplorer.model(), m = this.appliedModel();
+    // All records: dates are applied only as a pair; one date alone (a problem the page names) is never part of the state.
+    if (this.all && Boolean(q.dateFrom) !== Boolean(q.dateTo)) return { filter: m && M ? M.clone(m) : null, dateFrom: null, dateTo: null, datePreset: null, q: q.q || "", searchField: null, orderBy: q.orderBy.map((k) => [...k]), columns: [...(this.columns || [])] };
     return { filter: m && M ? M.clone(m) : null, dateFrom: q.dateFrom || null, dateTo: q.dateTo || null, datePreset: null, q: q.q || "", searchField: null, orderBy: q.orderBy.map((k) => [...k]), columns: [...(this.columns || [])] };
   }
   setState(state) {
@@ -532,6 +1112,8 @@ class FabricExplorer {
   // signal makes this promise reject with AbortError at once, so the caller never sees a stale answer.
   get(path, { signal } = {}) {
     const abortError = () => Object.assign(new Error("Aborted"), { name: "AbortError" });
+    // All records: value lists share the person's request budget with the rows and the total, and are really cancelled.
+    if (this.all) return this.getJson(path, signal || null);
     if (signal?.aborted) return Promise.reject(abortError());
     const req = Promise.resolve().then(() => this.p.adapter.request("GET", path));
     if (!signal || typeof signal.addEventListener !== "function") return req;
@@ -554,7 +1136,8 @@ class FabricExplorer {
     if (slot === this.records) { try { this.aborter?.abort(); } catch { /* done */ } ctrl = typeof AbortController === "function" ? new AbortController() : null; this.aborter = ctrl; }
     const stale = () => slot.seq !== seq || Boolean(ctrl?.signal?.aborted);
     try {
-      const data = await this.p.adapter.request("GET", path);
+      // All records: the schema and a record count against the same server limit, so they go through the same budget.
+      const data = await (this.all ? this.budget().run(() => this.p.adapter.request("GET", path), { signal: ctrl?.signal || null }) : this.p.adapter.request("GET", path));
       if (stale()) return;
       slot.data = data;
       if (slot === this.schema) { this.info = FabricExplorer.normalize(data); this.chooseColumns(); }
@@ -592,14 +1175,62 @@ class FabricExplorer {
     const message = FabricExplorer.FILTER_MESSAGES[info.code];
     return message ? { ...info, message, filter: true } : { ...info, filter: true };
   }
+  // All records, no dates in the request: what a refusal means there, and what to choose instead (the server's code only).
+  static ALL_CODES = new Set(["FABRIC_RANGE_TOO_LARGE", "FABRIC_TIMEOUT", "VALIDATION_ERROR"]);
+  // error: the failed request's error. Its checked details (error.cause.details, StorageError.fabricDetails) tell a "needs a
+  // range" refusal (details.all: the request is fine, but not across all records) from any other invalid filter or sort,
+  // which keeps its own message. The server's text is never shown.
+  allError(info, path, error = null) {
+    const text = String(path || "");
+    if (!this.all || !info || !FabricExplorer.ALL_CODES.has(info.code) || !/[?&]window=all(&|$)/.test(text)) return info;
+    const raw = error?.cause?.details, details = raw && typeof raw === "object" ? raw : {};
+    if (info.code === "VALIDATION_ERROR" && details.all !== true) return info;
+    const N = FabricExplorer.num, count = (v) => (Number.isInteger(v) && v >= 0 ? v : null), rows = count(details.rows), max = count(details.max);
+    const days = this.maxDays || FabricExplorer.LATEST_DAYS, dated = Boolean(this.info?.dateField) && this.datesApply(), choose = `${dated ? `a date range (up to ${days} days) or ` : ""}an exact company (Company equals)`;
+    const size = rows !== null && max !== null && rows > max ? `more than ${N(max)} rows would have to be read` : "too many rows would have to be read";
+    const message = info.code === "FABRIC_TIMEOUT" ? `This took too long across all records. Choose ${choose}, then try again.`
+      : info.code === "VALIDATION_ERROR" ? `This search or filter needs a narrower range: it can't run across all records. Choose ${choose}, then try again.`
+        : `This search or filter can't run across all records: ${size}. Choose ${choose}, then try again.`;
+    return { ...info, message, all: true, kind: "range" };
+  }
+  // "Use the latest N days": the explicit dates it would set, ending at the latest source date that isn't after today.
+  latestWindow() {
+    if (!this.all || !this.info?.dateField || !this.datesApply()) return null;
+    const days = this.maxDays || FabricExplorer.LATEST_DAYS, today = (typeof FabricDataPanel === "function" && typeof FabricDataPanel.today === "function" ? FabricDataPanel.today() : new Date().toISOString().slice(0, 10));
+    const st = this.statusInfo, v = st && typeof st === "object" && Object.hasOwn(st, "latestDateNotAfterToday") ? st.latestDateNotAfterToday : st?.latestDate;
+    const latest = typeof v === "string" && FabricExplorer.isDay(v.slice(0, 10)) ? v.slice(0, 10) : "", dateTo = latest && latest <= today ? latest : today;
+    const dateFrom = new Date(Date.parse(`${dateTo}T00:00:00Z`) - (days - 1) * 86400000).toISOString().slice(0, 10);
+    return { days, dateFrom, dateTo };
+  }
   announce(slot) {
     if (slot.error) { this.p.announce(slot.error.message); return; }
+    if (this.all && slot === this.records && slot.data) {
+      const d = slot.data, n = d.items.length, N = FabricExplorer.num;
+      if (d.partial) this.p.announce(`Loaded ${N(d.partial.loaded)} of ${N(d.partial.requested)} requested ${this.label} rows: incomplete. ${d.partial.message}`);
+      else this.p.announce(n ? `${N(n)} ${this.label} rows on this page${d.pagination.hasMore ? ", more available" : d.pagination.complete ? ", end of the results" : ""}` : `No ${this.label} rows match`);
+      return;
+    }
     if (slot === this.records && slot.data) { const n = Array.isArray(slot.data.items) ? slot.data.items.length : 0; this.p.announce(n ? `${n} ${this.label} rows shown${slot.data.pagination?.hasMore ? ", more available" : ""}` : `No ${this.label} rows match`); }
   }
   refresh() {
     const again = (slot) => { if (slot.key) this.load(slot, slot.key, { keep: true }); };
     again(this.schema);
-    if (this.recordId) again(this.record); else again(this.records);
+    if (this.recordId) again(this.record);
+    else if (this.all) {
+      // All records: the page is assembled again and its total counted again (also a total that wasn't available). A setting
+      // that couldn't be read, or a save whose outcome wasn't confirmed, is asked again first: the rows then load with what
+      // the server holds (ensure() goes on when it answers; reload makes it load the same page again, total included).
+      const s = this.prefs();
+      if ((s.state === "failed" || (s.state === "ready" && s.unconfirmed)) && !s.saving) {
+        this.askPrefs(s);
+        for (const x of Object.values(this.p.explorers || {})) if (x && x.all && (x.rows.error || x.rows.note)) x.rows = FabricExplorer.freshRows();
+      }
+      this.dropCount();
+      this.reload = true;
+      if (this.records.error) this.records.key = null; // a failed page is asked for again too
+      this.redrawAfter();
+      if (this.reload && this.prefs().state !== "loading") this.reload = false; // nothing to load again right now (e.g. a date problem)
+    } else again(this.records);
   }
   retry() { for (const slot of [this.schema, this.records, this.record]) if (slot.error) slot.key = null; this.ensure(); }
 
@@ -608,6 +1239,7 @@ class FabricExplorer {
   shownWindow() {
     if (!this.datesApply()) return { dateFrom: "", dateTo: "" };
     if (this.query.dateFrom && this.query.dateTo) return { dateFrom: this.query.dateFrom, dateTo: this.query.dateTo };
+    if (this.all) return { dateFrom: "", dateTo: "" }; // all records: there is no window unless the person chose one
     // While a page loads (its data is cleared), the last default window stands in for the one the answer will bring.
     const s = this.records, w = s.data ? s.data.window : s.loading ? this.defaultWindow : null, day = (v) => (typeof v === "string" && FabricExplorer.isDay(v.slice(0, 10)) ? v.slice(0, 10) : "");
     return { dateFrom: day(w?.dateFrom), dateTo: day(w?.dateTo) };
@@ -631,6 +1263,7 @@ class FabricExplorer {
     for (const [k, v] of Object.entries(next.filters)) if (v === "" || v === null || v === undefined) delete next.filters[k];
     if (FabricExplorer.formatQuery(next) === FabricExplorer.formatQuery(this.query)) return;
     this.query = next; this.page = { cursor: null, stack: [] }; this.notice = "";
+    if (this.rows) this.rows.note = "";
     this.after();
   }
   after() { this.redrawAfter(); this.p.syncUrl(); this.emitState(); }
@@ -646,6 +1279,13 @@ class FabricExplorer {
     const shown = this.shownWindow(), v = String(value || "");
     let from = edge === "from" ? v : this.query.dateFrom || shown.dateFrom, to = edge === "to" ? v : this.query.dateTo || shown.dateTo;
     if (!v) { from = ""; to = ""; } // a cleared date: back to the server's window
+    // All records: no window supplies the other end, so one date alone is not a range. It is not dropped silently either: it is
+    // kept, nothing is asked, and the page says what is missing (rangeProblem) until the other date is given or it is cleared.
+    const lone = (a, b) => Boolean(a) !== Boolean(b), q = this.query;
+    if (this.all && (from !== q.dateFrom || to !== q.dateTo) && (lone(from, to) || lone(q.dateFrom, q.dateTo))) {
+      this.query = { ...q, dateFrom: from, dateTo: to }; this.page = { cursor: null, stack: [] }; this.notice = "";
+      this.after(); return;
+    }
     this.setQuery({ dateFrom: from, dateTo: to });
   }
   clearFilters() {
@@ -701,8 +1341,10 @@ class FabricExplorer {
   movePage(dir) {
     this.notice = "";
     const d = this.records.data;
-    if (dir === "next") { const next = d?.pagination?.nextCursor; if (!d?.pagination?.hasMore || typeof next !== "string" || !next) return; this.page.stack.push(this.page.cursor); this.page.cursor = next; }
-    else { if (!this.page.stack.length) return; this.page.cursor = this.page.stack.pop(); }
+    // All records: where each page starts is counted from the rows actually shown (page.start, with page.starts for the way
+    // back), so "Rows a–b" is true even if a page came back shorter than its size.
+    if (dir === "next") { const next = d?.pagination?.nextCursor; if (!d?.pagination?.hasMore || typeof next !== "string" || !next) return; this.page.stack.push(this.page.cursor); this.page.cursor = next; if (this.all) { (this.page.starts ||= []).push(this.page.start || 0); this.page.start = (this.page.start || 0) + (Array.isArray(d.items) ? d.items.length : 0); } }
+    else { if (!this.page.stack.length) return; this.page.cursor = this.page.stack.pop(); if (this.all) this.page.start = (this.page.starts || []).pop() || 0; }
     this.ensure();
     if (typeof document !== "undefined") document.querySelector(`${this.rootSelector} [data-focus-key='results']`)?.scrollIntoView?.({ block: "nearest" });
   }
@@ -867,7 +1509,26 @@ class FabricExplorer {
       <span class="fx-colpop"><button type="button" class="fx-btn" data-action="fabric-x-columns" data-ds="${ds}" data-focus-key="cols" aria-expanded="${this.chooser}" aria-controls="fabric-${ds}-chooser">${icon("columns")}<span>Columns</span> <small class="fx-btn__count">(${this.columns.length})</small></button>${this.chooser ? this.chooserHtml() : ""}</span>
       ${present}<span class="fx-sep" aria-hidden="true"></span><span class="fx-toolbar__sort">${sort}${order}</span>
       <span class="fx-toolbar__spacer"></span>
-      <label class="fx-toolbar__field fx-toolbar__secondary">Rows per page<select id="fabric-${ds}-limit" data-action="fabric-x-limit" data-ds="${ds}">${FabricExplorer.PAGE_SIZES.map((v) => `<option value="${v}" ${q.limit === v ? "selected" : ""}>${v}</option>`).join("")}</select></label></div>`;
+      ${this.all ? this.rowsHtml() : `<label class="fx-toolbar__field fx-toolbar__secondary">Rows per page<select id="fabric-${ds}-limit" data-action="fabric-x-limit" data-ds="${ds}">${FabricExplorer.PAGE_SIZES.map((v) => `<option value="${v}" ${q.limit === v ? "selected" : ""}>${v}</option>`).join("")}</select></label>`}</div>`;
+  }
+  // All records: "Rows per page" is a field to type in (any whole number up to the server's maximum; Enter or leaving the field
+  // applies, Escape puts the current number back), with "Reset to 200" while the person's number differs from the default.
+  // Its message line (what was refused and why, or what was saved) spans the toolbar's width under the controls.
+  rowsHtml() {
+    const ds = this.ds, s = this.prefs(), r = this.rows, N = FabricExplorer.num, now = this.pageSize, waiting = s.state === "new" || s.state === "loading";
+    const value = r.draft ?? String(now), id = `fabric-${ds}-limit`;
+    // The maximum is the server's (maxRowsPerPage): its current limit, said as that.
+    const range = s.max ? `a whole number from 1 to ${N(s.max)} (the limit for now)` : "a whole number, 1 or more";
+    const help = `Type ${range}, then press Enter or leave the field. It is saved as your own default for every Fabric dataset. Escape keeps ${N(now)}.`;
+    const problem = !r.error && !r.note && s.state === "failed" ? `${s.problem}, so ${N(now)} rows per page (the default) is used for now. Choose Refresh to try again.` : "";
+    // The message is the field's description; it is read out once through the panel's live region (announce), so it carries no
+    // live role of its own (a role here would be read a second time, and again at every redraw of the toolbar).
+    const msg = r.error ? `<span class="fx-rows__msg is-error" id="${id}-msg">${this.esc(r.error)}</span>` : r.note || problem ? `<span class="fx-rows__msg" id="${id}-msg">${this.esc(r.note || problem)}</span>` : "";
+    const reset = s.state === "ready" && s.value !== null && s.value !== s.def ? `<button type="button" class="fx-btn fx-rows__reset" data-action="fabric-x-rows-reset" data-ds="${ds}" data-focus-key="rows-reset" title="Use the default of ${this.attr(N(s.def))} rows per page again"${s.saving ? " disabled" : ""}>Reset to ${this.esc(N(s.def))}</button>` : "";
+    // No maxlength: a longer paste must reach the check whole (cut short, it would be judged as another number). aria-invalid
+    // only for an ENTRY that was refused here (rows.invalid, set by applyRows alone), never for a valid entry the server
+    // couldn't save or confirm: that is a message about the server, and the entry in the field is not wrong.
+    return `<span class="fx-toolbar__field fx-toolbar__secondary fx-rows"><label for="${id}">Rows per page</label><input id="${id}" class="fx-rows__input" type="text" inputmode="numeric" autocomplete="off" spellcheck="false" data-action="fabric-x-rows" data-ds="${ds}" data-focus-key="rows" value="${this.attr(value)}" title="${this.attr(help)}" aria-describedby="${id}-help${msg ? ` ${id}-msg` : ""}"${r.error && r.invalid === true && r.draft !== null ? ' aria-invalid="true"' : ""}${waiting ? " disabled" : ""}${s.saving ? ' readonly aria-busy="true"' : ""}><span class="sr-only" id="${id}-help">${this.esc(help)}</span>${reset}</span>${msg}`;
   }
   chipHtml(c) {
     const remove = c.locked ? `<span class="sr-only">, required</span>` : `<button type="button" class="fx-chip__remove" data-action="fabric-x-chip" data-ds="${this.ds}" data-key="${this.attr(c.key)}" aria-label="Remove filter ${this.attr(c.label)}${c.key.startsWith("c:") ? `: ${this.attr(c.text)}` : ""}"><span aria-hidden="true">×</span></button>`;
@@ -901,8 +1562,27 @@ class FabricExplorer {
     if (!this.records.data || !this.hasDateWindow) return "";
     const day = (v) => { const d = typeof v === "string" ? new Date(`${v.slice(0, 10)}T00:00:00Z`) : null; if (!d || Number.isNaN(d.getTime())) return ""; try { return new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeZone: "UTC" }).format(d); } catch { return v.slice(0, 10); } };
     const from = day(w?.dateFrom), to = day(w?.dateTo);
+    if (this.all) {
+      // All records: dates are shown only when they limit the rows. Chosen by the person: as before. Not chosen, yet the
+      // answer names a window (a server that didn't serve all records): said as it is, never as "All records".
+      const chosen = Boolean(this.query.dateFrom && this.query.dateTo && this.datesApply());
+      if (from && to) return chosen ? `Showing ${this.esc(from)} – ${this.esc(to)} (UTC)` : `Showing only ${this.esc(from)} – ${this.esc(to)} (UTC): the server limited this view, so this is not all records`;
+      return this.hasClearableFilters() ? "Showing all dates" : "All records";
+    }
     if (from && to) return `Showing ${this.esc(from)} – ${this.esc(to)} (UTC)`;
     return "Showing all dates";
+  }
+  // All records: "Latest source date: 10 Mar 2026 (UTC)" for a dataset without its own wording (freshnessText): information
+  // about the source, never a filter. The date is /status latestDate as the server reports it.
+  latestText() {
+    if (!this.all || this.freshnessText() || Object.hasOwn(FabricExplorer.LATEST_DATE_LABELS, this.ds)) return "";
+    const v = this.statusInfo?.latestDate;
+    if (typeof v !== "string" || !/^\d{4}-\d{2}-\d{2}/.test(v)) return "";
+    const d = new Date(`${v.slice(0, 10)}T00:00:00Z`);
+    if (Number.isNaN(d.getTime())) return "";
+    let day = v.slice(0, 10);
+    try { day = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeZone: "UTC" }).format(d); } catch { /* keep the ISO day */ }
+    return `Latest source date: ${day} (UTC)`;
   }
   // "Latest order date in the source: 1 Jan 2030 (UTC)": how recent the source itself is, from /status (the newest date it
   // holds, which can be well before today). When the server also reports latestDateNotAfterToday (a dataset that can hold
@@ -964,14 +1644,26 @@ class FabricExplorer {
     // A problem found before any request (dates, a sort that needs a company): the message, and Filters to fix it.
     const edit = this.builder() && FabricExplorer.model() ? `<button type="button" class="fx-btn" data-action="fabric-x-filters" data-ds="${ds}" data-focus-key="edit-filters">${icon("filter")}<span>Edit filters</span></button>` : "";
     if (this.problem) results = `<div class="fx-status fx-status--warn fx-explorer__msg" role="status"><span class="fx-status__text" id="fabric-${ds}-problem"><strong>${this.rangeProblem() ? "Fix the dates to see rows." : "Choose a company to see rows in this order."}</strong> ${this.esc(this.problem)}</span>${edit}</div>`;
-    else if (s.error) results = this.p.errorHtml(s.error, "fabric-x-retry", s.error.filter || this.conditionCount() ? edit : "", `data-ds="${ds}"`);
-    else if (s.data && Array.isArray(s.data.items) && s.data.items.length) results = this.tableHtml(s.data, s.loading) + this.pagerHtml(s.data, s.loading);
+    else if (s.error) results = this.p.errorHtml(s.error, "fabric-x-retry", `${s.error.filter || this.conditionCount() ? edit : ""}${this.latestWindowHtml(s.error)}`, `data-ds="${ds}"`);
+    else if (s.data && Array.isArray(s.data.items) && s.data.items.length) results = this.partialHtml(s.data, s.loading) + this.tableHtml(s.data, s.loading) + this.pagerHtml(s.data, s.loading);
     else if (stale && stale.items.length) results = this.tableHtml(stale, true) + this.pagerHtml(stale, true);
-    else if (!s.data) results = this.p.skeleton(Math.min(this.columns.length, 8));
+    else if (!s.data) {
+      // A page of several requests shows its progress; a page of one request only a wait the server (or its limit) asked for.
+      const g = this.all && s.loading ? this.progress : null, quiet = Boolean(g) && g.size <= FabricExplorer.CHUNK, waiting = Boolean(g) && g.waiting >= FabricRequestBudget.NOTICE_MS;
+      results = `${g ? `<p class="fabric-help fx-progress" data-fx-progress${quiet ? ` data-fx-quiet${waiting ? "" : " hidden"}` : ""}>${this.esc(this.progressText())}</p>` : ""}${this.p.skeleton(Math.min(this.columns.length, 8))}`;
+    }
+    else if (this.all) {
+      // All records: nothing matches. Clear filters (only when something is applied) returns to all records; the latest source
+      // date is stated as information. A page that ended without the server confirming the end is not called empty for good.
+      const clearable = this.hasClearableFilters(), fresh = this.freshnessText() || this.latestText(), pg = s.data.pagination || {};
+      const why = pg.blocked ? "The server has more rows but can't continue from here. Add a filter or choose dates." : clearable ? `${this.hasDateWindow ? "Try other dates, another filter or different search text" : "Try another filter or different search text"}, or choose Clear filters to return to All records.` : "There are no rows to show.";
+      results = `<div class="fx-grid__empty quiet-empty fabric-empty">${icon("search")}<span><strong>${clearable || pg.blocked ? "No rows match" : "No rows"}</strong><small>${why}</small>${fresh ? `<small class="fabric-freshness" data-latest-date>${this.esc(fresh)}.</small>` : ""}</span>${clearable ? `<button type="button" class="fx-btn" data-action="fabric-x-clear" data-ds="${ds}" data-focus-key="clear">Clear filters</button>` : ""}</div>`;
+    }
     else results = `<div class="fx-grid__empty quiet-empty fabric-empty">${icon("search")}<span><strong>No rows match</strong><small>${this.hasDateWindow ? "Try other dates, another filter or different search text." : "Try another filter or different search text."}</small>${this.freshnessText() ? `<small class="fabric-freshness" data-latest-date>${this.esc(this.freshnessText())}. Nothing in the source is newer; Clear filters returns to the most recent 30 days of data.</small>` : ""}</span><button type="button" class="fx-btn" data-action="fabric-x-clear" data-ds="${ds}" data-focus-key="clear">Clear filters</button></div>`;
     const notice = this.notice ? `<p class="fx-status fx-status--info fabric-notice" role="status">${this.esc(this.notice)}</p>` : "";
     if (this.fb.open && this.fb.values) setTimeout(() => this.builder()?.syncPicker?.(this), 0); // mount the value picker once drawn
     if (this.fb.open) setTimeout(() => this.builder()?.place?.(this), 0); // keep the filter popover inside the viewport once drawn
+    if (this.all) setTimeout(() => this.mountGrid(), 0); // a long page: its window (or its card batches) once drawn
     return `<div class="fx-explorer__head" id="fabric-${ds}-head">${this.headHtml()}</div>${notice}<div class="fx-explorer__split" id="fabric-${ds}-split"><div class="fx-explorer__main fabric-results" ${s.loading ? 'aria-busy="true"' : ""}>${results}</div></div>`;
   }
   // The column menu trigger (FabricColumnMenu, F3) when loaded, inside the header after the label.
@@ -1003,29 +1695,135 @@ class FabricExplorer {
     const cols = this.columns.filter((n) => this.info.byName.has(n)), ds = this.ds;
     // Per column, worked out once: the type, the numeric class and the friendly label (escaped). The label is the cell's one
     // data attribute: the phone card shows it (CSS ::before attr(data-label)); the header's title still names the field.
-    const meta = cols.map((name) => { const f = this.info.byName.get(name); return { name, type: f?.type, num: this.isNumeric(f?.type) ? "fx-grid__num fabric-num" : "", label: this.attr(this.fieldLabel(name)) }; });
-    const rows = d.items.map((item) => {
-      const values = item && typeof item.values === "object" && item.values ? item.values : {}, id = this.validId(item?.id) ? item.id : "";
-      const on = Boolean(id) && id === this.selectedId;
-      return `<tr${id ? ` data-action="fabric-x-select" data-ds="${ds}" data-id="${id}"` : ""}${on ? ' class="is-selected" aria-selected="true"' : ""}>${meta.map((c, i) => {
-        const v = Object.hasOwn(values, c.name) ? values[c.name] : null, empty = v === null || v === undefined || v === "";
-        // A date the source doesn't have, or holds only as a placeholder (item.dateStatus), is labelled instead of left blank.
-        const dated = empty ? FabricExplorer.dateStatusLabel(item?.dateStatus, c.name, this.info.dateField) : null;
-        const shown = dated ? { html: this.esc(dated.text), cls: "fx-null fx-blank-label", title: dated.title } : this.gridCell(v, c.type, c.name);
-        const inner = i === 0 && id ? `<a class="fx-link fabric-link" href="${this.attr(this.recordHref(id))}" data-action="fabric-x-open" data-ds="${ds}" data-id="${id}">${empty && !dated ? "Open" : shown.html}</a>` : shown.html;
-        const cls = [i === 0 ? "fx-grid__frozen" : "", c.num, shown.cls].filter(Boolean).join(" "), title = shown.title ? ` title="${this.attr(shown.title)}"` : "";
-        return i === 0 ? `<th scope="row" class="${this.attr(cls)}" data-label="${c.label}"${title}>${inner}</th>` : `<td data-label="${c.label}"${cls ? ` class="${this.attr(cls)}"` : ""}${title}>${inner}</td>`;
-      }).join("")}</tr>`;
-    }).join("");
+    const meta = this.columnMeta(cols);
+    // All records, a long page: only part of it is in the HTML. On a grid, a window of rows between two spacer rows that
+    // stand for the rest (mountGrid draws what is scrolled to; the table states the real number of rows and each row its
+    // place in it). On phone cards, the first batch, the rest appended in batches. A page of ordinary size: every row, as before.
+    const total = d.items.length, cards = this.all && total > FabricExplorer.CARD_CHUNK && FabricExplorer.phone(), virtual = this.all && !cards && total > FabricExplorer.VIRTUAL_MIN;
+    this.gridData = this.all ? d : null;
+    if (virtual || cards) {
+      const first = Math.min(total, virtual ? FabricExplorer.VIRTUAL_FIRST : FabricExplorer.CARD_CHUNK), h = this.rowHeight || FabricExplorer.ROW_HEIGHT;
+      const rows = d.items.slice(0, first).map((item, i) => this.rowHtml(item, meta, ` aria-rowindex="${i + 2}"`)).join("") + (virtual ? FabricExplorer.spacerHtml(cols.length, (total - first) * h) : "");
+      return `<div class="fx-grid fabric-explorer-scroll${busy ? " is-busy" : ""}" tabindex="0" data-focus-key="results" data-grid="${ds}" role="region" aria-label="${this.attr(`${this.label} rows, ${FabricExplorer.num(total)} on this page`)}"${busy ? ' aria-busy="true"' : ""}><table class="fx-grid__table fabric-explorer-table" aria-rowcount="${total + 1}"><thead><tr aria-rowindex="1">${((filtered) => cols.map((n, i) => this.headerHtml(n, i, filtered)).join(""))(this.filteredFields())}</tr></thead><tbody ${virtual ? "data-fx-virtual" : "data-fx-cards"}>${rows}</tbody></table></div>`;
+    }
+    const rows = d.items.map((item) => this.rowHtml(item, meta)).join("");
     return `<div class="fx-grid fabric-explorer-scroll${busy ? " is-busy" : ""}" tabindex="0" data-focus-key="results" data-grid="${ds}" role="region" aria-label="${this.attr(this.label)} rows"${busy ? ' aria-busy="true"' : ""}><table class="fx-grid__table fabric-explorer-table"><thead><tr>${((filtered) => cols.map((n, i) => this.headerHtml(n, i, filtered)).join(""))(this.filteredFields())}</tr></thead><tbody>${rows}</tbody></table></div>`;
+  }
+  columnMeta(cols) { return cols.map((name) => { const f = this.info.byName.get(name); return { name, type: f?.type, num: this.isNumeric(f?.type) ? "fx-grid__num fabric-num" : "", label: this.attr(this.fieldLabel(name)) }; }); }
+  // One grid row. extra: attributes for the <tr> (a windowed row's place in the whole page).
+  rowHtml(item, meta, extra = "") {
+    const ds = this.ds, values = item && typeof item.values === "object" && item.values ? item.values : {}, id = this.validId(item?.id) ? item.id : "";
+    const on = Boolean(id) && id === this.selectedId;
+    return `<tr${extra}${id ? ` data-action="fabric-x-select" data-ds="${ds}" data-id="${id}"` : ""}${on ? ' class="is-selected" aria-selected="true"' : ""}>${meta.map((c, i) => {
+      const v = Object.hasOwn(values, c.name) ? values[c.name] : null, empty = v === null || v === undefined || v === "";
+      // A date the source doesn't have, or holds only as a placeholder (item.dateStatus), is labelled instead of left blank.
+      const dated = empty ? FabricExplorer.dateStatusLabel(item?.dateStatus, c.name, this.info.dateField) : null;
+      const shown = dated ? { html: this.esc(dated.text), cls: "fx-null fx-blank-label", title: dated.title } : this.gridCell(v, c.type, c.name);
+      const inner = i === 0 && id ? `<a class="fx-link fabric-link" href="${this.attr(this.recordHref(id))}" data-action="fabric-x-open" data-ds="${ds}" data-id="${id}">${empty && !dated ? "Open" : shown.html}</a>` : shown.html;
+      const cls = [i === 0 ? "fx-grid__frozen" : "", c.num, shown.cls].filter(Boolean).join(" "), title = shown.title ? ` title="${this.attr(shown.title)}"` : "";
+      return i === 0 ? `<th scope="row" class="${this.attr(cls)}" data-label="${c.label}"${title}>${inner}</th>` : `<td data-label="${c.label}"${cls ? ` class="${this.attr(cls)}"` : ""}${title}>${inner}</td>`;
+    }).join("")}</tr>`;
+  }
+  // ---- All records: a long page drawn as a window (grid) or in batches (phone cards)
+  // A row that only takes the height of the rows not drawn (hidden from assistive technology: the table's aria-rowcount and each
+  // row's aria-rowindex say where the drawn rows are in the page).
+  static spacerHtml(cols, height) { return height > 0 ? `<tr class="fx-vrow" aria-hidden="true" data-fx-spacer><td colspan="${Math.max(1, cols)}" style="height:${Math.round(height)}px"></td></tr>` : ""; }
+  // The <tbody> content for rows [start, end) of a page: spacer, rows, spacer.
+  windowHtml(d, meta, start, end, rowHeight) {
+    const total = d.items.length, rows = [];
+    for (let i = start; i < end; i += 1) rows.push(this.rowHtml(d.items[i], meta, ` aria-rowindex="${i + 2}"`));
+    return FabricExplorer.spacerHtml(meta.length, start * rowHeight) + rows.join("") + FabricExplorer.spacerHtml(meta.length, (total - end) * rowHeight);
+  }
+  // Called once the list is drawn: takes over a windowed <tbody> (scrolling redraws its window) or appends the card batches.
+  // The nodes belong to one draw: a redraw makes new ones, and this is called again for them.
+  mountGrid() {
+    if (typeof document === "undefined" || !this.all || this.recordId) return;
+    const grid = document.querySelector(`${this.rootSelector} [data-grid="${this.ds}"]`), body = grid?.querySelector?.("tbody[data-fx-virtual], tbody[data-fx-cards]"), d = this.gridData;
+    if (!grid || !body || !d || this.vs?.body === body) return;
+    const cols = this.columns.filter((n) => this.info.byName.has(n)), meta = this.columnMeta(cols);
+    if (body.hasAttribute?.("data-fx-cards")) {
+      // Phone cards: the rest of the page in batches, so a long page never blocks the screen while it is drawn.
+      const v = this.vs = { body, grid, cards: true, next: Math.min(d.items.length, FabricExplorer.CARD_CHUNK) };
+      const more = () => {
+        if (this.vs !== v || body.isConnected === false || v.next >= d.items.length) return;
+        const end = Math.min(d.items.length, v.next + FabricExplorer.CARD_CHUNK), html = [];
+        for (let i = v.next; i < end; i += 1) html.push(this.rowHtml(d.items[i], meta, ` aria-rowindex="${i + 2}"`));
+        body.insertAdjacentHTML("beforeend", html.join("")); v.next = end;
+        setTimeout(more, 16);
+      };
+      setTimeout(more, 16);
+      return;
+    }
+    const sample = body.querySelector("tr:not(.fx-vrow)"), measured = sample?.getBoundingClientRect?.().height;
+    if (measured > 0) this.rowHeight = measured;
+    const v = this.vs = { body, grid, d, meta, start: 0, end: Math.min(d.items.length, FabricExplorer.VIRTUAL_FIRST), rowHeight: this.rowHeight || FabricExplorer.ROW_HEIGHT, frame: 0, widths: [] };
+    const queue = () => { if (v.frame) return; const run = () => { v.frame = 0; this.drawWindow(); }; v.frame = typeof requestAnimationFrame === "function" ? requestAnimationFrame(run) : setTimeout(run, 16); };
+    grid.addEventListener?.("scroll", queue, { passive: true });
+    if (typeof ResizeObserver === "function") { try { new ResizeObserver(queue).observe(grid); } catch { /* the scroll listener is enough */ } }
+    this.drawWindow(true);
+  }
+  // Draws the rows around what is scrolled to. Nothing while the rows on screen (and a margin) are already drawn.
+  //
+  // LIMITS of a windowed page (more than VIRTUAL_MIN = 500 rows on the desktop / tablet grid; a smaller page draws every row
+  // and has none of them). Only the rows near the scroll position exist in the document; the rest is two spacer rows. So:
+  //   - the browser's own Find (Ctrl+F) finds text only in the rows drawn at that moment, not in the whole loaded page (the
+  //     page's search box and filters ask the server and cover every record);
+  //   - Select all / copy (Ctrl+A, Ctrl+C) takes only the drawn rows, as does anything else that reads the table from the page
+  //     (printing, a screen reader's table navigation: aria-rowcount / aria-rowindex still state the true size and position);
+  //   - column widths follow the rows drawn so far: a column only ever GROWS while scrolling (v.widths keeps the widest seen),
+  //     it never shrinks back, and it is not sized for rows that have not been scrolled to yet.
+  // Phone cards are not windowed (they are added in batches until all are there).
+  drawWindow(force = false) {
+    const v = this.vs;
+    if (!v || v.cards || v.body.isConnected === false) return;
+    const total = v.d.items.length, r = FabricExplorer.windowRange(v.grid.scrollTop, v.grid.clientHeight, v.rowHeight, total), margin = Math.floor(FabricExplorer.VIRTUAL_OVERSCAN / 2);
+    const covered = (r.first - margin <= 0 ? v.start === 0 : v.start <= r.first - margin) && (r.first + r.visible + margin >= total ? v.end === total : v.end >= r.first + r.visible + margin);
+    if (!force && covered) return;
+    // Focus on a row's link stays on that row when it is still drawn; otherwise it moves to the grid (never lost to the page).
+    const active = document.activeElement, inside = Boolean(active && v.body.contains(active)), id = inside ? active.dataset?.id || active.closest?.("tr")?.dataset?.id || "" : "";
+    v.start = r.start; v.end = r.end;
+    v.body.innerHTML = this.windowHtml(v.d, v.meta, r.start, r.end, v.rowHeight);
+    if (inside) { const next = id && this.validId(id) ? v.body.querySelector(`a[data-id="${id}"]`) : null; (next || v.grid).focus?.({ preventScroll: true }); }
+    // Column widths only grow while scrolling (the table sizes itself to the rows drawn), so the columns never jump back.
+    const heads = v.grid.querySelectorAll?.("thead th") || [];
+    heads.forEach?.((th, i) => { const w = Math.ceil(th.getBoundingClientRect?.().width || 0); if (w > (v.widths[i] || 0)) { v.widths[i] = w; th.style.minWidth = `${w}px`; } });
+  }
+  // All records: a page that stopped part-way. The rows loaded so far stay, named as what they are, with Retry.
+  partialHtml(d, busy = false) {
+    const p = this.all ? d?.partial : null;
+    if (!p) return "";
+    const N = FabricExplorer.num;
+    return `<div class="fx-status fx-status--warn fx-explorer__msg fx-partial" role="alert"><span class="fx-status__text"><strong>Loaded ${N(p.loaded)} of ${N(p.requested)} requested — incomplete.</strong> ${this.esc(p.message)} The rows below are only part of this page.${p.reference ? ` <small class="fx-status__ref">Reference <code>${this.esc(p.reference)}</code></small>` : ""}</span><button type="button" class="fx-btn" data-action="fabric-x-resume" data-ds="${this.ds}" data-focus-key="resume"${busy ? " disabled" : ""}>${icon("refresh")}<span>Retry</span></button></div>`;
+  }
+  // All records: next to a refusal of a search or filter across all records, one explicit way on: dates the person can see.
+  latestWindowHtml(error) {
+    const w = error?.all ? this.latestWindow() : null;
+    if (!w || (this.query.dateFrom && this.query.dateTo)) return "";
+    return `<button type="button" class="fx-btn" data-action="fabric-x-latest-window" data-ds="${this.ds}" data-focus-key="latest-window" title="${this.attr(`Sets the dates to ${w.dateFrom} – ${w.dateTo} (UTC), ending at the latest source date. You can change or remove them in Filters.`)}">Use the ${w.days} days up to the latest source date</button>`;
+  }
+  // All records footer: the rows on this page, the total that matches (from /count, or said to be unknown), the chosen page
+  // size, and whether there is more. A page that stopped part-way, or whose end the server didn't confirm, is named as such.
+  rangeHtml(d, busy) {
+    const N = FabricExplorer.num, size = this.pageSize, items = d.items || [], n = this.page.stack.length + 1, start = (this.page.start || 0) + 1, end = start + items.length - 1, pg = d.pagination || {};
+    if (busy) return `<span data-fx-progress>${this.esc(this.progressText())}</span>`;
+    // "up to": the page size is the most rows a page holds, not a promise of that many (the last page, a narrow filter).
+    const per = `<span data-fx-size>up to ${N(size)} per page</span>`;
+    if (d.partial) return `Page ${N(n)} · <span data-fx-rows>Loaded ${N(d.partial.loaded)} of ${N(d.partial.requested)} requested — incomplete</span> · ${per}`;
+    // The last case: the server gave no further page but didn't confirm that these are the last rows. Said as exactly that.
+    const tail = pg.hasMore ? "more available" : pg.blocked ? "more rows exist, but the server can't continue from here" : pg.complete ? "end of the results" : "no more rows were returned (the server didn't confirm the end)";
+    return `Page ${N(n)} · <span data-fx-rows>Rows ${N(start)}–${N(end)}</span> <span data-fx-total>${this.esc(FabricExplorer.totalText(this.total))}</span> · ${per} · ${tail}`;
   }
   // Footer: the page and its rows, the date window and a short filter summary. Never a total: the server doesn't count.
   pagerHtml(d, busy = false) {
     const items = d.items || [], n = this.page.stack.length + 1, start = this.page.stack.length * this.query.limit + 1, end = start + items.length - 1;
     const more = Boolean(d.pagination?.hasMore && d.pagination?.nextCursor);
     const chips = this.activeFilters(), summary = chips.length ? chips.slice(0, 2).map((c) => `${c.label}: ${c.text.length > 32 ? `${c.text.slice(0, 31)}…` : c.text}`).join(" · ") + (chips.length > 2 ? ` · +${chips.length - 2}` : "") : "No filters";
-    const range = busy ? "Loading…" : `Page ${n.toLocaleString()} · Rows ${start.toLocaleString()}–${end.toLocaleString()}${more ? " · more available" : ""}`;
-    return `<div class="fx-gridfoot fabric-pager"><span class="fx-gridfoot__range" role="status">${range}</span><span class="fx-gridfoot__ctx">${this.hasDateWindow ? `<span class="fabric-window">${this.windowText()}</span>` : ""}${this.freshnessHtml()}<span class="fx-gridfoot__filters">${this.esc(summary)}</span></span><span class="fx-gridfoot__page fabric-pager-buttons"><button type="button" class="fx-btn" data-action="fabric-x-page" data-ds="${this.ds}" data-dir="prev" data-focus-key="prev" ${this.page.stack.length && !busy ? "" : "disabled"}>${icon("left")}<span>Previous</span></button><button type="button" class="fx-btn" data-action="fabric-x-page" data-ds="${this.ds}" data-dir="next" data-focus-key="next" ${more && !busy ? "" : "disabled"}><span>Next</span>${icon("right")}</button></span></div>`;
+    // A page of one request says "Loading…" (and a wait, if the server asked for one); a page of several shows its progress.
+    const stepped = this.all && busy && this.pageSize > FabricExplorer.CHUNK;
+    const range = this.all && (!busy || stepped) ? this.rangeHtml(d, busy) : busy ? this.esc(this.all ? this.progressText() : "Loading…") : `Page ${n.toLocaleString()} · Rows ${start.toLocaleString()}–${end.toLocaleString()}${more ? " · more available" : ""}`;
+    // All records: the progress of a load isn't read out at every step (the start and the result are announced once).
+    const latest = this.all ? this.latestText() : "";
+    return `<div class="fx-gridfoot fabric-pager"><span class="fx-gridfoot__range" role="status"${stepped ? ' aria-live="off"' : ""}>${range}</span><span class="fx-gridfoot__ctx">${this.hasDateWindow ? `<span class="fabric-window">${this.windowText()}</span>` : ""}${this.freshnessHtml()}${latest ? `<span class="fabric-freshness" data-latest-date>${this.esc(latest)}</span>` : ""}<span class="fx-gridfoot__filters">${this.esc(summary)}</span></span><span class="fx-gridfoot__page fabric-pager-buttons"><button type="button" class="fx-btn" data-action="fabric-x-page" data-ds="${this.ds}" data-dir="prev" data-focus-key="prev" ${this.page.stack.length && !busy ? "" : "disabled"}>${icon("left")}<span>Previous</span></button><button type="button" class="fx-btn" data-action="fabric-x-page" data-ds="${this.ds}" data-dir="next" data-focus-key="next" ${more && !busy ? "" : "disabled"}><span>Next</span>${icon("right")}</button></span></div>`;
   }
   recordHtml() {
     const ds = this.ds, crumb = `<nav class="fabric-breadcrumb" aria-label="Breadcrumb"><a href="${this.attr(this.listHref())}" data-action="fabric-x-back" data-ds="${ds}">${icon("left")} ${this.esc(this.label)}</a><span aria-hidden="true">/</span><span aria-current="page">Record</span></nav>`;
@@ -1076,9 +1874,11 @@ class FabricExplorer {
     const grid = document.querySelector(`${this.rootSelector} [data-grid="${this.ds}"]`), main = grid?.closest?.(".fabric-results");
     if (!grid || !main) return false;
     grid.classList?.add("is-busy"); grid.setAttribute?.("aria-busy", "true"); main.setAttribute?.("aria-busy", "true");
-    const range = main.querySelector(".fx-gridfoot__range"); if (range) range.textContent = "Loading…";
+    const range = main.querySelector(".fx-gridfoot__range");
+    if (range && this.all && this.pageSize > FabricExplorer.CHUNK) { range.setAttribute?.("aria-live", "off"); range.innerHTML = `<span data-fx-progress>${this.esc(this.progressText())}</span>`; }
+    else if (range) range.textContent = this.all ? this.progressText() : "Loading…";
     const active = document.activeElement;
-    main.querySelectorAll('[data-action="fabric-x-page"]').forEach((b) => { b.disabled = true; });
+    main.querySelectorAll('[data-action="fabric-x-page"], [data-action="fabric-x-resume"]').forEach((b) => { b.disabled = true; });
     if (active && active.disabled && main.contains(active)) grid.focus?.({ preventScroll: true }); // as a full redraw would
     return true;
   }
@@ -1117,6 +1917,7 @@ class FabricExplorer {
     const before = find(), top = before?.scrollTop || 0, left = before?.scrollLeft || 0;
     this.p.redraw();
     const after = find(); if (after && before) { after.scrollTop = top; after.scrollLeft = left; }
+    if (this.all) this.mountGrid(); // a windowed page: the rows at the kept scroll position, at once
   }
   focus(selector) { if (typeof document !== "undefined") document.querySelector(`${this.rootSelector} ${selector}`)?.focus?.({ preventScroll: true }); }
   onAction(action, target, event) {
@@ -1180,7 +1981,14 @@ class FabricExplorer {
       if (target?.dataset?.focusKey === "clear-top") this.focus(`[data-action="fabric-x-filters"][data-ds="${this.ds}"]`);
       return;
     }
-    if (action === "fabric-x-reload") { this.openRecord(""); this.records.key = null; this.p.c.update(); }
+    if (action === "fabric-x-reload") { this.openRecord(""); this.records.key = null; this.p.c.update(); return; }
+    // All records: Reset to the default page size; Retry on a page that stopped part-way; explicit dates after a refusal.
+    if (action === "fabric-x-rows-reset") { if (this.all) { this.applyRows(null); this.focus(`#fabric-${this.ds}-limit`); } return; }
+    if (action === "fabric-x-resume") { this.resume(); return; }
+    if (action === "fabric-x-latest-window") {
+      const w = this.latestWindow();
+      if (w) { this.setQuery({ dateFrom: w.dateFrom, dateTo: w.dateTo }); this.p.announce(`Dates set to ${w.dateFrom} – ${w.dateTo} (UTC). Change or remove them in Filters.`); }
+    }
   }
   onInput(target) {
     const action = target.dataset.action;
@@ -1189,6 +1997,8 @@ class FabricExplorer {
     if (action?.startsWith("fabric-s-")) { const S = FabricExplorer.global("FabricSavedFilters"); if (S && typeof S.onInput === "function") S.onInput(this, target); return; }
     if (action?.startsWith("fabric-c-")) { const C = FabricExplorer.global("FabricColumnMenu"); if (C && typeof C.onInput === "function") C.onInput(this, target); return; }
     if (action === "fabric-x-search") { this.draft = target.value; clearTimeout(this.searchTimer); this.searchTimer = setTimeout(() => this.commitSearch(), FabricExplorer.SEARCH_DELAY); return; }
+    // Rows per page: what is being typed is kept (a redraw meanwhile shows it again); nothing applies before Enter or leaving.
+    if (action === "fabric-x-rows") { if (this.all && !this.prefs().saving) this.rows = { ...this.rows, draft: FabricExplorer.draftText(target.value), note: "" }; return; }
     if (action === "fabric-x-field-filter") { this.fieldFilter = target.value; this.filterRows(); return; }
     if (action === "fabric-x-col-filter") { this.columnFilter = target.value; this.filterColumns(); }
   }
@@ -1206,7 +2016,10 @@ class FabricExplorer {
       if (f && ["", "true", "false"].includes(target.value)) this.setQuery({ filters: { [f.name]: target.value } });
       return;
     }
-    if (action === "fabric-x-limit") { const n = Number(target.value); if (FabricExplorer.PAGE_SIZES.includes(n)) this.setQuery({ limit: n }); return; }
+    if (action === "fabric-x-limit") { const n = Number(target.value); if (!this.all && FabricExplorer.PAGE_SIZES.includes(n)) this.setQuery({ limit: n }); return; }
+    // Editing finished by leaving the field (Enter is the keydown's): applied at once, or right after the click that took the
+    // focus away, so the button that was pressed still gets its click.
+    if (action === "fabric-x-rows") { this.applyRowsSoon(String(target.value ?? "")); return; }
     if (action === "fabric-x-sort-select") { if (this.info?.sorts.some((s) => s.name === target.value)) this.setQuery({ sort: target.value, orderBy: [] }); return; }
     if (action === "fabric-x-dir") { this.setQuery({ dir: target.value === "asc" ? "asc" : "desc" }); return; }
     if (action === "fabric-x-col") { if (this.toggleColumn(target.dataset.name, Boolean(target.checked))) this.queueColumns(); else target.checked = this.columns?.includes(target.dataset.name) ?? false; return; }
@@ -1224,6 +2037,19 @@ class FabricExplorer {
   // Keys from the panel (only inside #fabric-root): the builder's (Escape, Enter in tags, arrows in the field list), saved-filter
   // menus, Shift+F10 / the context-menu key on a grid cell (the column menu), Escape in the column chooser; the record view's.
   onKeydown(event) {
+    // Rows per page: Enter applies what is typed (also when it is unchanged, to try a failed save again); Escape puts the
+    // number in use back and drops the message.
+    if (this.all && !this.recordId && event?.target?.dataset?.action === "fabric-x-rows" && event.target.dataset.ds === this.ds && (event.key === "Enter" || event.key === "Escape")) {
+      // A key that belongs to an input method (choosing a candidate with Enter, closing it with Escape) is not the person's
+      // Enter or Escape for this field.
+      if (event.isComposing || event.keyCode === 229) return;
+      event.preventDefault?.();
+      if (event.key === "Enter") { this.applyRows(String(event.target.value ?? "")); return; }
+      if (this.prefs().saving) return;
+      this.rows = FabricExplorer.freshRows(); event.target.value = String(this.pageSize);
+      this.redrawInPlace(); this.p.announce(`Rows per page left at ${FabricExplorer.num(this.pageSize)}.`);
+      return;
+    }
     if (!this.recordId && this.fb.open && this.builder()?.onKeydown?.(this, event)) return;
     const S = FabricExplorer.global("FabricSavedFilters");
     if (!this.recordId && S && typeof S.onKeydown === "function" && S.onKeydown(this, event)) return;

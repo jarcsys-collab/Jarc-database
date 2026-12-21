@@ -113,7 +113,7 @@ class FabricFilterBuilder {
   static windowErrors(x, dates) {
     const { dateFrom: from, dateTo: to } = dates, out = [];
     if (!x.datesApply() || (!from && !to)) return out;
-    if (!FabricExplorer.isDay(from) || !FabricExplorer.isDay(to)) out.push({ path: "window", message: "Enter both dates as real days, or leave both empty for the default window." });
+    if (!FabricExplorer.isDay(from) || !FabricExplorer.isDay(to)) out.push({ path: "window", message: x.all ? "Enter both dates as real days, or leave both empty for all records." : "Enter both dates as real days, or leave both empty for the default window." });
     else if (from > to) out.push({ path: "window", message: "The start date must be on or before the end date." });
     else { const max = x.maxDays, days = Math.round((Date.parse(`${to}T00:00:00Z`) - Date.parse(`${from}T00:00:00Z`)) / 864e5) + 1; if (max && days > max) out.push({ path: "window", message: `The date window can be at most ${max} days (this one is ${days}).` }); }
     return out;
@@ -199,7 +199,7 @@ class FabricFilterBuilder {
     const required = x.windowRequired(), on = x.datesApply(), max = x.maxDays, err = fb.errors.filter((er) => er.path === "window");
     const shown = x.shownWindow(), def = x.defaultDays();
     const placeholderNote = !fb.dates.dateFrom && !fb.dates.dateTo && shown.dateFrom ? ` The default window is ${shown.dateFrom} – ${shown.dateTo}.` : "";
-    const help = !on ? "This sort lists one company's rows by entry number; dates don't apply to it." : `${info.dateField ? `Dates filter ${x.fieldLabel(info.dateField)} (${info.dateField}), UTC days. ` : ""}${max ? `Up to ${max} days. ` : ""}${required ? `Leave both empty for the default window${def ? ` (the latest ${def} days)` : ""}.` : "Leave both empty for all dates."}${placeholderNote}`;
+    const help = !on ? "This sort lists one company's rows by entry number; dates don't apply to it." : `${info.dateField ? `Dates filter ${x.fieldLabel(info.dateField)} (${info.dateField}), UTC days. ` : ""}${max ? `Up to ${max} days. ` : ""}${required ? `Leave both empty for the default window${def ? ` (the latest ${def} days)` : ""}.` : x.all ? "Leave both empty for all records: dates limit the rows only when you choose them." : "Leave both empty for all dates."}${placeholderNote}`;
     const errId = `fabric-${ds}-fb-err-window`, inv = err.length ? ` aria-invalid="true" aria-describedby="${errId} fabric-${ds}-range-help"` : ` aria-describedby="fabric-${ds}-range-help"`, off = on ? "" : " disabled";
     return `<fieldset class="fx-fb__window${required ? " is-required" : ""}"><legend>Date window${required ? ` <span class="fx-fb__req">required</span>` : ""}</legend>
       <div class="fx-fb__row"><label class="fx-fb__lbl">From (UTC)<input id="fabric-${ds}-from" type="date" data-action="fabric-f-date" data-ds="${ds}" data-edge="from" data-focus-key="fb-from" value="${a(fb.dates.dateFrom || "")}"${inv}${off}></label>

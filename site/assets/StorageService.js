@@ -59,6 +59,38 @@ StorageError.valueDetails = (raw) => {
 // S0-B: a filter the server refused because it names a Connect / Mirror column this reader can't open: { reason, field } (the
 // column's key, a column the reader's board already lists), else null. The server's text is never kept.
 StorageError.filterDetails = (raw) => (raw && typeof raw === "object" && raw.reason === "restricted-filter" && typeof raw.field === "string" && /^[A-Za-z0-9_-]{1,100}$/.test(raw.field) ? { reason: "restricted-filter", field: raw.field } : null);
+// Fabric Data refusals (URLs under /fabric/ only): the few details its pages use, each one checked: all (true: the request
+// needs a date range or an exact company because it asked for all records), rows / max / min (whole numbers), path and reason
+// (short code-like text). Kept in error.cause.details; the server's message and anything else are dropped. Else null.
+StorageError.fabricDetails = (raw) => {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const out = {}, int = (v) => (Number.isInteger(v) && v >= 0 && v <= Number.MAX_SAFE_INTEGER ? v : null);
+  if (raw.all === true) out.all = true;
+  for (const key of ["rows", "max", "min"]) { const n = int(raw[key]); if (n !== null) out[key] = n; }
+  if (typeof raw.path === "string" && /^[$A-Za-z0-9_.[\]-]{1,100}$/.test(raw.path)) out.path = raw.path;
+  if (typeof raw.reason === "string" && /^[A-Za-z][A-Za-z0-9_-]{0,63}$/.test(raw.reason)) out.reason = raw.reason;
+  return Object.keys(out).length ? out : null;
+};
+// A Retry-After header → seconds to wait (0–120), or null: a number of seconds, or an HTTP date (then the time left until it).
+// Anything else (missing, negative, not finite, longer than two minutes) is null: the caller then uses its own wait.
+StorageError.retryAfter = (raw, now = Date.now()) => {
+  const text = typeof raw === "string" ? raw.trim() : "";
+  if (!text || text.length > 64) return null;
+  let seconds = null;
+  if (/^\d{1,6}(\.\d{1,6})?$/.test(text)) seconds = Number(text);
+  else if (/[A-Za-z]/.test(text)) { const at = Date.parse(text); if (Number.isFinite(at)) seconds = Math.max(0, Math.ceil((at - now) / 1000)); }
+  return seconds !== null && Number.isFinite(seconds) && seconds >= 0 && seconds <= 120 ? seconds : null;
+};
+// True when a Retry-After header is a well-formed wait LONGER than the two minutes retryAfter() returns (a number of seconds
+// above 120, or an HTTP date more than 120 s ahead). The server did name a wait: a caller must not fall back to a shorter one of
+// its own. Anything malformed (negative, text, not finite) is false, as is a wait retryAfter() returns.
+StorageError.retryAfterOver = (raw, now = Date.now()) => {
+  const text = typeof raw === "string" ? raw.trim() : "";
+  if (!text || text.length > 64) return false;
+  if (/^\d{1,15}(\.\d{1,6})?$/.test(text)) return Number(text) > 120;
+  if (/[A-Za-z]/.test(text)) { const at = Date.parse(text); return Number.isFinite(at) && Math.ceil((at - now) / 1000) > 120; }
+  return false;
+};
 // The one place that turns an error code into user-facing text. Never includes raw exceptions, stacks or tokens.
 // retryable: a user-triggered Retry can help. offline: the connection to the data service is down.
 StorageError.describe = (codeOrError) => {
@@ -293,6 +325,20 @@ class ApiAdapter {
           error.unconfirmed = true;
           error.message = "The JARC server didn't answer properly, so JARC can't tell yet whether your change was saved.";
         }
+        // Additive (nothing above changes): how long the server asked to wait (Retry-After → error.cause.retryAfter, seconds),
+        // and for Fabric Data the checked details of its refusal (error.cause.details). Never the server's text.
+        try {
+          if (error.cause && typeof error.cause === "object") {
+            const retryAfter = StorageError.retryAfter(response.headers?.get?.("Retry-After") ?? null);
+            if (retryAfter !== null) error.cause.retryAfter = retryAfter;
+            const onFabric = /\/fabric\//.test(String(url));
+            // Fabric Data only: a wait longer than two minutes is not dropped, it is marked (the page then pauses instead of
+            // asking again after a shorter wait of its own). No number is kept for it.
+            if (onFabric && retryAfter === null && StorageError.retryAfterOver(response.headers?.get?.("Retry-After") ?? null)) error.cause.retryAfterOver = true;
+            const fabric = onFabric ? StorageError.fabricDetails(serverDetails) : null;
+            if (fabric) error.cause.details = fabric;
+          }
+        } catch { /* never affects the error itself */ }
         // The server's X-Request-Id for this failure: a reference an administrator can find on System Health and in the log.
         const requestId = response.headers?.get?.("x-request-id");
         if (requestId && /^[A-Za-z0-9._-]{8,64}$/.test(requestId)) error.requestId = requestId;

@@ -67,14 +67,16 @@ describe("Fabric explorer list view", () => {
     assert.doesNotMatch(html, /<button[^>]*data-action="fabric-x-dir-toggle"[^>]*title=/);
     // Nothing to clear yet: no Clear filters at all (not a disabled one), and none in the toolbar ever.
     assert.doesNotMatch(html, /data-action="fabric-x-clear"/, "no Clear filters while nothing is applied");
-    const toolbar = html.match(/<div class="fx-toolbar fx-explorer__toolbar"[\s\S]*?Rows per page<select[\s\S]*?<\/select><\/label><\/div>/)[0];
+    const toolbar = html.match(/<div class="fx-toolbar fx-explorer__toolbar"[\s\S]*?<label for="fabric-inventory-limit">Rows per page<\/label><input id="fabric-inventory-limit"[\s\S]*?<\/span><\/div>/)[0];
     assert.doesNotMatch(toolbar, /fabric-x-clear/);
     // The order, also the Tab order (DOM order, no tabindex): Refresh, Search, Filters, [Save filter…], Columns, Sort, order, Rows per page.
     const at = (re) => { const i = toolbar.search(re); assert.ok(i >= 0, `${re} in the toolbar`); return i; };
     const order = [/data-action="fabric-refresh"/, /id="fabric-inventory-q"/, /data-action="fabric-x-filters"/, /data-action="fabric-x-columns"/, /id="fabric-inventory-sort"/, /data-action="fabric-x-dir-toggle"/, /id="fabric-inventory-limit"/].map(at);
     assert.deepEqual(order, [...order].sort((a, b) => a - b), "toolbar order");
     assert.doesNotMatch(toolbar, /tabindex="[1-9]/, "no positive tabindex: the Tab order is the visual order");
-    assert.match(html, /Rows per page<select id="fabric-inventory-limit"[^>]*><option value="50" >50<\/option><option value="100" selected>100<\/option>/);
+    // All records: an editable field (200 by default), no fixed dropdown (the field itself: fabric-all-records-ui.test.js).
+    assert.match(html, /<label for="fabric-inventory-limit">Rows per page<\/label><input id="fabric-inventory-limit"[^>]*type="text" inputmode="numeric"[^>]*data-action="fabric-x-rows"[^>]*value="200"/);
+    assert.doesNotMatch(html, /<select id="fabric-inventory-limit"/);
     assert.doesNotMatch(html, /data-action="[^"]*(create|edit|delete|import|export|archive)/);
   });
 
@@ -89,15 +91,20 @@ describe("Fabric explorer list view", () => {
     html = x.html();
     assert.match(html, /<form class="fx-fb" id="fabric-inventory-fb" role="dialog"[^>]*data-action="fabric-f-form"/);
     assert.match(html, /data-action="fabric-x-filters"[^>]*aria-expanded="true"/);
-    assert.match(html, /The default window is 2026-02-14 – 2026-03-15\./, "the builder names the server's window");
+    assert.match(html, /Leave both empty for all records: dates limit the rows only when you choose them\./, "no dates unless chosen");
+    assert.doesNotMatch(html, /default window/, "the builder names no automatic window");
     x.onAction("fabric-x-filters", T({})); assert.equal(x.fb.open, false, "pressed again: closed, draft discarded");
     x.onAction("fabric-x-columns", T({})); x.onAction("fabric-x-columns", T({}));
     x.onAction("fabric-x-select", T({ id: ID2 })); await settle();
     assert.equal(calls.length, before, "the builder, the chooser and row selection never fetch");
     assert.match(x.html(), new RegExp(`<tr data-action="fabric-x-select" data-ds="inventory" data-id="${ID2}" class="is-selected" aria-selected="true">`));
     assert.equal((x.html().match(/aria-selected="true"/g) || []).length, 1);
-    // A date problem (from the address or the legacy date action) is shown in place of the rows, with Edit filters.
+    // A date problem (from the address or the legacy date action) is shown in place of the rows, with Edit filters. (The two
+    // original steps again. All records: no automatic window supplies the other end, so the first date alone is itself named
+    // as a problem, with no request, instead of being dropped.)
     x.onChange({ dataset: { action: "fabric-x-date", edge: "from" }, value: "2026-03-10" }); await settle();
+    assert.match(x.html(), /id="fabric-inventory-problem"><strong>Fix the dates to see rows\.<\/strong> Enter both dates as real days\./);
+    assert.equal(calls.length, before, "one date alone asks nothing");
     x.onChange({ dataset: { action: "fabric-x-date", edge: "to" }, value: "2026-03-01" }); await settle();
     assert.match(x.html(), /id="fabric-inventory-problem"><strong>Fix the dates to see rows\.<\/strong> The start date must be on or before the end date\.[\s\S]*data-focus-key="edit-filters"/);
   });
@@ -199,33 +206,44 @@ describe("Fabric explorer list view", () => {
     const env = load();
     const { x, calls } = await ready(env, answers((p) => page([row(ID1)], { pagination: { limit: 100, hasMore: !p.includes("cursor="), nextCursor: p.includes("cursor=") ? null : "c1" } })));
     let html = x.html();
-    assert.match(html, /<span class="fx-gridfoot__range" role="status">Page 1 · Rows 1–1 · more available<\/span>/);
-    assert.match(html, /<span class="fabric-window">Showing [^<]*2026[^<]*\(UTC\)<\/span><span class="fx-gridfoot__filters">No filters<\/span>/);
+    // All records: rows on the page, the total (this stub has no /count: said to be unavailable, never a number), the page size.
+    assert.match(html, /<span class="fx-gridfoot__range" role="status">Page 1 · <span data-fx-rows>Rows 1–1<\/span> <span data-fx-total>total not available \(Refresh to ask again\)<\/span> · <span data-fx-size>up to 200 per page<\/span> · more available<\/span>/);
+    // This stub still answers with a window nobody chose: it is named as a limit, never as all records.
+    assert.match(html, /<span class="fabric-window">Showing only [^<]*2026[^<]*\(UTC\): the server limited this view, so this is not all records<\/span><span class="fx-gridfoot__filters">No filters<\/span>/);
     assert.match(html, /data-dir="prev" data-focus-key="prev" disabled/);
-    assert.doesNotMatch(html, / of \d|[Tt]otal/);
+    assert.doesNotMatch(html, / of \d/);
     x.onAction("fabric-x-page", T({ dir: "next" })); await settle();
     assert.equal(lastQuery(calls).get("cursor"), "c1");
     html = x.html();
-    assert.match(html, /Page 2 · Rows 101–101</); assert.match(html, /data-dir="next" data-focus-key="next" disabled/);
+    assert.match(html, /Page 2 · <span data-fx-rows>Rows 2–2</, "numbered from the rows actually shown, not from the page size"); assert.match(html, /data-dir="next" data-focus-key="next" disabled/);
     x.onChange({ dataset: { action: "fabric-x-filter", filter: "entryType" }, value: "Sale" }); await settle();
     assert.match(x.html(), /fx-gridfoot__filters">Entry type: Sale</);
-    assert.match(x.html(), /Page 1 · Rows 1–1/, "a filter change starts again at page 1");
+    assert.match(x.html(), /Page 1 · <span data-fx-rows>Rows 1–1</, "a filter change starts again at page 1");
     const sales = await ready(load(), { ...answers(page([row(ID1)], { window: { dateFrom: null, dateTo: null, all: true } })) });
-    assert.match(sales.x.html(), /Showing all dates/);
+    assert.match(sales.x.html(), /<span class="fabric-window">All records<\/span>/);
   });
 
   test("no company shortcuts: Company is an ordinary filter field (the builder offers it), one request on Apply", async () => {
     const env = load(); const { x, calls } = await ready(env);
-    const fetched = calls.length;
+    // Every request is counted (the original assertion): a filter change is exactly one request for the rows and, with All
+    // records, exactly one for its total (/count), and nothing else: no second /preferences, no schema, no status.
+    const fetched = calls.length, rows = () => recordCalls(calls).length, listed = rows();
+    const paths = (from) => calls.slice(from).map(([m, p]) => `${m} ${p.split("?")[0]}`).sort();
     const html = x.html();
     assert.doesNotMatch(html, /fx-explorer__nav|fabric-x-nav|Seen on loaded pages/, "the Phase 4 company navigation is gone (FabricObjects is the navigation)");
     assert.ok(x.filterFields().some((f) => f.name === "Company"), "Company is a filter field");
     assert.equal(x.openFilterFor("Company", { op: "eq", value: "CO_B" }), true);
     assert.equal(calls.length, fetched, "opening the builder asks nothing");
     x.onAction("fabric-f-apply", T({ ds: "inventory" })); await settle();
-    assert.equal(lastQuery(calls).get("company"), "CO_B", "legacy schema: sent as the equality parameter"); assert.equal(calls.length, fetched + 1);
+    assert.equal(lastQuery(calls).get("company"), "CO_B", "legacy schema: sent as the equality parameter"); assert.equal(rows(), listed + 1);
+    assert.deepEqual(paths(fetched), ["GET /fabric/inventory/count", "GET /fabric/inventory/records"], "one request for the rows, one for their total");
+    assert.equal(calls.length, fetched + 2);
+    assert.equal(new URLSearchParams(calls.find(([, p], i) => i >= fetched && p.startsWith("/fabric/inventory/count?"))[1].split("?")[1]).get("company"), "CO_B", "the total is asked for the same filter");
     x.onAction("fabric-x-chip", T({ key: "f:company" })); await settle();
-    assert.equal(lastQuery(calls).get("company"), null); assert.equal(calls.length, fetched + 2);
+    assert.equal(lastQuery(calls).get("company"), null); assert.equal(rows(), listed + 2);
+    assert.deepEqual(paths(fetched + 2), ["GET /fabric/inventory/count", "GET /fabric/inventory/records"]);
+    assert.equal(calls.length, fetched + 4);
+    assert.equal(calls.filter(([, p]) => p.startsWith("/fabric/preferences")).length, 1, "the page size is asked once, never again for a filter");
   });
 
   test("hostile values are escaped in cells, chips, navigation and the footer; empty values get an accessible marker", async () => {

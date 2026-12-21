@@ -123,10 +123,13 @@ function withoutField(model, field) {
 // Keyset for an in-memory sort (small mode, any orderable keys): documents strictly after `values` in `keys` order, as one $expr
 // (missing read as null, values as $literal, BSON order across types). No index bound is needed: the collection is small, and a
 // bound on a nullable descending key would wrongly drop the null rows that sort last.
-function keysetExpr(keys, values) {
+// arrayKeys true (service.js, all records only; otherwise the keyset is unchanged): a row with an array in any sort key but
+// _id also passes, as in repository.js afterInOrder (it is sorted by one element but compared here as one value).
+function keysetExpr(keys, values, { arrayKeys = false } = {}) {
   if (!values) return null;
   const f = (name) => ({ $ifNull: ["$" + name, null] });
   const branches = keys.map(([name, dir], i) => ({ $and: [...keys.slice(0, i).map(([k], j) => ({ $eq: [f(k), { $literal: values[j] }] })), { [dir === 1 ? "$gt" : "$lt"]: [f(name), { $literal: values[i] }] }] }));
+  if (arrayKeys) for (const [name] of keys) if (name !== "_id") branches.push({ $isArray: [f(name)] });
   return { $expr: { $or: branches } };
 }
 

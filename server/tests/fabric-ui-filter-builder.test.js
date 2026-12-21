@@ -291,13 +291,14 @@ describe("Advanced filter builder", () => {
   test("Sales date window: its own required control; its chip has no ×; Clear all keeps it; removing it is refused", async () => {
     const env = load(); const { x, calls } = await ready(env);
     let html = x.html();
-    assert.match(html, /<span class="fx-chip fx-chip--filter is-locked"><span class="fx-chip__text" title="Dates: 2026-03-02 – 2026-03-31 \(default\) \(required: change it in Filters\)"><span class="fx-chip__label">Dates:<\/span> 2026-03-02 – 2026-03-31 \(default\)<\/span><span class="sr-only">, required<\/span><\/span>/);
-    assert.doesNotMatch(html, /data-key="dates"/, "no remove button for the required window");
-    assert.equal(x.removeFilter("dates"), false);
+    // All records: no automatic window, so no locked "(default)" chip and nothing required; dates appear only once chosen.
+    assert.doesNotMatch(html, /is-locked|\(default\)|data-key="dates"/, "no date chip until dates are chosen");
+    assert.equal(x.removeFilter("dates"), true, "nothing to remove is not a refusal");
     x.onAction("fabric-x-filters", T({}));
     html = x.html();
-    assert.match(html, /<fieldset class="fx-fb__window is-required"><legend>Date window <span class="fx-fb__req">required<\/span><\/legend>/);
-    assert.match(html, /Up to 92 days\. Leave both empty for the default window \(the latest 30 days\)\./);
+    assert.match(html, /<fieldset class="fx-fb__window[^"]*"><legend>Date window/);
+    assert.doesNotMatch(html, /fx-fb__req|is-required|default window/);
+    assert.match(html, /Up to 92 days\. Leave both empty for all records: dates limit the rows only when you choose them\./);
     assert.match(html, /id="fabric-sales-from" type="date" data-action="fabric-f-date"/);
     const B = x.builder();
     B.onInput(x, { dataset: { action: "fabric-f-date", ds: "sales", edge: "from" }, value: "2026-03-10" });
@@ -307,8 +308,11 @@ describe("Advanced filter builder", () => {
     assert.deepEqual(plain(x.fb.dates), { dateFrom: "2026-03-10", dateTo: "2026-03-20" }, "Clear all keeps the window");
     B.onAction(x, "fabric-f-apply", T({})); await settle();
     assert.equal(lastQuery(calls).get("dateFrom"), "2026-03-10");
-    assert.match(x.html(), /is-locked"><span class="fx-chip__text" title="Dates: 2026-03-10 – 2026-03-20/);
-    assert.doesNotMatch(x.html(), /data-key="dates"/);
+    assert.equal(lastQuery(calls).get("window"), null, "chosen dates are never sent with window=all");
+    assert.match(x.html(), /<span class="fx-chip fx-chip--filter"><span class="fx-chip__text" title="Dates: 2026-03-10 – 2026-03-20/);
+    assert.match(x.html(), /data-key="dates"/, "chosen dates can be removed");
+    assert.equal(x.removeFilter("dates"), true); await settle();
+    assert.deepEqual([lastQuery(calls).get("dateFrom"), lastQuery(calls).get("window")], [null, "all"], "removed: all records again");
   });
 
   test("chips: one per condition with ×, nested group bracketed with its AND/OR; badge counts conditions; × is one request", async () => {
@@ -355,7 +359,9 @@ describe("Advanced filter builder", () => {
     x.onAction("fabric-x-retry", T({}));
     assert.equal(recordCalls(calls).length, n + 1, "Try again asks once");
     pending[3].reject(Object.assign(new Error("x"), { cause: { status: 400, serverCode: "FABRIC_RANGE_TOO_LARGE" } })); await settle(20);
-    assert.match(x.html(), /Too many rows in this date window to filter\. Narrow the dates, or add an exact condition/);
+    // All records: no date window was chosen, so the refusal says what to choose and offers the explicit dates.
+    assert.match(x.html(), /This search or filter can(&#39;|')t run across all records: too many rows would have to be read\. Choose a date range \(up to 92 days\) or an exact company \(Company equals\), then try again\./);
+    assert.match(x.html(), /data-action="fabric-x-latest-window"[^>]*>Use the 92 days up to the latest source date</);
   });
 
   test("search is debounced 300 ms; search, sort and filter changes reset paging; orderBy= replaces sort/dir", async () => {

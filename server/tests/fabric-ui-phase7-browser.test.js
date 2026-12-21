@@ -449,7 +449,7 @@ describe("Fabric Data Phase 7 in the real app (headless browser)", { skip: BROWS
     assert.deepEqual(filterOf((await lastRecords("inventory")).url).items, [{ field: "Entry_Type", op: "eq", value }]);
     assert.ok(await wait(`[...document.querySelectorAll(${JSON.stringify(LIST)})].every((tr) => tr.children[${idx}].textContent === ${JSON.stringify(value)})`), "only that value");
     await click('[data-action="fabric-x-clear"][data-focus-key="clear-top"]');
-    assert.ok(await wait(`!document.querySelector(".fx-chip--filter") && document.querySelectorAll(${JSON.stringify(LIST)}).length === 100`));
+    assert.ok(await wait(`!document.querySelector(".fx-chip--filter") && document.querySelectorAll(${JSON.stringify(LIST)}).length === 200`));
     // Keyboard: Shift+F10 on a focused cell opens the same menu; Escape returns focus to the grid.
     await b.evaluate(`(() => { const td = document.querySelector(".fabric-explorer-table tbody tr").children[${idx}]; td.tabIndex = -1; td.focus(); td.dispatchEvent(new KeyboardEvent("keydown", { key: "F10", shiftKey: true, bubbles: true, cancelable: true })); })()`);
     assert.ok(await wait(`!!document.querySelector('.fx-menu [data-fcm="f-eq"]')`), "Shift+F10 opens the cell menu");
@@ -487,7 +487,7 @@ describe("Fabric Data Phase 7 in the real app (headless browser)", { skip: BROWS
     assert.ok(await wait(`[...document.querySelectorAll('#fabric-objects [data-action="fabric-s-open"]')].some((a) => /Synthetic sales items/.test(a.textContent))`), "listed in Objects");
     // All records clears the filter; opening the saved one restores it.
     await click("#fabric-obj-inventory-all");
-    assert.ok(await wait(`!document.querySelector(".fx-chip--filter") && document.querySelectorAll(${JSON.stringify(LIST)}).length === 100`), "All records: no filter");
+    assert.ok(await wait(`!document.querySelector(".fx-chip--filter") && document.querySelectorAll(${JSON.stringify(LIST)}).length === 200`), "All records: no filter");
     assert.equal(filterOf((await lastRecords("inventory")).url), null);
     assert.equal(await has('[data-action="fabric-x-clear"][data-focus-key="clear-top"]'), false, "All records: no Clear filters");
     await b.evaluate(`[...document.querySelectorAll('#fabric-objects [data-action="fabric-s-open"]')].find((a) => /Synthetic sales items/.test(a.textContent)).click()`);
@@ -513,7 +513,7 @@ describe("Fabric Data Phase 7 in the real app (headless browser)", { skip: BROWS
     const filters = doc.filters.map((f) => ({ ...f, state: { ...f.state, filter: { ...f.state.filter, items: f.state.filter.items.map((it) => (it.field === "Item_No" ? { ...it, field: "Retired_Field" } : it)) } } }));
     await dataLayer.repos.fabricSavedFilters.collection.updateOne({ _id: doc._id }, { $set: { filters }, $inc: { rev: 1 } });
     await click("#fabric-obj-inventory-all");
-    assert.ok(await wait(`!document.querySelector(".fx-chip--filter") && document.querySelectorAll(${JSON.stringify(LIST)}).length === 100`));
+    assert.ok(await wait(`!document.querySelector(".fx-chip--filter") && document.querySelectorAll(${JSON.stringify(LIST)}).length === 200`));
     const n = (await records("inventory")).length;
     await b.evaluate(`[...document.querySelectorAll('#fabric-objects [data-action="fabric-s-open"]')].find((a) => /Synthetic items renamed/.test(a.textContent))?.click()`);
     assert.ok(await wait(`!!document.querySelector(".fx-sf-notice")`, 10000), "a warning about the broadened filter");
@@ -522,7 +522,7 @@ describe("Fabric Data Phase 7 in the real app (headless browser)", { skip: BROWS
     await new Promise((r) => setTimeout(r, 500));
     const after = (await records("inventory")).slice(n);
     assert.ok(after.every((c) => !filterOf(c.url) || JSON.stringify(filterOf(c.url)).includes("Item_No")), `the narrower rest is not applied on its own ${JSON.stringify(after.map((c) => c.url))}`);
-    assert.equal(await b.evaluate(`document.querySelectorAll(${JSON.stringify(LIST)}).length`), 100, "rows unchanged");
+    assert.equal(await b.evaluate(`document.querySelectorAll(${JSON.stringify(LIST)}).length`), 200, "rows unchanged");
     assert.equal(await has(".fx-chip--filter"), false, "nothing applied");
 
     // Delete (Manage → Delete… → confirm).
@@ -702,11 +702,15 @@ describe("Fabric Data Phase 7 in the real app (headless browser)", { skip: BROWS
     await signIn(people.admin);
     const CLEAR = '[data-action="fabric-x-clear"][data-focus-key="clear-top"]';
     const enc = (m) => Buffer.from(JSON.stringify(m), "utf8").toString("base64url");
+    // The original fixture, in its original order (the exact company first, then "contains"). Removing the first chip leaves a
+    // "contains" condition alone: with All records (no automatic 30-day window) the server refuses that, and the page says so
+    // and offers the dates; that real outcome is asserted below instead of being avoided by reordering the fixture.
     const two = enc({ v: 1, op: "and", items: [{ field: "Company", op: "eq", value: "Synthetic Co A" }, { field: "customer_name", op: "contains", value: "Customer" }] });
-    // Sales, default: the required window's chip (locked) only; no Clear filters anywhere, and none in the toolbar.
+    // Sales, default: all records, so no date chip at all (no automatic window); no Clear filters anywhere, none in the toolbar.
     await openList("/fabric/sales");
-    assert.ok(await wait(`!!document.querySelector(".fx-chip--filter.is-locked")`), "the default Sales window chip");
-    assert.equal(await has(CLEAR), false, "Sales default: no Clear filters (the default window isn't a filter)");
+    assert.equal(await has(".fx-chip--filter"), false, "Sales default: all records, no date chip");
+    assert.equal(new URLSearchParams((await lastRecords("sales")).url.split("?")[1]).get("window"), "all", "all records is asked for explicitly");
+    assert.equal(await has(CLEAR), false, "Sales default: no Clear filters (nothing is applied)");
     assert.equal(await has('.fx-explorer__toolbar [data-action="fabric-x-clear"]'), false);
     // Order on screen (one row at 1440) and in the DOM: Refresh, Search, Filters, Save filter…, Columns, Sort, Rows per page.
     const SEQ = ['[data-action="fabric-refresh"]', "#fabric-sales-q", FILTERS("sales"), '[data-focus-key="sf-bar-save"]', '[data-focus-key="cols"]', '[data-action="fabric-x-dir-toggle"]', "#fabric-sales-limit"];
@@ -745,37 +749,60 @@ describe("Fabric Data Phase 7 in the real app (headless browser)", { skip: BROWS
         else assert.ok(g.h >= 32, `${label}: touch-size button (${g.h}px)`);
       }
     }
-    // Removing one condition keeps it; removing the last hides it; the window chip stays.
+    // Removing one condition keeps it; removing the last hides it.
     await openList(`/fabric/sales?filter=${two}`);
     assert.ok(await wait(`!!document.querySelector(${JSON.stringify(CLEAR)})`));
     await click('.fx-chip--filter:not(.is-locked) [data-action="fabric-x-chip"]');
     assert.ok(await wait(`document.querySelectorAll(".fx-chip--filter:not(.is-locked)").length === 1 && !!document.querySelector(${JSON.stringify(CLEAR)})`), "one left: still shown");
-    // The required window chip stays on screen through the whole reload (never an empty chips row while the list loads): every
-    // DOM change and every frame from before the click until the new page is drawn is checked, not only the end state.
-    assert.ok(await wait(`!document.querySelector('[aria-busy="true"]') && document.querySelectorAll(${JSON.stringify(LIST)}).length > 0 && !!document.querySelector(".fx-chip--filter.is-locked")`), "the first removal's page is drawn, with the window chip");
+    // The exact company is gone: "customer name contains" alone, across all records. The server refuses it; the page says why,
+    // keeps the chip and Clear filters, chooses no dates for the person, and offers them as one explicit action.
+    const LATEST = '[data-action="fabric-x-latest-window"]', DATES = '.fx-filterbar .fx-chip--filter:not(.is-locked) [data-action="fabric-x-chip"][data-key="dates"]';
+    assert.ok(await wait(`!document.querySelector('[aria-busy="true"]') && !!document.querySelector(${JSON.stringify(LATEST)})`, 20000), `the refusal is shown with its action: ${(await text("#fabric-sales-split")).slice(0, 300)}`);
+    assert.match(await text("#fabric-sales-split"), /can't run across all records/, "the refusal says what it is");
+    assert.match(await text("#fabric-sales-split"), /Choose a date range \(up to \d+ days\) or an exact company \(Company equals\), then try again\./);
+    assert.match(await text(LATEST), /^Use the \d+ days up to the latest source date$/);
+    assert.equal(await b.evaluate(`document.querySelectorAll(${JSON.stringify(LIST)}).length`), 0, "no rows are shown for a refused filter");
+    assert.equal(await has(".fx-chip--filter.is-locked"), false); assert.equal(await has(DATES), false, "no dates were chosen for the person");
+    assert.equal(new URLSearchParams((await lastRecords("sales")).url.split("?")[1]).get("window"), "all");
+    // The action chooses the dates: a visible, removable Dates chip in the chips row, sent as dates (never with window=all).
+    await click(LATEST);
+    assert.ok(await wait(`!!document.querySelector(${JSON.stringify(DATES)}) && !document.querySelector('[aria-busy="true"]') && !document.querySelector(${JSON.stringify(LATEST)})`, 20000), "the dates are a removable chip in the chips row");
+    const dated = new URLSearchParams((await lastRecords("sales")).url.split("?")[1]);
+    assert.match(String(dated.get("dateFrom")), /^\d{4}-\d{2}-\d{2}$/); assert.match(String(dated.get("dateTo")), /^\d{4}-\d{2}-\d{2}$/); assert.equal(dated.get("window"), null);
+    assert.equal(await b.evaluate(`document.querySelectorAll(".fx-chip--filter:not(.is-locked)").length`), 2, "the condition and the chosen dates");
+    // The chips row never empties while the list loads: the explicitly chosen Dates chip (removable, in the chips row) stays on
+    // screen through the whole reload that removing the other chip starts. Every DOM change and every frame from before the
+    // click until the new page is drawn is checked, not only the end state. (Originally the locked default-window chip, which
+    // no longer exists; the chip sampled is again a dates chip in the chips row, not a toolbar control.)
     const before = (await records("sales")).length;
-    await b.evaluate(`(() => { const log = window.__chipLog = { samples: 0, missing: [] }, LOCKED = ".fx-chip--filter.is-locked";
+    await b.evaluate(`(() => { const log = window.__chipLog = { samples: 0, missing: [] }, LOCKED = ${JSON.stringify(DATES)};
       const snap = (why) => { log.samples += 1; if (!document.querySelector(LOCKED)) log.missing.push({ why, busy: document.querySelectorAll('[aria-busy="true"]').length, rows: document.querySelectorAll(${JSON.stringify(LIST)}).length, chips: document.querySelectorAll(".fx-chip--filter").length }); };
       const mo = new MutationObserver(() => snap("mutation")); mo.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ["class", "aria-busy"] });
       let on = true; const tick = () => { if (!on) return; snap("frame"); requestAnimationFrame(tick); }; requestAnimationFrame(tick);
       window.__chipLogStop = () => { on = false; mo.disconnect(); snap("stop"); }; return true; })()`);
-    await click('.fx-chip--filter:not(.is-locked) [data-action="fabric-x-chip"]');
-    const settledAfter = await wait(`(window.__calls || []).filter((c) => c.url.startsWith("/api/v1/fabric/sales/records?")).length > ${before} && !document.querySelector('[aria-busy="true"]') && document.querySelectorAll(${JSON.stringify(LIST)}).length > 0`);
+    await click('.fx-filterbar .fx-chip--filter:not(.is-locked) [data-action="fabric-x-chip"][data-key^="c:"]');
+    const settledAfter = await wait(`(window.__calls || []).filter((c) => c.url.startsWith("/api/v1/fabric/sales/records?")).length > ${before} && !document.querySelector('[aria-busy="true"]') && document.querySelectorAll(${JSON.stringify(LIST)}).length > 0`, 20000);
     await b.evaluate("window.__chipLogStop()");
     const chipLog = await json("window.__chipLog");
     assert.ok(settledAfter, "the new page arrives and is drawn");
     assert.ok(chipLog.samples >= 3,`the chips row was observed through the reload (${chipLog.samples} samples)`);
-    assert.deepEqual(chipLog.missing.slice(0, 5), [], `the required window chip never leaves the chips row during the reload (${chipLog.missing.length} of ${chipLog.samples} samples without it)`);
+    assert.deepEqual(chipLog.missing.slice(0, 5), [], `the chosen Dates chip never leaves the chips row during the reload (${chipLog.missing.length} of ${chipLog.samples} samples without it)`);
+    // The dates are the last thing applied: still one removable chip, so Clear filters is still shown.
+    assert.ok(await wait(`document.querySelectorAll(".fx-chip--filter:not(.is-locked)").length === 1 && !!document.querySelector(${JSON.stringify(DATES)}) && !!document.querySelector(${JSON.stringify(CLEAR)})`), "the Dates chip is the one left: still shown, still removable");
+    const onlyDates = new URLSearchParams((await lastRecords("sales")).url.split("?")[1]);
+    assert.deepEqual([onlyDates.get("filter"), onlyDates.get("dateFrom"), onlyDates.get("dateTo"), onlyDates.get("window")], [null, dated.get("dateFrom"), dated.get("dateTo"), null], "the condition is gone, the chosen dates stay as chosen");
+    await click(DATES);
     assert.ok(await wait(`!document.querySelector(".fx-chip--filter:not(.is-locked)") && !document.querySelector(${JSON.stringify(CLEAR)})`), "last removed: hidden");
-    assert.equal(await has(".fx-chip--filter.is-locked"), true, "the required window stays");
+    assert.equal(await has(".fx-chip--filter"), false, "no chip left: all records again, no date chip invented");
+    assert.ok(await wait(`(window.__calls || []).some((c) => c.url.startsWith("/api/v1/fabric/sales/records?") && /[?&]window=all(&|$)/.test(c.url) && !/[?&](filter|dateFrom)=/.test(c.url))`), "back to all records");
     // Clear filters: the same reset as before; the window protection stays, focus goes to Filters.
     await openList(`/fabric/sales?filter=${two}&q=SYN`);
     assert.ok(await wait(`!!document.querySelector(${JSON.stringify(CLEAR)})`));
     await press(CLEAR);
     assert.ok(await wait(`!document.querySelector(".fx-chip--filter:not(.is-locked)") && !document.querySelector(${JSON.stringify(CLEAR)})`), "cleared");
     const last = new URLSearchParams((await lastRecords("sales")).url.split("?")[1]);
-    assert.deepEqual(["filter", "q", "dateFrom", "dateTo"].map((k) => last.get(k)), [null, null, null, null], "filters, search and custom dates cleared; the server's default window applies");
-    assert.equal(await has(".fx-chip--filter.is-locked"), true, "the required window chip stays");
+    assert.deepEqual(["filter", "q", "dateFrom", "dateTo", "window"].map((k) => last.get(k)), [null, null, null, null, "all"], "filters, search and custom dates cleared: all records");
+    assert.equal(await has(".fx-chip--filter"), false, "Clear filters leaves no chip (no automatic window)");
     assert.ok(await wait(`document.activeElement?.matches(${JSON.stringify(FILTERS("sales"))})`), `focus on Filters (${await focusKey()})`);
     // Sorting, columns and the page size are preferences, not filters: a column sort, a page size and the chosen columns survive.
     await openList(`/fabric/sales?filter=${two}&orderBy=invoice_date:asc&limit=50`);
@@ -787,11 +814,12 @@ describe("Fabric Data Phase 7 in the real app (headless browser)", { skip: BROWS
     await press(CLEAR);
     assert.ok(await wait(`!document.querySelector(".fx-chip--filter:not(.is-locked)") && !document.querySelector(${JSON.stringify(CLEAR)})`), "cleared (with a column sort)");
     const kept = new URLSearchParams((await lastRecords("sales")).url.split("?")[1]);
-    assert.deepEqual(["filter", "q", "dateFrom", "orderBy", "limit"].map((k) => kept.get(k)), [null, null, null, "invoice_date:asc", "50"], "sort and page size kept, filters gone");
+    // The page size is the person's saved setting now (200 by default): an old limit= in the address is ignored, not an error.
+    assert.deepEqual(["filter", "q", "dateFrom", "orderBy", "limit"].map((k) => kept.get(k)), [null, null, null, "invoice_date:asc", "200"], "sort kept, filters gone; the page size is the person's setting, not the address's");
     assert.match(await b.evaluate("location.search"), /orderBy=invoice_date(%3A|:)asc/, "the address keeps the sort");
     assert.equal(await b.evaluate(`document.querySelector('[data-focus-key="cols"]').textContent.trim()`), colsBefore, "columns kept");
     assert.equal(await b.evaluate(HEADS), heads, "same columns and sort marks");
-    assert.equal(await has(".fx-chip--filter.is-locked"), true, "the Sales window protection stays");
+    assert.equal(await has(".fx-chip--filter"), false, "no chip left (no automatic Sales window)");
 
     // Inventory: nothing applied → no row, no button, no space; applied → shown; same toolbar order.
     await openList("/fabric/inventory");

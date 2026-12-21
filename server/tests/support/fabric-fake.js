@@ -40,11 +40,20 @@ function cmp(a, b) {
   if (ra !== rb) return ra - rb;
   switch (ra) {
     case 1: return 0;
-    case 2: return isDec(a) && isDec(b) ? decCmp(a.toString(), b.toString()) : num(a) - num(b);
+    case 2: {
+      if (isDec(a) && isDec(b)) return decCmp(a.toString(), b.toString());
+      // As MongoDB orders numbers: NaN is below every other number and equal to itself (a JS subtraction would make NaN, and
+      // Infinity next to Infinity, "equal to everything": rows could then be skipped by a keyset that MongoDB serves).
+      const x = num(a), y = num(b);
+      if (Number.isNaN(x) || Number.isNaN(y)) return Number.isNaN(x) ? (Number.isNaN(y) ? 0 : -1) : 1;
+      return x < y ? -1 : x > y ? 1 : 0;
+    }
     case 3: return a < b ? -1 : a > b ? 1 : 0;
     case 7: { const x = a.toHexString(), y = b.toHexString(); return x < y ? -1 : x > y ? 1 : 0; }
     case 8: return Number(a) - Number(b);
-    case 9: return a.getTime() - b.getTime();
+    // An invalid Date stands for a stored date outside what JavaScript can hold (the driver reads those as Invalid Date); here
+    // it is modelled as BELOW every other date (so below the dated range, as MongoDB places a date before the earliest JS date).
+    case 9: { const x = Number.isNaN(a.getTime()) ? -Infinity : a.getTime(), y = Number.isNaN(b.getTime()) ? -Infinity : b.getTime(); return x < y ? -1 : x > y ? 1 : 0; }
     case 4: { // documents: field by field (name, then value), as MongoDB compares them
       const x = Object.entries(a), y = Object.entries(b);
       for (let i = 0; i < Math.min(x.length, y.length); i += 1) {
@@ -79,30 +88,36 @@ function matches(doc, filter) {
     if (key === "$expr") { if (!evaluate(cond, doc)) return false; continue; }
     if (key.startsWith("$")) throw new Error(`fabric-fake: unsupported ${key}`);
     const v = get(doc, key);
-    if (!isOperators(cond)) { if (!(cond === null ? v === null || v === undefined : sameType(v, cond) && cmp(v, cond) === 0)) return false; continue; }
+    if (!isOperators(cond)) { if (!matchOps(v, { $eq: cond })) return false; continue; }
     if (!matchOps(v, cond)) return false;
   }
   return true;
 }
 // One field's operator object, MongoDB style (type bracketing for ranges; null also matches missing).
+// An ARRAY in the field is matched as MongoDB matches it in a query: each operator holds when the array as one value OR ANY ONE
+// of its elements satisfies it (different operators may be satisfied by different elements: { $gte: a, $lt: b } without
+// $elemMatch); $ne / $nin / $not are the negations of that. ($expr is different, there and here: it compares the array as ONE
+// value, evaluate() below.)
 function matchOps(v, cond) {
-  const equal = (want) => (want === null ? v === null || v === undefined : sameType(v, want) && cmp(v, want) === 0);
+  const any = (test) => test(v) || (Array.isArray(v) && v.some((element) => test(element)));
+  const same = (x, want) => (want === null ? x === null || x === undefined : sameType(x, want) && cmp(x, want) === 0);
+  const equal = (want) => any((x) => same(x, want));
   for (const [op, arg] of Object.entries(cond)) {
     let ok;
     switch (op) {
       case "$eq": ok = equal(arg); break;
-      case "$gt": ok = sameType(v, arg) && cmp(v, arg) > 0; break;
-      case "$gte": ok = arg === null ? equal(null) : sameType(v, arg) && cmp(v, arg) >= 0; break;
-      case "$lt": ok = sameType(v, arg) && cmp(v, arg) < 0; break;
-      case "$lte": ok = arg === null ? equal(null) : sameType(v, arg) && cmp(v, arg) <= 0; break;
+      case "$gt": ok = any((x) => sameType(x, arg) && cmp(x, arg) > 0); break;
+      case "$gte": ok = arg === null ? equal(null) : any((x) => sameType(x, arg) && cmp(x, arg) >= 0); break;
+      case "$lt": ok = any((x) => sameType(x, arg) && cmp(x, arg) < 0); break;
+      case "$lte": ok = arg === null ? equal(null) : any((x) => sameType(x, arg) && cmp(x, arg) <= 0); break;
       case "$ne": ok = !equal(arg); break;
       case "$in": ok = arg.some((a) => equal(a)); break;
       case "$nin": ok = !arg.some((a) => equal(a)); break;
-      case "$regex": ok = typeof v === "string" && new RegExp(arg, cond.$options || "").test(v); break;
+      case "$regex": ok = any((x) => typeof x === "string" && new RegExp(arg, cond.$options || "").test(x)); break;
       case "$options": ok = true; break;
       case "$exists": ok = (v !== undefined) === Boolean(arg); break;
       // One type, or a list of types (any of them).
-      case "$type": { const tests = (Array.isArray(arg) ? arg : [arg]).map((a) => { const t = TYPE_OF[a]; if (!t) throw new Error(`fabric-fake: unsupported $type ${a}`); return t; }); ok = v !== undefined && tests.some((t) => t(v)); break; }
+      case "$type": { const tests = (Array.isArray(arg) ? arg : [arg]).map((a) => { const t = TYPE_OF[a]; if (!t) throw new Error(`fabric-fake: unsupported $type ${a}`); return t; }); ok = v !== undefined && any((x) => tests.some((t) => t(x))); break; }
       case "$not": { if (!isOperators(arg)) throw new Error("fabric-fake: $not needs an operator object"); ok = !matchOps(v, arg); break; }
       default: throw new Error(`fabric-fake: unsupported ${op}`);
     }
@@ -139,6 +154,7 @@ function evaluate(expr, doc) {
       case "$lt": { const [a, b] = args(); return cmp(a, b) < 0; }
       case "$or": return args().some(Boolean);
       case "$and": return args().every(Boolean);
+      case "$isArray": return Array.isArray(evaluate(Array.isArray(arg) ? arg[0] : arg, doc));
       case "$concat": { const parts = args(); return parts.some((p) => typeof p !== "string") ? null : parts.join(""); }
       case "$toString": { const v = evaluate(arg, doc); return v === null || v === undefined ? null : isDec(v) || isOid(v) ? v.toString() : String(v); }
       case "$toDouble": { const v = evaluate(arg, doc); return v === null || v === undefined ? null : Number(num(v)); }
@@ -202,9 +218,12 @@ function project(doc, spec) {
   return out;
 }
 
+// A sort key as MongoDB takes it from an ARRAY: its lowest element going up, its highest going down (an empty array: no value,
+// placed here with null / missing; MongoDB puts it just below null). Any other value is its own key.
+const sortKey = (v, d) => (Array.isArray(v) ? (v.length ? v.reduce((a, b) => ((d === 1 ? cmp(b, a) < 0 : cmp(b, a) > 0) ? b : a)) : undefined) : v);
 function sortRows(rows, spec) {
   const keys = Object.entries(spec);
-  return rows.map((r, i) => [r, i]).sort(([a, i], [b, j]) => { for (const [k, d] of keys) { const c = cmp(get(a, k), get(b, k)); if (c) return c * d; } return i - j; }).map(([r]) => r);
+  return rows.map((r, i) => [r, i]).sort(([a, i], [b, j]) => { for (const [k, d] of keys) { const c = cmp(sortKey(get(a, k), d), sortKey(get(b, k), d)); if (c) return c * d; } return i - j; }).map(([r]) => r);
 }
 
 function run(rows, pipeline) {

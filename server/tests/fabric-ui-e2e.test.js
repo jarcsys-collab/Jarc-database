@@ -197,7 +197,7 @@ describe("Fabric Data in the real app (headless browser)", { skip: BROWSER ? fal
     assert.equal(await b.evaluate(`document.querySelector("#fabric-status .fx-status__details").hidden`), true, "details collapsed");
     await noWriteControls("inventory list");
     assert.deepEqual(await headers(), INV_DEFAULTS, "the schema's default columns, in order");
-    assert.equal(await rowCount(), 100, "a page of 100 (default limit)");
+    assert.equal(await rowCount(), 200, "a page of 200 (the default rows per page)");
     assert.equal(await b.evaluate(`document.querySelector(".fabric-explorer-table tbody tr").firstElementChild.tagName`), "TH", "the first column is the row header");
     // The default sort (date: Posting_Date, then Company, then Entry_No): the arrow and aria-sort on the primary key only, a
     // small "2nd"/"3rd" badge on the later keys. Company has no sort of its own.
@@ -207,7 +207,8 @@ describe("Fabric Data in the real app (headless browser)", { skip: BROWSER ? fal
     assert.equal(await b.evaluate(`document.querySelectorAll(".fabric-explorer-table thead th[aria-sort]").length`), 1);
     let last = await lastRecords("inventory");
     assert.equal(new URLSearchParams(last.url.split("?")[1]).get("fields"), INV_DEFAULTS.join(","));
-    assert.match(ascii(await text(".fabric-window")), /Showing all dates/, "small mode: no window");
+    assert.match(ascii(await text(".fabric-window")), /^All records$/, "no window: all records");
+    assert.equal(new URLSearchParams(last.url.split("?")[1]).get("window"), "all", "all records is asked for explicitly");
     assert.deepEqual(last.window, { field: "Posting_Date", dateFrom: null, dateTo: null, defaulted: false, all: true });
     assert.doesNotMatch(await text("#fabric-inventory-range-help"), /Up to \d+ days/, "small mode: /status window.maxDays is null, so no day limit is claimed");
     // No sensitive column anywhere for a non-sensitive reader.
@@ -230,7 +231,7 @@ describe("Fabric Data in the real app (headless browser)", { skip: BROWSER ? fal
     assert.deepEqual(JSON.parse(stored), INV_DEFAULTS.filter((f) => f !== "Item_Description"), "names only");
     const all = await json("Object.entries(localStorage)");
     assert.doesNotMatch(JSON.stringify(all), /Synthetic Co|DOC-SYN|ITEM-SYN|WH-/, "no Fabric value in browser storage");
-    assert.ok(await wait("document.querySelectorAll('.fabric-explorer-table tbody tr').length === 100"));
+    assert.ok(await wait("document.querySelectorAll('.fabric-explorer-table tbody tr').length === 200"));
     assert.ok(!(await headers()).includes("Item_Description"));
     await click('[data-action="fabric-x-columns-reset"]');
     assert.ok(await wait(`document.querySelectorAll(".fabric-explorer-table thead th").length === ${INV_DEFAULTS.length}`));
@@ -242,7 +243,7 @@ describe("Fabric Data in the real app (headless browser)", { skip: BROWSER ? fal
     assert.ok(await wait(`[...document.querySelectorAll(".fabric-explorer-table tbody tr")].length > 0 && [...document.querySelectorAll(".fabric-explorer-table tbody tr")].every((tr) => /ITEM-SYN-01/.test(tr.textContent))`), "only matching rows");
     assert.match(await b.evaluate("location.search"), /q=ITEM-SYN-01/);
     await click('[data-action="fabric-x-clear"][data-focus-key="clear-top"]');
-    assert.ok(await wait("document.querySelectorAll('.fabric-explorer-table tbody tr').length === 100"));
+    assert.ok(await wait("document.querySelectorAll('.fabric-explorer-table tbody tr').length === 200"));
 
     // Phase 7: a condition from the Filters builder (Entry type is one of Sale, chosen in the server's value list). The builder is
     // closed by default and there are no chips; Filters opens it; Apply sends filter= (base64url JSON), not the old entryType=.
@@ -277,7 +278,7 @@ describe("Fabric Data in the real app (headless browser)", { skip: BROWSER ? fal
     const beforeChip = (await calls()).length;
     await click('.fx-chip--filter [data-action="fabric-x-chip"]');
     assert.ok(await wait(`(window.__calls || []).slice(${beforeChip}).some((c) => c.url.includes("/inventory/records?") && !c.url.includes("filter="))`), "removing the chip drops the filter");
-    assert.ok(await wait("document.querySelectorAll('.fabric-explorer-table tbody tr').length === 100 && !document.querySelector('.fx-chip--filter')"));
+    assert.ok(await wait("document.querySelectorAll('.fabric-explorer-table tbody tr').length === 200 && !document.querySelector('.fx-chip--filter')"));
 
     // Sort header (Entry_No → the entryNo sort).
     assert.ok(await has('[data-action="fabric-x-sort"][data-sort="entryNo"]'), "Entry_No is sortable");
@@ -314,33 +315,33 @@ describe("Fabric Data in the real app (headless browser)", { skip: BROWSER ? fal
     assert.ok(await wait(`document.querySelector('[data-sort="entryNo"]')?.closest("th")?.getAttribute("aria-sort") === "ascending"`));
     assert.equal((await calls()).filter((c) => c.status === 400).length, 0, "the server refused nothing");
     await click('[data-action="fabric-x-clear"][data-focus-key="clear-top"]');
-    assert.ok(await wait("document.querySelectorAll('.fabric-explorer-table tbody tr').length === 100"));
+    assert.ok(await wait("document.querySelectorAll('.fabric-explorer-table tbody tr').length === 200"));
 
     // Next page (cursor), then Previous.
     const firstRow = await text(".fabric-explorer-table tbody tr");
     await click('[data-action="fabric-x-page"][data-dir="next"]');
     assert.ok(await wait(`(window.__calls || []).some((c) => c.url.includes("/inventory/records?") && c.url.includes("cursor="))`), "cursor sent");
-    assert.ok(await wait(`/Rows 101/.test(document.querySelector(".fabric-pager")?.textContent || "")`), "rows 101–200");
+    assert.ok(await wait(`/Rows 201–250/.test(document.querySelector(".fabric-pager")?.textContent || "")`), "rows 201–250");
     assert.notEqual(await text(".fabric-explorer-table tbody tr"), firstRow);
     await click('[data-action="fabric-x-page"][data-dir="prev"]');
-    assert.ok(await wait(`/Rows 1–100/.test(document.querySelector(".fabric-pager")?.textContent || "")`));
+    assert.ok(await wait(`/Rows 1–200/.test(document.querySelector(".fabric-pager")?.textContent || "")`));
     // A cursor the server no longer accepts (400): back to the first page with a note, not an error.
     await b.evaluate("window.__staleCursor = true");
     await click('[data-action="fabric-x-page"][data-dir="next"]');
     assert.ok(await wait(`(window.__calls || []).some((c) => c.url.includes("cursor=eyJiIjoic3RhbGUi") && c.status === 400)`), "the stale cursor is refused");
-    assert.ok(await wait(`!!document.querySelector(".fabric-notice") && /Rows 1–100/.test(document.querySelector(".fabric-pager")?.textContent || "")`), "first page again, with a note");
+    assert.ok(await wait(`!!document.querySelector(".fabric-notice") && /Rows 1–200/.test(document.querySelector(".fabric-pager")?.textContent || "")`), "first page again, with a note");
     assert.equal(await has("#fabric-root .fabric-alert"), false, "no error panel");
-    assert.equal(await rowCount(), 100);
+    assert.equal(await rowCount(), 200);
 
     // Refresh: asks again (status and records).
     const before = (await calls()).length;
     await click('[data-action="fabric-refresh"]');
     assert.ok(await wait(`(() => { const c = (window.__calls || []).slice(${before}); return c.some((x) => x.url === "/api/v1/fabric/status") && c.some((x) => x.url.includes("/inventory/records?")); })()`), "Refresh re-requests");
-    assert.ok(await wait("document.querySelectorAll('.fabric-explorer-table tbody tr').length === 100"));
+    assert.ok(await wait("document.querySelectorAll('.fabric-explorer-table tbody tr').length === 200"));
 
     // Record page (FabricRecordView): the object page with Overview / All fields / Keys.
     const pageIds = await json(`[...document.querySelectorAll(".fabric-explorer-table a.fabric-link")].map((a) => a.dataset.id)`);
-    assert.equal(pageIds.length, 100);
+    assert.equal(pageIds.length, 200);
     const id = pageIds[0];
     const listRequests = async () => (await calls()).filter((c) => c.url.startsWith("/api/v1/fabric/inventory/records?")).length;
     const listsBefore = await listRequests();
@@ -368,26 +369,26 @@ describe("Fabric Data in the real app (headless browser)", { skip: BROWSER ? fal
     // Previous / Next move only among the rows of the page already loaded: first row → no Previous; last row → no Next.
     assert.equal(await b.evaluate(`(() => { const p = document.querySelector('[data-ds="inventory"] [data-focus-key="record-prev"]'); return p.tagName + ":" + p.disabled; })()`), "BUTTON:true");
     assert.equal(await b.evaluate(`document.querySelector('[data-ds="inventory"] [data-focus-key="record-next"]').dataset.id`), pageIds[1]);
-    assert.match(await text(".fx-object__pos"), /1 \/ 100/);
-    assert.equal(await b.evaluate(`document.querySelectorAll(".fx-object__nav [data-action='fabric-r-open']").length`), 100, "the row list is the page");
+    assert.match(await text(".fx-object__pos"), /1 \/ 200/);
+    assert.equal(await b.evaluate(`document.querySelectorAll(".fx-object__nav [data-action='fabric-r-open']").length`), 200, "the row list is the page");
     await click('[data-ds="inventory"] a[data-focus-key="record-next"]');
-    assert.ok(await wait(`location.pathname === "/fabric/inventory/records/${pageIds[1]}" && /2 \\/ 100/.test(document.querySelector(".fx-object__pos")?.textContent || "") && !document.querySelector('.fx-object[aria-busy="true"]')`), "Next opens the second row");
-    await click(`.fx-object__nav a[data-id="${pageIds[99]}"]`);
-    assert.ok(await wait(`location.pathname === "/fabric/inventory/records/${pageIds[99]}" && /100 \\/ 100/.test(document.querySelector(".fx-object__pos")?.textContent || "")`), "the last row of the page");
+    assert.ok(await wait(`location.pathname === "/fabric/inventory/records/${pageIds[1]}" && /2 \\/ 200/.test(document.querySelector(".fx-object__pos")?.textContent || "") && !document.querySelector('.fx-object[aria-busy="true"]')`), "Next opens the second row");
+    await click(`.fx-object__nav a[data-id="${pageIds[199]}"]`);
+    assert.ok(await wait(`location.pathname === "/fabric/inventory/records/${pageIds[199]}" && /200 \\/ 200/.test(document.querySelector(".fx-object__pos")?.textContent || "")`), "the last row of the page");
     assert.equal(await b.evaluate(`(() => { const n = document.querySelector('[data-ds="inventory"] [data-focus-key="record-next"]'); return n.tagName + ":" + n.disabled; })()`), "BUTTON:true", "no Next past the page");
     assert.equal(await listRequests(), listsBefore, "moving between records loads no list page");
     // Refresh: the record again (with the schema it is drawn from), never a list page.
     await b.waitFor("false", 300);
     const beforeRefresh = (await calls()).length;
     await click('[data-action="fabric-r-refresh"]');
-    assert.ok(await wait(`(window.__calls || []).slice(${beforeRefresh}).some((c) => c.url === "/api/v1/fabric/inventory/records/${pageIds[99]}" && c.status === 200)`), "Refresh asks for the record again");
+    assert.ok(await wait(`(window.__calls || []).slice(${beforeRefresh}).some((c) => c.url === "/api/v1/fabric/inventory/records/${pageIds[199]}" && c.status === 200)`), "Refresh asks for the record again");
     await b.waitFor("false", 500);
     const refreshed = (await calls()).slice(beforeRefresh).map((c) => `${c.method} ${c.url}`).sort();
-    assert.ok(refreshed.every((c) => c === `GET /api/v1/fabric/inventory/records/${pageIds[99]}` || c === "GET /api/v1/fabric/inventory/schema"), `record refresh: ${refreshed}`);
-    assert.equal(refreshed.filter((c) => c.endsWith(pageIds[99])).length, 1, "one record request");
+    assert.ok(refreshed.every((c) => c === `GET /api/v1/fabric/inventory/records/${pageIds[199]}` || c === "GET /api/v1/fabric/inventory/schema"), `record refresh: ${refreshed}`);
+    assert.equal(refreshed.filter((c) => c.endsWith(pageIds[199])).length, 1, "one record request");
     // Back to the list.
     await click('[data-action="fabric-r-back"]');
-    assert.ok(await wait(`location.pathname === "/fabric/inventory" && document.querySelectorAll('.fabric-explorer-table tbody tr').length === 100 && !document.querySelector(".fx-object")`), "Back to list");
+    assert.ok(await wait(`location.pathname === "/fabric/inventory" && document.querySelectorAll('.fabric-explorer-table tbody tr').length === 200 && !document.querySelector(".fx-object")`), "Back to list");
     await noErrors("inventory");
   });
 
@@ -438,8 +439,10 @@ describe("Fabric Data in the real app (headless browser)", { skip: BROWSER ? fal
       const last = await lastRecords("sales");
       assert.ok(await wait(`(window.__calls || []).some((c) => c.url.includes("/sales/records?") && c.window)`));
       const { window: w } = await lastRecords("sales");
-      assert.deepEqual(w, { field: "invoice_date", dateFrom: "2026-03-02", dateTo: "2026-03-31", defaulted: true }, "30 days ending at the latest date");
-      assert.ok(!new URLSearchParams(last.url.split("?")[1]).has("dateFrom"), "the browser leaves the window to the server");
+      // All records: no automatic 30-day window. The browser asks for window=all, with no dates, and the server applies none.
+      assert.deepEqual(w, { field: "invoice_date", dateFrom: null, dateTo: null, defaulted: false, all: true }, "no date window unless one is chosen");
+      assert.ok(!new URLSearchParams(last.url.split("?")[1]).has("dateFrom"), "no dates are sent");
+      assert.equal(new URLSearchParams(last.url.split("?")[1]).get("window"), "all");
       // Phase 7: the date window lives in the Filters builder (a required block), so it is read with the builder open.
       assert.equal(await has("#fabric-sales-from"), false, "the window inputs exist only inside the open builder");
       await click('[data-action="fabric-x-filters"][data-ds="sales"][data-focus-key="filters"]');
@@ -448,10 +451,11 @@ describe("Fabric Data in the real app (headless browser)", { skip: BROWSER ? fal
       // and the help names the server's window; the grid footer shows it too (below).
       assert.equal(await b.evaluate(`document.querySelector("#fabric-sales-from").value`), "");
       assert.equal(await b.evaluate(`document.querySelector("#fabric-sales-to").value`), "");
-      assert.match(ascii(await text("#fabric-sales-range-help")), new RegExp(`Up to 92 days.*default window is ${w.dateFrom} - ${w.dateTo}`));
+      assert.match(ascii(await text("#fabric-sales-range-help")), /Up to 92 days\. Leave both empty for all records/);
+      assert.doesNotMatch(ascii(await text("#fabric-sales-range-help")), /default window/);
       await click('[data-action="fabric-f-cancel"][data-ds="sales"][data-focus-key="fb-close"]');
       assert.ok(await wait(`!document.querySelector("#fabric-sales-fb")`), "Cancel closes the builder");
-      assert.match(ascii(await text(".fabric-window")), /Mar 2, 2026 - Mar 31, 2026/);
+      assert.match(ascii(await text(".fabric-window")), /^All records$/);
       assert.deepEqual(await headers(), ["invoice_date", "Company", "invoice_id", "customer_name", "invoice_item_name", "invoice_item_quantity", "invoice_item_amount", "sales_data_source"]);
       await noErrors("sales indexed");
     } finally { /* the index stays for the deep-link test */ }
@@ -657,7 +661,7 @@ describe("Fabric Data in the real app (headless browser)", { skip: BROWSER ? fal
       assert.ok(m.body <= w + 1, `.fx-app__body doesn't scroll sideways @ ${w}: ${m.body}`);
       assert.ok(m.doc <= w + 1, `page doesn't scroll sideways @ ${w}: ${m.doc}`);
       await click('[data-action="fabric-x-page"][data-dir="next"]');
-      assert.ok(await wait(`/Rows 101/.test(document.querySelector(".fabric-pager")?.textContent || "")`), `Next works @ ${w}`);
+      assert.ok(await wait(`/Rows 201/.test(document.querySelector(".fabric-pager")?.textContent || "")`), `Next works @ ${w}`);
     }
 
     for (const [w, h] of [[768, 1024], [1024, 768]]) {

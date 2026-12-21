@@ -11,6 +11,7 @@ const { and, afterInOrder, sortKeys, prefix, contains, valueOf } = require("./re
 const { fabricError, isFabricError } = require("./errors");
 const { encodeCursor, decodeCursor, decodeTimedCursor, recordsQuery, resolveWindow, LIMITS, CURSOR_MAX, SESSION_CURSOR_MAX } = require("./validation");
 const { ApiError } = require("../middleware/errors");
+const { Double } = require("mongodb");
 const fm = require("./filter-model");
 const { compileFilter, boundedProblem, filterHash, keysetExpr } = require("./filter-compile");
 
@@ -41,6 +42,65 @@ const WINDOW_COUNT_ENTRIES = 500;
 const companyEqualityOnly = (ds, model) => Boolean(model && (model.op === "and" || model.items?.length === 1) && Array.isArray(model.items) && model.items.length
   && model.items.every((c) => c && !Array.isArray(c.items) && c.field === ds.companyField && c.op === "eq" && typeof c.value === "string" && c.value !== ""));
 const callerOf = (access) => (access?.via ? `${access.via}:${access.via === "token" ? access.tokenId : access.actorId}` : null);
+
+// ---- All records (session API only: window=all, validation.js recordsQuery { allRecords }) ----
+// A date-led list without a date window is read as consecutive PHASES, each one index-bounded range of the date index:
+//   dated        the date field holds a date that is a real one: { $gte: 1900-01-01 } where the date field is one of the dataset's
+//                blankDateFields, otherwise { $gte: MIN_DATE } (every date; future dates included)
+//   placeholder  (only where the date field is one of the dataset's blankDateFields) a date before 1900, the source's "no date":
+//                { $gte: MIN_DATE, $lt: 1900-01-01 }
+//   undated      everything else (null, missing, any other BSON type): DatasetSource.undatedMatch, { $not: { $gte: MIN_DATE } }
+// The phases are served in this order in BOTH sort directions (the direction applies within each phase). A row's phase is
+// decided by these very expressions: "undated" is the exact complement of { $gte: MIN_DATE }, and the other two split
+// { $gte: MIN_DATE } at one instant, so every row the dataset serves is in exactly one phase.
+// The ONE exception is an ARRAY in the date field (the source, typed columns, is not known to write one). MongoDB matches an
+// array when any element satisfies each operator, sorts it by its lowest (up) or highest (down) element, and compares it as one
+// value in $expr; an index on it is multikey and can't be walked in order. The true consequences, all of them kept honest:
+//   - such a row is in every phase one of its elements falls in (dated and placeholder both, with dates on both sides of 1900),
+//     so it can be returned MORE THAN ONCE, also on several pages of one phase (its place in the order is not a position the
+//     continuation can pass: afterInOrder / keysetExpr { arrayKeys } keep it matched instead of losing it);
+//   - a page that ENDS on such a row has no position to continue from (allRecordsPosition: null): hasMore true, nextCursor
+//     null, cursorTooLong true, complete false. The rows after it can't be reached at that page size (a larger page can);
+//   - no list is "complete" with a row skipped: every other row is placed by its own scalar value exactly once, and an array
+//     row stays matched until the last page of its phase.
+// A single walk of the index can't do this: once its position is on a non-date value the continuation bound re-reads every
+// dated key on each page, and going up it would serve the undated rows first.
+function allRecordsPhases(ds) {
+  const f = ds.dateField, undatedPhase = { name: "undated", match: DatasetSource.undatedMatch(ds) };
+  if (!ds.blankDateFields.includes(f)) return [{ name: "dated", match: { [f]: { $gte: MIN_DATE } } }, undatedPhase];
+  return [{ name: "dated", match: { [f]: { $gte: fm.BLANK_DATE_BEFORE } } }, { name: "placeholder", match: { [f]: { $gte: MIN_DATE, $lt: fm.BLANK_DATE_BEFORE } } }, undatedPhase];
+}
+// The position of an all-records page as its cursor carries it (all-records lists only: every other list keeps its cursor values
+// exactly as before). The undated phase holds whatever the source wrote in the date field:
+//   a number that is not finite (NaN, Infinity, -Infinity) goes as a BSON Double, so the cursor holds its Extended JSON and the
+//     next page's keyset compares the very same value (MongoDB orders NaN below every other number and equal to itself). As a
+//     plain number it has no cursor form, and the list would stop at that row (cursorTooLong) with the rows after it unreachable;
+//   an invalid Date (a stored date outside what JavaScript can hold: the driver reads it without its value) can't be carried at
+//     all: null, so the page says cursorTooLong and is never "complete" (and nothing throws);
+//   an ARRAY is not a position at all (see the phases above): a cursor carrying it made the next page's comparison skip the
+//     rest of the phase while the list still ended "complete". null, as for the invalid Date;
+//   any other value a cursor is not known to carry exactly (a regular expression, binary data, a timestamp, any other BSON
+//     wrapper or class): null as well. Carried, and tested: null, text, numbers, booleans, dates, ObjectIds, decimals and plain
+//     documents.
+const CARRIED_BSON = new Set(["ObjectId", "Decimal128", "Double", "Int32", "Long"]);
+const carriedExactly = (v) => {
+  if (v === null || typeof v === "string" || typeof v === "number" || typeof v === "boolean") return true;
+  if (typeof v !== "object" || Array.isArray(v)) return false;
+  if (v instanceof Date) return !Number.isNaN(v.getTime());
+  if (v._bsontype) return CARRIED_BSON.has(v._bsontype);
+  const proto = Object.getPrototypeOf(v);
+  return proto === Object.prototype || proto === null;
+};
+const allRecordsPosition = (values) => (values.every(carriedExactly) ? values.map((v) => (typeof v === "number" && !Number.isFinite(v) ? new Double(v) : v)) : null);
+const thousands = (n) => String(n).replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+// Why a search or a filter is refused in all-records mode, in words (the codes are the existing ones).
+const ALL_BOUNDED_MESSAGE = (ds) => `This filter can't run across all records of ${ds.label}. Choose a date range of up to ${ds.maxDays} days, or add an exact company, and try again.`;
+function allTooLargeMessage(ds, { max, estimate, company }) {
+  if (company) return `Search and filters can't run across all records of this company in ${ds.label} (more than ${thousands(max)}). Choose a date range of up to ${ds.maxDays} days and try again.`;
+  // A dataset with a base filter never states its collection size (it counts rows the dataset doesn't serve).
+  const size = !ds.baseFilter && Number.isInteger(estimate) && estimate > max ? `about ${thousands(estimate)}` : `more than ${thousands(max)}`;
+  return `Search and filters can't run across all ${size} records of ${ds.label}. Choose a date range of up to ${ds.maxDays} days, or an exact company, and try again.`;
+}
 
 // A value as JSON may carry it.
 function plain(value) {
@@ -250,67 +310,55 @@ class FabricService {
   // stays its own top-level conjunct: nothing in the filter, at any depth, can replace or widen it.
   // undated (internal, the export's last partition, export.js; never a request parameter): instead of a date window, only the
   // rows whose date field no window can match (DatasetSource.undatedMatch), in the date sort; the cursor binds w: "undated".
-  async listRecords(name, rawQuery, access, { advanced = false, undated = false } = {}) {
+  // allRecords (the session routes /records and /count only, router.js; never the export): window=all is accepted. It reads
+  // every record with no date window at all (no default window, no latest-date lookup). A date-led order is then served in
+  // phases (allRecordsPhases above): up to limit + 1 rows are filled across phase boundaries in this one request, with at most
+  // one bounded query per phase; the cursor is bound to the phase of the last row shown (binding w: ["all", phase]) and signed
+  // like every session cursor. pagination.phase names that phase; complete is true only when the last phase is exhausted.
+  // Every safeguard stays: a search or filter is counted over its range first and refused over FABRIC_MAX_WINDOW_ROWS.
+  async listRecords(name, rawQuery, access, { advanced = false, undated = false, allRecords = false } = {}) {
     const ds = datasetNamed(name), source = this.source(name);
     const sensitive = sensitiveFor(access, ds);
     const now = this.now();
-    const query = recordsQuery(ds, rawQuery, { sensitive, advanced, now }); // 400s before any database call
+    const query = recordsQuery(ds, rawQuery, { sensitive, advanced, now, allRecords: allRecords === true && !undated }); // 400s before any database call
     if (undated && (query.from || query.to || query.orderBy || ds.sorts[query.sort].noDateWindow)) throw new Error("fabric service: undated reads use the date sort and no window.");
-    // orderBy: walks the index it is a prefix of when there is one; otherwise only small mode may sort by it (in memory).
-    const indexMatch = query.orderBy ? orderByIndexMatch(ds, query.orderBy) : null;
-    const sortName = query.orderBy ? indexMatch?.sort || ds.defaultSort : query.sort;
-    const plan = await source.plan(sortName); // FABRIC_INDEX_REQUIRED before any query (small mode: on a fresh estimate)
-    const sortDef = ds.sorts[sortName];
-    let keys;
-    if (!query.orderBy) keys = sortKeys(sortDef, query.dir);
-    else if (plan.mode !== "indexed") keys = [...query.orderBy, ["_id", 1]];
-    else if (indexMatch) keys = sortKeys(sortDef, indexMatch.dir);
-    else throw new ApiError(400, "VALIDATION_ERROR", "This order needs an index: sort by the date (then company and number) instead.", { path: "orderBy", reason: "orderBy" });
-    // A sort not led by the date (noDateWindow) never has a window: its company bounds the index walk instead.
-    const optional = Boolean(sortDef.noDateWindow || (ds.windowOptionalWhenSmall && plan.mode === "small"));
-    const needsLatest = !undated && !query.to && !(optional && !query.from);
-    let latest = needsLatest ? (await source.bounds()).latestDate : null;
-    // A dataset with future-dated outliers (datasets.js defaultWindowEndsByToday: the customer ledger): with no dates given, the
-    // default window ends at the latest date or today (UTC), whichever is earlier. With dateFrom alone the latest date is kept,
-    // so an explicit future dateFrom still reaches the outliers (as does any explicit dateTo).
-    // defaultWindowAtLatestPast (purchase orders): then at the latest date that is not after today rather than at today, so a
-    // source that is behind still opens on its most recent rows (today when that date can't be read).
-    if (ds.defaultWindowEndsByToday === true && !query.from && !query.to && latest instanceof Date && latest > now) latest = ds.defaultWindowAtLatestPast === true ? (await source.latestNotAfter(now)) || now : now;
-    const window = sortDef.noDateWindow || undated ? null : resolveWindow(query, { latest, now, maxDays: optional ? null : ds.maxDays, optional });
+    const all = query.all === true;
+    const { sortName, plan, sortDef, keys, window } = await this.readShape(ds, source, query, { undated, now });
+    // All records in a date-led order: the phases, and the one the cursor stands in.
+    const phases = all && keys[0][0] === ds.dateField ? allRecordsPhases(ds) : null;
     // Session API (advanced): bound to everything that shaped the list: window, filters, search, order, the filter model, the
     // access level and the caller. External token API: exactly the efbfdf4 binding (window, filters, search, sort, direction)
     // and the 512-character limit, so its cursors behave as before (12-api-compatibility.md E1/E2; filter=, orderBy= and
     // searchField= are refused there anyway).
-    const w = undated ? "undated" : window ? [window.dateFrom, window.dateTo] : null;
-    const binding = advanced ? {
+    const bindingFor = (w) => (advanced ? {
       w, f: query.filters.map((f) => [f.name, f.value]), q: query.q, sf: query.searchField?.[0] ?? null,
       s: query.orderBy ? null : query.sort, ob: query.orderBy ? keys : null, d: query.orderBy ? null : query.dir,
       fm: query.filter ? filterHash(query.filter) : null, a: sensitive, who: callerOf(access)
-    } : { w, f: query.filters.map((f) => [f.name, f.value]), q: query.q, s: query.sort, d: query.dir };
+    } : { w, f: query.filters.map((f) => [f.name, f.value]), q: query.q, s: query.sort, d: query.dir });
     const cursorMax = advanced ? SESSION_CURSOR_MAX : CURSOR_MAX;
     const route = `records:${ds.name}`;
     // Session cursors are timed (their signed issued-at t = when the range was last counted); external cursors stay efbfdf4's.
     const nowMs = now.getTime();
-    const timed = advanced ? decodeTimedCursor(query.cursor, route, binding, keys.length, cursorMax) : null;
+    let binding = bindingFor(undated ? "undated" : window ? [window.dateFrom, window.dateTo] : phases ? ["all", phases[0].name] : all ? ["all"] : null);
+    let timed = null, phaseAt = 0;
+    if (phases && query.cursor !== undefined) {
+      // The phase is part of what the cursor's signature covers: the cursor verifies under exactly one phase's binding.
+      let refused = null;
+      for (let i = 0; i < phases.length; i += 1) {
+        const candidate = bindingFor(["all", phases[i].name]);
+        try { timed = decodeTimedCursor(query.cursor, route, candidate, keys.length, cursorMax); binding = candidate; phaseAt = i; refused = null; break; } catch (error) { refused = error; }
+      }
+      if (refused) throw refused;
+    } else if (advanced) timed = decodeTimedCursor(query.cursor, route, binding, keys.length, cursorMax);
     const cursorValues = advanced ? timed?.values ?? null : decodeCursor(query.cursor, route, binding, keys.length, cursorMax);
     // A later page skips the count only while its cursor's count is fresh (WINDOW_COUNT_MS, as the window-count reuse); an
     // older (or future-dated) session cursor recounts the range. External cursors carry no time and skip as before.
     const countFresh = cursorValues !== null && (!advanced || (nowMs - timed.issuedAt >= 0 && nowMs - timed.issuedAt < WINDOW_COUNT_MS));
     let countedAt = timed && countFresh ? timed.issuedAt : nowMs;
 
-    const base = [];
-    if (window) base.push({ [ds.dateField]: { $gte: window.from, $lt: window.toExcl } });
-    if (undated) base.push(DatasetSource.undatedMatch(ds));
-    const company = query.filters.find((f) => f.name === "company");
-    if (company) base.push({ [company.field]: company.value });
-    // Equality, except a "present" filter (datasets.js: sales orders itemLines): the field has a value (true), or is "", null
-    // or missing (false).
-    const others = query.filters.filter((f) => f.name !== "company").map((f) => (f.present === true ? { [f.field]: f.value ? { $nin: ["", null] } : { $in: ["", null] } } : { [f.field]: f.value }));
-    const searchOver = query.searchField ? [query.searchField] : ds.searchFields;
-    const search = query.q ? { $or: searchOver.map(([f, kind]) => (kind === "prefix" ? prefix(f, query.q, false) : contains(f, query.q))) } : null;
-    const compiled = query.filter ? compileFilter(ds, query.filter, { now }) : null;
+    const { base, company, others, search, compiled } = this.matchParts(ds, query, { window, undated, now });
     if (compiled && boundedProblem(ds, query.filter, { mode: plan.mode, hasWindow: Boolean(window || undated), indexKeys: keys.map(([f]) => f).filter((f) => f !== "_id"), extraBound: Boolean(company) })) {
-      throw new ApiError(400, "VALIDATION_ERROR", "Add a date range or an exact company to use this filter.", { path: "$", reason: "bounded" });
+      throw new ApiError(400, "VALIDATION_ERROR", all ? ALL_BOUNDED_MESSAGE(ds) : "Add a date range or an exact company to use this filter.", { path: "$", reason: "bounded", ...(all ? { all: true } : {}) });
     }
 
     // A search or an equality filter can match few rows, so a page might walk the whole window (or the whole company, for a
@@ -321,12 +369,14 @@ class FabricService {
     // the window, the legacy filters, q and the filter model, so its first page passed this same check; (2) a filter that is only
     // an exact company (the advanced form of company=) is bounded like company=, which never counted; (3) the count of one
     // range (dataset, mode, index, window, company) is reused for WINDOW_COUNT_MS by the first pages of other filters on it.
-    if ((query.q || others.length || (compiled && !(companyEqualityOnly(ds, query.filter) && sortDef.keys.some(([f]) => f === ds.companyField)))) && !countFresh) {
+    // All records: the range is the whole dataset (or the whole company), so a search or filter runs only on a dataset (or
+    // company) of at most that many rows; otherwise it is refused, in words that say why and what to choose instead.
+    if (this.needsRangeCount(ds, query, { others, compiled, sortDef }) && !countFresh) {
       const max = this.config.maxWindowRows;
       const info = await source.info();
       if (plan.mode === "indexed" || info.estimate > max) {
         const counted = await this.windowRows(ds, plan, undated ? { dateFrom: "undated", dateTo: "undated" } : window, company, and(...base), max, nowMs);
-        if (counted.rows > max) throw fabricError("FABRIC_RANGE_TOO_LARGE", { rows: counted.rows, max });
+        if (counted.rows > max) throw all ? new ApiError(422, "FABRIC_RANGE_TOO_LARGE", allTooLargeMessage(ds, { max, estimate: info.estimate, company: Boolean(company) }), { rows: counted.rows, max, all: true }) : fabricError("FABRIC_RANGE_TOO_LARGE", { rows: counted.rows, max });
         countedAt = counted.at;
       }
     }
@@ -340,20 +390,55 @@ class FabricService {
     // uses the open bound (repository.js afterInOrder): rows whose lead key is null, missing or of another BSON type are
     // reached on the later pages too, in both directions.
     const leadWindowed = Boolean(window) && keys[pinned][0] === ds.dateField;
-    const keyset = query.orderBy && plan.mode !== "indexed" ? keysetExpr(keys, cursorValues) : afterInOrder(keys, cursorValues, pinned, { typedBound: !undated, openBound: !leadWindowed });
-    const match = and(...base, ...others, search, compiled, keyset);
-    const docs = await this.repository.records(ds, { match, keys, limit: query.limit, fields: query.fields, hint: plan.hint });
+    const inMemory = Boolean(query.orderBy) && plan.mode !== "indexed";
+    let docs, phaseOf = null, phaseEnd = null;
+    if (!phases) {
+      // All records in an order NOT led by the date (a company-bound sort, an orderBy sorted in memory): the same rule as in
+      // the phases below, { arrayKeys } and allRecordsPosition. Every other read (a date window, the export's undated
+      // partition, the external API): its keyset and its cursor exactly as in production, where a row with an array in a
+      // sort key can be skipped or repeated across pages (not changed here: those responses stay byte-identical).
+      const arrays = all ? { arrayKeys: true } : {};
+      const keyset = inMemory ? keysetExpr(keys, cursorValues, arrays) : afterInOrder(keys, cursorValues, pinned, { typedBound: !undated, openBound: !leadWindowed, ...arrays });
+      const match = and(...base, ...others, search, compiled, keyset);
+      docs = await this.repository.records(ds, { match, keys, limit: query.limit, fields: query.fields, hint: plan.hint });
+    } else {
+      // From the cursor's phase on, one bounded query per phase until limit + 1 rows are in hand or the last phase is exhausted.
+      // In the dated and placeholder phases the date field is held to dates by the phase's own range, so the continuation bound
+      // is the typed one (as a windowed read's); in the undated phase it is the export's undated read ($expr keyset only).
+      // arrayKeys (all records only): a row with an array in the date field or in any other sort key stays matched on every
+      // page of a phase it is in, so it is never skipped (it may repeat; a page ending on it stops the list, allRecordsPosition).
+      docs = []; phaseOf = [];
+      let values = cursorValues;
+      for (let i = phaseAt; i < phases.length && docs.length <= query.limit; i += 1) {
+        const keyset = inMemory ? keysetExpr(keys, values, { arrayKeys: true }) : afterInOrder(keys, values, 0, { typedBound: phases[i].name !== "undated", arrayKeys: true });
+        const match = and(phases[i].match, ...base, ...others, search, compiled, keyset);
+        const got = await this.repository.records(ds, { match, keys, limit: query.limit - docs.length, fields: query.fields, hint: plan.hint });
+        for (const doc of got) { docs.push(doc); phaseOf.push(phases[i].name); }
+        values = null; // the next phase starts at its beginning
+        phaseEnd = phases[i].name;
+      }
+    }
     if (!docs.length) { source.invalidate(); await source.plan(sortName); } // a dropped collection answers with nothing
     const more = docs.length > query.limit;
     const shown = docs.slice(0, query.limit);
     const last = shown.at(-1);
-    const nextCursor = more && last ? encodeCursor(route, binding, keys.map(([f]) => valueOf(last, f) ?? null), cursorMax, advanced ? { issuedAt: countedAt } : {}) : null;
+    // The next page continues in the phase of the last row shown.
+    if (phases && last) binding = bindingFor(["all", phaseOf[shown.length - 1]]);
+    const position = more && last ? keys.map(([f]) => valueOf(last, f) ?? null) : null;
+    // All records only: the position goes through allRecordsPosition (non-finite numbers carried exactly; null = can't be
+    // carried: an array, an invalid Date, any value not known to be carried exactly. Then hasMore stays true with no cursor:
+    // cursorTooLong true, complete false).
+    // Every all-records order, date-led or not; any other read keeps its position as in production.
+    const carried = position && all ? allRecordsPosition(position) : position;
+    const nextCursor = carried ? encodeCursor(route, binding, carried, cursorMax, advanced ? { issuedAt: countedAt } : {}) : null;
     const out = {
       dataset: ds.name, mode: plan.mode, fields: query.fields,
       items: shown.map((doc) => ({ id: plain(doc._id), values: Object.fromEntries(query.fields.map((f) => [f, outValue(ds, f, valueOf(doc, f))])), ...(ds.dateStatus === true ? { dateStatus: dateStatusOf(valueOf(doc, ds.dateField)) } : {}) })),
       // complete / window / windowIsDefault (additive, P12): complete is true exactly on the last page OF THIS WINDOW; with
       // windowIsDefault true the caller gave no dates and only the default window was read (not all data: use /export).
-      pagination: { limit: query.limit, hasMore: more, nextCursor, ...(more && !nextCursor ? { cursorTooLong: true } : {}), complete: !more, window: window ? { dateFrom: window.dateFrom, dateTo: window.dateTo } : null, windowIsDefault: Boolean(window?.defaulted) },
+      // phase (all records in a date-led order only): the phase of the last row of this page (the one the next page continues
+      // in), or the last phase read when the page is empty. complete is then true only when the LAST phase is exhausted.
+      pagination: { limit: query.limit, hasMore: more, nextCursor, ...(more && !nextCursor ? { cursorTooLong: true } : {}), complete: !more, window: window ? { dateFrom: window.dateFrom, dateTo: window.dateTo } : null, windowIsDefault: Boolean(window?.defaulted), ...(phases ? { phase: last ? phaseOf[shown.length - 1] : phaseEnd } : {}) },
       window: window ? { field: ds.dateField, dateFrom: window.dateFrom, dateTo: window.dateTo, defaulted: window.defaulted } : undated ? { field: ds.dateField, dateFrom: null, dateTo: null, defaulted: false, undated: true } : { field: ds.dateField, dateFrom: null, dateTo: null, defaulted: false, all: true },
       sort: query.orderBy ? { name: null, dir: keys[0][1] === 1 ? "asc" : "desc" } : { name: query.sort, dir: query.dir === 1 ? "asc" : "desc" },
       access: datasetAccess(access, ds)
@@ -364,6 +449,111 @@ class FabricService {
       out.searchField = query.searchField?.[0] ?? null;
     }
     return out;
+  }
+
+  // The order and range of a records read (listRecords and countRecords): the sort's index plan, its keys and the date window.
+  // all (query.all, window=all): no window and no latest-date lookup.
+  async readShape(ds, source, query, { undated = false, now }) {
+    const all = query.all === true;
+    // orderBy: walks the index it is a prefix of when there is one; otherwise only small mode may sort by it (in memory).
+    const indexMatch = query.orderBy ? orderByIndexMatch(ds, query.orderBy) : null;
+    const sortName = query.orderBy ? indexMatch?.sort || ds.defaultSort : query.sort;
+    const plan = await source.plan(sortName); // FABRIC_INDEX_REQUIRED before any query (small mode: on a fresh estimate)
+    const sortDef = ds.sorts[sortName];
+    let keys;
+    if (!query.orderBy) keys = sortKeys(sortDef, query.dir);
+    else if (plan.mode !== "indexed") keys = [...query.orderBy, ["_id", 1]];
+    else if (indexMatch) keys = sortKeys(sortDef, indexMatch.dir);
+    else throw new ApiError(400, "VALIDATION_ERROR", "This order needs an index: sort by the date (then company and number) instead.", { path: "orderBy", reason: "orderBy" });
+    // A sort not led by the date (noDateWindow) never has a window: its company bounds the index walk instead.
+    const optional = Boolean(sortDef.noDateWindow || (ds.windowOptionalWhenSmall && plan.mode === "small"));
+    const needsLatest = !all && !undated && !query.to && !(optional && !query.from);
+    let latest = needsLatest ? (await source.bounds()).latestDate : null;
+    // A dataset with future-dated outliers (datasets.js defaultWindowEndsByToday: the customer ledger): with no dates given, the
+    // default window ends at the latest date or today (UTC), whichever is earlier. With dateFrom alone the latest date is kept,
+    // so an explicit future dateFrom still reaches the outliers (as does any explicit dateTo).
+    // defaultWindowAtLatestPast (purchase orders): then at the latest date that is not after today rather than at today, so a
+    // source that is behind still opens on its most recent rows (today when that date can't be read).
+    if (ds.defaultWindowEndsByToday === true && !query.from && !query.to && latest instanceof Date && latest > now) latest = ds.defaultWindowAtLatestPast === true ? (await source.latestNotAfter(now)) || now : now;
+    const window = sortDef.noDateWindow || undated || all ? null : resolveWindow(query, { latest, now, maxDays: optional ? null : ds.maxDays, optional });
+    return { sortName, plan, sortDef, keys, window };
+  }
+
+  // The parts of a records read's match (listRecords and countRecords), each built from validated values only: base (the date
+  // window or the undated range, then the company), the other equality filters, the search and the compiled filter model.
+  matchParts(ds, query, { window, undated = false, now }) {
+    const base = [];
+    if (window) base.push({ [ds.dateField]: { $gte: window.from, $lt: window.toExcl } });
+    if (undated) base.push(DatasetSource.undatedMatch(ds));
+    const company = query.filters.find((f) => f.name === "company");
+    if (company) base.push({ [company.field]: company.value });
+    // Equality, except a "present" filter (datasets.js: sales orders itemLines): the field has a value (true), or is "", null
+    // or missing (false).
+    const others = query.filters.filter((f) => f.name !== "company").map((f) => (f.present === true ? { [f.field]: f.value ? { $nin: ["", null] } : { $in: ["", null] } } : { [f.field]: f.value }));
+    const searchOver = query.searchField ? [query.searchField] : ds.searchFields;
+    const search = query.q ? { $or: searchOver.map(([f, kind]) => (kind === "prefix" ? prefix(f, query.q, false) : contains(f, query.q))) } : null;
+    const compiled = query.filter ? compileFilter(ds, query.filter, { now }) : null;
+    return { base, company, others, search, compiled };
+  }
+
+  // Whether a read is searched or filtered in a way that can match few rows of its range, so the range is counted first (see
+  // listRecords): a search, an equality filter other than the company, or a filter model that is more than an exact company.
+  needsRangeCount(ds, query, { others, compiled, sortDef }) {
+    return Boolean(query.q || others.length || (compiled && !(companyEqualityOnly(ds, query.filter) && sortDef.keys.some(([f]) => f === ds.companyField))));
+  }
+
+  // GET /:dataset/count (session API only): how many records the same query as /records matches, WITHOUT ever counting without
+  // a bound. → { dataset, total: integer | null, kind, cap: integer | null, reason?, reasonCode? }
+  //   kind "exact"        total is the number of matching records when it was counted
+  //        "estimate"     total is the collection's metadata estimate (no scan): the whole dataset, no filter
+  //        "atLeast"      more than `cap` records match: total = cap, and the real number is larger
+  //        "unavailable"  total is null: it can't be counted safely (reason says why, in words; reasonCode names it)
+  // The whole dataset (no window, no company, no search, no filter):
+  //   a dataset that reports its served rows (issuance, source.rowCounts: one count of its own partial index) → exact;
+  //   another dataset with a base filter (the customer ledger: its estimate would count the excluded rows too) → exact from one
+  //   bounded count only while the whole collection is at most `cap` rows, otherwise unavailable;
+  //   every other dataset → its estimate.
+  // Anything else (a date window, a company, a search or a filter): one count bounded by limit cap + 1 and the query time
+  // limit, under the SAME safeguards as /records: a filter /records would refuse is "unavailable" here, never run unbounded.
+  // cap = FABRIC_MAX_WINDOW_ROWS. limit, cursor, fields and the order are validated as /records validates them, then ignored.
+  async countRecords(name, rawQuery, access) {
+    const ds = datasetNamed(name), source = this.source(name);
+    const now = this.now(), nowMs = now.getTime();
+    const query = recordsQuery(ds, rawQuery, { sensitive: sensitiveFor(access, ds), advanced: true, now, allRecords: true });
+    const { plan, sortDef, keys, window } = await this.readShape(ds, source, query, { now });
+    const { base, company, others, search, compiled } = this.matchParts(ds, query, { window, now });
+    const cap = this.config.maxWindowRows;
+    const answer = (total, kind, bounded, why = null) => ({ dataset: ds.name, total, kind, cap: bounded ? cap : null, ...(why ? { reason: why[1], reasonCode: why[0] } : {}) });
+    const filtered = Boolean(query.q || others.length || compiled);
+    try {
+      if (!window && !company && !filtered) {
+        if (ds.rowCounts === true) {
+          const counts = await source.rowCounts();
+          return Number.isInteger(counts.included) ? answer(counts.included, "exact", false) : answer(null, "unavailable", false, ["COUNT_UNAVAILABLE", "The records of this dataset couldn't be counted right now."]);
+        }
+        const info = await source.info();
+        if (!ds.baseFilter) return Number.isInteger(info.estimate) ? answer(info.estimate, "estimate", false) : answer(null, "unavailable", false, ["COUNT_UNAVAILABLE", "The size of this dataset isn't known right now."]);
+        if (!(Number.isInteger(info.estimate) && info.estimate <= cap)) return answer(null, "unavailable", false, ["EXCLUDED_ROWS", "This dataset leaves some source rows out, so its total can't be stated without counting every row."]);
+        const counted = await this.windowRows(ds, plan, null, null, {}, cap, nowMs);
+        return counted.rows > cap ? answer(null, "unavailable", true, ["EXCLUDED_ROWS", "This dataset leaves some source rows out, so its total can't be stated without counting every row."]) : answer(counted.rows, "exact", true);
+      }
+      if (compiled && boundedProblem(ds, query.filter, { mode: plan.mode, hasWindow: Boolean(window), indexKeys: keys.map(([f]) => f).filter((f) => f !== "_id"), extraBound: Boolean(company) })) {
+        return answer(null, "unavailable", true, ["FILTER_NEEDS_RANGE", query.all ? ALL_BOUNDED_MESSAGE(ds) : "Add a date range or an exact company to use this filter."]);
+      }
+      // The range itself (window + company), counted once and reused as /records reuses it.
+      const range = await this.windowRows(ds, plan, window, company, and(...base), cap, nowMs);
+      if (!filtered) return range.rows > cap ? answer(cap, "atLeast", true) : answer(range.rows, "exact", true);
+      if (range.rows > cap && this.needsRangeCount(ds, query, { others, compiled, sortDef })) {
+        const info = await source.info();
+        // Small mode searches a collection that is itself under the cap without counting it (as /records does).
+        if (plan.mode === "indexed" || info.estimate > cap) return answer(null, "unavailable", true, ["RANGE_TOO_LARGE", query.all ? allTooLargeMessage(ds, { max: cap, estimate: info.estimate, company: Boolean(company) }) : "This date range has too many rows to search or filter. Narrow the date range or add a company filter."]);
+      }
+      const matched = await this.repository.countMatching(ds, and(...base, ...others, search, compiled), { hint: plan.hint, limit: cap + 1 });
+      return matched > cap ? answer(cap, "atLeast", true) : answer(matched, "exact", true);
+    } catch (error) {
+      if (error?.code !== "FABRIC_TIMEOUT") throw error;
+      return answer(null, "unavailable", true, ["TIMEOUT", "Counting these records took too long. The list itself is not affected."]);
+    }
   }
 
   // GET /:dataset/records/:id: every permitted field in the verified order, and the display key.

@@ -164,9 +164,14 @@ function invoiceListQuery(query, now = new Date()) {
 // sensitive field the caller may not see is refused exactly like a field that doesn't exist. The window and the cursor are
 // resolved by the service (resolveWindow, decodeCursor), which knows the dataset's latest date and the query mode.
 // advanced (the session API only): filter= (validated and normalized against `now`), orderBy= and searchField= are accepted.
-function recordsQuery(ds, query, { sensitive = false, advanced = false, now = new Date() } = {}) {
+// allRecords (the session API's /records and /count only, service.js; never the external API, the export or the value lists):
+// window=all is accepted too: "every record, no date window" (the result then carries all: true). Without it `window` stays an
+// unknown parameter, exactly as before.
+function recordsQuery(ds, query, { sensitive = false, advanced = false, now = new Date(), allRecords = false } = {}) {
   const filterNames = Object.keys(ds.filters);
-  const p = params(query, ["dateFrom", "dateTo", "q", "sort", "dir", "limit", "cursor", "fields", ...filterNames, ...(advanced ? ["filter", "orderBy", "searchField"] : [])]);
+  const p = params(query, ["dateFrom", "dateTo", "q", "sort", "dir", "limit", "cursor", "fields", ...filterNames, ...(advanced ? ["filter", "orderBy", "searchField"] : []), ...(advanced && allRecords ? ["window"] : [])]);
+  if (p.window !== undefined && p.window !== "all") fail("window must be \"all\" (every record), or be left out.");
+  if (p.window !== undefined && (p.dateFrom !== undefined || p.dateTo !== undefined)) fail("window=all can't be combined with dateFrom or dateTo: send the dates, or window=all.");
   const orderBy = advanced ? fm.parseOrderBy(ds, p.orderBy) : null;
   if (orderBy && (p.sort !== undefined || p.dir !== undefined)) fail("orderBy can't be combined with sort or dir.");
   const filter = advanced && p.filter !== undefined ? fm.validateFilter(ds, fm.parseFilterParam(p.filter), { now }) : null;
@@ -199,7 +204,8 @@ function recordsQuery(ds, query, { sensitive = false, advanced = false, now = ne
     dir: choice(p.dir, ["asc", "desc"], "desc", "dir") === "asc" ? 1 : -1,
     limit: limit(p.limit, LIMITS.recordPageMax, LIMITS.recordPageDefault),
     fields: fieldList(ds, p.fields, sensitive),
-    cursor: p.cursor
+    cursor: p.cursor,
+    ...(p.window === "all" ? { all: true } : {})
   };
 }
 function filterValue(name, type, text) {

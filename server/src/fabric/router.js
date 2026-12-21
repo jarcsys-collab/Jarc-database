@@ -9,6 +9,8 @@
 //                                                                       (404 instead for a dataset outside the "readers" audience:
 //                                                                       the customer ledger's existence isn't revealed)
 //   GET /:dataset/export                                                every row as NDJSON, full history by default (export.js)
+//   GET /:dataset/count                                                 session API only (advanced): the records a query matches,
+//                                                                       exact / estimate / atLeast / unavailable (service.countRecords)
 //   GET /invoices…                                                    only with invoiceViews (FABRIC_INVOICE_VIEWS), session only
 const express = require("express");
 const { sendError, ApiError } = require("../middleware/errors");
@@ -120,7 +122,13 @@ function fabricDataRouter({ service, limiter = fabricLimiter(), perCallerInFligh
   }
   const opts = advanced ? [{ advanced: true }] : [];
   router.get("/:dataset/schema", async (req, res) => { const name = datasetOf(req); v.noParams(req.query); send(res, service.schema(name, access(req), ...opts)); });
-  router.get("/:dataset/records", async (req, res) => { const name = datasetOf(req); send(res, await service.listRecords(name, req.query, access(req), ...opts)); });
+  // The session API's record list also takes window=all (every record, no date window: service.listRecords { allRecords }); the
+  // Fabric API tokens keep refusing `window` as an unknown parameter, and the export never passes it.
+  const recordOpts = advanced ? [{ advanced: true, allRecords: true }] : [];
+  router.get("/:dataset/records", async (req, res) => { const name = datasetOf(req); send(res, await service.listRecords(name, req.query, access(req), ...recordOpts)); });
+  // Session API only: how many records the same query matches (exact, an estimate, "at least" or unavailable; never an unbounded
+  // count: service.countRecords). Under the Fabric API tokens this path does not exist (404).
+  if (advanced) router.get("/:dataset/count", async (req, res) => { const name = datasetOf(req); send(res, await service.countRecords(name, req.query, access(req))); });
   // Complete mode (P12): every row of the query, full history by default, as NDJSON (export.js). Counted once by the limits above.
   router.get("/:dataset/export", fabricExportHandler({ service, datasetOf, accessOf: access, advanced, logger, limits: exportLimits || {}, ...(exportSlots ? { slots: exportSlots } : {}) }));
   if (advanced && values) router.get("/:dataset/values", async (req, res) => { const name = datasetOf(req); send(res, await values.list(name, req.query, access(req))); });

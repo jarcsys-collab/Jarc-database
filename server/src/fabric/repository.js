@@ -96,13 +96,22 @@ const field = (name) => ({ $ifNull: ["$" + name, null] });
 // null / missing); the $expr keyset, which compares across types in BSON order, then decides precisely. On an index the
 // complement is still bounds on that one key of the one hinted index (the same-type interval from the cursor's position, plus
 // the other-type intervals, which are empty when every key has one type): a single IXSCAN in index order, no $or branches.
-function afterInOrder(allKeys, allValues, pinned = 0, { typedBound = true, openBound = false } = {}) {
+// arrayKeys true (service.js, all records only; every other read leaves it out and its keyset is unchanged): a row that holds an
+// ARRAY in any of these sort keys but _id (the date, the company, a document or line number) also passes the $expr. $expr
+// compares an array as ONE value (above every number, text and document, below every date), while the query's sort places it
+// by one of its elements, so the plain branches would drop such a row from every later page (of its phase, or of its date's
+// tie group) without it ever having been returned, and the list would still end "complete". Kept matched, it is returned at
+// least once (possibly on several pages); the index bound and the phase's own range still apply to it. The list still ends:
+// a cursor is only ever made from a row WITHOUT an array in a key (service.js allRecordsPosition), and such a row passes only
+// the plain branches, strictly after the cursor before it.
+function afterInOrder(allKeys, allValues, pinned = 0, { typedBound = true, openBound = false, arrayKeys = false } = {}) {
   if (!allValues) return null;
   const keys = allKeys.slice(pinned), values = allValues.slice(pinned);
   const branches = keys.map(([name, dir], i) => {
     const equal = keys.slice(0, i).map(([f], j) => ({ $eq: [field(f), { $literal: values[j] }] }));
     return { $and: [...equal, { [dir === 1 ? "$gt" : "$lt"]: [field(name), { $literal: values[i] }] }] };
   });
+  if (arrayKeys) for (const [name] of keys) if (name !== "_id") branches.push({ $isArray: [field(name)] });
   const [[lead, dir]] = keys;
   // After a null lead value: going up, anything; going down, only the other null (or missing) ones.
   const bound = !typedBound ? {} : values[0] === null ? (dir === 1 ? {} : { [lead]: null })

@@ -46,6 +46,7 @@ const { externalApiRoutes, windowLimiter, FAILED_AUTH } = require("./routes/exte
 const { externalFabricRoutes } = require("./routes/external-fabric");
 const { fabricApiTokenRoutes } = require("./routes/fabric-api-tokens");
 const { fabricSavedFilterRoutes } = require("./routes/fabric-saved-filters");
+const { fabricPreferenceRoutes } = require("./routes/fabric-preferences");
 const { validate: validateFabricFilter } = require("./fabric/filter-model");
 const { fabricDataRouter, requireFabricDataRead, canReadFabric, canReadFabricSensitive, canReadFabricCost, canManageFabricApi, canOverseeFabricApi, fabricDatasetsFor, fabricSessionGrants } = require("./fabric");
 const { normalizeMirrorColumns } = require("./config");
@@ -320,7 +321,11 @@ function createApp({ mirrorColumns: mirrorColumnsOption = null, testOnly = null,
     // nothing under /api/v1/fabric falls through to the routers below.
     // Saved filters (JARC's own database, session + CSRF, readers only; never for tokens), before the GET-only data router.
     if (fabric && dataLayer?.repos?.fabricSavedFilters) api.use("/fabric/saved-filters", identify, requireFabricDataRead({ config: fabric.config, tenantId: auth.entra.tenantId }), fabricSavedFilterRoutes({ repo: dataLayer.repos.fabricSavedFilters, validateFilter: validateFabricFilter }), apiNotFound);
-    // advanced (this session mount only): filter= / orderBy= / searchField=, schema capabilities and GET /:dataset/values.
+    // Each reader's own rows-per-page (users.preferences.fabric, session + CSRF, readers only; never for tokens), before the
+    // GET-only data router.
+    if (fabric && dataLayer?.repos?.users) api.use("/fabric/preferences", identify, requireFabricDataRead({ config: fabric.config, tenantId: auth.entra.tenantId }), fabricPreferenceRoutes({ repos: dataLayer.repos }), apiNotFound);
+    // advanced (this session mount only): filter= / orderBy= / searchField= / window=all, schema capabilities, GET /:dataset/values
+    // and GET /:dataset/count.
     if (fabric) api.use("/fabric", identify, requireFabricDataRead({ config: fabric.config, tenantId: auth.entra.tenantId }), fabricDataRouter({ service: fabric.service, logger, invoiceViews: fabric.config.invoiceViews === true, advanced: true, values: fabric.values || null, ...(fabric.limiter ? { limiter: fabric.limiter } : {}) }), apiNotFound);
     if (accountService) api.use(identify, accountRoutes({ services: dataLayer.services, repos: dataLayer.repos }));
     api.use(identify, meRoutes({ repos: dataLayer.repos, mode: auth ? "entra" : "dev", access }), memberRoutes({ services: dataLayer.services, access, repos: dataLayer.repos }), resourceRoutes({ services: dataLayer.services, access, features: enabled, relations: enabled.connectBoards ? relations : null, mirrorColumns: mirrorColumnsOption === null || mirrorColumnsOption === undefined ? null : mirrorColumns, testOnly }));

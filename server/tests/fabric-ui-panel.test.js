@@ -312,7 +312,7 @@ describe("Fabric Data: explorer (schema-driven)", () => {
     const q = recordsCall(calls);
     assert.ok(calls.some(([, p]) => p === "/fabric/inventory/schema"), "schema first");
     assert.equal(q.get("fields"), inventorySchema().defaultColumns.join(","));
-    assert.equal(q.get("limit"), "100"); assert.equal(q.get("dateFrom"), null, "no dates: the server's window"); assert.equal(q.get("cursor"), null);
+    assert.equal(q.get("limit"), "200"); assert.equal(q.get("dateFrom"), null, "no dates"); assert.equal(q.get("window"), "all", "all records, said explicitly"); assert.equal(q.get("cursor"), null);
     const html = panel.body();
     // Headers show friendly labels; each header's title starts with the schema field name it stands for.
     const heads = [...html.matchAll(/<th scope="col"[^>]*title="([A-Za-z_]+)[ "]/g)].map((m) => m[1]);
@@ -326,10 +326,12 @@ describe("Fabric Data: explorer (schema-driven)", () => {
     assert.deepEqual(plain(fx.filterFields().map((f) => [f.name, f.kind, f.ops])), [["Company", "category", ["eq", "blank"]], ["Entry_Type", "text", ["eq"]], ["Item_No", "text", ["eq"]], ["Open", "bool", ["isTrue", "isFalse"]]]);
     fx.openFilterFor("Open");
     assert.match(panel.body(), /data-action="fabric-f-op"[^>]*><option value="isTrue" selected>is true<\/option><option value="isFalse">is false<\/option>/);
-    assert.match(panel.body(), /The default window is 2026-02-14 – 2026-03-15\./, "the builder names the server's window");
+    assert.doesNotMatch(panel.body(), /default window/, "the builder names no automatic window");
     fx.onAction("fabric-f-cancel", { dataset: { ds: "inventory" } });
-    assert.match(html, /Showing [^<]*Feb[^<]*2026[^<]*Mar[^<]*2026 \(UTC\)/, "the window the server returned");
-    assert.match(html, /Rows per page<select[^>]*><option value="50" >50<\/option><option value="100" selected>100<\/option><option value="200" >200<\/option>/);
+    // This stub still answers with a window nobody chose: it is shown as the server's limit, never as all records.
+    assert.match(html, /Showing only [^<]*Feb[^<]*2026[^<]*Mar[^<]*2026 \(UTC\): the server limited this view, so this is not all records/, "the window the server returned");
+    assert.match(html, /<label for="fabric-inventory-limit">Rows per page<\/label><input id="fabric-inventory-limit"[^>]*type="text" inputmode="numeric"[^>]*value="200"/);
+    assert.doesNotMatch(html, /<select id="fabric-inventory-limit"/, "no fixed dropdown");
     assert.match(html, /href="\/fabric\/inventory\/records\/a{24}"/, "the first cell links to the record");
     assert.doesNotMatch(html, /data-action="(create|edit|delete|import|archive)/);
   });
@@ -343,33 +345,51 @@ describe("Fabric Data: explorer (schema-driven)", () => {
     x.onChange({ dataset: { action: "fabric-x-filter", filter: "company" }, value: "~" }); await settle();
     x.onChange({ dataset: { action: "fabric-x-filter", filter: "open" }, value: "true" }); await settle();
     x.onChange({ dataset: { action: "fabric-x-filter", filter: "notAFilter" }, value: "x" }); await settle();
-    x.onChange({ dataset: { action: "fabric-x-limit" }, value: "200" }); await settle();
+    // All records: the page size is the person's saved setting (200 here), never in the address; the old dropdown's action
+    // does nothing. Dates are sent only when both are chosen (no automatic window supplies the other end).
+    x.onChange({ dataset: { action: "fabric-x-limit" }, value: "50" }); await settle();
     x.onAction("fabric-x-sort", { dataset: { sort: "entryNo" } }); await settle();
+    // One date alone is not a range: nothing is asked (no request of any kind), and the page says what is missing.
+    const alone = calls.length;
     x.onChange({ dataset: { action: "fabric-x-date", edge: "from" }, value: "2026-03-01" }); await settle();
+    assert.equal(calls.length, alone, "one date alone: no request");
+    assert.match(panel.body(), /id="fabric-inventory-problem"><strong>Fix the dates to see rows\.<\/strong> Enter both dates as real days\./);
+    assert.doesNotMatch(panel.body(), /<tr data-action="fabric-x-select"/, "no rows are shown under a date range that isn't one");
+    assert.equal(recordsCall(calls).get("dateFrom"), null); assert.equal(recordsCall(calls).get("window"), "all", "the last request made is still the one before the date");
+    x.setQuery({ dateFrom: "2026-03-01", dateTo: "2026-03-15" }); await settle();
     let q = recordsCall(calls);
     assert.equal(q.get("company"), "~"); assert.equal(q.get("open"), "true"); assert.equal(q.get("notAFilter"), null);
     assert.equal(q.get("limit"), "200"); assert.equal(q.get("sort"), "entryNo"); assert.equal(q.get("dir"), "desc");
-    assert.equal(q.get("dateFrom"), "2026-03-01"); assert.equal(q.get("dateTo"), "2026-03-15", "the other end is the window shown");
-    assert.ok(synced >= 5);
-    assert.equal(panel.urlFor().search, "?dateFrom=2026-03-01&dateTo=2026-03-15&company=~&open=true&sort=entryNo&dir=desc&limit=200");
-    const before = calls.length;
+    assert.equal(q.get("dateFrom"), "2026-03-01"); assert.equal(q.get("dateTo"), "2026-03-15"); assert.equal(q.get("window"), null, "chosen dates: never window=all");
+    // The address is written once per applied change, exactly: company, open, the sort, the single date (the address shows the
+    // problem the page names) and the range. Not for a name that isn't a filter, nor for the old dropdown's action.
+    assert.equal(synced, 5);
+    assert.equal(panel.urlFor().search, "?dateFrom=2026-03-01&dateTo=2026-03-15&company=~&open=true&sort=entryNo&dir=desc");
+    const before = calls.length, rowsBefore = calls.filter(([, p]) => p.startsWith("/fabric/inventory/records?")).length;
     x.onInput({ dataset: { action: "fabric-x-search" }, value: "ITEM" }); x.onInput({ dataset: { action: "fabric-x-search" }, value: "ITEM-0" });
     await settle(50); assert.equal(calls.length, before, "nothing while typing");
     await settle(400); q = recordsCall(calls);
-    assert.equal(q.get("q"), "ITEM-0"); assert.equal(calls.length, before + 1, "one request for the typed text");
+    assert.equal(q.get("q"), "ITEM-0"); assert.equal(calls.filter(([, p]) => p.startsWith("/fabric/inventory/records?")).length, rowsBefore + 1, "one request for the typed text");
+    // Every request is counted (the original assertion was "one request"): with All records the typed text is one request
+    // for the rows and exactly one for their total, and nothing else (no second /preferences, no schema, no status).
+    assert.deepEqual(calls.slice(before).map(([m, p]) => `${m} ${p.split("?")[0]}`).sort(), ["GET /fabric/inventory/count", "GET /fabric/inventory/records"]);
+    assert.equal(calls.length, before + 2);
+    assert.equal(new URLSearchParams(calls.slice(before).find(([, p]) => p.startsWith("/fabric/inventory/count?"))[1].split("?")[1]).get("q"), "ITEM-0", "the total is asked for the same search");
+    assert.equal(calls.filter(([, p]) => p.startsWith("/fabric/preferences")).length, 1, "the page size was asked once, at the start");
     x.onChange({ dataset: { action: "fabric-x-date", edge: "to" }, value: "2026-02-01" }); await settle();
     assert.match(panel.body(), /start date must be on or before the end date/);
     x.onAction("fabric-x-clear", { dataset: {} }); await settle();
     // (This schema doesn't mark entryNo requiresCompany, so it is an ordinary sort here; the real one is in the browser test.)
-    assert.equal(panel.urlFor().search, "?sort=entryNo&dir=desc&limit=200", "Clear filters: filters, search and dates go; the sort and the page size stay");
+    assert.equal(panel.urlFor().search, "?sort=entryNo&dir=desc", "Clear filters: filters, search and dates go; the sort stays (the page size is never in the address)");
+    assert.equal(recordsCall(calls).get("window"), "all", "Clear filters returns to all records");
     // Any other sort is a preference, not a filter: Clear filters keeps its field and direction (and the page size).
     x.onAction("fabric-x-sort", { dataset: { sort: "date" } }); await settle();
     x.onAction("fabric-x-sort", { dataset: { sort: "date" } }); await settle();
     x.onChange({ dataset: { action: "fabric-x-filter", filter: "open" }, value: "true" }); await settle();
     x.onInput({ dataset: { action: "fabric-x-search" }, value: "ITEM" }); await settle(400);
-    assert.equal(panel.urlFor().search, "?q=ITEM&open=true&sort=date&dir=asc&limit=200");
+    assert.equal(panel.urlFor().search, "?q=ITEM&open=true&sort=date&dir=asc");
     x.onAction("fabric-x-clear", { dataset: {} }); await settle();
-    assert.equal(panel.urlFor().search, "?sort=date&dir=asc&limit=200", "Clear filters keeps the sort and the page size");
+    assert.equal(panel.urlFor().search, "?sort=date&dir=asc", "Clear filters keeps the sort (and the page size, which is the person's setting)");
     q = recordsCall(calls);
     assert.deepEqual([q.get("q"), q.get("open"), q.get("dateFrom"), q.get("sort"), q.get("dir"), q.get("limit")], [null, null, null, "date", "asc", "200"]);
   });
@@ -382,7 +402,7 @@ describe("Fabric Data: explorer (schema-driven)", () => {
     assert.match(panel.body(), /data-dir="prev"[^>]*disabled/);
     x.onAction("fabric-x-page", { dataset: { dir: "next" } }); await settle();
     assert.equal(recordsCall(calls).get("cursor"), "c1");
-    assert.match(panel.body(), /Rows 101–101/); assert.match(panel.body(), /data-dir="next"[^>]*disabled/);
+    assert.match(panel.body(), /Page 2 · <span data-fx-rows>Rows 2–2</, "numbered from the rows shown, not from the page size"); assert.match(panel.body(), /data-dir="next"[^>]*disabled/);
     x.onAction("fabric-x-page", { dataset: { dir: "prev" } }); await settle();
     assert.equal(recordsCall(calls).get("cursor"), null);
   });
@@ -525,7 +545,11 @@ describe("Fabric Data: explorer (schema-driven)", () => {
     assert.match(loading.panel.body(), /fabric-loading[^>]*aria-busy="true"/);
     const empty = inventoryPanel(env, { records: page([]) });
     empty.panel.ensure(); await settle();
-    assert.match(empty.panel.body(), /No rows match[\s\S]*data-action="fabric-x-clear"/);
+    // All records with nothing applied: no rows at all, and nothing to clear. With a filter: "No rows match" and Clear filters.
+    assert.match(empty.panel.body(), /<strong>No rows<\/strong><small>There are no rows to show\.<\/small>/);
+    assert.doesNotMatch(empty.panel.body(), /data-action="fabric-x-clear"/);
+    empty.panel.explorers.inventory.setQuery({ q: "ITEM" }); await settle();
+    assert.match(empty.panel.body(), /No rows match[\s\S]*Clear filters to return to All records[\s\S]*data-action="fabric-x-clear"/);
     const failing = inventoryPanel(env, { records: serverError(500, "INTERNAL_ERROR", "req-12345678") });
     failing.panel.ensure(); await settle();
     let html = failing.panel.body();

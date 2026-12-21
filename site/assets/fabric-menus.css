@@ -80,6 +80,9 @@
 .fx-vpick__count { flex: none; color: var(--fxm-muted); font-variant-numeric: tabular-nums; }
 .fx-vpick__status { margin: 0; min-height: 1em; color: var(--fxm-muted); font-size: 12px; }
 .fx-vpick__status:empty { display: none; }
+/* All records: which dates the suggestions come from (they are never all records unless the server says so). */
+.fx-vpick__scope { margin: 0; padding: 4px 6px; border-left: 3px solid var(--fxm-muted); color: var(--fxm-muted); font-size: 12px; line-height: 1.35; overflow-wrap: anywhere; }
+.fx-vpick__scope[hidden] { display: none; }
 .fx-vpick__more[hidden] { display: none; }
 .fx-vpick__more { align-self: flex-start; }
 .fx-vpick__foot { display: flex; justify-content: flex-end; gap: 6px; padding-top: 2px; }
