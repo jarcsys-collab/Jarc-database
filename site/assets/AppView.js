@@ -88,7 +88,7 @@ class AppView {
   }
 
   // Microsoft Entra ID sign-in page (resource mode with AUTH_MODE=entra). No password field: Microsoft handles sign-in.
-  renderEntraGate(state, model, { busy = false, signingOut = false, message = "", claim = false } = {}) {
+  renderEntraGate(state, model, { busy = false, signingOut = false, message = "", claim = false, saving = "" } = {}) {
     // Never a personal appearance before sign-in (a shared computer shows the next person neutral JARC Light).
     this.preAuth = true; this.appearanceOwner = null;
     if (this.applyNeutralAppearance) this.applyNeutralAppearance(); else if (model) this.applyDisplay(model);
@@ -102,7 +102,15 @@ class AppView {
     const [title, base, action, label] = screens[state] || screens["signed-out"];
     // PE-3: after Lock, a change that couldn't be saved is still only in this page; signing in reloads it, so say so.
     const lost = state === "signed-out" && AppView.failedEditPending(model);
-    const text = !lost ? base : model.storage?.unconfirmed
+    // FU-LOCK-IN-FLIGHT: a manual Lock while a save was on its way (AppController.lockSavingState): what is known, no value shown.
+    // Only on the Lock screen ("signed-out"); a refused or unanswered save is `lost` below, in its own words.
+    const sent = state !== "signed-out" || lost ? "" : {
+      sending: " A change was still being sent when you locked, and locking didn't cancel it. This screen will say whether it was saved once the server answers.",
+      saved: " The change that was still being sent when you locked was saved.",
+      refused: " The server refused a change that was still being sent when you locked: it was not saved.",
+      unknown: " JARC can't tell from this screen whether the change that was still being sent when you locked was saved: check the board after you sign in."
+    }[saving] || "";
+    const text = !lost ? base + sent : model.storage?.unconfirmed
       ? `${base} JARC couldn't confirm whether a change you made was saved. It will be lost from this page when you sign in: check the board before making it again.`
       : `${base} A change you made couldn't be saved and will be lost when you sign in: it is discarded, not saved.`;
     const logo = `<svg class="entra-ms-logo" viewBox="0 0 21 21" aria-hidden="true" focusable="false"><rect x="1" y="1" width="9" height="9" fill="#f25022"/><rect x="11" y="1" width="9" height="9" fill="#7fba00"/><rect x="1" y="11" width="9" height="9" fill="#00a4ef"/><rect x="11" y="11" width="9" height="9" fill="#ffb900"/></svg>`;

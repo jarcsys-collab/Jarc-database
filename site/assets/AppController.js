@@ -63,7 +63,7 @@ class AppController {
     // soon as they leave the field — unless they moved straight into another one (refreshWhenIdle checks again).
     root.addEventListener("focusout",e=>{if(this.pendingRefresh&&e.target.matches?.('input:not([type="checkbox"]),textarea,select'))setTimeout(()=>this.flushRefresh(),0);});
     document.addEventListener("pointerdown",e=>{const overlay=this.root.querySelector('#overlay-root');if(overlay?.querySelector('.popover,.profile-popover')&&!overlay.contains(e.target)&&!e.target.closest('[data-action]'))this.view.closeOverlay();});
-    window.addEventListener("jarc-save",()=>this.saveFeedback());window.addEventListener("jarc-session-expired",()=>{if(this.entra&&!this.entraGate)this.showEntraGate("expired");});window.addEventListener("jarc-access-denied",()=>{if(this.entra){if(typeof BoardCache==="function")BoardCache.clearAll();this.showEntraGate("denied");}});window.addEventListener("jarc-reauth-required",()=>this.offerReauth());
+    window.addEventListener("jarc-save",()=>{this.saveFeedback();this.redrawLockNote();});window.addEventListener("jarc-session-expired",()=>{if(this.entra&&!this.entraGate)this.showEntraGate("expired");});window.addEventListener("jarc-access-denied",()=>{if(this.entra){if(typeof BoardCache==="function")BoardCache.clearAll();this.showEntraGate("denied");}});window.addEventListener("jarc-reauth-required",()=>this.offerReauth());
     // A board's saved copy asks to be checked: revalidateBoard. Saves that change shared data are counted by the model
     // (dataSaves) from the start, so a check made before live updates connect is protected too.
     this.model.refreshFailed = new Set(); // boards showing their saved copy whose check failed (server IDs): Retry is offered
@@ -407,12 +407,49 @@ class AppController {
   //   kept:     what was typed into new records JARC couldn't confirm (MINOR-1). Cleared by Lock and Sign out in every sign-in mode.
   //   checking: a Retry is checking the connection; nothing is sent yet, and after Lock or Sign out it isn't sent (retrySave).
   //   sending:  a Retry's save is already on its way; Lock and Sign out don't cancel it, so the server may still accept it.
+  //   saving:   FU-LOCK-IN-FLIGHT: a change's FIRST save is on its way, or a dialog's save is running (Microsoft sign-in only, as
+  //             failed: its answer would reach a page that signing in reloads). Not cancelled by Lock or Sign out either.
   pendingWork() {
     const failed = Boolean(this.entra && AppView.failedEditPending(this.model)), kept = (this.unsavedCreates || []).length;
     const checking = Boolean(this.retrying), sending = Boolean(this.retrySending);
+    const saving = Boolean(this.entra && !sending && (this.model.pendingData > 0 || this.busy));
     // O-1 / O-3: edits — typed cell values JARC kept after they stopped being pending (keptEdits; cleared like kept).
     const edits = (this.keptEdits || []).length;
-    return { failed, unconfirmed: failed && this.waitsUnconfirmed(), kept, edits, checking, sending, any: failed || kept > 0 || edits > 0 || Boolean(this.entra && (checking || sending)) };
+    return { failed, unconfirmed: failed && this.waitsUnconfirmed(), kept, edits, checking, sending, saving, any: failed || kept > 0 || edits > 0 || saving || Boolean(this.entra && (checking || sending)) };
+  }
+  // FU-LOCK-IN-FLIGHT: a manual Lock (Microsoft sign-in) while a save is on its way. The save isn't cancelled, and its answer comes
+  // back to this page behind the sign-in screen, which then says what happened (lockSavingState; AppView.renderEntraGate) until
+  // signing in reloads the page. In memory only: nothing is stored, nothing is sent again, and no value is shown on that screen.
+  //   rollbacks: the model's count of refused / failed saves at the lock; ok: whether the last save then running was accepted;
+  //   sure: only a plain save with nothing already waiting can be called "saved" (a dialog's save reports in its dialog, which is gone).
+  noteLockSaving() {
+    const m = this.model; this.lockSaving = null;
+    if (!this.entra || !(m.pendingData > 0 || this.busy)) return;
+    const note = this.lockSaving = { rollbacks: m.rollbacks || 0, sure: !this.busy && !AppView.failedEditPending(m), ok: null };
+    Promise.resolve(m.lastSave).then((ok) => { note.ok = ok === true; }, () => { note.ok = false; }).then(() => setTimeout(() => this.redrawLockNote(), 0));
+  }
+  // "" (nothing to say: not a manual Lock with a save running, or a mandatory gate, which shows only its own text) | "sending" |
+  // "refused" (the server refused a change and nothing of it waits for Retry: not saved) |
+  // "saved" (every save then running was accepted) | "unknown" (it ended without a failure this page still holds, yet JARC can't
+  // vouch that it was saved). A refused or unconfirmed save is the failure itself (AppView.failedEditPending), as before.
+  lockSavingState() {
+    const note = this.lockSaving, m = this.model;
+    if (!note || !this.entra || (this.entraGate && this.entraGate !== "signed-out") || this.auth.authenticated) return "";
+    if (m.pendingData > 0 || this.busy || note.ok === null) return "sending";
+    if (note.refused) return "refused"; // a refusal told nowhere else (onRollback: a column change or a move the server refused)
+    return note.sure && note.ok && (m.rollbacks || 0) === note.rollbacks && !AppView.failedEditPending(m) ? "saved" : "unknown";
+  }
+  // The answer arrived behind the Lock screen: that screen is drawn again with the outcome (never while a sign-in is starting),
+  // only when what it says changes, and the sign-in button keeps the keyboard focus if it had it.
+  redrawLockNote() {
+    const note = this.lockSaving, m = this.model;
+    if (!note || !this.entra || (this.entraGate && this.entraGate !== "signed-out") || this.auth.authenticated || this.root.querySelector(".entra-button[disabled]")) return;
+    const says = `${this.lockSavingState()}|${AppView.failedEditPending(m) ? (m.storage?.unconfirmed ? "unconfirmed" : "failed") : ""}`;
+    if (says === note.says) return;
+    note.says = says;
+    const focused = Boolean(document.activeElement?.classList?.contains("entra-button"));
+    this.update();
+    if (focused) this.root.querySelector(".entra-button")?.focus();
   }
   // verb: "lock" or "sign out". { title, text, extras } for the warning, or null when nothing would be lost. It says plainly what
   // going ahead discards, never calls an unconfirmed change "not saved", and never says Lock or Sign out cancels a save already sent.
@@ -430,6 +467,10 @@ class AppController {
       ? "If it fails, it is discarded; if no answer comes back, it may or may not have been saved, so check the board after signing in again."
       : "If it fails, it waits for Retry in this page."}`);
     else if (w.failed) { parts.push(w.unconfirmed ? "Retry now to check and save it first." : "Retry now to save it first."); extras.push({ action: "retry-save", label: "Retry now" }); }
+    // FU-LOCK-IN-FLIGHT: a first save on its way. Never "cancelled", never "lost": refused = not saved; no answer = unknown.
+    if (w.saving) parts.push(verb === "lock"
+      ? "A change is still being sent to the server. Locking doesn't cancel it: if the server accepts it, it is saved. If the server refuses it, it is not saved and can't be retried after you lock; if no answer comes back, it may or may not have been saved. The sign-in screen then says which. To be sure, choose Cancel and wait until the save status says Saved."
+      : "A change is still being sent to the server. Signing out doesn't cancel it, and this page closes before the answer arrives: it may or may not be saved, and JARC can't tell you which. To be sure, choose Cancel and wait until the save status says Saved; otherwise check the board after signing in again.");
     if (w.kept) {
       const one = w.kept === 1;
       parts.push(`JARC also keeps what you typed into ${one ? "a new record" : `${w.kept} new records`} it couldn't confirm. ${one ? "It" : "They"} may already have been created on the server. These values are kept only in this tab and are cleared if you ${verb} anyway: review them first to copy the values or check the board.`);
@@ -444,7 +485,7 @@ class AppController {
       if (!w.kept) extras.push({ action: "retry-save", state: "kept", label: ops ? "Review changes" : "Review values" });
     }
     const title = verb !== "lock" ? "Sign out of Jarc?"
-      : w.sending ? "Lock while a change is being saved?"
+      : w.sending || w.saving ? "Lock while a change is being saved?"
       : w.failed ? (w.unconfirmed ? "Lock with a change not confirmed?" : "Lock with a change not saved?")
       : w.checking ? "Lock while a change is being retried?"
       : w.kept || this.keptUnconfirmed() ? `Lock and clear ${!w.kept && this.keptOperations() ? "changes" : "values"} JARC couldn't confirm?`
@@ -659,7 +700,7 @@ class AppController {
     if (this.view.commentsEnabled && this.model.screen === "board" && this.model.board && this.countsBoardId !== this.model.board.id) { this.countsBoardId = this.model.board.id; this.model.commentCounts = {}; this.comments.loadCounts(this.model.board.id); }
     // The open view was deleted (here or by a colleague): back to Main Table.
     if (this.model.screen === "board" && this.model.board && this.model.activeSavedViewId !== null && this.model.activeSavedViewId !== undefined && !this.model.activeView) this.model.openMainTable();
-    if (this.entra && (this.entraGate || !this.auth.authenticated)) { this.navOpen = false; this.applyNav(); this.view.renderEntraGate(this.entraGate || "signed-out", this.model); return; }
+    if (this.entra && (this.entraGate || !this.auth.authenticated)) { this.navOpen = false; this.applyNav(); this.view.renderEntraGate(this.entraGate || "signed-out", this.model, { saving: this.lockSavingState() }); return; }
     if (!this.auth.authenticated) this.navOpen = false; // sign-in screens have no drawer
     // Started at a module's own link: a JARC screen (from any path: a shortcut, Back, a button) waits for JARC's data first.
     if (this.shellOnly && this.jarcLoading) return; // whatever asked for JARC's data draws once it's there
@@ -793,12 +834,17 @@ class AppController {
   // Someone may use the app now: signed in, and no sign-in gate (an expired, denied or signed-out session) is shown.
   // No auth object at all (only a stand-in controller in a test; the app sets one in its constructor) counts as signed out.
   get signedIn() { return Boolean(this.auth?.authenticated) && !this.entraGate; }
+  // FU-LOCK-IN-FLIGHT: Microsoft's sign-in screen is covering the page (the condition update() draws it on). Never true with the
+  // temporary sign-in, whose page isn't reloaded by signing in: there a late answer is told as before.
+  get behindSignIn() { return Boolean(this.entra && (this.entraGate || !this.auth?.authenticated)); }
   // A gate means the person's session ended: search results, recents and filters of the Command Center are dropped
   // before the gate shows, so the next person at this computer can't open them.
   // Inside OneJarc's frame a screen that offers "Sign in with Microsoft" also gets that sign-in ready (EntraAuth.prepareFrameSignIn),
   // so the click can open the pop-up at once; options.prepare === false skips it (an automatic sign-in is starting).
   showEntraGate(state, options = {}) {
-    this.entraGate = state; this.stopBackground(); this.command?.reset(); this.fabric?.forget(); this.employees?.forget(); if (typeof FilterValuePicker === "function") FilterValuePicker.forget(); this.clearModuleReturn?.(); this.navOpen = false; this.applyNav(); this.view.renderEntraGate(state, this.model, options);
+    // FU-LOCK-IN-FLIGHT: a mandatory screen (expired, denied, pending, error) drops the Lock note for good; the Lock screen keeps it.
+    if (state !== "signed-out") this.lockSaving = null;
+    this.entraGate = state; this.stopBackground(); this.command?.reset(); this.fabric?.forget(); this.employees?.forget(); if (typeof FilterValuePicker === "function") FilterValuePicker.forget(); this.clearModuleReturn?.(); this.navOpen = false; this.applyNav(); this.view.renderEntraGate(state, this.model, { saving: state === "signed-out" ? this.lockSavingState() : "", ...options });
     if (options.prepare !== false && ["signed-out", "expired", "error"].includes(state)) this.entra?.prepareFrameSignIn?.();
   }
   // Inside OneJarc's frame signIn resolves with an outcome instead of leaving the page (EntraAuth.signInInFrame): Microsoft needs
@@ -1203,7 +1249,7 @@ class AppController {
     if (action === "profile-menu") this.togglePanel("profile",()=>this.view.showProfileMenu(this.model,this.auth));
     // PE-3: a manual Lock or Sign out asks first when it would discard pending work, or leave a retry running (pendingWarning).
     if (action === "lock-session" && target.dataset.payload !== "anyway") { const w=this.pendingWarning("lock"); if(w){ this.view.showConfirm(w.title,w.text,"lock-session","anyway","Lock anyway",w.extras); return; } }
-    if (action === "lock-session") { this.command?.reset(); this.clearModuleReturn(); this.auth.lock(); this.update(); }
+    if (action === "lock-session") { this.command?.reset(); this.clearModuleReturn(); this.noteLockSaving(); this.auth.lock(); this.update(); }
     if (action === "request-logout") { const w=this.pendingWarning("sign out"); this.view.showConfirm("Sign out of Jarc?",(w?w.text+" ":"")+(this.entra?"The copies of boards saved in this browser for faster opening are deleted when you sign out.":"Your local board data will remain on this browser."),"confirm-logout","",w?"Sign out anyway":"Confirm",w?w.extras:null); }
     if (action === "retry-board-refresh") { const id=this.model.board?.id; if(id)this.revalidateBoard(id,{copy:true}); this.update(); return; }
     if (action === "confirm-logout") { this.command?.reset(); this.clearModuleReturn(); this.auth.logout(); this.update(); }
@@ -2013,8 +2059,11 @@ class AppController {
     if(this.busy||!this.ready)return;
     // A column change the server refused (PATCH columns, Undo of a type change…): nothing was changed and retrying
     // can't help, so the failed attempt is dropped and the same refusal dialog as Change type explains why.
+    // FU-LOCK-IN-FLIGHT: behind Microsoft's sign-in screen neither is told in a dialog or a message; the Lock screen says "refused".
+    const hidden=this.behindSignIn, refusedBehind=()=>{ if(hidden&&this.lockSaving)this.lockSaving.refused=true; };
     if(detail?.code===StorageError.CODES.CONVERSION_REFUSED){
-      this.model.discardFailedSave?.(); this.update(); this.saveFeedback();
+      this.model.discardFailedSave?.(); refusedBehind(); this.update(); this.saveFeedback();
+      if(hidden)return;
       const column=this.model.board?.columns.find((c)=>c.key===detail.columnKey), to=detail.details?.to&&this.model.columnType(detail.details.to);
       this.view.showConversionRefused({column:column?.label||"",target:to?.label||"",details:detail.details||StorageError.conversionDetails(null)});
       return;
@@ -2022,7 +2071,7 @@ class AppController {
     // Connect on: a move the server refused (403: links the mover can't open, or no edit right there; 400: columns that don't match).
     // Nothing moved; retrying can't help, so the attempt is dropped and the reason said once.
     const moveText=detail?.op==="moveRecord"&&this.model.serverMoves?this.moveRefusalMessage(detail):"";
-    if(moveText){this.model.discardFailedSave?.();this.update();this.saveFeedback();document.querySelectorAll('.toast[data-kind="save-error"]').forEach((t)=>t.remove());const t=this.view.toast(moveText);if(t)t.dataset.kind="save-error";return;}
+    if(moveText){this.model.discardFailedSave?.();refusedBehind();this.update();this.saveFeedback();if(hidden)return;document.querySelectorAll('.toast[data-kind="save-error"]').forEach((t)=>t.remove());const t=this.view.toast(moveText);if(t)t.dataset.kind="save-error";return;}
     this.update();
     // The cell(s) of the refused record change: marked for a few seconds, so the person sees which value went back.
     const refused=this.model.refusedChange;
@@ -2051,6 +2100,9 @@ class AppController {
     else if(keptEdits.length)info={...info,message:`${info.message} ${this.keptEditsMessage(keptEdits)}`};
     // One save-error toast at a time: a newer failure replaces the previous message instead of stacking.
     document.querySelectorAll('.toast[data-kind="save-error"]').forEach((toast)=>toast.remove());
+    // FU-LOCK-IN-FLIGHT: an answer that arrives behind Microsoft's sign-in screen (locked, signed out, session ended) is never told
+    // there in a message: it can quote what was typed and offers a Retry that does nothing while locked. That screen has its own note.
+    if(hidden)return;
     const toast=this.view.toast(info.message,action);
     if(toast)toast.dataset.kind="save-error";
   }
